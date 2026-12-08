@@ -1,0 +1,136 @@
+{% macro secret_input(name, label, hint="") %}
+<label data-search="{{ name }} {{ label }}">{{ label }}
+  <input type="password" name="{{ name }}" value="" autocomplete="off" placeholder="{{ '已设置（留空不修改）' if secret_set[name] else '未设置' }}">
+  <span class="hint">{% if secret_set[name] %}已设置{% else %}未设置{% endif %}{% if hint %} · {{ hint }}{% endif %}</span>
+</label>
+{% endmacro %}
+
+{% macro pan_badge(st) %}
+{% if st.ok %}<span class="badge badge-ok">{{ st.state_label }}</span>{% elif st.configured %}<span class="badge badge-err">{{ st.state_label }}</span>{% else %}<span class="badge badge-muted">{{ st.state_label }}</span>{% endif %}
+{% endmacro %}
+
+{% macro qr_block(pan, app_hint) %}
+<div data-qr-box="{{ pan }}">
+  <div class="btn-row">
+    <button class="btn" type="button" data-qr-start="{{ pan }}">扫码登录</button>
+    <span class="muted" data-qr-status>点击后用{{ app_hint }}扫码</span>
+  </div>
+  <div data-qr-svg></div>
+</div>
+{% endmacro %}
+
+<section class="card settings-section" id="pan-accounts" data-search="网盘账号 115 光鸭 123 HDHaven 栖影 聚影 登录 扫码 短信 pan drive">
+  <h2>网盘账号</h2>
+  <p class="muted">三个网盘与两个资源站的登录统一在此完成，登录态全站共用同一份（秒传、转存、播放直链不重复登录）。凭据加密保存，页面不会回显已保存的值。</p>
+
+  <h3 data-search="115 网盘">115 网盘 {{ pan_badge(pan.p115) }}</h3>
+  <p class="pan-status"><span class="muted">{{ pan.p115.message }}{% if pan.p115.last_verified %} · 最近验证 {{ pan.p115.last_verified }}{% endif %}{% if pan.p115.userid %} · 用户 {{ pan.p115.userid }}{% endif %}</span></p>
+  <p class="hint">扫码登录与秒传共用同一会话（p115_cookie）。</p>
+  <div class="btn-row">
+    <button class="btn btn-primary" type="button" id="p115-qr-start">扫码登录</button>
+    <button class="btn btn-sm" type="button" data-test-service="p115">测试连接</button>
+    <span class="muted small" data-test-result="p115"></span>
+    <a class="btn btn-sm" href="/p115">打开 115 账号页</a>
+    {% if pan.p115.configured %}
+    <form method="post" action="/p115/logout" data-confirm="确定退出 115 登录吗？秒传与清理任务将无法运行，直到重新扫码登录。"><button class="btn btn-sm btn-danger" type="submit">退出 115 登录</button></form>
+    {% endif %}
+  </div>
+  <div id="p115-qr-area" style="display:none;margin-top:10px">
+    <div id="p115-qr-box" class="qr-svg-wrap"></div>
+    <p class="muted" id="p115-qr-status">等待扫码…</p>
+  </div>
+
+  <h3 data-search="光鸭云盘">光鸭云盘 {{ pan_badge(pan.guangya) }}</h3>
+  <p class="pan-status"><span class="muted">{{ pan.guangya.message }}{% if pan.guangya.last_verified %} · 最近验证 {{ pan.guangya.last_verified }}{% endif %}</span>
+  <button class="btn btn-sm" type="button" data-test-service="guangya">测试连接</button>
+  <span class="muted small" data-test-result="guangya"></span></p>
+  {{ qr_block("guangya", "光鸭 App") }}
+  <h4>短信登录</h4>
+  <div class="form">
+    <div class="form-grid">
+      <label data-search="guangya-phone 手机号">手机号<input id="guangya-phone" inputmode="tel" autocomplete="tel" value="{{ guangya_phone }}" placeholder="11 位手机号"></label>
+      <label data-search="guangya-sms-code 短信验证码">短信验证码<input id="guangya-sms-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位验证码"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="button" id="guangya-sms-send">发送验证码</button>
+      <button class="btn btn-primary" type="button" id="guangya-sms-login">短信登录</button>
+      <span class="muted" id="guangya-sms-result"></span>
+    </div>
+  </div>
+  <h4>粘贴令牌（扫码不可用时）</h4>
+  <form method="post" action="/settings/pan/guangya/token" class="form">
+    <div class="form-grid">
+      {{ secret_input("guangya_refresh_token", "refresh_token") }}
+      {{ secret_input("guangya_access_token", "access_token（一般无需填）") }}
+    </div>
+    <div class="btn-row"><button class="btn" type="submit">保存令牌</button></div>
+  </form>
+
+  <h3 data-search="123 云盘">123 云盘 {{ pan_badge(pan.p123) }}</h3>
+  <p class="pan-status"><span class="muted">{{ pan.p123.message }}{% if pan.p123.last_verified %} · 最近验证 {{ pan.p123.last_verified }}{% endif %}{% if pan.p123.username %} · 账号 {{ pan.p123.username }}{% endif %}</span>
+  <button class="btn btn-sm" type="button" data-test-service="p123">测试连接</button>
+  <span class="muted small" data-test-result="p123"></span></p>
+  {{ qr_block("p123", "123 云盘 App") }}
+  <h4>短信登录</h4>
+  <div class="form">
+    <div class="form-grid">
+      <label data-search="p123-sms-phone 手机号">手机号<input id="p123-sms-phone" inputmode="tel" autocomplete="tel" placeholder="11 位手机号"></label>
+      <label data-search="p123-sms-code 短信验证码">短信验证码<input id="p123-sms-code" inputmode="numeric" autocomplete="one-time-code" placeholder="收到后填写"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="button" id="p123-sms-send">发送验证码</button>
+      <button class="btn btn-primary" type="button" id="p123-sms-login">短信登录</button>
+      <span class="muted" id="p123-sms-result"></span>
+    </div>
+    <p class="hint">若提示需要人机验证，请先在 123 网页登录一次后重试，或改用账号密码 / 扫码登录。</p>
+  </div>
+  <h4>账号密码登录</h4>
+  <form method="post" action="/settings/pan/p123/save" class="form">
+    <div class="form-grid">
+      <label data-search="p123_username 用户名">用户名<input name="p123_username" id="p123-username" value="{{ p123_username }}" autocomplete="username"></label>
+      {{ secret_input("p123_password", "密码") }}
+      {{ secret_input("p123_token", "Token（粘贴登录）") }}
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="submit">保存账号</button>
+      <button class="btn btn-primary" type="button" id="p123-password-login">账号密码登录</button>
+      <span class="muted" id="p123-login-result"></span>
+    </div>
+  </form>
+
+  <h3 data-search="HDHaven（栖影）">HDHaven（栖影） <span class="badge badge-{{ hdhaven.badge }}">{{ hdhaven.label }}</span></h3>
+  <p class="pan-status"><span class="muted">{{ hdhaven.message }}{% if hdhaven.bound_user %} · 已绑定账号：{{ hdhaven.bound_user }}{% endif %}{% if hdhaven.points is not none %} · 积分 {{ hdhaven.points }}{% endif %}</span>
+  <button class="btn btn-sm" type="button" data-test-service="hdhaven">测试连接</button>
+  <span class="muted small" data-test-result="hdhaven"></span></p>
+  <p class="hint">走站点 OPENAPI（OAuth 绑定，无需网页登录）。先在 HDHaven 个人页「OPENAPI」为 Tesee 注册应用，把 App ID / App Key 填到下方并保存，再点「绑定 HDHaven」授权；也可以直接粘贴已签发的访问令牌。回调地址为本站 /oauth/hdhaven/callback。</p>
+  <form method="post" action="/settings/pan/hdhaven/save" class="form">
+    <div class="form-grid">
+      <label data-search="hdhaven_app_id App ID">App ID<input name="hdhaven_app_id" value="{{ hdhaven_app_id }}"></label>
+      {{ secret_input("hdhaven_app_key", "App Key") }}
+      {{ secret_input("hdhaven_access_token", "访问令牌（绑定后自动填入）") }}
+      <label data-search="hdhaven_api_base API 基址">API 基址<input name="hdhaven_api_base" value="{{ hdhaven_api_base }}"></label>
+      <label data-search="hdhaven_daily_max 每日调用上限">每日调用上限<input name="hdhaven_daily_max" type="number" min="1" value="{{ hdhaven_daily_max }}"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="submit">保存应用设置</button>
+      <a class="btn btn-primary" href="/oauth/hdhaven/start">绑定 HDHaven</a>
+    </div>
+  </form>
+
+  <h3 data-search="聚影">聚影 <span class="badge badge-{{ jying.badge }}">{{ jying.label }}</span></h3>
+  <p class="pan-status"><span class="muted">{{ jying.message }}</span>
+  <button class="btn btn-sm" type="button" data-test-service="jying">测试连接</button>
+  <span class="muted small" data-test-result="jying"></span></p>
+  <form method="post" action="/settings/pan/jying/save" class="form">
+    <div class="form-grid">
+      <label data-search="jying_username 用户名">用户名<input name="jying_username" value="{{ jying_username }}" autocomplete="username"></label>
+      {{ secret_input("jying_password", "密码", "保存后点「登录聚影」刷新 Token；也可直接粘贴 Token") }}
+      {{ secret_input("jying_token", "Token（X-App-User-Token）") }}
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="submit">保存账号</button>
+      <button class="btn btn-primary" type="submit" form="jying-login-form">登录聚影</button>
+    </div>
+  </form>
+  <form id="jying-login-form" method="post" action="/settings/pan/jying/login"></form>
+</section>

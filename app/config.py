@@ -1,0 +1,409 @@
+"""设置读写：settings 表 + 敏感值 Fernet 加密。
+
+契约：
+- ``get(key, default="")``：读普通设置；未落库时回落 DEFAULT_SETTINGS，
+  再回落 ``default``。落库值若为 ``enc:`` 密文且有 cipher，自动解密返回。
+- ``set(key, value)``：明文落库（普通设置用）。
+- ``get_secret(key)``：解密读（敏感设置用；与 get 同样自动解密）。
+- ``set_secret(key, value)``：加密落库（有 cipher 时）；无 cipher 时明文落库
+  （仅测试/无加密部署的兜底，正式部署必须传 cipher）。
+- ``session_secret`` 首次启动自动生成并落库，之后保持稳定。
+
+敏感值永不回显：``all_public()`` 对敏感键掩码为 ``********``。
+"""
+
+from __future__ import annotations
+
+import contextvars
+import json
+import secrets
+from typing import Any
+
+from .crypto import CredentialCipher
+from .db import Database, now_iso
+
+#: 审计来源（请求路径等）：Web 层按请求设置，SettingsStore 写审计时读取。
+#: 默认 "settings-store" 表示非 Web 路径（调度/内部调用）的直接写入。
+audit_source_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tesee_settings_audit_source", default="settings-store")
+
+SENSITIVE_HINTS = (
+    "token",
+    "password",
+    "cookie",
+    "secret",
+    "key",
+    "session",
+    "credential",
+    "hash",
+)
+
+MASK = "********"
+
+# 全部默认值以字符串形式存放（settings 表 value 为 TEXT）。
+DEFAULT_SETTINGS: dict[str, str] = {
+    "tmdb_api_key": "",
+    "ai_base_url": "https://api.openai.com/v1",
+    "ai_model": "",
+    "ai_api_key": "",
+    "emby_url": "http://127.0.0.1:8096",
+    "emby_api_key": "",
+    "tg_bot_token": "",
+    "tg_chat_id": "",
+    "web_username": "",
+    "web_password_hash": "",
+    "poll_interval_sec": "60",
+    "max_files_per_run": "20",
+    "session_secret": "",
+    # ---- Tesee 融入：订阅追更 ----
+    # 调度间隔（秒）
+    "subs_poll_interval_sec": "1800",
+    "radar_poll_interval_sec": "1200",
+    "tg_poll_interval_sec": "5",
+    "tesee_scheduler_enabled": "1",
+    "checkin_enabled": "1",
+    # 每日签到时刻
+    "checkin_hour": "6",
+    "checkin_minute": "13",
+    # 网盘目标目录
+    "guangya_target_dir": "来自：分享",
+    "guangya_offline_dir": "来自：离线",
+    "p115_target_dir": "Tesee",
+    "p115_offline_dir": "Tesee/离线",
+    "p123_target_dir": "Tesee",
+    "p123_offline_dir": "Tesee/离线",
+    # 解锁预算（门控语义与 Tesee 一致：auto_unlock 关或单轮/每日上限为 0 即暂停；
+    # 单条积分上限 0 = 不限）。默认值取安全状态：自动解锁关闭、每日上限 0。
+    "auto_unlock": "0",
+    "unlock_max_per_run": "3",
+    "unlock_daily_max": "0",
+    "unlock_max_points_per_item": "0",
+    "unlock_min_balance_reserve": "0",
+    # 转存
+    "transfer_delay_sec": "0",
+    "p115_offline_daily_max": "10",
+    # 转存失败重试队列：指数退避（base * 2^retry_count，封顶 max_delay），
+    # transfer_retry_max 为自动重试次数上限（0 = 不自动重试，仍可手动重试）
+    "transfer_retry_max": "3",
+    "transfer_retry_base_sec": "60",
+    "transfer_retry_max_delay_sec": "3600",
+    # 候选评分权重（同集多候选按评分取优）：分辨率/字幕/大小/来源优先级
+    "candidate_score_weight_resolution": "40",
+    "candidate_score_weight_subtitle": "20",
+    "candidate_score_weight_size": "15",
+    "candidate_score_weight_source": "25",
+    "candidate_source_priority": "hdhaven,jying,radar",
+    # 每日追更简报时刻（HH:MM，本地时间）
+    "daily_briefing_time": "09:00",
+    # 雷达频道（逗号或换行分隔）
+    "radar_channels": "",
+    # Telegram（通知与命令共用一份设置）
+    "tg_allowed_user_ids": "",
+    "tg_notify_enabled": "1",
+    # 追更新增分事件开关（默认开；判定仍走 tg_event_enabled 的回落逻辑）
+    "tg_notify_new_candidate": "1",
+    "tg_notify_daily_briefing": "1",
+    # 资源站账号（敏感项自动加密）
+    "hdhaven_username": "",
+    "hdhaven_password": "",
+    "hdhaven_token": "",
+    "hdhaven_app_id": "",
+    "hdhaven_app_key": "",
+    "hdhaven_access_token": "",
+    "hdhaven_api_base": "https://hdhaven.com/api/openapi/v1",
+    "hdhaven_daily_max": "200",
+    "hdhaven_scope": "account:read checkin:write resources:read resources:unlock notifications:read notifications:write",
+    "jying_username": "",
+    "jying_password": "",
+    "jying_token": "",
+    # 网盘登录态（p115_cookie 与秒传模块共用同一会话）
+    "guangya_token": "",
+    "guangya_refresh_token": "",
+    "p115_cookie": "",
+    "p115_app_slot": "wechatmini",
+    "p123_token": "",
+    "p123_username": "",
+    "p123_password": "",
+    # 日志
+    "log_level": "INFO",
+    "log_retention_days": "30",
+    # ---- 播放反代 ----
+    # 直链缓存（秒）；与 Redia 的 url_cache_expire=1800 对应
+    "url_cache_expire": "1800",
+    # 直链 UA 策略：client=用播放客户端 UA 取直链；fixed=用固定 UA。
+    # 115 直链通常绑定取链 UA，默认 client 最稳妥（见播放设计说明）
+    "ua_strategy": "client",
+    "ua_fixed": "",
+    # 网盘请求最小间隔（秒），播放直链串行限速（下限 0.3）
+    "drive_min_interval_sec": "0.35",
+    # 光鸭令牌组（与追更共用同一会话；guangya_refresh_token 见上）
+    "guangya_access_token": "",
+    "guangya_token_expires_at": "",
+    "guangya_device_id": "",
+    "guangya_smid": "",
+    "guangya_phone": "",
+    # ---- MoviePilot 同类功能（app/mp）----
+    # 发现：豆瓣热门榜单开关（失败降级只显示 TMDB）
+    "mp_discover_douban_enabled": "1",
+    # 字幕补全：OpenSubtitles 已实现（API Key 必填，下载需账号令牌故另有
+    # 用户名/密码）；射手网为预留接口。每日自动补全默认关，单日上限 0=暂停。
+    "subtitle_provider": "opensubtitles",
+    "opensubtitles_api_key": "",
+    "opensubtitles_username": "",
+    "opensubtitles_password": "",
+    "subtitle_auto_enabled": "0",
+    "subtitle_daily_max": "20",
+    "subtitle_languages": "zh-CN,zh-TW,en",
+    "subtitle_interval_sec": "3",
+    "subtitle_auto_hour": "3",
+    "mp_subtitle_last_auto_date": "",
+    # 下载器联动（qBittorrent）：密码加密存储；完成自动归档默认关，
+    # qb_archive_task_id=0 表示自动选择归档任务。
+    "qb_url": "http://127.0.0.1:9090",
+    "qb_username": "",
+    "qb_password": "",
+    "qb_download_dir": "",
+    "qb_archive_enabled": "0",
+    "qb_archive_task_id": "0",
+    "qb_poll_interval_sec": "60",
+    # TG 分事件开关（tg_notify_archive/unlock/transfer/checkin/fail_302/
+    # proxy_start）不在此预置：未单独设置时回落 tg_notify_enabled 总开关，
+    # 见 app.notify.tg_event_enabled；设置页保存后才落库。
+}
+
+_TRUE_VALUES = {"1", "true", "yes", "on", "y"}
+_FALSE_VALUES = {"0", "false", "no", "off", "n", ""}
+
+
+def is_sensitive_key(key: str) -> bool:
+    """键名是否命中敏感词表（大小写不敏感）。"""
+    lowered = (key or "").lower()
+    return any(hint in lowered for hint in SENSITIVE_HINTS)
+
+
+def _to_storage(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value)
+
+
+class SettingsStore:
+    """settings 表的访问层。"""
+
+    def __init__(self, db: Database, cipher: CredentialCipher | None = None) -> None:
+        self.db = db
+        self.cipher = cipher
+        self._ensure_session_secret()
+
+    # -- 内部 ----------------------------------------------------------
+    def _raw(self, key: str) -> str | None:
+        row = self.db.query_one("SELECT value FROM settings WHERE key=?", (key,))
+        return None if row is None else ("" if row["value"] is None else str(row["value"]))
+
+    def _decrypt(self, raw: str) -> str:
+        if self.cipher is not None:
+            return self.cipher.try_decrypt_value(raw)
+        # 无 cipher 时无法解密：密文按未配置处理，绝不外泄密文。
+        if CredentialCipher.is_encrypted(raw):
+            return ""
+        return raw
+
+    def _store(self, key: str, text: str) -> None:
+        self.db.execute(
+            "INSERT INTO settings (key, value, updated) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+            (key, text, now_iso()),
+        )
+
+    def _ensure_session_secret(self) -> None:
+        """首次启动自动生成 session_secret 并落库；已存在则不动。"""
+        try:
+            raw = self._raw("session_secret")
+            if raw is not None and self._decrypt(raw):
+                return
+            generated = secrets.token_urlsafe(32)
+            if self.cipher is not None:
+                self._store("session_secret", self.cipher.encrypt_value(generated))
+            else:
+                self._store("session_secret", generated)
+        except Exception:
+            # settings 表尚不可用等极端情况不阻断构造；Web 层可再调 seed_defaults。
+            pass
+
+    # -- 审计（设置中心第二轮） -------------------------------------------
+    def _audit(self, key: str, old_effective: str, new_effective: str) -> None:
+        """变更审计：值未变不记；敏感键只记「已设置/未设置」状态，永不记值。
+
+        覆盖面：所有经 set/set_secret/delete 的写入（含设置中心各分组保存、
+        导入、回滚与内部调用）；_store 直写（session_secret 引导）不审计。
+        审计失败绝不阻断设置写入。
+        """
+        if old_effective == new_effective:
+            return
+        try:
+            from .db import add_settings_audit
+
+            sensitive = is_sensitive_key(key)
+            if sensitive:
+                old_summary = "已设置" if old_effective else "未设置"
+                new_summary = "已设置" if new_effective else "未设置"
+            else:
+                old_summary = old_effective[:80]
+                new_summary = new_effective[:80]
+            add_settings_audit(
+                self.db, key, audit_source_var.get(), sensitive,
+                old_summary, new_summary)
+        except Exception:
+            pass
+
+    # -- 基础读写 --------------------------------------------------------
+    def get(self, key: str, default: str = "") -> str:
+        """读取设置（落库密文自动解密）。
+
+        未落库时：显式传入的非空 ``default`` 优先，其次回落
+        :data:`DEFAULT_SETTINGS`，最后返回 ``default``。
+        """
+        raw = self._raw(key)
+        if raw is not None:
+            return self._decrypt(raw)
+        if default != "":
+            return default
+        return DEFAULT_SETTINGS.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        """明文写入普通设置。敏感设置请用 :meth:`set_secret`。"""
+        text = _to_storage(value)
+        old = self.get(key, "")
+        self._store(key, text)
+        self._audit(key, old, text)
+
+    def delete(self, key: str) -> None:
+        old = self.get(key, "")
+        self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+        self._audit(key, old, "")
+
+    def is_set(self, key: str) -> bool:
+        """该键是否有非空有效值（不暴露值本身）。"""
+        raw = self._raw(key)
+        if raw is None:
+            return bool(DEFAULT_SETTINGS.get(key))
+        if CredentialCipher.is_encrypted(raw):
+            return bool(raw[len("enc:"):])
+        return bool(raw)
+
+    # -- 敏感值 ----------------------------------------------------------
+    def get_secret(self, key: str, default: str = "") -> str:
+        """读取敏感设置（解密后返回；只供客户端内部使用，勿打日志/回显）。"""
+        return self.get(key, default)
+
+    def set_secret(self, key: str, value: Any) -> None:
+        """加密写入敏感设置（无 cipher 时明文兜底，仅测试场景）。"""
+        text = _to_storage(value)
+        old = self.get(key, "")
+        stored = text
+        if stored and self.cipher is not None:
+            stored = self.cipher.encrypt_value(stored)
+        self._store(key, stored)
+        self._audit(key, old, text)
+
+    # -- 类型化 ----------------------------------------------------------
+    def get_int(self, key: str, default: int = 0) -> int:
+        raw = self.get(key, "")
+        try:
+            return int(float(raw)) if raw != "" else default
+        except (TypeError, ValueError):
+            return default
+
+    def get_float(self, key: str, default: float = 0.0) -> float:
+        raw = self.get(key, "")
+        try:
+            return float(raw) if raw != "" else default
+        except (TypeError, ValueError):
+            return default
+
+    def get_bool(self, key: str, default: bool = False) -> bool:
+        raw = self.get(key, "").strip().lower()
+        if raw in _TRUE_VALUES:
+            return True
+        if raw in _FALSE_VALUES:
+            return default if raw == "" and key not in DEFAULT_SETTINGS else False
+        return default
+
+    def get_json(self, key: str, default: Any = None) -> Any:
+        raw = self.get(key, "")
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return default
+
+    def set_json(self, key: str, obj: Any, secret: bool = False) -> None:
+        text = json.dumps(obj, ensure_ascii=False)
+        if secret:
+            self.set_secret(key, text)
+        else:
+            self.set(key, text)
+
+    # -- 对外展示 ----------------------------------------------------------
+    def all_public(self) -> dict[str, str]:
+        """全部设置的安全视图：敏感且已设置的值掩码为 ``********``。"""
+        rows = self.db.query_all("SELECT key, value FROM settings")
+        stored = {str(r["key"]): ("" if r["value"] is None else str(r["value"])) for r in rows}
+        keys = list(dict.fromkeys([*DEFAULT_SETTINGS.keys(), *stored.keys()]))
+        out: dict[str, str] = {}
+        for key in keys:
+            if key in stored:
+                raw = stored[key]
+                if is_sensitive_key(key) or CredentialCipher.is_encrypted(raw):
+                    out[key] = MASK if self.is_set(key) else ""
+                else:
+                    out[key] = raw
+            else:
+                out[key] = "" if is_sensitive_key(key) else DEFAULT_SETTINGS.get(key, "")
+        return out
+
+    def public_items(self) -> list[dict]:
+        """设置页用的条目列表：``{key, value(掩码后), sensitive, is_set}``。"""
+        public = self.all_public()
+        return [
+            {
+                "key": key,
+                "value": value,
+                "sensitive": is_sensitive_key(key),
+                "is_set": self.is_set(key),
+            }
+            for key, value in public.items()
+        ]
+
+    # -- 快照（导入前备份 / 回滚） ----------------------------------------
+    def snapshot_raw(self) -> dict[str, str]:
+        """全部 settings 原始行 {key: 落库值}（敏感行保持 enc: 密文形态）。"""
+        rows = self.db.query_all("SELECT key, value FROM settings")
+        return {str(r["key"]): ("" if r["value"] is None else str(r["value"]))
+                for r in rows}
+
+    def restore_raw(self, rows: dict[str, str]) -> None:
+        """把 settings 表恢复为快照原始行：逐键原样写回（不二次加密），
+        快照中没有的键删除（session_secret 除外，永不删除以免会话失效）。
+        逐键走 _audit（来源由调用方经 audit_source_var 标注），敏感键不记值。
+        """
+        current = self.snapshot_raw()
+        for key, raw in rows.items():
+            old = self.get(key, "")
+            self._store(key, raw)
+            self._audit(key, old, self._decrypt(raw))
+        for key in current:
+            if key not in rows and key != "session_secret":
+                self.delete(key)
+
+    def seed_defaults(self) -> None:
+        """把 DEFAULT_SETTINGS 中缺失的键落库（已有的不动），并确保 session_secret。"""
+        for key, value in DEFAULT_SETTINGS.items():
+            if key == "session_secret":
+                continue
+            if self._raw(key) is None:
+                self.set(key, value)
+        self._ensure_session_secret()

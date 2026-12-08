@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}115 秒传任务 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">115 秒传任务</h1>
+  <a class="btn btn-primary" href="/rapid/new">新建秒传任务</a>
+</div>
+
+<div class="btn-row" style="margin-bottom:16px">
+  <a class="btn btn-sm btn-primary" href="/rapid">秒传任务</a>
+  <a class="btn btn-sm" href="/rapid/codes">秒传码</a>
+  <a class="btn btn-sm" href="/clean">清理任务</a>
+  <a class="btn btn-sm" href="/p115">115 账号</a>
+</div>
+
+{% if not rapid_ready %}
+<div class="flash flash-warn">秒传模块未就绪，任务可先配置，引擎就绪后即可运行。</div>
+{% endif %}
+{% if p115_state.state != "logged_in" %}
+<div class="flash flash-warn">115 当前{{ p115_state.label }}，秒传运行前请先到<a href="/p115">115 账号页</a>扫码登录。</div>
+{% endif %}
+
+<div class="card">
+  {% if tasks %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>名称</th><th>源目录 → 目标路径</th><th>启用</th><th>预演</th><th>间隔</th><th>上次运行</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for t in tasks %}
+        <tr>
+          <td data-label="名称"><strong>{{ t.name }}</strong></td>
+          <td data-label="源目录 → 目标路径">
+            <div class="ellipsis" title="{{ t.source_dir }}">{{ t.source_dir }}</div>
+            <div class="ellipsis muted" title="{{ t.target_path }}">→ {{ t.target_path }}</div>
+          </td>
+          <td data-label="启用">{% if t.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}</td>
+          <td data-label="预演">{% if t.dry_run %}<span class="badge badge-warn">预演</span>{% else %}<span class="badge badge-muted">关闭</span>{% endif %}</td>
+          <td class="nowrap" data-label="间隔">{% if t.interval_minutes > 0 %}每 {{ t.interval_minutes }} 分钟{% else %}手动{% endif %}</td>
+          <td data-label="上次运行">
+            {% if t.running %}
+            <span class="badge badge-warn">运行中</span>
+            {% elif t.last_status_label %}
+            <span class="badge badge-{{ t.badge }}">{{ t.last_status_label }}</span>
+            {% endif %}
+            <div class="nowrap">{{ t.last_run_at_fmt }}</div>
+            {% if t.last_stats_summary %}<div class="small muted">{{ t.last_stats_summary }}</div>{% endif %}
+          </td>
+          <td class="actions" data-label="操作">
+            <form method="post" action="/rapid/{{ t.id }}/run"><button class="btn btn-sm" type="submit" {% if t.running %}disabled{% endif %}>立即运行</button></form>
+            <a class="btn btn-sm" href="/rapid/{{ t.id }}/history">历史</a>
+            <a class="btn btn-sm" href="/rapid/{{ t.id }}/edit">编辑</a>
+            <form method="post" action="/rapid/{{ t.id }}/delete" data-confirm="确定删除秒传任务「{{ t.name }}」吗？运行与文件历史会一并删除。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无秒传任务。<a href="/rapid/new">新建第一个秒传任务</a>，指定本地源目录与 115 目标目录即可开始秒传。</p>
+  {% endif %}
+  <p class="hint">秒传按文件 SHA1 在 115 云端匹配：命中即瞬间转存到目标目录，未命中可按任务设置走普通上传。新任务默认停用且为预演模式，先预演确认命中率再实跑。</p>
+</div>
+{% endblock %}

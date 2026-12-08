@@ -1,0 +1,274 @@
+"""MP Web 冒烟：发现→订阅、字幕清单→补全落盘、下载列表→添加、缺集→订阅、助手确认门。"""
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.main import create_app
+from app.mp import models
+from app.mp.subs_service import create_subscription
+from app.tesee import models as tesee_models
+from mp_helpers import (
+    FakeDouban, FakeEmby, FakeQB, FakeSubtitleProvider, FakeTMDBDiscover,
+    discover_item, make_torrent, subtitle_candidate,
+)
+
+PASSWORD = "test-password-123"
+
+
+@pytest.fixture()
+def app(tmp_path):
+    return create_app(tmp_path / "data", start_watcher=False)
+
+
+@pytest.fixture()
+def client(app):
+    with TestClient(app) as c:
+        resp = c.post("/setup", data={
+            "username": "admin", "password": PASSWORD, "confirm": PASSWORD},
+            follow_redirects=False)
+        assert resp.status_code == 303, resp.text
+        yield c
+
+
+def _wait_discover(client, query: str):
+    for _ in range(60):
+        resp = client.get(f"/mp/discover/status?{query}")
+        assert resp.status_code == 200
+        if resp.json().get("ready"):
+            return client.get(f"/mp/discover?{query}")
+        time.sleep(0.05)
+    raise AssertionError("发现榜单后台刷新未完成")
+
+
+def test_discover_to_subscribe(app, client):
+    create_subscription(app.state.db, title="已订片", media_type="movie", tmdb_id="200")
+    app.state.mp_tmdb = FakeTMDBDiscover(board_items=[
+        discover_item("在库片", "100"), discover_item("已订片", "200"),
+        discover_item("新片", "300")])
+    app.state.mp_emby = FakeEmby(items=[
+        {"Id": "e1", "Type": "Movie", "Name": "在库片", "ProviderIds": {"Tmdb": "100"}}])
+    first = client.get("/mp/discover?media_type=movie&board=trending_week")
+    assert first.status_code == 200
+    page = _wait_discover(client, "media_type=movie&board=trending_week")
+    assert page.status_code == 200
+    assert "已在库" in page.text and "已订阅" in page.text and "新片" in page.text
+
+    resp = client.post("/mp/discover/subscribe", data={
+        "title": "新片", "media_type": "movie", "tmdb_id": "300",
+        "year": "2024", "poster_path": "/p.jpg", "source": "tmdb"},
+        follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    location = resp.headers["location"]
+    assert location.startswith("/tesee/subs/")
+    sub_id = int(re.search(r"/tesee/subs/(\d+)", location).group(1))
+    sub = tesee_models.get_sub(app.state.db, sub_id)
+    assert sub is not None and sub.title == "新片" and sub.tmdb_id == "300"
+    detail = client.get(f"/tesee/subs/{sub_id}")
+    assert detail.status_code == 200 and "新片" in detail.text
+
+
+def test_discover_douban_degrades_to_tmdb(app, client):
+    app.state.mp_douban = FakeDouban(fail=True)
+    app.state.mp_tmdb = FakeTMDBDiscover(board_items=[discover_item("TMDB片", "100")])
+    app.state.mp_emby = FakeEmby()
+    first = client.get("/mp/discover?source=douban&media_type=movie")
+    assert first.status_code == 200
+    page = _wait_discover(client, "source=douban&media_type=movie")
+    assert page.status_code == 200
+    assert "降级" in page.text and "TMDB片" in page.text
+
+
+class SlowTMDB(FakeTMDBDiscover):
+    async def board(self, media_type, board):
+        await asyncio.sleep(20)
+        return await super().board(media_type, board)
+
+
+class SlowDouban(FakeDouban):
+    async def hot(self, media_type, limit=20):
+        await asyncio.sleep(20)
+        return await super().hot(media_type, limit=limit)
+
+
+def test_discover_slow_sources_page_still_opens(app, client):
+    app.state.mp_tmdb = SlowTMDB(board_items=[discover_item("慢片", "100")])
+    app.state.mp_douban = SlowDouban(items=[discover_item("慢豆瓣片", "", source="douban")])
+    app.state.mp_emby = FakeEmby()
+    started = time.perf_counter()
+    page = client.get("/mp/discover?media_type=movie&board=trending_week")
+    elapsed = time.perf_counter() - started
+    assert page.status_code == 200
+    assert elapsed < 2
+    assert "暂时不可用" in page.text or "正在后台加载" in page.text
+    assert "刷新榜单" in page.text
+
+
+def test_discover_cache_hit_skips_board_request(app, client):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    models.save_discover_cache(
+        app.state.db,
+        source="tmdb",
+        media_type="movie",
+        board="trending_week",
+        items=[discover_item("缓存片", "100").to_dict()],
+        status="ok",
+        fetched_at=now.isoformat(timespec="seconds"),
+        attempted_at=now.isoformat(timespec="seconds"),
+        expires_at=(now + timedelta(minutes=30)).isoformat(timespec="seconds"),
+    )
+    tmdb = FakeTMDBDiscover(board_items=[discover_item("不应请求", "999")])
+    app.state.mp_tmdb = tmdb
+    app.state.mp_emby = FakeEmby()
+    page = client.get("/mp/discover?media_type=movie&board=trending_week")
+    assert page.status_code == 200
+    assert "缓存片" in page.text
+    assert tmdb.board_calls == []
+
+
+def test_discover_missing_tmdb_key_shows_notice(app, client):
+    app.state.mp_tmdb = None
+    app.state.mp_emby = FakeEmby()
+    page = client.get("/mp/discover?media_type=movie&board=trending_week")
+    assert page.status_code == 200
+    assert "TMDB API Key 尚未配置" in page.text
+
+
+def test_subtitles_scan_and_fill(app, client, tmp_path):
+    media = tmp_path / "Show.S01E02.mkv"
+    media.write_bytes(b"video")
+    app.state.mp_emby = FakeEmby(items=[{
+        "Id": "ep1", "Type": "Episode", "Name": "第2集", "SeriesName": "示例剧",
+        "ParentIndexNumber": 1, "IndexNumber": 2, "Path": str(media),
+        "ProviderIds": {"Tmdb": "555"},
+        "MediaSources": [{"Path": str(media), "MediaStreams": []}],
+    }])
+    app.state.mp_subtitle_provider = FakeSubtitleProvider(
+        candidates=[subtitle_candidate("7")])
+
+    resp = client.post("/mp/subtitles/scan", follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    page = client.get("/mp/subtitles")
+    assert "示例剧" in page.text and "S01E02" in page.text
+
+    resp = client.post("/mp/subtitles/fill", data={"item_id": "ep1"},
+                       follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    saved = tmp_path / "Show.S01E02.chi.srt"
+    assert saved.exists()
+    page = client.get("/mp/subtitles")
+    assert "ok" in page.text  # 补全记录
+    assert models.list_subtitle_missing(app.state.db) == []
+
+
+def test_downloads_add_and_guarded_actions(app, client):
+    qb = FakeQB(torrents=[
+        make_torrent("h-tesee", name="Tesee任务", category="tesee", progress=0.5),
+        make_torrent("h-mp", name="MP任务", category="moviepilot", progress=0.5),
+    ])
+    app.state.mp_qb = qb
+    page = client.get("/mp/downloads")
+    assert page.status_code == 200
+    assert "Tesee任务" in page.text and "只读（非 Tesee 任务）" in page.text
+
+    resp = client.post("/mp/downloads/add", data={
+        "magnet": "magnet:?xt=urn:btih:abc"}, follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    assert qb.added and qb.added[0]["category"] == "tesee"
+
+    # 非 tesee 分类写操作被拒
+    resp = client.post("/mp/downloads/h-mp/pause", data={"confirm": "1"},
+                       follow_redirects=False)
+    assert resp.status_code == 303 and "err=" in resp.headers["location"]
+    assert qb.actions == []
+
+    # tesee 分类未确认 -> 确认页
+    resp = client.post("/mp/downloads/h-tesee/pause", follow_redirects=False)
+    assert resp.status_code == 200 and "确认暂停" in resp.text
+    assert qb.actions == []
+
+    # 确认后执行
+    resp = client.post("/mp/downloads/h-tesee/pause", data={"confirm": "1"},
+                       follow_redirects=False)
+    assert resp.status_code == 303
+    assert qb.actions == [("pause", "h-tesee")]
+
+
+def test_library_scan_to_subscribe(app, client):
+    app.state.mp_emby = FakeEmby(
+        items=[{"Id": "s1", "Type": "Series", "Name": "缺集剧",
+                "ProductionYear": 2024, "ProviderIds": {"Tmdb": "800"}}],
+        episodes={"s1": [
+            {"ParentIndexNumber": 1, "IndexNumber": 1},
+            {"ParentIndexNumber": 1, "IndexNumber": 2},
+            {"ParentIndexNumber": 1, "IndexNumber": 4},
+        ]},
+    )
+    app.state.mp_tmdb = FakeTMDBDiscover(counts={"800": {1: 5}})
+
+    resp = client.post("/mp/library-scan/run", follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    page = client.get("/mp/library-scan")
+    assert "缺集剧" in page.text and "缺 3、5" in page.text
+
+    csv_resp = client.get("/mp/library-scan/export.csv")
+    assert csv_resp.status_code == 200
+    assert "缺集剧,800,1,5,3,3;5,否" in csv_resp.text
+
+    resp = client.post("/mp/library-scan/subscribe", data={"emby_item_id": "s1"},
+                       follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    sub_id = int(re.search(r"/tesee/subs/(\d+)", resp.headers["location"]).group(1))
+    row = app.state.db.query_one("SELECT * FROM tesee_subs WHERE id=?", (sub_id,))
+    assert row["owned_eps_count"] == 3 and row["missing_eps_json"] == "[3, 5]"
+
+
+def test_assistant_chat_and_confirm(app, client):
+    create_subscription(app.state.db, title="在追剧", media_type="tv", tmdb_id="1")
+    resp = client.post("/mp/assistant/chat", data={"message": "我的订阅状态"},
+                       follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    page = client.get("/mp/assistant")
+    assert "在追剧" in page.text
+
+    resp = client.post("/mp/assistant/chat", data={"message": "建订阅《新剧》"},
+                       follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    page = client.get("/mp/assistant")
+    assert "待确认动作" in page.text and "新建订阅：《新剧》" in page.text
+    # 确认前未建订阅
+    assert len(tesee_models.list_subs(app.state.db)) == 1
+    action_id = int(re.search(r"/mp/assistant/actions/(\d+)/confirm", page.text).group(1))
+
+    resp = client.post(f"/mp/assistant/actions/{action_id}/confirm",
+                       follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    titles = [s.title for s in tesee_models.list_subs(app.state.db)]
+    assert "新剧" in titles
+
+
+def test_mp_settings_secrets_not_echoed(app, client):
+    resp = client.post("/mp/settings", data={
+        "opensubtitles_api_key": "OS-SECRET-1",
+        "qb_password": "QB-SECRET-1",
+        "qb_url": "http://127.0.0.1:9090",
+        "subtitle_provider": "opensubtitles",
+        "subtitle_daily_max": "20",
+        "tg_notify_subtitle": "1",
+    }, follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    page = client.get("/mp/settings")
+    assert "OS-SECRET-1" not in page.text and "QB-SECRET-1" not in page.text
+    assert app.state.settings.get_secret("opensubtitles_api_key") == "OS-SECRET-1"
+    assert app.state.settings.get_secret("qb_password") == "QB-SECRET-1"
+    assert app.state.settings.get("tg_notify_subtitle") == "1"

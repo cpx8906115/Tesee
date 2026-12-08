@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ "编辑服务器" if server else "新建服务器" }} · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{{ "编辑服务器" if server else "新建服务器" }}</h1>
+  <a class="btn" href="/playback">返回列表</a>
+</div>
+{% include "redia_nav.html" %}
+
+<div class="card">
+  <form method="post" action="{{ '/playback/servers/%d/edit' % server.id if server else '/playback/servers/new' }}" class="form">
+    <div class="form-grid">
+      <label for="server-name">名称<input id="server-name" name="name" value="{{ server.name if server else '' }}" placeholder="如 Emby" required></label>
+      <label>类型
+        <select name="kind">
+          <option value="emby" {% if not server or server.kind == 'emby' %}selected{% endif %}>Emby（带直链拦截）</option>
+          <option value="generic" {% if server and server.kind == 'generic' %}selected{% endif %}>通用反代（纯透传）</option>
+        </select>
+      </label>
+      <label for="server-backend-url">后端地址<input id="server-backend-url" name="backend_url" value="{{ server.backend_url if server else 'http://127.0.0.1:8096' }}" placeholder="http://127.0.0.1:8096" required></label>
+      <label for="server-listen-port">监听端口<input id="server-listen-port" name="listen_port" type="number" min="1" max="65535" value="{{ server.listen_port if server else 8131 }}" required></label>
+    </div>
+    <label>Emby API Key<span class="hint">Emby 类型必填；在 Emby 设置 → API 密钥中创建。留空保持不变，页面不回显。</span>
+      <input name="emby_api_key" type="password" autocomplete="off" placeholder="{{ '已配置，留空保持不变' if server and server.emby_api_key else '未配置' }}">
+    </label>
+    <label>路径映射<span class="hint">每行一条：源前缀 =&gt; 网盘（115 或 guangya）；可写「源前缀 =&gt; 云盘前缀 @网盘」。</span>
+      <textarea name="mappings_text" rows="4" placeholder="/media/115/ => 115&#10;/media/guangya/ => guangya">{{ mappings_text }}</textarea>
+    </label>
+    <fieldset class="checks">
+      <legend>选项</legend>
+      <label class="check"><input type="checkbox" name="direct_enabled" value="1" {% if not server or server.direct_enabled %}checked{% endif %}>启用直链拦截（STRM 播放时 302 跳转云盘直链）</label>
+      <label class="check"><input type="checkbox" name="fallback_proxy" value="1" {% if not server or server.fallback_proxy %}checked{% endif %}>直链失败时回退代理转发</label>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if not server or server.enabled %}checked{% endif %}>启用此服务器（保存后自动重启监听）</label>
+    </fieldset>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存</button>
+      <a class="btn" href="/playback">取消</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

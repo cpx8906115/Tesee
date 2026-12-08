@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ page_title }} · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">{{ page_title }}</h1>
+
+<div class="card">
+  <form method="post" action="{{ action }}" class="form">
+    <input type="hidden" name="flags_present" value="1">
+    <div class="form-grid">
+      <label for="task-name">任务名称<input id="task-name" name="name" value="{{ form.name }}" placeholder="如：115 下载归档" required></label>
+      <label for="task-watch-dir">监控目录<input id="task-watch-dir" name="watch_dir" value="{{ form.watch_dir }}" placeholder="/downloads" required></label>
+      <label for="task-target-root">目标根目录<input id="task-target-root" name="target_root" value="{{ form.target_root }}" placeholder="/media" required></label>
+      <label>STRM 根目录<span class="hint">生成 .strm 文件的目录，留空则由引擎决定（通常与目标根目录一致）</span><input id="task-strm-root" name="strm_root" value="{{ form.strm_root }}" placeholder="/media"></label>
+    </div>
+    <label>分类规则（JSON）<span class="hint">决定文件落入哪个分类目录，如电影 / 国产剧 / 欧美剧 / 国漫 / 纪录片。留空使用默认规则。</span>
+      <textarea name="category_rules" rows="8" class="mono" spellcheck="false">{{ form.category_rules }}</textarea>
+    </label>
+    <fieldset class="checks">
+      <legend>选项</legend>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if form.enabled %}checked{% endif %}>启用任务（参与后台轮询）</label>
+      <label class="check"><input type="checkbox" name="use_ai" value="1" {% if form.use_ai %}checked{% endif %}>使用 AI 辅助识别</label>
+      <label class="check"><input type="checkbox" name="dry_run" value="1" {% if form.dry_run %}checked{% endif %}>Dry-run 演练模式（只识别写历史，不移动文件）</label>
+      <label class="check"><input type="checkbox" name="delete_empty_dir" value="1" {% if form.delete_empty_dir %}checked{% endif %}>归档后删除空目录</label>
+    </fieldset>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">{% if is_new %}创建任务{% else %}保存修改{% endif %}</button>
+      <a class="btn" href="/tasks">返回列表</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

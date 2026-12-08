@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% block title %}设置中心 · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">设置中心</h1>
+<p class="muted">全部设置统一在此配置：账户、网盘登录、媒体服务、下载器、通知、播放、订阅与系统。密钥类字段加密保存，页面不会回显明文，留空表示不修改。</p>
+
+<style>
+.settings-anchor-bar{position:sticky;top:0;z-index:20;display:flex;gap:8px;overflow-x:auto;padding:10px 2px;margin:0 0 14px;background:var(--bg,transparent);scrollbar-width:none}
+.settings-anchor-bar::-webkit-scrollbar{display:none}
+.settings-anchor-bar a{flex:0 0 auto;padding:7px 14px;border:1px solid var(--border);border-radius:999px;font-size:13px;font-weight:600;color:var(--muted);text-decoration:none;background:var(--card)}
+.settings-anchor-bar a:hover,.settings-anchor-bar a:focus{color:#fff;text-decoration:none}
+.settings-section{scroll-margin-top:76px}
+.settings-section>h2{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pan-status{margin:0 0 10px}
+.qr-svg-wrap{display:inline-block;background:#fff;padding:10px;border-radius:10px;line-height:0;margin-top:10px}
+@media (max-width:860px){.settings-section{scroll-margin-top:64px}.settings-anchor-bar{top:0}}
+</style>
+
+<div class="card settings-tools">
+  <div class="settings-search-row">
+    <label class="settings-search-label" for="settings-search">搜索设置</label>
+    <input id="settings-search" type="search" placeholder="按名称、说明或键名搜索，如 tmdb / 解锁 / 通知" autocomplete="off">
+    <button class="btn btn-sm" type="button" id="settings-search-next" hidden>定位下一项</button>
+    <span class="muted small" id="settings-search-count" role="status"></span>
+  </div>
+  <p class="muted" id="settings-search-empty" hidden>没有匹配的设置项，换个关键词试试。</p>
+  <div class="completeness">
+    <div class="completeness-head">
+      <strong>配置完成度 {{ completeness.done_count }}/{{ completeness.total }}（{{ completeness.percent }}%）</strong>
+      {% if completeness.ready %}<span class="badge badge-ok">全部就绪</span>
+      {% elif completeness.required_ready %}<span class="badge badge-ok">必需项就绪</span><span class="muted small">可选项待完善</span>
+      {% else %}<span class="badge badge-err">必需项待完善</span>{% endif %}
+    </div>
+    <div class="completeness-bar" aria-hidden="true"><span style="width:{{ completeness.percent }}%"></span></div>
+    {% if completeness.pending %}
+    <p class="muted small">待完善清单（点击跳转对应分组）：</p>
+    <ul class="completeness-list">
+      {% for item in completeness.pending %}
+      <li><a href="#{{ item.anchor }}" data-goto-anchor="{{ item.anchor }}">{{ item.label }}</a>
+        <span class="badge {% if item.required %}badge-err{% else %}badge-muted{% endif %}">{% if item.required %}必需{% else %}可选{% endif %}</span>
+        <span class="muted small">{{ item.hint }}</span></li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted small">所有配置项均已完成，系统就绪。</p>
+    {% endif %}
+  </div>
+</div>
+
+<nav class="settings-anchor-bar" aria-label="设置分组导航">
+  <a href="#security">账户与安全</a>
+  <a href="#pan-accounts">网盘账号</a>
+  <a href="#media">媒体服务</a>
+  <a href="#downloader">下载器</a>
+  <a href="#notify">通知</a>
+  <a href="#playback">播放</a>
+  <a href="#subs">订阅</a>
+  <a href="#system">系统</a>
+</nav>
+
+{% include "settings_security.html" %}
+{% include "settings_pan.html" %}
+{% include "settings_media.html" %}
+{% include "settings_downloader.html" %}
+{% include "settings_notify.html" %}
+{% include "settings_playback.html" %}
+{% include "settings_subs.html" %}
+{% include "settings_system.html" %}
+
+<script src="/static/settings.js?v=20261208-8"></script>
+<script>
+(function () {
+  "use strict";
+  function postJSON(url, data) {
+    var body = new URLSearchParams(data || {});
+    return fetch(url, { method: "POST", body: body }).then(function (r) { return r.json(); });
+  }
+  // 测试连接（复用追更账号端点）
+  document.querySelectorAll("[data-test-service]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var svc = btn.getAttribute("data-test-service");
+      var out = document.querySelector('[data-test-result="' + svc + '"]');
+      btn.disabled = true; if (out) out.textContent = "检测中…";
+      postJSON("/tesee/accounts/" + svc + "/test").then(function (d) {
+        if (out) out.textContent = d.message || (d.ok ? "正常" : "异常");
+      }).catch(function () { if (out) out.textContent = "检测失败"; })
+        .finally(function () { btn.disabled = false; });
+    });
+  });
+  // 115 扫码登录（复用 /p115/qr/*，与秒传同一会话）
+  (function () {
+    var startBtn = document.getElementById("p115-qr-start");
+    if (!startBtn) return;
+    var area = document.getElementById("p115-qr-area");
+    var box = document.getElementById("p115-qr-box");
+    var statusEl = document.getElementById("p115-qr-status");
+    var timer = null;
+    function stop() { if (timer) { clearInterval(timer); timer = null; } }
+    function poll(token) {
+      stop();
+      timer = setInterval(function () {
+        fetch("/p115/qr/status?token=" + encodeURIComponent(token))
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data.status === "done") { stop(); statusEl.textContent = "登录成功，正在刷新…"; window.location.reload(); }
+            else if (data.status === "scanned") { statusEl.textContent = data.msg || "已扫码，请在 115 客户端确认登录"; }
+            else if (data.status === "expired") { stop(); statusEl.textContent = data.msg || "二维码已过期，请重新扫码"; startBtn.disabled = false; startBtn.textContent = "重新扫码登录"; }
+            else if (data.status === "error") { statusEl.textContent = data.msg || "检测登录状态出错，继续重试中…"; }
+            else { statusEl.textContent = data.msg || "等待扫码…"; }
+          }).catch(function () {});
+      }, 2000);
+    }
+    startBtn.addEventListener("click", function () {
+      startBtn.disabled = true; startBtn.textContent = "正在生成二维码…";
+      fetch("/p115/qr/start", { method: "POST" })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.error) { statusEl.textContent = data.error; area.style.display = "block"; startBtn.disabled = false; startBtn.textContent = "扫码登录"; return; }
+          box.innerHTML = data.svg || "";
+          area.style.display = "block";
+          statusEl.textContent = "等待扫码…";
+          startBtn.textContent = "重新生成二维码"; startBtn.disabled = false;
+          poll(data.token);
+        }).catch(function () { statusEl.textContent = "生成二维码失败，请重试"; area.style.display = "block"; startBtn.disabled = false; startBtn.textContent = "扫码登录"; });
+    });
+  })();
+  // 光鸭 / 123 扫码登录（复用 /tesee/accounts/{pan}/qr/*）
+  document.querySelectorAll("[data-qr-box]").forEach(function (box) {
+    var pan = box.getAttribute("data-qr-box");
+    var startBtn = box.querySelector("[data-qr-start]");
+    var statusEl = box.querySelector("[data-qr-status]");
+    var svgEl = box.querySelector("[data-qr-svg]");
+    var timer = null;
+    function stop() { if (timer) { clearInterval(timer); timer = null; } }
+    function poll(sessionId) {
+      stop();
+      timer = setInterval(function () {
+        fetch("/tesee/accounts/" + pan + "/qr/poll?session_id=" + encodeURIComponent(sessionId))
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (d.status === "done") { stop(); statusEl.textContent = "登录成功，正在刷新…"; window.location.reload(); }
+            else if (d.status === "scanned") { statusEl.textContent = d.message || "已扫码，请在手机上确认"; }
+            else if (d.status === "expired") { stop(); statusEl.textContent = d.message || "二维码已过期，请重新扫码"; startBtn.disabled = false; }
+            else { statusEl.textContent = d.message || "等待扫码…"; }
+          }).catch(function () {});
+      }, 2500);
+    }
+    startBtn.addEventListener("click", function () {
+      startBtn.disabled = true; statusEl.textContent = "正在生成二维码…";
+      postJSON("/tesee/accounts/" + pan + "/qr/start").then(function (d) {
+        if (!d.ok) { statusEl.textContent = d.error || "生成二维码失败"; startBtn.disabled = false; return; }
+        svgEl.innerHTML = '<span class="qr-svg-wrap">' + (d.qr_svg || "") + "</span>";
+        statusEl.textContent = d.message || "等待扫码…";
+        startBtn.textContent = "重新生成二维码"; startBtn.disabled = false;
+        poll(d.session_id);
+      }).catch(function () { statusEl.textContent = "生成二维码失败，请重试"; startBtn.disabled = false; });
+    });
+  });
+  // 光鸭 / 123 短信登录四步：填手机号 -> 发送验证码 -> 填验证码 -> 登录
+  function sms(pan, phoneId, codeId, sendId, loginId, resultId) {
+    var sendBtn = document.getElementById(sendId), loginBtn = document.getElementById(loginId);
+    if (!sendBtn || !loginBtn) return;
+    var out = document.getElementById(resultId), sessionId = "";
+    sendBtn.addEventListener("click", function () {
+      var phone = document.getElementById(phoneId).value.trim();
+      sendBtn.disabled = true; out.textContent = "发送中…";
+      postJSON("/tesee/accounts/" + pan + "/sms/send", { phone: phone }).then(function (d) {
+        if (d.ok) { sessionId = d.session_id; out.textContent = d.message || "验证码已发送"; }
+        else { out.textContent = d.error || "发送失败"; }
+      }).catch(function () { out.textContent = "发送失败，请重试"; }).finally(function () { sendBtn.disabled = false; });
+    });
+    loginBtn.addEventListener("click", function () {
+      var code = document.getElementById(codeId).value.trim();
+      loginBtn.disabled = true; out.textContent = "登录中…";
+      postJSON("/tesee/accounts/" + pan + "/sms/login", { session_id: sessionId, code: code }).then(function (d) {
+        if (d.ok) { out.textContent = d.message || "登录成功"; window.location.reload(); }
+        else { out.textContent = d.error || d.message || "登录失败"; }
+      }).catch(function () { out.textContent = "登录失败，请重试"; }).finally(function () { loginBtn.disabled = false; });
+    });
+  }
+  sms("guangya", "guangya-phone", "guangya-sms-code", "guangya-sms-send", "guangya-sms-login", "guangya-sms-result");
+  sms("p123", "p123-sms-phone", "p123-sms-code", "p123-sms-send", "p123-sms-login", "p123-sms-result");
+  // 123 账号密码登录
+  var p123Btn = document.getElementById("p123-password-login");
+  if (p123Btn) {
+    p123Btn.addEventListener("click", function () {
+      var out = document.getElementById("p123-login-result");
+      var user = document.getElementById("p123-username").value.trim();
+      var pwdInput = document.querySelector('input[name="p123_password"]');
+      p123Btn.disabled = true; out.textContent = "登录中…";
+      postJSON("/tesee/accounts/p123/password-login", { username: user, password: pwdInput ? pwdInput.value : "" }).then(function (d) {
+        if (d.ok) { out.textContent = d.message || "登录成功"; window.location.reload(); }
+        else { out.textContent = d.error || "登录失败"; }
+      }).catch(function () { out.textContent = "登录失败，请重试"; }).finally(function () { p123Btn.disabled = false; });
+    });
+  }
+  // 连接测试（qB / Emby，复用 MP 测试端点）
+  document.querySelectorAll("[data-mp-test]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var out = document.getElementById("mp-test-result");
+      if (out) out.textContent = "测试中…";
+      fetch(btn.getAttribute("data-mp-test"), { method: "POST" })
+        .then(function (r) { return r.json(); })
+        .then(function (d) { if (out) out.textContent = d.ok ? d.message : ("失败：" + (d.error || "未知错误")); })
+        .catch(function (e) { if (out) out.textContent = "失败：" + e; });
+    });
+  });
+})();
+</script>
+{% endblock %}

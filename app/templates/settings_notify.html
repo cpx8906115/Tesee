@@ -1,0 +1,29 @@
+<section class="card settings-section" id="notify" data-search="通知 Telegram TG 机器人 推送 notify">
+  <h2>通知</h2>
+  <form method="post" action="/settings/notify" class="form">
+    <h3 data-search="Telegram 机器人">Telegram 机器人</h3>
+    <label data-search="tg_bot_token Bot Token telegram bot 机器人">Bot Token
+      <input name="tg_bot_token" type="password" autocomplete="off"
+             placeholder="{% if tg_set %}已设置（留空不修改）{% else %}未设置，请输入 Bot Token{% endif %}">
+    </label>
+    <div class="form-grid">
+      <label data-search="tg_chat_id Chat ID telegram chat">Chat ID<input name="tg_chat_id" value="{{ tg_chat_id }}" placeholder="如：123456789"></label>
+      <label data-search="tg_allowed_user_ids 允许的命令用户（逗号分隔）">允许的命令用户（逗号分隔）<input name="tg_allowed_user_ids" value="{{ tg_allowed_user_ids }}" placeholder="你的 Telegram 数字 ID"></label>
+    </div>
+    <label class="check" data-search="tg_notify_enabled 启用 Telegram 通知（总开关）"><input type="checkbox" name="tg_notify_enabled" value="1" {% if tg_notify_enabled %}checked{% endif %}> 启用 Telegram 通知（总开关）</label>
+    <fieldset class="checks">
+      <legend>分事件开关（保存后逐项落库，以分开关为准）</legend>
+      {% for ev in tg_events %}
+      <label class="check" data-search="{{ ev.key }} {{ ev.label }} telegram tg 通知"><input type="checkbox" name="{{ ev.key }}" value="1" {% if ev.enabled %}checked{% endif %}>{{ ev.label }}</label>
+      {% endfor %}
+    </fieldset>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存通知设置</button>
+    </div>
+  </form>
+  <form method="post" action="/settings/notify/tg-test" class="form">
+    <div class="btn-row">
+      <button class="btn" type="submit">发送 TG 测试消息</button>
+    </div>
+  </form>
+</section>

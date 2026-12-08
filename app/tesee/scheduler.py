@@ -1,0 +1,489 @@
+"""后台调度：订阅轮询、雷达轮询、每日签到、TG 长轮询。
+
+- subs 每 subs_interval_sec（默认 1800），radar 每 radar_interval_sec（默认 1200），
+  两者独立循环；checkin 每日 checkin_time（默认 06:13）；TG getUpdates 长轮询。
+- 每轮更新 tasks 表（last_run/next_run/ok/message）；异常全捕获，连续失败退避 60s。
+- run_job_now(name) 供 Web 手动触发（'tesee_subs'/'radar'/'checkin'）。
+- settings.scheduler_autostart=false 时 start() 不启动循环（仍可手动触发）。
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+
+def _setting(settings: Any, key: str, default: Any = None) -> Any:
+    if settings is None:
+        return default
+    for method in ("get", "get_str", "get_value"):
+        fn = getattr(settings, method, None)
+        if not callable(fn):
+            continue
+        try:
+            val = fn(key, default)
+        except TypeError:
+            try:
+                val = fn(key)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        return default if val is None else val
+    if isinstance(settings, dict):
+        return settings.get(key, default)
+    return getattr(settings, key, default)
+
+
+def _setting_raw(settings: Any, key: str) -> Any:
+    """读取设置原值；未配置返回 None（SettingsStore 的核心默认值会被读到）。"""
+    val = _setting(settings, key, "")
+    return None if val in (None, "") else val
+
+
+def _setting_int(settings: Any, key: str, default: int) -> int:
+    raw = _setting_raw(settings, key)
+    if raw is None:
+        return default
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _setting_int_any(settings: Any, keys: tuple[str, ...], default: int) -> int:
+    for key in keys:
+        raw = _setting_raw(settings, key)
+        if raw is not None:
+            try:
+                return int(float(raw))
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
+def _setting_bool(settings: Any, key: str, default: bool = True) -> bool:
+    val = _setting_raw(settings, key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on", "y", "是", "开")
+    return bool(val)
+
+
+async def _await_maybe(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _load_models():
+    try:
+        from . import models  # type: ignore
+
+        return models
+    except Exception:
+        return None
+
+
+def _fmt(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Scheduler:
+    def __init__(
+        self,
+        db: Any,
+        settings: Any,
+        subs_engine: Any,
+        checkin_engine: Any,
+        tg_runner: Any = None,
+    ):
+        self.db = db
+        self.settings = settings
+        self.subs_engine = subs_engine
+        self.checkin_engine = checkin_engine
+        self.tg_runner = tg_runner
+        self._tasks: list[asyncio.Task] = []
+        self._stop_event: asyncio.Event | None = None
+        self._running = False
+        self._failures: dict[str, int] = {}
+
+    # -- tasks 表 --
+    def _set_task(self, name: str, *, last_run: str | None = None, next_run: str | None = None,
+                  ok: bool | None = None, message: str | None = None):
+        models = _load_models()
+        if models is not None and self.db is not None:
+            fn = getattr(models, "set_task", None)
+            if callable(fn):
+                try:
+                    fn(self.db, name, last_run=last_run, next_run=next_run, ok=ok, message=message)
+                    return
+                except Exception:
+                    log.exception("models.set_task 失败，退回 SQL")
+        if self.db is None:
+            return
+        try:
+            row = self.db.query_one("SELECT * FROM tesee_tasks WHERE name = ?", (name,))
+            cur = dict(row) if row is not None and not isinstance(row, dict) else (row or {})
+            merged = {
+                "last_run": last_run if last_run is not None else cur.get("last_run"),
+                "next_run": next_run if next_run is not None else cur.get("next_run"),
+                "ok": (1 if ok else 0) if ok is not None else cur.get("ok"),
+                "message": message if message is not None else cur.get("message"),
+            }
+            self.db.execute(
+                "INSERT INTO tesee_tasks(name, last_run, next_run, ok, message) VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET last_run = excluded.last_run, "
+                "next_run = excluded.next_run, ok = excluded.ok, message = excluded.message",
+                (name, merged["last_run"], merged["next_run"], merged["ok"], merged["message"]),
+            )
+        except Exception:
+            log.exception("tasks 表更新失败 name=%s", name)
+
+    def _log(self, level: str, message: str):
+        models = _load_models()
+        if models is not None and self.db is not None:
+            fn = getattr(models, "add_log", None)
+            if callable(fn):
+                try:
+                    fn(self.db, str(level).upper(), "scheduler", message)
+                    return
+                except Exception:
+                    pass
+        getattr(log, level if level in ("debug", "info", "warning", "error") else "info")("%s", message)
+
+    # -- 作业执行 --
+    def _interval(self, name: str) -> int:
+        if name == "tesee_subs":
+            return max(60, _setting_int_any(
+                self.settings, ("subs_poll_interval_sec", "subs_interval_sec"), 1800))
+        if name == "radar":
+            return max(60, _setting_int_any(
+                self.settings, ("radar_poll_interval_sec", "radar_interval_sec"), 1200))
+        return 0
+
+    def _checkin_time(self) -> tuple[int, int]:
+        raw = _setting_raw(self.settings, "checkin_time")
+        if raw:
+            try:
+                hh, mm = str(raw).split(":")[:2]
+                return int(hh), int(mm)
+            except (ValueError, IndexError):
+                pass
+        hour = _setting_int(self.settings, "checkin_hour", 6)
+        minute = _setting_int(self.settings, "checkin_minute", 13)
+        return hour % 24, minute % 60
+
+    def _next_checkin(self, after: datetime | None = None) -> datetime:
+        after = after or datetime.now()
+        hour, minute = self._checkin_time()
+        nxt = after.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if nxt <= after:
+            nxt += timedelta(days=1)
+        return nxt
+
+    def _briefing_time(self) -> tuple[int, int]:
+        """每日简报时刻：设置 daily_briefing_time（HH:MM，默认 09:00）。"""
+        raw = _setting_raw(self.settings, "daily_briefing_time")
+        if raw:
+            try:
+                hh, mm = str(raw).split(":")[:2]
+                return int(hh) % 24, int(mm) % 60
+            except (ValueError, IndexError):
+                pass
+        return 9, 0
+
+    def _next_briefing(self, after: datetime | None = None) -> datetime:
+        after = after or datetime.now()
+        hour, minute = self._briefing_time()
+        nxt = after.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if nxt <= after:
+            nxt += timedelta(days=1)
+        return nxt
+
+    def _next_run_for(self, name: str) -> str:
+        now = datetime.now()
+        if name in ("tesee_subs", "radar"):
+            return _fmt(now + timedelta(seconds=self._interval(name)))
+        if name == "checkin":
+            return _fmt(self._next_checkin(now))
+        if name == "daily_briefing":
+            return _fmt(self._next_briefing(now))
+        if name == "transfer_retry":
+            return _fmt(now + timedelta(seconds=60))
+        return ""
+
+    async def _execute(self, name: str) -> Any:
+        if name == "tesee_subs":
+            return await _await_maybe(self.subs_engine.run_once())
+        if name == "radar":
+            return await _await_maybe(self.subs_engine.run_radar_once())
+        if name == "checkin":
+            return await _await_maybe(self.checkin_engine.run_once(force=True))
+        if name == "daily_briefing":
+            fn = getattr(self.subs_engine, "send_daily_briefing", None)
+            if not callable(fn):
+                raise ValueError("订阅引擎未实现 send_daily_briefing")
+            return await _await_maybe(fn())
+        if name == "transfer_retry":
+            engine = getattr(self.subs_engine, "transfer_engine", None)
+            fn = getattr(engine, "process_retry_queue", None)
+            if not callable(fn):
+                return {"checked": 0, "succeeded": 0, "failed": 0}
+            return await _await_maybe(fn())
+        raise ValueError(f"未知作业：{name}")
+
+    async def run_job_now(self, name: str) -> Any:
+        """手动触发单个作业（Web 调用），更新 tasks 表并返回摘要。"""
+        if name not in ("tesee_subs", "radar", "checkin", "daily_briefing", "transfer_retry"):
+            raise ValueError(f"未知作业：{name}")
+        started = datetime.now()
+        self._set_task(name, last_run=_fmt(started), next_run=self._next_run_for(name))
+        try:
+            result = await self._execute(name)
+        except Exception as exc:
+            self._failures[name] = self._failures.get(name, 0) + 1
+            self._set_task(name, ok=False, message=str(exc)[:200])
+            self._log("error", f"作业 {name} 失败：{exc}")
+            raise
+        self._failures[name] = 0
+        message = ""
+        if isinstance(result, dict):
+            errors = result.get("errors") or []
+            message = f"完成，错误 {len(errors)}" if errors else "完成"
+        self._set_task(name, ok=True, message=message, next_run=self._next_run_for(name))
+        return result
+
+    async def _job_loop(self, name: str, initial_delay: float):
+        await self._sleep(initial_delay)
+        while not self._stopped():
+            started = datetime.now()
+            self._set_task(name, last_run=_fmt(started), next_run=self._next_run_for(name))
+            try:
+                result = await self._execute(name)
+                self._failures[name] = 0
+                message = ""
+                if isinstance(result, dict):
+                    errors = result.get("errors") or []
+                    message = f"完成，错误 {len(errors)}" if errors else "完成"
+                self._set_task(name, ok=True, message=message, next_run=self._next_run_for(name))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._failures[name] = self._failures.get(name, 0) + 1
+                self._set_task(name, ok=False, message=str(exc)[:200],
+                               next_run=self._next_run_for(name))
+                self._log("error", f"作业 {name} 失败（第 {self._failures[name]} 次）：{exc}")
+                await self._sleep(60)  # 失败退避
+            await self._sleep(self._interval(name))
+
+    async def _checkin_loop(self):
+        # 启动时若今日签到时间已过，先补跑一次（引擎内部按今日记录去重）
+        await self._sleep(30)
+        now = datetime.now()
+        if _setting_bool(self.settings, "checkin_enabled", True) and self._next_checkin(now - timedelta(days=1)) <= now:
+            try:
+                await self._run_checkin_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        while not self._stopped():
+            nxt = self._next_checkin()
+            self._set_task("checkin", next_run=_fmt(nxt))
+            while not self._stopped():
+                remaining = (nxt - datetime.now()).total_seconds()
+                if remaining <= 0:
+                    break
+                await self._sleep(min(remaining, 60))
+            if self._stopped():
+                break
+            if _setting_bool(self.settings, "checkin_enabled", True):
+                await self._run_checkin_once()
+
+    async def _run_checkin_once(self):
+        started = datetime.now()
+        self._set_task("checkin", last_run=_fmt(started), next_run=_fmt(self._next_checkin(started)))
+        try:
+            await _await_maybe(self.checkin_engine.run_once(force=False))
+            self._failures["checkin"] = 0
+            self._set_task("checkin", ok=True, message="完成",
+                           next_run=_fmt(self._next_checkin()))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._failures["checkin"] = self._failures.get("checkin", 0) + 1
+            self._set_task("checkin", ok=False, message=str(exc)[:200],
+                           next_run=_fmt(self._next_checkin()))
+            self._log("error", f"签到作业失败：{exc}")
+            await self._sleep(60)
+
+    async def _briefing_loop(self):
+        """每日追更简报：到 daily_briefing_time 触发（开关在引擎内判定）。"""
+        await self._sleep(45)
+        while not self._stopped():
+            nxt = self._next_briefing()
+            self._set_task("daily_briefing", next_run=_fmt(nxt))
+            while not self._stopped():
+                remaining = (nxt - datetime.now()).total_seconds()
+                if remaining <= 0:
+                    break
+                await self._sleep(min(remaining, 60))
+            if self._stopped():
+                break
+            started = datetime.now()
+            self._set_task("daily_briefing", last_run=_fmt(started),
+                           next_run=_fmt(self._next_briefing(started)))
+            try:
+                await self._execute("daily_briefing")
+                self._failures["daily_briefing"] = 0
+                self._set_task("daily_briefing", ok=True, message="完成",
+                               next_run=_fmt(self._next_briefing()))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._failures["daily_briefing"] = self._failures.get("daily_briefing", 0) + 1
+                self._set_task("daily_briefing", ok=False, message=str(exc)[:200],
+                               next_run=_fmt(self._next_briefing()))
+                self._log("error", f"每日简报作业失败：{exc}")
+                await self._sleep(60)
+
+    async def _retry_loop(self):
+        """转存重试队列：每分钟处理到期重试（退避时刻由转存引擎排定）。"""
+        await self._sleep(30)
+        while not self._stopped():
+            try:
+                result = await self._execute("transfer_retry")
+                checked = int(result.get("checked") or 0) if isinstance(result, dict) else 0
+                if checked:
+                    self._set_task("transfer_retry", last_run=_fmt(datetime.now()),
+                                   ok=True, message=f"重试 {checked} 条",
+                                   next_run=self._next_run_for("transfer_retry"))
+                self._failures["transfer_retry"] = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._failures["transfer_retry"] = self._failures.get("transfer_retry", 0) + 1
+                self._set_task("transfer_retry", ok=False, message=str(exc)[:200],
+                               next_run=self._next_run_for("transfer_retry"))
+                self._log("error", f"转存重试作业失败：{exc}")
+            await self._sleep(60)
+
+    async def _tg_loop(self):
+        runner = self.tg_runner
+        if runner is None:
+            return
+        # tg_runner 可能是 BotRunner / TelegramClient / 带 poll_once 的对象
+        if hasattr(runner, "run_forever"):
+            try:
+                await _await_maybe(runner.run_forever(self._stop_event))
+            except TypeError:
+                await _await_maybe(runner.run_forever())
+            return
+        if hasattr(runner, "poll_once"):
+            failures = 0
+            while not self._stopped():
+                try:
+                    await _await_maybe(runner.poll_once())
+                    failures = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    self._log("error", f"TG 长轮询失败（第 {failures} 次）：{exc}")
+                    await self._sleep(min(60, 5 * failures))
+            return
+        if hasattr(runner, "get_updates") and hasattr(runner, "send_message"):
+            # 裸 TelegramClient：拼一个 BotRunner 驱动
+            from .clients.tg import BotRunner
+
+            bot = BotRunner(
+                self.settings, self.db, tg_client=runner,
+                subs_engine=self.subs_engine, checkin_engine=self.checkin_engine,
+                transfer_engine=getattr(self.subs_engine, "transfer_engine", None),
+            )
+            await bot.run_forever(self._stop_event)
+            return
+        self._log("warning", "tg_runner 不支持长轮询接口，跳过 TG 循环")
+
+    # -- 生命周期 --
+    def _stopped(self) -> bool:
+        return self._stop_event is not None and self._stop_event.is_set()
+
+    async def _sleep(self, seconds: float):
+        if seconds <= 0:
+            return
+        if self._stop_event is None:
+            await asyncio.sleep(seconds)
+            return
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    async def start(self):
+        if self._running:
+            return
+        if not _setting_bool(self.settings, "tesee_scheduler_enabled",
+                             _setting_bool(self.settings, "scheduler_autostart", True)):
+            log.info("tesee_scheduler_enabled=false，调度循环不自动启动（可手动 run_job_now）")
+            return
+        self._stop_event = asyncio.Event()
+        self._running = True
+        self._set_task("tesee_subs", next_run=_fmt(datetime.now() + timedelta(seconds=20)))
+        self._set_task("radar", next_run=_fmt(datetime.now() + timedelta(seconds=10)))
+        self._set_task("checkin", next_run=_fmt(self._next_checkin()))
+        self._set_task("daily_briefing", next_run=_fmt(self._next_briefing()))
+        self._set_task("transfer_retry", next_run=_fmt(datetime.now() + timedelta(seconds=30)))
+        self._tasks = [
+            asyncio.create_task(self._job_loop("tesee_subs", initial_delay=20), name="tesee-subs"),
+            asyncio.create_task(self._job_loop("radar", initial_delay=10), name="tesee-radar"),
+            asyncio.create_task(self._checkin_loop(), name="tesee-checkin"),
+            asyncio.create_task(self._briefing_loop(), name="tesee-briefing"),
+            asyncio.create_task(self._retry_loop(), name="tesee-transfer-retry"),
+            asyncio.create_task(self._tg_loop(), name="tesee-tg"),
+        ]
+        log.info("调度器已启动")
+
+    async def stop(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
+        self._running = False
+        log.info("调度器已停止")
+
+    def status(self) -> dict:
+        tasks: dict[str, Any] = {}
+        if self.db is not None:
+            try:
+                rows = self.db.query_all("SELECT * FROM tesee_tasks") or []
+                for row in rows:
+                    data = dict(row) if not isinstance(row, dict) else row
+                    tasks[str(data.get("name"))] = data
+            except Exception:
+                pass
+        return {
+            "running": self._running,
+            "tesee_tasks": tasks,
+            "failures": dict(self._failures),
+            "next": {
+                "tesee_subs": self._next_run_for("tesee_subs"),
+                "radar": self._next_run_for("radar"),
+                "checkin": _fmt(self._next_checkin()),
+                "daily_briefing": _fmt(self._next_briefing()),
+                "transfer_retry": self._next_run_for("transfer_retry"),
+            },
+        }

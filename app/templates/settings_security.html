@@ -1,0 +1,17 @@
+<section class="card settings-section" id="security" data-search="账户与安全 管理员 用户名 密码 登录 security account password">
+  <h2>账户与安全</h2>
+  <p class="muted">当前管理员账号：<strong>{{ current_username }}</strong>。修改用户名或密码都需要先验证当前密码；保存后当前会话自动续期。</p>
+  <form method="post" action="/settings/security" class="form">
+    <div class="form-grid">
+      <label data-search="new_username 管理员用户名">管理员用户名<input name="new_username" value="{{ current_username }}" autocomplete="username"></label>
+      <label data-search="current_password 当前密码">当前密码<input name="current_password" type="password" autocomplete="current-password" required></label>
+    </div>
+    <div class="form-grid">
+      <label data-search="new_password 新密码（至少 8 位，留空不改）">新密码（至少 8 位，留空不改）<input name="new_password" type="password" autocomplete="new-password"></label>
+      <label data-search="confirm_password 确认新密码">确认新密码<input name="confirm_password" type="password" autocomplete="new-password"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存账户设置</button>
+    </div>
+  </form>
+</section>

@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}下载 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">下载</h1>
+</div>
+{% include "mp_nav.html" %}
+
+<div class="card">
+  <h2>添加下载</h2>
+  <form method="post" action="/mp/downloads/add" enctype="multipart/form-data" class="form">
+    <label>磁力链接<input name="magnet" placeholder="magnet:?xt=urn:btih:..."></label>
+    <label>或种子文件<input name="torrent_file" type="file" accept=".torrent"></label>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">添加（分类 tesee）</button>
+    </div>
+  </form>
+  <dl class="kv">
+    <dt>qB 地址</dt><dd>{{ qb_url or "—" }}</dd>
+    <dt>qB 账号</dt><dd>{% if qb_username %}{{ qb_username }}{% else %}<span class="badge badge-muted">未设置</span>{% endif %}{% if qb_password_set %} <span class="badge badge-ok">密码已设置</span>{% endif %}</dd>
+    <dt>下载目录</dt><dd>{{ download_dir or "（qB 默认）" }}</dd>
+    <dt>完成自动归档</dt><dd>{{ "开" if archive_enabled else "关" }}</dd>
+  </dl>
+  <p class="hint">Tesee 添加的任务统一打分类 <strong>tesee</strong>；与 MoviePilot 共用同一 qB 时，本页只读展示全部任务，
+    暂停/删除等操作仅限 tesee 分类任务且需二次确认。qB 地址与账号等配置在设置中心下载器分组修改，本页只读展示状态。</p>
+  <div class="btn-row">
+    <a class="btn btn-sm" href="/settings#downloader">去设置中心修改下载器配置</a>
+  </div>
+  <form method="post" action="/mp/downloads/monitor" class="js-scan">
+    <button class="btn btn-sm" type="submit">立即检查完成并归档</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>任务列表</h2>
+  {% if error %}<p class="hint">{{ error }}</p>{% endif %}
+  {% if torrents %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>名称</th><th>进度</th><th>速度</th><th>状态</th><th>分类</th><th>归档</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for t in torrents %}
+        <tr>
+          <td data-label="名称"><strong>{{ t.name }}</strong><div class="muted small">{{ t.content_path or t.save_path }}</div></td>
+          <td class="nowrap" data-label="进度">{{ t.progress_pct }}%</td>
+          <td class="nowrap" data-label="速度">↓{{ t.dlspeed }} ↑{{ t.upspeed }} B/s</td>
+          <td class="nowrap" data-label="状态"><span class="badge badge-{{ 'ok' if t.completed else 'warn' }}">{{ t.state_label }}</span></td>
+          <td class="nowrap" data-label="分类">{{ t.category or "—" }}{% if t.is_tesee %} <span class="badge badge-ok">Tesee</span>{% endif %}</td>
+          <td class="small" data-label="归档">{{ t.archive_status or "—" }}{% if t.archive_detail %}<div class="muted">{{ t.archive_detail }}</div>{% endif %}</td>
+          <td class="actions" data-label="操作">
+            {% if t.is_tesee %}
+            <form method="post" action="/mp/downloads/{{ t.hash }}/pause"><button class="btn btn-sm" type="submit">暂停</button></form>
+            <form method="post" action="/mp/downloads/{{ t.hash }}/resume"><button class="btn btn-sm" type="submit">继续</button></form>
+            <form method="post" action="/mp/downloads/{{ t.hash }}/delete"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+            {% else %}
+            <span class="muted small">只读（非 Tesee 任务）</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% elif not error %}
+  <p class="muted">qB 中暂无任务。</p>
+  {% endif %}
+</div>
+{% endblock %}

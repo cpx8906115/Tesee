@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}播放 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">播放反代</h1>
+  <a class="btn btn-primary" href="/playback/servers/new">新建服务器</a>
+</div>
+{% include "redia_nav.html" %}
+
+{% if not redia_ready %}
+<div class="flash flash-warn">播放模块未就绪，反代监听不可用。</div>
+{% endif %}
+
+{% if servers %}
+{% for s in servers %}
+<div class="card">
+  <h2>{{ s.name }}
+    {% if s.enabled %}<span class="badge badge-ok">{{ s.listen_status }}</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}
+    <span class="badge badge-muted">{{ "Emby" if s.kind == "emby" else "通用反代" }}</span>
+  </h2>
+  <p class="muted">后端 {{ s.backend_url }} · 监听端口 {{ s.listen_port }}
+    {% if s.kind == "emby" %}· 直链拦截 {{ "开" if s.direct_enabled else "关" }} · 失败回退 {{ "开" if s.fallback_proxy else "关" }}{% endif %}
+  </p>
+  {% if s.mappings_text %}<pre class="muted">{{ s.mappings_text }}</pre>{% endif %}
+  <div class="btn-row">
+    <a class="btn" href="/playback/servers/{{ s.id }}/edit">编辑</a>
+    <form method="post" action="/playback/servers/{{ s.id }}/restart"><button class="btn" type="submit">重启监听</button></form>
+    <form method="post" action="/playback/servers/{{ s.id }}/delete" data-confirm="确认删除服务器「{{ s.name }}」？"><button class="btn btn-danger" type="submit">删除</button></form>
+  </div>
+</div>
+{% endfor %}
+{% else %}
+<div class="card"><p class="muted">暂无反代服务器，点击右上角新建。Emby 条目会在 STRM 播放时拦截流请求并 302 跳转云盘直链。</p></div>
+{% endif %}
+{% endblock %}

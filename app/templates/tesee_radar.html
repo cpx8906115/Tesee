@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}雷达 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">频道雷达</h1>
+  <form method="post" action="/tesee/radar/run" class="js-scan"><button class="btn btn-primary" type="submit">立即扫描</button></form>
+</div>
+{% include "tesee_nav.html" %}
+<p class="muted">雷达按<a href="/settings#subs">追更设置</a>的间隔抓取 Telegram 公开频道预览页（t.me/s/&lt;频道&gt;）的新帖，解析分享链接并与订阅匹配。无预览页的频道会明确报错，不会反复重试。</p>
+
+<div class="card">
+  <h2>添加频道</h2>
+  <form method="post" action="/tesee/radar/channels" class="form">
+    <div class="form-grid">
+      <label>频道名<input name="name" placeholder="如 example_channel（或粘贴 t.me 链接）" required></label>
+      <label>备注名<input name="label" placeholder="如 资源频道"></label>
+    </div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">添加</button></div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>频道列表</h2>
+  {% if task %}
+  <dl class="kv" style="margin-bottom:12px">
+    <dt>上次扫描</dt><dd>{{ task.last_run|ts }}{% if task.message %} · {{ task.message }}{% endif %}</dd>
+    <dt>下次扫描</dt><dd>{{ task.next_run|ts }}</dd>
+  </dl>
+  {% endif %}
+  {% if channels %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>频道</th><th>备注</th><th>进度（last_id）</th><th>上次更新</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for c in channels %}
+        <tr>
+          <td data-label="频道"><a href="https://t.me/s/{{ c.name }}" target="_blank" rel="noopener">{{ c.name }}</a></td>
+          <td data-label="备注">{{ c.label }}</td>
+          <td data-label="进度（last_id）">{{ c.last_id }}</td>
+          <td class="nowrap" data-label="上次更新">{{ c.updated|ts }}</td>
+          <td data-label="状态">{% if c.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">停用</span>{% endif %}</td>
+          <td class="actions" data-label="操作">
+            <form method="post" action="/tesee/radar/channels/{{ c.name }}/toggle"><button class="btn btn-sm" type="submit">{{ "停用" if c.enabled else "启用" }}</button></form>
+            <form method="post" action="/tesee/radar/channels/{{ c.name }}/delete" data-confirm="确定删除频道 {{ c.name }} 吗？"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无频道，在上方添加。</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}播放记录 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">播放记录</h1>
+  <span class="muted">{% if total is not none %}共 {{ total }} 条 · {% endif %}第 {{ page }} / {{ total_pages }} 页</span>
+</div>
+{% include "redia_nav.html" %}
+
+<div class="btn-row">
+  <a class="btn btn-sm" href="/playback/records">全部</a>
+  <a class="btn btn-sm" href="/playback/records?result=redirect">302 直链</a>
+  <a class="btn btn-sm" href="/playback/records?result=proxy">代理转发</a>
+  <a class="btn btn-sm" href="/playback/records?result=failed">直链失败回退</a>
+  <a class="btn btn-sm" href="/playback/records?result=error">错误</a>
+</div>
+
+<div class="card" data-skeleton-host aria-busy="true">
+  {% include "_skeleton_list.html" %}
+  <div data-skeleton-content>
+  {% if records %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>条目</th><th>用户</th><th>客户端</th><th>结果</th><th>网盘</th><th>耗时</th><th>备注</th></tr></thead>
+      <tbody>
+        {% for r in records %}
+        <tr>
+          <td class="nowrap" data-label="时间">{{ r.created }}</td>
+          <td data-label="条目">{{ r.item_name or r.item_id or "—" }}{% if r.cloud_path %}<div class="small muted ellipsis" title="{{ r.cloud_path }}">{{ r.cloud_path }}</div>{% endif %}</td>
+          <td data-label="用户">{{ r.user_name or "—" }}</td>
+          <td class="ellipsis" title="{{ r.client }}" data-label="客户端">{{ r.client or "—" }}</td>
+          <td data-label="结果">{% if r.result == "redirect" %}<span class="badge badge-ok">{{ result_labels.get(r.result, r.result) }}</span>{% elif r.result == "proxy" %}<span class="badge badge-muted">{{ result_labels.get(r.result, r.result) }}</span>{% elif r.result == "failed" %}<span class="badge badge-warn">{{ result_labels.get(r.result, r.result) }}</span>{% else %}<span class="badge badge-err">{{ result_labels.get(r.result, r.result) }}</span>{% endif %}</td>
+          <td data-label="网盘">{{ r.drive or "—" }}</td>
+          <td class="nowrap" data-label="耗时">{{ r.duration_ms if r.duration_ms is not none else "—" }} ms</td>
+          <td class="small muted" data-label="备注">{{ r.error or "" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无播放记录。经反代端口播放 STRM 后，这里会显示每次播放的直链/代理结果。</p>
+  {% endif %}
+  {% set pager_base = "/playback/records" %}{% set pager_query = ("result=" ~ result) if result else "" %}
+  {% include "_pager.html" %}
+  </div>
+</div>
+{% endblock %}

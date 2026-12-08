@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ page_title }} · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">{{ page_title }}</h1>
+
+<div class="card">
+  <form method="post" action="{{ action }}" class="form">
+    <input type="hidden" name="flags_present" value="1">
+    <div class="form-grid">
+      <label for="sync-name">任务名称<input id="sync-name" name="name" value="{{ form.name }}" placeholder="如：115 媒体同步" required></label>
+      <label for="sync-media-dir">媒体目录<input id="sync-media-dir" name="media_dir" value="{{ form.media_dir }}" placeholder="/media" required></label>
+      <label for="sync-strm-dir">STRM 目录<input id="sync-strm-dir" name="strm_dir" value="{{ form.strm_dir }}" placeholder="/media/strm" required></label>
+    </div>
+    <label>STRM 扩展名<span class="hint">分号分隔，如 mkv;mp4。命中的媒体文件会生成对应的 .strm。</span>
+      <input id="strm_exts" name="strm_exts" value="{{ form.strm_exts }}" placeholder="mkv;mp4">
+    </label>
+    <div class="btn-row">
+      <button class="btn btn-sm js-ext-template" type="button" data-target="strm_exts" data-ext-value="{{ video_template }}">视频模板</button>
+      <button class="btn btn-sm js-ext-template" type="button" data-target="strm_exts" data-ext-value="{{ audio_template }}">音频模板</button>
+    </div>
+    <label>元数据扩展名<span class="hint">开启「复制元数据文件」时生效，nfo / 图片 / 字幕等随 STRM 一并复制到镜像位置。分号分隔。</span>
+      <input id="metadata_exts" name="metadata_exts" value="{{ form.metadata_exts }}" placeholder="nfo;jpg;png;srt">
+    </label>
+    <div class="btn-row">
+      <button class="btn btn-sm js-ext-template" type="button" data-target="metadata_exts" data-ext-value="{{ metadata_template }}">元数据模板</button>
+    </div>
+    <label>排除词<span class="hint">分号分隔，路径含该词的文件跳过，如 sample;预告。</span>
+      <input name="exclude_words" value="{{ form.exclude_words }}" placeholder="sample;预告">
+    </label>
+    <label>定时间隔（分钟）<span class="hint">0 = 不定时，仅手动与归档联动触发。</span>
+      <input name="interval_minutes" type="number" min="0" value="{{ form.interval_minutes }}">
+    </label>
+    <fieldset class="checks">
+      <legend>选项</legend>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if form.enabled %}checked{% endif %}>启用（参与定时同步与归档联动）</label>
+      <label class="check"><input type="checkbox" name="dry_run" value="1" {% if form.dry_run %}checked{% endif %}>演练模式（只统计，不写文件）</label>
+      <label class="check"><input type="checkbox" name="remove_orphans" value="1" {% if form.remove_orphans %}checked{% endif %}>清理孤儿 STRM（源文件消失后删除对应 .strm）</label>
+      <label class="check"><input type="checkbox" name="copy_metadata" value="1" {% if form.copy_metadata %}checked{% endif %}>复制元数据文件（nfo/图片/字幕到镜像位置）</label>
+    </fieldset>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">{% if is_new %}创建同步任务{% else %}保存修改{% endif %}</button>
+      <a class="btn" href="/sync">返回列表</a>
+    </div>
+  </form>
+</div>
+<script>
+(function () {
+  var buttons = document.querySelectorAll(".js-ext-template");
+  buttons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var input = document.getElementById(btn.getAttribute("data-target"));
+      if (input) {
+        input.value = btn.getAttribute("data-ext-value") || "";
+        input.focus();
+      }
+    });
+  });
+})();
+</script>
+{% endblock %}

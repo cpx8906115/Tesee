@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}转存记录 · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">转存记录</h1>
+{% include "tesee_nav.html" %}
+
+<div class="card">
+  <h2>手动转存</h2>
+  <form method="post" action="/tesee/transfers/manual" class="form">
+    <div class="form-grid">
+      <label>分享链接<input name="url" placeholder="粘贴光鸭 / 115 / 123 分享链接（含提取码也可）" required></label>
+      <label>网盘
+        <select name="pan">{% for p in pans %}<option value="{{ p }}">{{ pan_labels[p] }}</option>{% endfor %}</select>
+      </label>
+      <label>目标目录<input name="target_dir" placeholder="留空用追更设置中的默认目录"></label>
+    </div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">转存</button></div>
+  </form>
+  <p class="hint">转存会先核对目标目录，避免重复文件；失败原因（需重登 / 需验证码 / 链接失效）会显示在列表中。115 登录请到<a href="/p115">115 账号页</a>扫码。</p>
+</div>
+
+
+<div class="card">
+  <h2>转存重试队列</h2>
+  <p class="hint">转存失败（网络/限流）按指数退避自动重试，上限 {{ retry_max }} 次（追更设置可调）；需重新登录/验证码/链接失效不自动重试。解锁成功但转存失败时凭解锁记录重试，不重复扣分。</p>
+  <div class="btn-row"><form method="post" action="/tesee/transfers/retry-queue/run" class="js-scan"><button class="btn btn-sm" type="submit">立即处理到期重试</button></form></div>
+  {% if retry_queue %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>网盘</th><th>链接</th><th>重试次数</th><th>下次重试</th><th>失败原因</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for t in retry_queue %}
+        <tr>
+          <td data-label="网盘">{{ t.pan_label }}</td>
+          <td class="ellipsis" title="{{ t.share_url }}" data-label="链接">{{ t.share_url }}</td>
+          <td class="nowrap" data-label="重试次数">{{ t.retry_count }}/{{ t.retry_max }}</td>
+          <td class="nowrap" data-label="下次重试">{{ t.next_retry_at|ts }}</td>
+          <td data-label="失败原因">{{ t.error or "—" }}</td>
+          <td class="actions" data-label="操作"><form method="post" action="/tesee/transfers/{{ t.id }}/retry" class="js-scan"><button class="btn btn-sm" type="submit">立即重试</button></form></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="muted">队列为空，暂无待重试的转存。</p>{% endif %}
+</div>
+
+<div class="card">
+  <form method="get" action="/tesee/transfers" class="form">
+    <div class="form-grid">
+      <label>网盘
+        <select name="pan">
+          <option value="">全部</option>
+          {% for p in pans %}<option value="{{ p }}" {% if pan == p %}selected{% endif %}>{{ pan_labels[p] }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>状态
+        <select name="status">
+          <option value="">全部</option>
+          <option value="ok" {% if status == "ok" %}selected{% endif %}>成功</option>
+          <option value="exists" {% if status == "exists" %}selected{% endif %}>已存在</option>
+          <option value="failed" {% if status == "failed" %}selected{% endif %}>失败</option>
+          <option value="pending" {% if status == "pending" %}selected{% endif %}>等待中</option>
+          <option value="needs_login" {% if status == "needs_login" %}selected{% endif %}>需重新登录</option>
+          <option value="needs_manual" {% if status == "needs_manual" %}selected{% endif %}>需手动处理</option>
+          <option value="invalid_link" {% if status == "invalid_link" %}selected{% endif %}>链接失效</option>
+        </select>
+      </label>
+    </div>
+    <div class="btn-row"><button class="btn" type="submit">筛选</button></div>
+  </form>
+
+  {% if transfers %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>网盘</th><th>链接</th><th>目标目录</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for t in transfers %}
+        <tr>
+          <td class="nowrap" data-label="时间">{{ t.ts|ts }}</td>
+          <td data-label="网盘">{{ t.pan_label }}</td>
+          <td class="ellipsis" title="{{ t.share_url }}" data-label="链接">{{ t.share_url }}</td>
+          <td data-label="目标目录">{{ t.target_dir or "—" }}</td>
+          <td data-label="状态"><span class="badge badge-{{ t.badge }}">{{ t.status_label }}</span>{% if t.error %}<div class="muted small">{{ t.error }}</div>{% endif %}{% if t.detail %}<div class="muted small">{{ t.detail }}</div>{% endif %}{% if t.retry_count %}<div class="muted small">已重试 {{ t.retry_count }} 次{% if t.next_retry_at %} · 下次 {{ t.next_retry_at|ts }}{% endif %}</div>{% endif %}</td>
+          <td class="actions" data-label="操作">{% if t.badge != "ok" %}<form method="post" action="/tesee/transfers/{{ t.id }}/retry" class="js-scan"><button class="btn btn-sm" type="submit">重试</button></form>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无符合条件的转存记录。</p>
+  {% endif %}
+</div>
+{% endblock %}

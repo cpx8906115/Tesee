@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}识别测试 · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">识别测试</h1>
+<p class="muted page-sub">输入文件名，依次查看规则解析、AI 解析与 TMDB 匹配结果，并预览最终目标路径。本页只识别、不落文件。</p>
+
+{% if not tmdb_configured %}
+<div class="flash flash-warn">尚未配置 TMDB API Key，只能看到规则解析结果。前往<a href="/settings">设置页</a>填写后可进行完整匹配。</div>
+{% endif %}
+{% if rec_error %}<div class="flash flash-err">{{ rec_error }}</div>{% endif %}
+
+<div class="card">
+  <form method="post" action="/recognize" class="form">
+    <div class="form-grid">
+      <label for="recognize-file-name">文件名<input id="recognize-file-name" name="file_name" value="{{ file_name }}" placeholder="如：示例动画.S01E107.2160p.WEB-DL.H.265.mkv" required></label>
+      <label for="recognize-folder-hint">文件夹名（可选）<input id="recognize-folder-hint" name="folder_hint" value="{{ folder_hint }}" placeholder="如：示例动画 {tmdb-123456}"></label>
+    </div>
+    <label class="check"><input type="checkbox" name="use_ai" value="1" {% if use_ai %}checked{% endif %}>使用 AI 辅助识别（需已配置 AI）</label>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">开始识别</button>
+    </div>
+  </form>
+</div>
+
+{% if submitted and file_name %}
+<div class="card">
+  <h2>一、规则解析结果</h2>
+  {% if parsed %}
+  <dl class="kv">
+    <dt>标题</dt><dd>{{ parsed.title or "—" }}</dd>
+    <dt>年份</dt><dd>{{ parsed.year or "—" }}</dd>
+    <dt>季 / 集</dt><dd>{% if parsed.season is not none or parsed.episode is not none %}S{{ "%02d"|format(parsed.season or 0) }}E{{ "%02d"|format(parsed.episode or 0) }}{% else %}—{% endif %}</dd>
+    <dt>类型提示</dt><dd>{{ parsed.media_type_hint or "—" }}</dd>
+    <dt>分辨率</dt><dd>{{ parsed.resolution or "—" }}</dd>
+    <dt>来源</dt><dd>{{ parsed.source or "—" }}</dd>
+    <dt>发布组</dt><dd>{{ parsed.release_group or "—" }}</dd>
+    {% if tmdb_hint %}<dt>TMDB 提示</dt><dd>{{ tmdb_hint }}（来自文件名/文件夹名标记）</dd>{% endif %}
+  </dl>
+  {% else %}
+  <p class="muted">规则解析未能提取出标题，请检查文件名格式。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>二、AI 解析结果</h2>
+  {% if ai_state == "ok" and ai_result %}
+  <dl class="kv">
+    {% for k, v in ai_result.items() %}
+    {% if v is not none and v != "" and k != "raw" %}<dt>{{ k }}</dt><dd>{{ v }}</dd>{% endif %}
+    {% endfor %}
+  </dl>
+  {% elif ai_state == "disabled" %}
+  <p class="muted">本次未勾选使用 AI，跳过 AI 解析。</p>
+  {% elif ai_state == "not_configured" %}
+  <p class="muted">尚未配置 AI API Key。前往<a href="/settings">设置页</a>填写 AI 接口地址、模型与密钥后，可启用 AI 辅助识别。</p>
+  {% else %}
+  <p class="muted">AI 未返回解析结果（可能已回退到规则解析）。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>三、TMDB 匹配结果</h2>
+  {% if match %}
+  <dl class="kv">
+    <dt>匹配标题</dt><dd><strong>{{ match.title or "—" }}</strong>{% if match.year %}（{{ match.year }}）{% endif %}</dd>
+    <dt>原名</dt><dd>{{ match.original_title or "—" }}</dd>
+    <dt>TMDB ID</dt><dd>{{ match.id or "—" }}</dd>
+    <dt>类型</dt><dd>{{ match.media_type or "—" }}</dd>
+    <dt>出品国家/地区</dt><dd>{{ (match.origin_country or [])|join(", ") or "—" }}</dd>
+    <dt>热度</dt><dd>{{ match.popularity if match.popularity is not none else "—" }}</dd>
+    <dt>置信度</dt><dd><span class="badge badge-ok">{{ confidence_pct }}</span>{% if used_ai %} <span class="badge badge-muted">AI 参与</span>{% endif %}</dd>
+    {% if note %}<dt>说明</dt><dd>{{ note }}</dd>{% endif %}
+  </dl>
+  {% elif not tmdb_configured %}
+  <p class="muted">未配置 TMDB API Key，无法匹配。前往<a href="/settings">设置页</a>填写后重试。</p>
+  {% else %}
+  <p class="muted">未匹配到 TMDB 条目（置信度 {{ confidence_pct }}）。{% if note %}{{ note }}{% endif %}</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>目标路径预览</h2>
+  {% if preview %}
+  <dl class="kv">
+    <dt>分类</dt><dd>{{ category or "—" }}</dd>
+    <dt>相对路径</dt><dd class="mono break">{{ preview }}</dd>
+    <dt>规则来源</dt><dd>{% if preview_task %}任务「{{ preview_task }}」的分类规则{% else %}默认分类规则（暂无任务）{% endif %}</dd>
+  </dl>
+  <p class="hint">预览为目标根目录下的相对路径，实际归档以任务执行结果为准。</p>
+  {% else %}
+  <p class="muted">无可预览的目标路径（识别信息不足）。</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

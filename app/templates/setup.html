@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a101e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tesee">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icon.svg">
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<title>首次设置 · Tesee</title>
+<script>try{document.documentElement.classList.add("js");}catch(e){}</script>
+<link rel="stylesheet" href="/static/app.css?v=20261208-8">
+</head>
+<body class="auth-body">
+<div class="auth-card">
+  <div class="auth-badge"><img src="/static/icon.svg" alt=""><span class="auth-word">Te<span class="grad">see</span></span></div>
+  <p class="auth-sub">首次设置 · 创建管理员账号</p>
+  <p class="muted auth-note">设置管理员账号密码后即可进入控制台。密码以 argon2 哈希保存，不会明文落盘。</p>
+  {% if error %}<div class="flash flash-err" data-flash data-flash-type="error" data-flash-message="{{ error }}" role="alert">{{ error }}</div>{% endif %}
+  <form method="post" action="/setup" class="form">
+    <label for="setup-username">用户名<input id="setup-username" name="username" placeholder="请输入用户名" autocomplete="username" required></label>
+    <label for="setup-password">密码（至少 8 位）<input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="8" autofocus></label>
+    <label for="setup-confirm">确认密码<input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" required minlength="8"></label>
+    <button class="btn btn-primary btn-block" type="submit">完成设置并进入</button>
+  </form>
+</div>
+<div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+<script src="/static/app.js?v=20261208-8"></script>
+</body>
+</html>

@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}追更设置 · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">追更设置</h1>
+{% include "tesee_nav.html" %}
+
+{% if s.unlock_paused %}
+<div class="flash flash-warn">自动解锁当前处于暂停状态：{% if not s.auto_unlock %}自动解锁已关闭{% elif s.unlock_daily_max <= 0 %}每日解锁上限为 0{% else %}单轮解锁上限为 0{% endif %}。暂停时匹配到资源只发通知，不花积分。</div>
+{% else %}
+<div class="flash flash-ok">自动解锁已开启：单轮最多 {{ s.unlock_max_per_run }} 条、每日最多 {{ s.unlock_daily_max }} 条{% if s.unlock_max_points_per_item %}、单条不超过 {{ s.unlock_max_points_per_item }} 积分{% endif %}{% if s.unlock_min_balance_reserve %}、余额保留 {{ s.unlock_min_balance_reserve }} 积分{% endif %}。</div>
+{% endif %}
+
+<form method="post" action="/tesee/settings" class="form">
+<div class="card">
+  <h2>解锁门控</h2>
+  <div class="form-grid">
+    <label class="check"><input type="checkbox" name="auto_unlock" value="1" {% if s.auto_unlock %}checked{% endif %}> 自动解锁（关掉后只发通知，不花积分）</label>
+    <label>每日解锁上限（0 暂停）<input name="unlock_daily_max" type="number" min="0" value="{{ s.unlock_daily_max }}"></label>
+    <label>单轮解锁上限（0 暂停）<input name="unlock_max_per_run" type="number" min="0" value="{{ s.unlock_max_per_run }}"></label>
+    <label>单条积分上限（0 不限）<input name="unlock_max_points_per_item" type="number" min="0" value="{{ s.unlock_max_points_per_item }}"></label>
+    <label>积分保留下限<input name="unlock_min_balance_reserve" type="number" min="0" value="{{ s.unlock_min_balance_reserve }}"></label>
+  </div>
+  <p class="hint">门控语义：自动解锁关闭，或每日 / 单轮上限为 0，即暂停解锁；单条积分上限 0 表示不限。规则内的自动解锁开关与此处同时生效。</p>
+</div>
+
+<div class="card">
+  <h2>调度与签到</h2>
+  <div class="form-grid">
+    <label>订阅轮询间隔（分钟）<input name="subs_interval_minutes" type="number" min="1" value="{{ s.subs_interval_minutes }}"></label>
+    <label>雷达轮询间隔（分钟）<input name="radar_interval_minutes" type="number" min="1" value="{{ s.radar_interval_minutes }}"></label>
+    <label>每日签到时刻（HH:MM）<input name="checkin_time" value="{{ s.checkin_time }}" placeholder="06:13"></label>
+    <label class="check"><input type="checkbox" name="checkin_enabled" value="1" {% if s.checkin_enabled %}checked{% endif %}> 每日自动签到</label>
+    <label>每日简报时刻（HH:MM）<input name="daily_briefing_time" value="{{ s.daily_briefing_time }}" placeholder="09:00"></label>
+    <label class="check"><input type="checkbox" name="tesee_scheduler_enabled" value="1" {% if s.tesee_scheduler_enabled %}checked{% endif %}> 启动时自动运行追更调度（重启后生效）</label>
+  </div>
+  <div class="btn-row">
+    <form method="post" action="/tesee/jobs/subs/run" class="js-scan"><button class="btn btn-sm" type="submit">立即轮询订阅</button></form>
+    <form method="post" action="/tesee/jobs/radar/run" class="js-scan"><button class="btn btn-sm" type="submit">立即雷达扫描</button></form>
+    <form method="post" action="/tesee/jobs/checkin/run" class="js-scan"><button class="btn btn-sm" type="submit">立即签到</button></form>
+    <form method="post" action="/tesee/jobs/briefing/run" class="js-scan"><button class="btn btn-sm" type="submit">立即发送简报</button></form>
+    <form method="post" action="/tesee/jobs/retry/run" class="js-scan"><button class="btn btn-sm" type="submit">立即处理转存重试</button></form>
+  </div>
+</div>
+
+<div class="card">
+  <h2>转存目标目录</h2>
+  <div class="form-grid">
+    <label>光鸭目标目录<input name="guangya_target_dir" value="{{ s.guangya_target_dir }}"></label>
+    <label>光鸭离线目录<input name="guangya_offline_dir" value="{{ s.guangya_offline_dir }}"></label>
+    <label>115 目标目录<input name="p115_target_dir" value="{{ s.p115_target_dir }}"></label>
+    <label>115 离线目录<input name="p115_offline_dir" value="{{ s.p115_offline_dir }}"></label>
+    <label>123 目标目录<input name="p123_target_dir" value="{{ s.p123_target_dir }}"></label>
+    <label>123 离线目录<input name="p123_offline_dir" value="{{ s.p123_offline_dir }}"></label>
+    <label>转存间隔（秒）<input name="transfer_delay_sec" type="number" min="0" value="{{ s.transfer_delay_sec }}"></label>
+    <label>115 每日离线上限<input name="p115_offline_daily_max" type="number" min="0" value="{{ s.p115_offline_daily_max }}"></label>
+    <label>转存自动重试上限（0 不自动重试）<input name="transfer_retry_max" type="number" min="0" value="{{ s.transfer_retry_max }}"></label>
+    <label>重试退避基数（秒）<input name="transfer_retry_base_sec" type="number" min="1" value="{{ s.transfer_retry_base_sec }}"></label>
+  </div>
+</div>
+
+
+<div class="card">
+  <h2>候选评分（同集多候选按评分取优）</h2>
+  <div class="form-grid">
+    <label>分辨率权重<input name="candidate_score_weight_resolution" type="number" min="0" step="any" value="{{ s.candidate_score_weight_resolution }}"></label>
+    <label>字幕权重<input name="candidate_score_weight_subtitle" type="number" min="0" step="any" value="{{ s.candidate_score_weight_subtitle }}"></label>
+    <label>大小权重<input name="candidate_score_weight_size" type="number" min="0" step="any" value="{{ s.candidate_score_weight_size }}"></label>
+    <label>来源权重<input name="candidate_score_weight_source" type="number" min="0" step="any" value="{{ s.candidate_score_weight_source }}"></label>
+    <label>来源优先级（逗号分隔，越靠前越优先）<input name="candidate_source_priority" value="{{ s.candidate_source_priority }}" placeholder="hdhaven,jying,radar"></label>
+  </div>
+  <p class="hint">评分 = 分辨率/字幕/大小/来源四项加权；同集多个候选只解锁转存评分最高且覆盖缺集者。</p>
+</div>
+
+<div class="card">
+  <h2>通知</h2>
+  <div class="form-grid">
+    <label class="check"><input type="checkbox" name="tg_notify_enabled" value="1" {% if s.tg_notify_enabled %}checked{% endif %}> 启用 Telegram 通知</label>
+    <label class="check"><input type="checkbox" name="tg_notify_new_candidate" value="1" {% if s.tg_notify_new_candidate %}checked{% endif %}> 新候选汇总通知</label>
+    <label class="check"><input type="checkbox" name="tg_notify_daily_briefing" value="1" {% if s.tg_notify_daily_briefing %}checked{% endif %}> 每日追更简报</label>
+    <label>允许的命令用户（逗号分隔）<input name="tg_allowed_user_ids" value="{{ s.tg_allowed_user_ids }}" placeholder="你的 Telegram 数字 ID"></label>
+  </div>
+  <dl class="kv">
+    <dt>TG Bot Token</dt><dd>{% if tg_set %}<span class="badge badge-ok">已设置</span>{% else %}<span class="badge badge-muted">未设置</span>{% endif %} <span class="muted">在<a href="/settings">主设置页</a>修改</span></dd>
+    <dt>TG Chat ID</dt><dd>{{ tg_chat_id or "—" }} <span class="muted">在<a href="/settings">主设置页</a>修改</span></dd>
+    <dt>TMDB API Key</dt><dd>{% if tmdb_set %}<span class="badge badge-ok">已设置</span>{% else %}<span class="badge badge-muted">未设置</span>{% endif %} <span class="muted">在<a href="/settings">主设置页</a>修改</span></dd>
+  </dl>
+  <div class="btn-row">
+    <button class="btn" type="submit" form="tg-test-form">发送 TG 测试消息</button>
+    <a class="btn" href="/settings">主设置页</a>
+    <a class="btn" href="/tesee/logs">追更日志</a>
+  </div>
+</div>
+
+<div class="btn-row sticky-actions">
+  <button class="btn btn-primary" type="submit">保存追更设置</button>
+</div>
+</form>
+<form id="tg-test-form" method="post" action="/tesee/settings/tg-test"></form>
+{% endblock %}

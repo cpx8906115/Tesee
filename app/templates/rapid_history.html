@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}秒传历史 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">秒传历史 · {{ task.name }}</h1>
+  <a class="btn" href="/rapid">返回秒传任务</a>
+</div>
+
+<div class="btn-row" style="margin-bottom:16px">
+  <a class="btn btn-sm" href="/rapid">秒传任务</a>
+  <a class="btn btn-sm" href="/rapid/codes">秒传码</a>
+  <a class="btn btn-sm" href="/clean">清理任务</a>
+  <a class="btn btn-sm" href="/p115">115 账号</a>
+</div>
+
+<div class="card">
+  <h2>运行记录</h2>
+  {% if runs %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>#</th><th>状态</th><th>开始</th><th>结束</th><th>耗时</th><th>模式</th><th>统计摘要</th></tr>
+      </thead>
+      <tbody>
+        {% for run in runs %}
+        <tr>
+          <td class="nowrap" data-label="#">#{{ run.id }}</td>
+          <td data-label="状态"><span class="badge badge-{{ run.badge }}">{{ run.status_label }}</span></td>
+          <td class="nowrap" data-label="开始">{{ run.started_fmt }}</td>
+          <td class="nowrap" data-label="结束">{{ run.finished_fmt }}</td>
+          <td class="nowrap" data-label="耗时">{{ run.duration }}</td>
+          <td data-label="模式">{% if run.dry_run %}<span class="badge badge-warn">预演</span>{% else %}<span class="badge badge-muted">实跑</span>{% endif %}</td>
+          <td data-label="统计摘要">
+            {{ run.stats_summary or "—" }}
+            {% if run.error %}<div class="small err-text">{{ run.error }}</div>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无运行记录。点击「立即运行」或等待定时触发后，每次秒传结果都会记录在这里。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>文件历史（最近 200 条）</h2>
+  {% if history %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>时间</th><th>文件</th><th>大小</th><th>状态</th><th>目标路径</th><th>耗时</th><th>错误</th></tr>
+      </thead>
+      <tbody>
+        {% for h in history %}
+        <tr>
+          <td class="nowrap" data-label="时间">{{ h.created_fmt }}</td>
+          <td class="ellipsis" title="{{ h.file_name }}" data-label="文件">{{ h.file_name or "—" }}</td>
+          <td class="nowrap" data-label="大小">{{ h.size_fmt }}</td>
+          <td data-label="状态"><span class="badge badge-{{ h.badge }}">{{ h.status_label }}</span></td>
+          <td class="ellipsis" title="{{ h.target_path }}" data-label="目标路径">{{ h.target_path or "—" }}</td>
+          <td class="nowrap" data-label="耗时">{{ h.duration }}</td>
+          <td class="ellipsis err-text" title="{{ h.error }}" data-label="错误">{{ h.error or "—" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无文件历史。任务运行后，每个文件的秒传结果都会记录在这里。</p>
+  {% endif %}
+  <div class="btn-row">
+    <a class="btn" href="/rapid">返回秒传任务</a>
+    <a class="btn" href="/rapid/{{ task.id }}/edit">编辑任务</a>
+  </div>
+</div>
+{% endblock %}

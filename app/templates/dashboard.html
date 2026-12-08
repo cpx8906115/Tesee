@@ -1,0 +1,211 @@
+{% extends "base.html" %}
+{% block title %}仪表盘 · Tesee{% endblock %}
+{% block content %}
+{% set st = ui_status if ui_status is defined and ui_status else {} %}
+{% set level_labels = {"ok": "正常", "running": "运行中", "warn": "需注意", "error": "异常"} %}
+{% macro gdot(key, label) -%}
+<span class="dot dot-{{ (st.get(key) or {}).get("level", "ok") if key != "overall" else st.get("level", "ok") }}" data-status-group="{{ key }}" data-group-label="{{ label }}" title="{{ label }}：{{ level_labels.get((st.get(key) or {}).get("level", "ok") if key != "overall" else st.get("level", "ok"), "正常") }}" aria-hidden="true"></span>
+{%- endmacro %}
+<div class="page-head">
+  <h1 class="page-title">仪表盘</h1>
+  <a class="btn btn-primary" href="/tasks/new">新建任务</a>
+</div>
+
+{% if not tmdb_configured %}
+<div class="flash flash-warn">尚未配置 TMDB API Key，识别将无法匹配。前往<a href="/settings">设置页</a>填写后即可使用。</div>
+{% endif %}
+
+{% set sys = system_status if system_status is defined and system_status else {} %}
+{% set host = sys.get("host") or {} %}
+{% set load = host.get("load") or {} %}
+{% set memory = host.get("memory") or {} %}
+{% set storage = sys.get("storage") or {} %}
+{% set data_disk = storage.get("data") or {} %}
+{% set sysdisk = storage.get("system") or {} %}
+{% set containers = sys.get("containers") or {} %}
+{% set extraction = sys.get("extraction") or {} %}
+{% set tunnel = sys.get("tunnel") or {} %}
+{% set appst = sys.get("app") or {} %}
+<section class="card system-single" data-system-panel data-system-single-card data-skeleton-host data-skeleton-wait="system" aria-label="当前系统情况" aria-busy="true">
+  <div class="system-panel-head">
+    <h2>当前系统情况</h2>
+    <span class="badge badge-{{ 'err' if sys.get('level') == 'error' else ('warn' if sys.get('level') == 'warn' else 'ok') }}" data-system-overall>{{ level_labels.get(sys.get("level", "ok"), "正常") }}</span>
+    <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at") or "—" }}</span></span>
+  </div>
+  <div class="skeleton-block" data-skeleton="dashboard-system" aria-hidden="true">
+    <span class="sr-only">系统数据加载中…</span>
+    <div class="skeleton-cards"><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div></div>
+    <div class="skeleton-row"></div>
+    <div class="skeleton-row"></div>
+  </div>
+  <div class="sys-sections" data-skeleton-content>
+    <section class="sys-section level-{{ host.get('level', 'warn') }}" data-system-section="host" data-system-card-level="host.level">
+      <h3>主机</h3>
+      {% if host.get("available") %}
+      <div class="sys-row sys-row-main"><span class="sys-label">负载</span><span class="sys-value" data-system-bind="host.load.pct1_display">{{ load.get("pct1_display") or "—" }}</span></div>
+      <div class="meter"><div class="meter-fill level-{{ load.get('level', 'ok') }}" data-system-width="host.load.pct1" data-system-meter-level="host.load.level" style="width: {{ load.get('pct1') or 0 }}%"></div></div>
+      <div class="sys-row"><span class="sys-label">Load 1/5/15</span><span class="sys-value"><span data-system-bind="host.load.load1">{{ load.get("load1", "—") }}</span> / <span data-system-bind="host.load.load5">{{ load.get("load5", "—") }}</span> / <span data-system-bind="host.load.load15">{{ load.get("load15", "—") }}</span> · <span data-system-bind="host.cores">{{ host.get("cores", "—") }}</span> 核</span></div>
+      {% if memory.get("available") %}
+      <div class="sys-row"><span class="sys-label">内存</span><span class="sys-value"><span data-system-bind="host.memory.used_display">{{ memory.get("used_display") or "—" }}</span> / <span data-system-bind="host.memory.total_display">{{ memory.get("total_display") or "—" }}</span> · <span data-system-bind="host.memory.pct_display">{{ memory.get("pct_display") or "—" }}</span></span></div>
+      <div class="meter"><div class="meter-fill level-{{ memory.get('level', 'ok') }}" data-system-width="host.memory.pct" data-system-meter-level="host.memory.level" style="width: {{ memory.get('pct') or 0 }}%"></div></div>
+      {% endif %}
+      <div class="sys-row"><span class="sys-label">运行时间</span><span class="sys-value" data-system-bind="host.uptime_display">{{ host.get("uptime_display") or "—" }}</span></div>
+      {% else %}<p class="system-unavailable">不可用</p>{% endif %}
+    </section>
+
+    <section class="sys-section level-{{ storage.get('level', 'warn') }}" data-system-section="storage" data-system-card-level="storage.level">
+      <h3>存储</h3>
+      {% if data_disk.get("available") %}
+      <div class="sys-row sys-row-main"><span class="sys-label">数据盘</span><span class="sys-value" data-system-bind="storage.data.pct_display">{{ data_disk.get("pct_display") or "—" }}</span></div>
+      <div class="meter"><div class="meter-fill level-{{ data_disk.get('level', 'ok') }}" data-system-width="storage.data.pct" data-system-meter-level="storage.data.level" style="width: {{ data_disk.get('pct') or 0 }}%"></div></div>
+      <div class="sys-row"><span class="sys-label">已用 / 总量</span><span class="sys-value"><span data-system-bind="storage.data.used_display">{{ data_disk.get("used_display") or "—" }}</span> / <span data-system-bind="storage.data.total_display">{{ data_disk.get("total_display") or "—" }}</span></span></div>
+      <div class="sys-row"><span class="sys-label">可用</span><span class="sys-value" data-system-bind="storage.data.free_display">{{ data_disk.get("free_display") or "—" }}</span></div>
+      {% else %}<p class="system-unavailable">数据盘不可用</p>{% endif %}
+      {% if sysdisk.get("available") %}
+      <div class="sys-row"><span class="sys-label">系统盘</span><span class="sys-value"><span data-system-bind="storage.system.used_display">{{ sysdisk.get("used_display") or "—" }}</span> / <span data-system-bind="storage.system.total_display">{{ sysdisk.get("total_display") or "—" }}</span> · <span data-system-bind="storage.system.pct_display">{{ sysdisk.get("pct_display") or "—" }}</span></span></div>
+      <div class="meter"><div class="meter-fill level-{{ sysdisk.get('level', 'ok') }}" data-system-width="storage.system.pct" data-system-meter-level="storage.system.level" style="width: {{ sysdisk.get('pct') or 0 }}%"></div></div>
+      {% else %}
+      <div class="sys-row"><span class="sys-label">系统盘</span><span class="sys-value">不可用</span></div>
+      {% endif %}
+    </section>
+
+    <section class="sys-section level-{{ containers.get('level', 'warn') }}" data-system-section="containers" data-system-card-level="containers.level">
+      <h3>容器</h3>
+      {% if containers.get("available") %}
+      <div class="sys-row sys-row-main"><span class="sys-label">运行</span><span class="sys-value"><span data-system-bind="containers.running_count">{{ containers.get("running_count", 0) }}</span> / <span data-system-bind="containers.total_count">{{ containers.get("total_count", 0) }}</span></span></div>
+      <div class="sys-row"><span class="sys-label">异常</span><span class="sys-value" data-system-bind="containers.abnormal_count">{{ containers.get("abnormal_count", 0) }}</span></div>
+      <div class="sys-row"><span class="sys-label">CPU 上限合计</span><span class="sys-value"><span data-system-bind="containers.cpu_limit_total_display">{{ containers.get("cpu_limit_total_display") or "—" }}</span>（<span data-system-bind="containers.cpu_limit_pct_display">{{ containers.get("cpu_limit_pct_display") or "—" }}</span> / 约束 29%）</span></div>
+      {% else %}<p class="system-unavailable">不可用</p>{% endif %}
+      <ul class="system-list" data-system-abnormal>
+        {% set abnormal = (containers.get("items") or []) | selectattr("level", "in", ["warn", "error"]) | list %}
+        {% if not containers.get("available") %}
+        <li class="system-unavailable">不可用</li>
+        {% elif abnormal %}
+        {% for c in abnormal %}
+        <li><span class="dot dot-{{ c.level }}"></span><span class="sys-name">{{ c.name }}</span><span class="sys-meta">{{ c.status_label }}</span></li>
+        {% endfor %}
+        {% else %}
+        <li class="system-ok-text">无异常容器</li>
+        {% endif %}
+      </ul>
+      <details class="sys-details">
+        <summary>全部容器（<span data-system-bind="containers.total_count">{{ containers.get("total_count", 0) }}</span>）</summary>
+        <ul class="system-list" data-system-containers>
+          {% if containers.get("available") %}
+          {% for c in containers.get("items") or [] %}
+          <li><span class="dot dot-{{ c.level }}"></span><span class="sys-name">{{ c.name }}</span><span class="sys-meta">{{ c.status_label }} · {{ c.cpu_limit_display }}</span></li>
+          {% endfor %}
+          {% else %}
+          <li class="system-unavailable">不可用</li>
+          {% endif %}
+        </ul>
+      </details>
+    </section>
+
+    <section class="sys-section level-{{ extraction.get('level', 'warn') }}" data-system-section="extraction" data-system-card-level="extraction.level">
+      <h3>Emby 提取</h3>
+      {% if extraction.get("available") %}
+      <div class="sys-row"><span class="sys-label">媒体信息</span><span class="sys-value" data-system-bind="extraction.mediainfo.pct_display">{{ (extraction.get("mediainfo") or {}).get("pct_display") or "—" }}</span></div>
+      <div class="sys-row sys-row-main"><span class="sys-label">指纹</span><span class="sys-value" data-system-bind="extraction.fingerprint.pct_display">{{ (extraction.get("fingerprint") or {}).get("pct_display") or "—" }}</span></div>
+      <div class="meter"><div class="meter-fill" data-system-width="extraction.fingerprint.pct" style="width: {{ (extraction.get('fingerprint') or {}).get('pct') or 0 }}%"></div></div>
+      <div class="sys-row"><span class="sys-label">指纹 ETA</span><span class="sys-value" data-system-bind="extraction.fingerprint.eta_display">{{ (extraction.get("fingerprint") or {}).get("eta_display") or "—" }}</span></div>
+      <div class="sys-row"><span class="sys-label">守卫模式</span><span class="sys-value" data-system-bind="extraction.guard_mode_display">{{ extraction.get("guard_mode_display") or "—" }}</span></div>
+      {% else %}<p class="system-unavailable">不可用</p>{% endif %}
+    </section>
+
+    <section class="sys-section level-{{ tunnel.get('level', 'warn') }}" data-system-section="tunnel" data-system-card-level="tunnel.level">
+      <h3>隧道</h3>
+      <div class="sys-row sys-row-main"><span class="sys-label">连接数</span><span class="sys-value" data-system-bind="tunnel.ha_display">{{ tunnel.get("ha_display") or "不可用" }}</span></div>
+      <div class="sys-row"><span class="sys-label">状态</span><span class="sys-value">{{ level_labels.get(tunnel.get("level", "warn"), "需注意") if tunnel.get("available") else "不可用" }}</span></div>
+    </section>
+
+    <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
+      <h3>Tesee</h3>
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-system-bind="app.version">{{ appst.get("version") or "—" }}</span></div>
+      <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
+      <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
+      <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>
+    </section>
+  </div>
+</section>
+
+<section class="card biz-panel" data-biz-panel data-skeleton-host aria-label="业务概览" aria-busy="true">
+  <div class="biz-panel-head">
+    <h2>业务概览</h2>
+    <span class="biz-panel-note">守卫状态：{% if watcher_enabled %}已开启{% else %}已关闭{% endif %} · 轮询 {{ poll_interval }} 秒{% if last_poll.ts %} · 上次运行 {{ last_poll.ts }}{% endif %}</span>
+  </div>
+  <div class="skeleton-block" data-skeleton="dashboard-biz" aria-hidden="true">
+    <span class="sr-only">业务数据加载中…</span>
+    <div class="skeleton-cards"><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div></div>
+  </div>
+  <div data-skeleton-content>
+  <div class="biz-strip">
+    <a class="biz-item" href="/tasks">
+      <span class="biz-item-head">{{ gdot("archive", "归档") }}<span class="biz-name">归档</span></span>
+      <span class="biz-num"><span data-status-bind="archive.tasks_enabled">{{ tasks_enabled }}</span><span class="stat-sub"> / {{ tasks_total }}</span></span>
+      <span class="biz-sub">启用任务 · 今日归档成功 {{ today_success }} · 24h 失败 <span data-status-bind="archive.recent_failed_24h">{{ (st.get("archive") or {}).get("recent_failed_24h", 0) }}</span></span>
+    </a>
+    <a class="biz-item" href="/sync">
+      <span class="biz-item-head">{{ gdot("sync", "同步") }}<span class="biz-name">同步</span></span>
+      <span class="biz-num">{{ sync_total }}</span>
+      <span class="biz-sub">同步任务 · 启用 <span data-status-bind="sync.tasks_enabled">{{ sync_enabled }}</span> · 运行中 <span data-status-bind="sync.running">{{ sync_running }}</span></span>
+    </a>
+    <a class="biz-item" href="/rapid">
+      <span class="biz-item-head">{{ gdot("rapid", "115 秒传") }}<span class="biz-name">115 秒传</span></span>
+      <span class="biz-num">{{ rapid_total }}</span>
+      <span class="biz-sub">秒传成功总数 · 今日秒传 {{ rapid_today }} · 需普通上传 <span data-status-bind="rapid.need_upload">{{ rapid_need_upload }}</span></span>
+      <span class="biz-sub">115 登录状态：<span class="badge badge-{{ p115_badge }}">{{ p115_status_label }}</span></span>
+    </a>
+    <a class="biz-item" href="/tesee/subs">
+      <span class="biz-item-head">{{ gdot("tesee", "追更") }}<span class="biz-name">追更</span></span>
+      <span class="biz-num"><span data-status-bind="tesee.subs_enabled">{{ tesee_stats.subs_enabled }}</span><span class="stat-sub"> / {{ tesee_stats.subs_total }}</span></span>
+      <span class="biz-sub">追更订阅 · 今日解锁 {{ tesee_stats.unlocks_today }} · 待转存 <span data-status-bind="tesee.transfers_pending">{{ tesee_stats.transfers_pending }}</span></span>
+      <span class="biz-sub">HDHaven 积分余额：{{ tesee_stats.points_display }}</span>
+    </a>
+    <a class="biz-item" href="/playback">
+      <span class="biz-item-head">{{ gdot("playback", "播放") }}<span class="biz-name">播放</span></span>
+      <span class="biz-num" data-status-bind="playback.today_total">{{ redia_stats.total }}</span>
+      <span class="biz-sub">今日播放 · 直链命中率 <span data-status-bind="playback.hit_rate_display">{{ redia_stats.hit_rate_display }}</span> · 播放失败 <span data-status-bind="playback.today_failures">{{ redia_stats.failures }}</span></span>
+    </a>
+  </div>
+  <div class="biz-links">
+    <a class="biz-chip" href="/mp/discover">发现</a>
+    <a class="biz-chip" href="/mp/subtitles">字幕补全</a>
+    <a class="biz-chip" href="/mp/downloads">下载</a>
+    <a class="biz-chip" href="/history">归档历史</a>
+    <a class="biz-chip" href="/settings#pan-accounts">账号中心</a>
+    <form method="post" action="/tesee/jobs/subs/run" class="js-scan biz-chip-form"><button class="biz-chip" type="submit">立即轮询订阅</button></form>
+    <form method="post" action="/tesee/jobs/checkin/run" class="js-scan biz-chip-form"><button class="biz-chip" type="submit">立即签到</button></form>
+  </div>
+  </div>
+</section>
+
+<section class="card" aria-label="最近活动">
+  <h2>最近活动</h2>
+  {% if timeline %}
+  <ul class="timeline" data-timeline-limit="8">
+    {% for item in timeline[:8] %}
+    <li class="tl-item">
+      <span class="tl-icon" aria-hidden="true">
+        {% if item.type == "archive" %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
+        {% elif item.type == "unlock" %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg>
+        {% elif item.type == "play" %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5z"/></svg>
+        {% else %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg>{% endif %}
+      </span>
+      <div class="tl-main">
+        <div class="tl-title" title="{{ item.detail }}">{{ item.title }}</div>
+        <div class="tl-meta">
+          <span class="tl-time">{{ item.ts }}</span>
+          <span class="badge badge-muted">{{ item.type_label }}</span>
+          <span class="badge {% if item.result in ("success", "ok", "done", "redirect", "exists") %}badge-ok{% elif item.result in ("failed", "error") %}badge-err{% elif item.result in ("pending", "needs_login", "needs_manual") %}badge-warn{% else %}badge-muted{% endif %}">{{ item.result_label }}</span>
+          {% if item.detail %}<span class="ellipsis">{{ item.detail }}</span>{% endif %}
+        </div>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">暂无活动记录。归档、解锁、播放与转存的最近动态会合并显示在这里。</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+{% block title %}{{ sub.title }} · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{{ sub.title }}{% if sub.year %}（{{ sub.year }}）{% endif %}</h1>
+  <div class="btn-row">
+    <form method="post" action="/tesee/subs/{{ sub.id }}/run" class="js-scan"><button class="btn" type="submit">立即检查</button></form>
+    <form method="post" action="/tesee/subs/{{ sub.id }}/toggle"><button class="btn btn-ghost" type="submit">{{ "停用" if sub.enabled_bool else "启用" }}</button></form>
+    <form method="post" action="/tesee/subs/{{ sub.id }}/delete" data-confirm="确定删除该订阅吗？"><button class="btn btn-danger" type="submit">删除</button></form>
+  </div>
+</div>
+{% include "tesee_nav.html" %}
+<p><a href="/tesee/subs">← 返回订阅列表</a></p>
+
+<div class="card">
+  <div class="detail-head">
+    {% if sub.poster_url %}<img class="poster-lg" src="{{ sub.poster_url }}" alt="{{ sub.title }} 海报" loading="lazy" decoding="async" width="110" height="165">{% endif %}
+    <dl class="kv">
+      <dt>类型</dt><dd>{{ sub.media_label }}</dd>
+      <dt>TMDB ID</dt><dd>{{ sub.tmdb_id or "—" }}</dd>
+      <dt>状态</dt><dd><span class="badge badge-{{ sub.state_badge }}">{{ sub.state_label }}</span>{% if not sub.enabled_bool %} <span class="badge badge-muted">已停用</span>{% endif %}{% if sub.state_reason %} <span class="muted">{{ sub.state_reason }}</span>{% endif %}</dd>
+      <dt>规则</dt><dd>{{ sub.rule_name }}</dd>
+      <dt>目标网盘</dt><dd>{{ sub.pan_label }}</dd>
+      <dt>等升级</dt><dd>{{ "是" if sub.wait_upgrade else "否" }}{% if sub.target_res %}（目标 {{ sub.target_res }}）{% endif %}</dd>
+      <dt>已入库集数</dt><dd>{{ sub.owned_eps_count }} 集{% if sub.candidate_max_ep %}（候选最新第 {{ sub.candidate_max_ep }} 集）{% endif %}{% if sub.total_eps %} · 共 {{ sub.total_eps }} 集{% endif %}</dd>
+      <dt>缺集</dt><dd>{% if sub.missing_labels %}{{ sub.missing_labels|join("、") }}{% else %}无{% endif %}</dd>
+      <dt>完成标记</dt><dd><span class="badge badge-{{ "ok" if sub.completed_bool else "warn" }}">{{ sub.completed_label }}</span>{% if sub.completed_at %} <span class="muted">{{ sub.completed_at|ts }}</span>{% endif %}</dd>
+      <dt>上次检查</dt><dd>{{ sub.last_check|ts }}</dd>
+      <dt>创建于</dt><dd>{{ sub.created|ts }}</dd>
+    </dl>
+  </div>
+</div>
+
+<div class="card">
+  <h2>订阅设置</h2>
+  <form method="post" action="/tesee/subs/{{ sub.id }}" class="form">
+    <input type="hidden" name="flags_present" value="1">
+    <div class="form-grid">
+      <label>规则
+        <select name="rule_id">
+          <option value="">（不绑定规则）</option>
+          {% for rule in rules %}<option value="{{ rule.id }}" {% if sub.rule_id == rule.id %}selected{% endif %}>{{ rule.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>目标网盘
+        <select name="pan_pref">
+          {% for p in pans %}<option value="{{ p }}" {% if sub.pan_pref == p %}selected{% endif %}>{{ pan_labels[p] }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>目标分辨率<input name="target_res" value="{{ sub.target_res }}" placeholder="如 1080p"></label>
+      <label>状态
+        <select name="state">
+          <option value="following" {% if sub.state == "following" %}selected{% endif %}>追更中</option>
+          <option value="done" {% if sub.state == "done" %}selected{% endif %}>已完结</option>
+          <option value="paused" {% if sub.state == "paused" %}selected{% endif %}>已暂停</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if sub.enabled_bool %}checked{% endif %}> 启用</label>
+      <label class="check"><input type="checkbox" name="wait_upgrade" value="1" {% if sub.wait_upgrade %}checked{% endif %}> 等目标分辨率再转存</label>
+    </div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">保存</button></div>
+  </form>
+</div>
+
+
+{% if not gate.open %}
+<div class="flash flash-warn">解锁门控关闭（{{ gate.reason }}）：当前不可解锁新候选，手动解锁也会被拒绝。请在<a href="/settings#subs">追更设置</a>开启自动解锁并设置解锁上限。</div>
+{% endif %}
+
+<div class="card">
+  <h2>候选资源</h2>
+  {% if candidates %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>来源</th><th>标题</th><th>集数</th><th>画质</th><th>积分</th><th>评分</th><th>状态</th><th>规则解释</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for c in candidates %}
+        <tr>
+          <td class="nowrap" data-label="来源">{{ c.source_label }}</td>
+          <td class="ellipsis" title="{{ c.title }}" data-label="标题">{{ c.title }}</td>
+          <td class="nowrap" data-label="集数">{{ c.episodes_labels|join("、") if c.episodes_labels else (c.episode_range or "—") }}</td>
+          <td class="nowrap" data-label="画质">{{ c.res or "—" }}</td>
+          <td class="nowrap" data-label="积分">{{ c.points }}</td>
+          <td class="nowrap" data-label="评分">{{ c.score_text }}</td>
+          <td data-label="状态"><span class="badge badge-{{ c.badge }}">{{ c.status_label }}</span></td>
+          <td class="small" data-label="规则解释">{{ c.explanation }}{% if c.failures %}<div class="muted small">未命中：{{ c.failures|join("；") }}</div>{% endif %}</td>
+          <td class="actions" data-label="操作">
+            {% if c.status in ("pending", "unlocked") %}
+            <form method="post" action="/tesee/subs/{{ sub.id }}/candidates/{{ c.id }}/unlock" class="js-scan"><button class="btn btn-sm btn-primary" type="submit">{{ "重试转存" if c.status == "unlocked" else "手动解锁" }}</button></form>
+            <form method="post" action="/tesee/subs/{{ sub.id }}/candidates/{{ c.id }}/ignore"><button class="btn btn-sm btn-ghost" type="submit">忽略</button></form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="muted">暂无候选。轮询命中新资源后会出现在这里。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>已处理资源台账</h2>
+  {% if seen %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>来源</th><th>集数</th><th>分辨率</th><th>大小</th><th>资源</th></tr></thead>
+      <tbody>
+        {% for x in seen %}
+        <tr><td class="nowrap" data-label="时间">{{ x.ts|ts }}</td><td data-label="来源">{{ x.source }}</td><td data-label="集数">{{ x.episode_range or "—" }}</td><td data-label="分辨率">{{ x.res or "—" }}</td><td data-label="大小">{{ x.size_text or "—" }}</td><td class="ellipsis" title="{{ x.slug }}" data-label="资源">{{ x.slug }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="muted">暂无记录。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>解锁记录</h2>
+  {% if unlocks %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>来源</th><th>标题</th><th>网盘</th><th>集数</th><th>积分</th><th>状态</th></tr></thead>
+      <tbody>
+        {% for u in unlocks %}
+        <tr>
+          <td class="nowrap" data-label="时间">{{ u.ts|ts }}</td><td data-label="来源">{{ u.source }}</td>
+          <td class="ellipsis" title="{{ u.title or u.slug }}" data-label="标题">{{ u.title or u.slug }}</td>
+          <td data-label="网盘">{{ u.pan_label }}</td><td data-label="集数">{{ u.episode_range or "—" }}</td>
+          <td class="nowrap" data-label="积分">{{ u.points_before if u.points_before is not none else "—" }} → {{ u.points_after if u.points_after is not none else "—" }}</td>
+          <td data-label="状态"><span class="badge badge-{{ u.badge }}">{{ u.status }}</span>{% if u.error %}<div class="muted small">{{ u.error }}</div>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="muted">暂无记录。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>转存记录</h2>
+  {% if transfers %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>网盘</th><th>目标目录</th><th>状态</th></tr></thead>
+      <tbody>
+        {% for t in transfers %}
+        <tr><td class="nowrap" data-label="时间">{{ t.ts|ts }}</td><td data-label="网盘">{{ t.pan_label }}</td><td data-label="目标目录">{{ t.target_dir or "—" }}</td><td data-label="状态"><span class="badge badge-{{ t.badge }}">{{ t.status_label }}</span>{% if t.error %}<div class="muted small">{{ t.error }}</div>{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="muted">暂无记录。</p>{% endif %}
+</div>
+{% endblock %}

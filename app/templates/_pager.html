@@ -1,0 +1,28 @@
+{# 分页导航：调用方先 {% set pager_base = "/history" %}、{% set pager_query = "" %}（额外查询串，不含 page），
+   上下文需含 page/total_pages/total/has_prev/has_next/page_numbers。移动端由 .pager 样式保证不破版。 #}
+{% if total_pages is defined and total_pages and total_pages > 1 %}
+<nav class="pager" data-pager aria-label="分页">
+  {% if has_prev %}
+  <a class="btn btn-sm pager-btn" href="{{ pager_base }}?{% if pager_query %}{{ pager_query }}&amp;{% endif %}page={{ page - 1 }}" rel="prev">上一页</a>
+  {% else %}
+  <span class="btn btn-sm pager-btn is-disabled" aria-disabled="true">上一页</span>
+  {% endif %}
+  <span class="pager-pages">
+    {% for n in page_numbers %}
+    {% if n == page %}
+    <span class="pager-num is-current" aria-current="page">{{ n }}</span>
+    {% else %}
+    <a class="pager-num" href="{{ pager_base }}?{% if pager_query %}{{ pager_query }}&amp;{% endif %}page={{ n }}">{{ n }}</a>
+    {% endif %}
+    {% endfor %}
+  </span>
+  <span class="pager-summary">第 {{ page }} / {{ total_pages }} 页{% if total is not none %} · 共 {{ total }} 条{% endif %}</span>
+  {% if has_next %}
+  <a class="btn btn-sm pager-btn" href="{{ pager_base }}?{% if pager_query %}{{ pager_query }}&amp;{% endif %}page={{ page + 1 }}" rel="next">下一页</a>
+  {% else %}
+  <span class="btn btn-sm pager-btn is-disabled" aria-disabled="true">下一页</span>
+  {% endif %}
+</nav>
+{% elif total is defined and total is not none %}
+<p class="pager-summary pager-single" data-pager>共 {{ total }} 条 · 第 {{ page }} / {{ total_pages }} 页</p>
+{% endif %}

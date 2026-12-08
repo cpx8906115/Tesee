@@ -1,0 +1,70 @@
+<section class="card settings-section" id="system" data-search="系统 调度 轮询 日志 导入 导出 快照 审计 system">
+  <h2>系统</h2>
+  <form method="post" action="/settings/system" class="form">
+    <div class="form-grid">
+      <label class="check" data-search="tesee_scheduler_enabled 追更调度总开关（启动时自动运行追更调度，重启后生效）"><input type="checkbox" name="tesee_scheduler_enabled" value="1" {% if tesee_scheduler_enabled %}checked{% endif %}> 追更调度总开关（启动时自动运行追更调度，重启后生效）</label>
+      <label data-search="poll_interval_sec 归档轮询间隔（秒）">归档轮询间隔（秒）<input name="poll_interval_sec" type="number" min="10" max="86400" value="{{ poll_interval_sec }}"></label>
+      <label data-search="max_files_per_run 每轮最大文件数">每轮最大文件数<input name="max_files_per_run" type="number" min="1" max="10000" value="{{ max_files_per_run }}"></label>
+      <label data-search="log_level 日志级别">日志级别
+        <select name="log_level">
+          {% for lv in log_levels %}
+          <option value="{{ lv }}" {% if log_level == lv %}selected{% endif %}>{{ lv }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label data-search="log_retention_days 日志保留天数">日志保留天数<input name="log_retention_days" type="number" min="0" value="{{ log_retention_days }}"></label>
+    </div>
+    <p class="hint">日志级别保存后立即应用于本进程日志；追更调度总开关在重启后生效。</p>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存系统设置</button>
+    </div>
+  </form>
+
+  <h3 data-search="导入 导出 备份 快照 回滚 import export backup">配置导入 / 导出</h3>
+  <p class="hint">导出为 JSON：敏感键默认脱敏为占位符（不会导出明文）；填写口令后敏感段加密导出，导入时需同一口令。导入前会自动快照当前配置，可一键回滚。</p>
+  <div class="form-grid">
+    <label data-search="导出 口令 加密 passphrase export">导出加密口令（留空为脱敏导出）<input id="export-passphrase" type="password" autocomplete="new-password" placeholder="设置口令后敏感键加密导出"></label>
+  </div>
+  <div class="btn-row">
+    <button class="btn" type="button" id="settings-export-btn">导出设置 JSON</button>
+    <a class="btn btn-sm" href="/settings/export">脱敏导出（直链）</a>
+  </div>
+  <form id="settings-import-form" class="form" data-search="导入 import 上传 粘贴">
+    <div class="form-grid">
+      <label data-search="导入 文件 import file">导入文件<input id="import-file" type="file" accept=".json,application/json"></label>
+      <label data-search="导入 口令 解密 passphrase">导入口令（加密导出时填写）<input id="import-passphrase" type="password" autocomplete="off"></label>
+    </div>
+    <label data-search="导入 粘贴 json import paste">或粘贴导出 JSON<textarea id="import-text" rows="4" placeholder="粘贴 tesee-settings-export JSON 内容"></textarea></label>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">导入并应用</button>
+      <span class="muted small" id="import-status"></span>
+    </div>
+  </form>
+  <div id="import-report" class="import-report" hidden></div>
+
+  <h3 data-search="快照 回滚 恢复 snapshot rollback">配置快照与回滚</h3>
+  {% if latest_snapshot %}
+  <p class="muted">最近快照：#{{ latest_snapshot.id }} · {{ latest_snapshot.ts }} · 来源 {{ latest_snapshot.source }}</p>
+  {% else %}
+  <p class="muted">尚无快照（首次导入时自动生成）。</p>
+  {% endif %}
+  <div class="btn-row">
+    <button class="btn" type="button" id="settings-rollback-btn" {% if not latest_snapshot %}disabled{% endif %}>回滚到最近快照</button>
+    <span class="muted small" id="rollback-status"></span>
+  </div>
+
+  <h3 data-search="审计 变更 记录 audit 历史">最近变更审计</h3>
+  <p class="hint">记录设置键的变更时间与来源；敏感键只记「已设置/未设置」，不记值。</p>
+  {% if settings_audit %}
+  <ul class="audit-list">
+    {% for row in settings_audit %}
+    <li><span class="muted small">{{ row.ts }}</span> <code>{{ row.key }}</code>
+      <span class="muted small">{{ row.source }}</span>
+      {% if row.sensitive %}<span class="badge badge-muted">敏感</span> {{ row.old_summary }} → {{ row.new_summary }}
+      {% else %}<span class="muted small">{{ row.old_summary }} → {{ row.new_summary }}</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">暂无变更记录。</p>
+  {% endif %}
+</section>

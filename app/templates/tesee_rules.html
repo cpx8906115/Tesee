@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}规则 · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">订阅规则</h1>
+{% include "tesee_nav.html" %}
+<p class="muted">规则决定订阅匹配到的资源是否解锁、转存：包含/排除词、分辨率、大小、积分上限、目标网盘、最小集数与等升级策略。规则内的自动解锁开关与<a href="/settings#subs">追更设置</a>的全局门控同时生效。</p>
+
+{% macro rule_form(r) %}
+<form method="post" action="/tesee/rules" class="form">
+  {% if r %}<input type="hidden" name="id" value="{{ r.id }}">{% endif %}
+  <div class="form-grid">
+    <label>规则名<input name="name" value="{{ r.name if r else '' }}" required></label>
+    <label>适用类型
+      <select name="media_type">
+        <option value="all" {% if r and r.media_type == "all" %}selected{% endif %}>全部</option>
+        <option value="tv" {% if r and r.media_type == "tv" %}selected{% endif %}>剧集</option>
+        <option value="movie" {% if r and r.media_type == "movie" %}selected{% endif %}>电影</option>
+      </select>
+    </label>
+    <label>排序<input name="sort" type="number" value="{{ r.sort if r else 0 }}"></label>
+    <label>包含词（逗号分隔）<input name="include_words" value="{{ r.include_words if r else '' }}" placeholder="如：国语,中字"></label>
+    <label>排除词（逗号分隔）<input name="exclude_words" value="{{ r.exclude_words if r else '' }}" placeholder="如：枪版,预告"></label>
+    <label>分辨率<input name="resolution" value="{{ r.resolution if r else '' }}" placeholder="如 1080p"></label>
+    <label>目标分辨率（等升级）<input name="target_res" value="{{ r.target_res if r else '' }}" placeholder="如 2160p"></label>
+    <label>发布者<input name="uploader" value="{{ r.uploader if r else '' }}"></label>
+    <label>来源<input name="sources" value="{{ r.sources if r else '' }}" placeholder="如 hdhaven,jying,radar"></label>
+    <label>最小大小<input name="min_size" value="{{ r.min_size if r else '' }}" placeholder="如 500MB"></label>
+    <label>最大大小<input name="max_size" value="{{ r.max_size if r else '' }}" placeholder="如 20GB"></label>
+    <label>单次积分上限<input name="max_points" type="number" min="0" value="{{ r.max_points if r else 0 }}"></label>
+    <label>最小集数<input name="min_eps" type="number" min="0" value="{{ r.min_eps if r else 0 }}"></label>
+    <label>集数范围起（0 不限）<input name="ep_min" type="number" min="0" value="{{ r.ep_min if r else 0 }}"></label>
+    <label>集数范围止（0 不限）<input name="ep_max" type="number" min="0" value="{{ r.ep_max if r else 0 }}"></label>
+    <label>画质下限<input name="min_resolution" value="{{ r.min_resolution if r else '' }}" placeholder="如 1080p，空=不限"></label>
+    <label>字幕要求
+      <select name="subtitle_req">
+        <option value="" {% if not r or not r.subtitle_req %}selected{% endif %}>不限</option>
+        <option value="zh" {% if r and r.subtitle_req == "zh" %}selected{% endif %}>需中字</option>
+        <option value="any" {% if r and r.subtitle_req == "any" %}selected{% endif %}>需有字幕</option>
+      </select>
+    </label>
+    <label>单集积分上限（0 不限）<input name="max_points_per_ep" type="number" min="0" value="{{ r.max_points_per_ep if r else 0 }}"></label>
+  </div>
+  <div class="form-grid">
+    <fieldset class="checks">
+      <legend>目标网盘</legend>
+      {% for p in pans %}
+      <label class="check"><input type="checkbox" name="pans" value="{{ p }}" {% if (r and p in r.pans_list) or (not r and p == "guangya") %}checked{% endif %}> {{ pan_labels[p] }}</label>
+      {% endfor %}
+    </fieldset>
+    <fieldset class="checks">
+      <legend>选项</legend>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if not r or r.enabled %}checked{% endif %}> 启用</label>
+      <label class="check"><input type="checkbox" name="free_only" value="1" {% if r and r.free_only %}checked{% endif %}> 仅免费</label>
+      <label class="check"><input type="checkbox" name="auto_unlock" value="1" {% if not r or r.auto_unlock %}checked{% endif %}> 自动解锁</label>
+      <label class="check"><input type="checkbox" name="auto_transfer" value="1" {% if not r or r.auto_transfer %}checked{% endif %}> 自动转存</label>
+      <label class="check"><input type="checkbox" name="wait_upgrade" value="1" {% if r and r.wait_upgrade %}checked{% endif %}> 等目标分辨率</label>
+    </fieldset>
+  </div>
+  <div class="btn-row">
+    <button class="btn btn-primary" type="submit">{{ "保存规则" if r else "创建规则" }}</button>
+    {% if r %}<button class="btn btn-danger" type="submit" form="rule-delete-{{ r.id }}">删除</button>{% endif %}
+  </div>
+</form>
+{% if r %}<form id="rule-delete-{{ r.id }}" method="post" action="/tesee/rules/{{ r.id }}/delete" data-confirm="确定删除规则「{{ r.name }}」吗？"></form>{% endif %}
+{% endmacro %}
+
+<div class="card">
+  <h2>新建规则</h2>
+  {{ rule_form(none) }}
+</div>
+
+{% for r in rules %}
+<div class="card">
+  <details {% if loop.first %}open{% endif %}>
+    <summary><strong>{{ r.name }}</strong> {% if r.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">停用</span>{% endif %} <span class="muted">{{ r.media_type }} · {{ r.pans or "guangya" }}{% if r.resolution %} · {{ r.resolution }}{% endif %}</span></summary>
+    {{ rule_form(r) }}
+  </details>
+</div>
+{% else %}
+<p class="muted">暂无规则，先在上方创建一条（例如「剧集规则」「电影规则」）。</p>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}确认操作 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">确认{{ action_label }}</h1>
+</div>
+{% include "mp_nav.html" %}
+
+<div class="card">
+  <p>确定要{{ action_label }}下载任务「<strong>{{ torrent.name if torrent else "" }}</strong>」吗？</p>
+  {% if action == "delete" %}
+  <p class="hint">默认只从 qB 移除任务、保留已下载文件；勾选下方选项会同时删除文件。</p>
+  {% endif %}
+  <form method="post" action="/mp/downloads/{{ torrent.hash if torrent else '' }}/{{ action }}" class="form">
+    <input type="hidden" name="confirm" value="1">
+    {% if action == "delete" %}
+    <label class="check"><input type="checkbox" name="delete_files" value="1"> 同时删除已下载文件</label>
+    {% endif %}
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">确认{{ action_label }}</button>
+      <a class="btn" href="/mp/downloads">取消</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

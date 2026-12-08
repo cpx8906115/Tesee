@@ -1,0 +1,32 @@
+<section class="card settings-section" id="downloader" data-search="下载器 qBittorrent qb 下载 downloader">
+  <h2>下载器</h2>
+  <form method="post" action="/settings/downloader" class="form">
+    <h3 data-search="qBittorrent">qBittorrent</h3>
+    <div class="form-grid">
+      <label data-search="qb_url qB 地址">qB 地址<input name="qb_url" value="{{ qb_url }}" placeholder="http://127.0.0.1:9090"></label>
+      <label data-search="qb_username qB 用户名">qB 用户名<input name="qb_username" value="{{ qb_username }}"></label>
+    </div>
+    <label data-search="qb_password qB 密码 qbittorrent 密码">qB 密码
+      <input name="qb_password" type="password" autocomplete="off"
+             placeholder="{% if qb_password_set %}已设置（留空不修改）{% else %}未设置，请输入 qB 密码{% endif %}">
+    </label>
+    <div class="form-grid">
+      <label data-search="qb_download_dir 下载目录">下载目录<input name="qb_download_dir" value="{{ qb_download_dir }}" placeholder="留空用 qB 默认目录"></label>
+      <label data-search="qb_poll_interval_sec 监控间隔（秒）">监控间隔（秒）<input name="qb_poll_interval_sec" type="number" min="30" value="{{ qb_poll_interval_sec }}"></label>
+    </div>
+    <label class="check" data-search="qb_archive_enabled 下载完成自动归档（tesee 分类任务完成后送入归档管线）"><input type="checkbox" name="qb_archive_enabled" value="1" {% if qb_archive_enabled %}checked{% endif %}> 下载完成自动归档（tesee 分类任务完成后送入归档管线）</label>
+    <label data-search="qb_archive_task_id 归档任务（分类） 自动选择（下载目录匹配的任务，否则第一个启用任务） （ ）">归档任务（分类）
+      <select name="qb_archive_task_id">
+        <option value="0" {% if qb_archive_task_id == 0 %}selected{% endif %}>自动选择（下载目录匹配的任务，否则第一个启用任务）</option>
+        {% for t in tasks %}
+        <option value="{{ t.id }}" {% if qb_archive_task_id == t.id %}selected{% endif %}>{{ t.name }}（{{ t.watch_dir }}）</option>
+        {% endfor %}
+      </select>
+    </label>
+    <p class="hint">Tesee 添加的下载统一打分类 <strong>tesee</strong>；与 MoviePilot 共用同一 qB 时只管理 tesee 分类任务。</p>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存下载器设置</button>
+      <button class="btn btn-sm" type="button" data-mp-test="/mp/settings/test-qb">测试 qBittorrent</button>
+    </div>
+  </form>
+</section>

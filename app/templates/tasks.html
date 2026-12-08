@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}任务 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">归档任务</h1>
+  <a class="btn btn-primary" href="/tasks/new">新建任务</a>
+</div>
+
+<div class="card">
+  {% if tasks %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>名称</th><th>监控目录</th><th>目标根目录</th><th>启用</th><th>Dry-run</th><th>AI</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for t in tasks %}
+        <tr>
+          <td data-label="名称"><strong>{{ t.name }}</strong></td>
+          <td class="ellipsis" title="{{ t.watch_dir }}" data-label="监控目录">{{ t.watch_dir }}</td>
+          <td class="ellipsis" title="{{ t.target_root }}" data-label="目标根目录">{{ t.target_root }}</td>
+          <td data-label="启用">{% if t.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}</td>
+          <td data-label="Dry-run">{% if t.dry_run %}<span class="badge badge-warn">演练</span>{% else %}<span class="badge badge-muted">关闭</span>{% endif %}</td>
+          <td data-label="AI">{% if t.use_ai %}<span class="badge badge-ok">开</span>{% else %}<span class="badge badge-muted">关</span>{% endif %}</td>
+          <td class="actions" data-label="操作">
+            <a class="btn btn-sm" href="/tasks/{{ t.id }}/edit">编辑</a>
+            <form method="post" action="/tasks/{{ t.id }}/scan" class="js-scan"><button class="btn btn-sm" type="submit">立即扫描</button></form>
+            <form method="post" action="/tasks/{{ t.id }}/delete" data-confirm="确定删除任务「{{ t.name }}」吗？历史记录会保留。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">新任务默认停用且为演练（Dry-run）模式：只识别、写历史，不移动文件。确认识别无误后，在编辑页启用并关闭演练。</p>
+  {% else %}
+  <p class="muted">暂无任务。<a href="/tasks/new">新建第一个归档任务</a>，指定监控目录与目标根目录即可开始。</p>
+  {% endif %}
+</div>
+{% endblock %}

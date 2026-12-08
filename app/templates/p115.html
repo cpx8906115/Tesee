@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}115 账号 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">115 账号</h1>
+  <a class="btn" href="/rapid">返回秒传任务</a>
+</div>
+
+<div class="btn-row" style="margin-bottom:16px">
+  <a class="btn btn-sm" href="/rapid">秒传任务</a>
+  <a class="btn btn-sm" href="/rapid/codes">秒传码</a>
+  <a class="btn btn-sm" href="/clean">清理任务</a>
+  <a class="btn btn-sm btn-primary" href="/p115">115 账号</a>
+</div>
+
+{% if not p115_ready %}
+<div class="flash flash-warn">115 客户端模块未就绪，扫码登录暂不可用。</div>
+{% endif %}
+
+<div class="card">
+  <h2>登录状态</h2>
+  <dl class="kv">
+    <dt>115 状态</dt><dd><span class="badge badge-{{ state.badge }}">{{ state.label }}</span></dd>
+    <dt>用户 ID</dt><dd>{{ state.userid or "—" }}</dd>
+    <dt>登录时间</dt><dd>{{ state.login_at or "—" }}</dd>
+    {% if state.msg %}
+    <dt>检测信息</dt><dd>{{ state.msg }}</dd>
+    {% endif %}
+  </dl>
+  <p class="hint">本页打开时会实时检测 115 登录状态；仪表盘只显示此处记录的状态，不发网络请求。登录态（Cookie）加密保存在本机设置中，不会回显。</p>
+  {% if state.state == "logged_in" %}
+  <div class="btn-row">
+    <a class="btn btn-primary" href="/rapid">去秒传任务</a>
+    <form method="post" action="/p115/logout" data-confirm="确定退出 115 登录吗？秒传与清理任务将无法运行，直到重新扫码登录。"><button class="btn btn-danger" type="submit">退出 115 登录</button></form>
+  </div>
+  {% endif %}
+</div>
+
+{% if state.state != "logged_in" %}
+<div class="card">
+  <h2>扫码登录 115</h2>
+  <p class="muted">点击「扫码登录」生成二维码，用 115 客户端（115 网盘 App / 微信扫一扫）扫码并确认即可。二维码 5 分钟内有效。</p>
+  <div class="btn-row">
+    <button class="btn btn-primary" type="button" id="qr-start">扫码登录</button>
+  </div>
+  <div id="qr-area" style="display:none;margin-top:14px;text-align:center">
+    <div id="qr-box" style="display:inline-block;background:#fff;padding:10px;border-radius:10px;line-height:0"></div>
+    <p class="muted" id="qr-status" style="margin-top:10px">等待扫码…</p>
+  </div>
+</div>
+<script>
+(function () {
+  var startBtn = document.getElementById("qr-start");
+  var area = document.getElementById("qr-area");
+  var box = document.getElementById("qr-box");
+  var statusEl = document.getElementById("qr-status");
+  var timer = null;
+
+  function stopPolling() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function poll(token) {
+    stopPolling();
+    timer = setInterval(function () {
+      fetch("/p115/qr/status?token=" + encodeURIComponent(token))
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.status === "done") {
+            stopPolling();
+            statusEl.textContent = "登录成功，正在刷新…";
+            window.location.reload();
+          } else if (data.status === "scanned") {
+            statusEl.textContent = data.msg || "已扫码，请在 115 客户端确认登录";
+          } else if (data.status === "expired") {
+            stopPolling();
+            statusEl.textContent = data.msg || "二维码已过期，请重新点击「扫码登录」";
+            startBtn.disabled = false;
+            startBtn.textContent = "重新扫码登录";
+          } else if (data.status === "error") {
+            statusEl.textContent = data.msg || "检测登录状态出错，继续重试中…";
+          } else {
+            statusEl.textContent = data.msg || "等待扫码…";
+          }
+        })
+        .catch(function () { /* 网络抖动时下一轮继续 */ });
+    }, 2000);
+  }
+
+  startBtn.addEventListener("click", function () {
+    startBtn.disabled = true;
+    startBtn.textContent = "正在生成二维码…";
+    fetch("/p115/qr/start", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data.error) {
+          statusEl.textContent = data.error;
+          area.style.display = "block";
+          startBtn.disabled = false;
+          startBtn.textContent = "扫码登录";
+          return;
+        }
+        box.innerHTML = data.svg || "";
+        area.style.display = "block";
+        statusEl.textContent = "等待扫码…";
+        startBtn.textContent = "重新生成二维码";
+        startBtn.disabled = false;
+        poll(data.token);
+      })
+      .catch(function () {
+        statusEl.textContent = "生成二维码失败，请重试";
+        area.style.display = "block";
+        startBtn.disabled = false;
+        startBtn.textContent = "扫码登录";
+      });
+  });
+})();
+</script>
+{% endif %}
+{% endblock %}

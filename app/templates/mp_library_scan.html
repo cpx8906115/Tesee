@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}缺集扫描 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">全库缺集扫描</h1>
+</div>
+{% include "mp_nav.html" %}
+
+<div class="card">
+  <div class="btn-row" style="margin-top:0">
+    <form method="post" action="/mp/library-scan/run" class="js-scan"><button class="btn btn-sm btn-primary" type="submit">重新扫描</button></form>
+    <a class="btn btn-sm" href="/mp/library-scan/export.csv">导出 CSV</a>
+    {% if only_missing %}
+    <a class="btn btn-sm" href="/mp/library-scan?all=1">显示全部剧集</a>
+    {% else %}
+    <a class="btn btn-sm" href="/mp/library-scan">只看缺集</a>
+    {% endif %}
+  </div>
+  {% if latest %}
+  <p class="hint">上次扫描：{{ latest.scanned_at|ts }}，共 {{ report.series_count }} 部剧，
+    {{ report.missing_series_count }} 部缺集，共缺 {{ report.missing_episodes_count }} 集（结果已缓存，打开页面不重复全扫）。</p>
+  {% if series %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>剧名</th><th>年份</th><th>TMDB</th><th>缺集明细</th><th>已入库</th><th>订阅</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for s in series %}
+        <tr>
+          <td data-label="剧名"><strong>{{ s.title }}</strong></td>
+          <td class="nowrap" data-label="年份">{{ s.year or "—" }}</td>
+          <td class="nowrap" data-label="TMDB">{{ s.tmdb_id or "—" }}</td>
+          <td data-label="缺集明细">
+            {% for season in s.seasons %}
+              {% if season.missing %}
+              <div>S{{ "%02d"|format(season.season) }} 缺 {{ season.missing|join("、") }}（共 {{ season.expected }} 集）</div>
+              {% endif %}
+            {% endfor %}
+            {% if not s.missing_total %}<span class="badge badge-ok">完整</span>{% endif %}
+          </td>
+          <td class="nowrap" data-label="已入库">{{ s.owned_total }} 集</td>
+          <td class="nowrap" data-label="订阅">{% if s.subscribed %}<span class="badge badge-warn">已订阅</span>{% else %}<span class="badge badge-muted">未订阅</span>{% endif %}</td>
+          <td class="actions" data-label="操作">
+            {% if s.subscribed %}
+            <a class="btn btn-sm" href="/tesee/subs/{{ s.sub_id }}">查看订阅</a>
+            {% elif s.missing_total %}
+            <form method="post" action="/mp/library-scan/subscribe">
+              <input type="hidden" name="emby_item_id" value="{{ s.emby_item_id }}">
+              <button class="btn btn-sm btn-primary" type="submit">一键订阅补集</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">没有缺集的剧集。</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">尚未扫描。点「重新扫描」扫一遍 Emby 剧集库（预期集数优先取 TMDB，无 TMDB 数据时按已入库最大集号算缺口）。</p>
+  {% endif %}
+</div>
+{% endblock %}

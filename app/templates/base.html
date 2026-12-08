@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a101e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tesee">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icon.svg">
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<title>{% block title %}Tesee{% endblock %}</title>
+<script>try{document.documentElement.classList.add("js","skeleton-pending");if(window.localStorage&&localStorage.getItem("tesee-sidebar-collapsed")==="1"){document.documentElement.classList.add("sidebar-collapsed");}}catch(e){}</script>
+<link rel="stylesheet" href="/static/app.css?v=20261208-8">
+</head>
+<body>
+{% set st = ui_status if ui_status is defined and ui_status else {} %}
+{% set level_labels = {"ok": "正常", "running": "运行中", "warn": "需注意", "error": "异常"} %}
+{% macro group_level(key) -%}
+{%- if key == "overall" -%}{{ st.get("level", "ok") if st else "ok" }}
+{%- else -%}{{ (st.get(key) or {}).get("level", "ok") if st else "ok" }}{%- endif -%}
+{%- endmacro %}
+{% macro dot(key, label) -%}
+<span class="dot dot-{{ group_level(key) }}" data-status-group="{{ key }}" data-group-label="{{ label }}" title="{{ label }}：{{ level_labels.get(group_level(key), group_level(key)) }}" aria-hidden="true"></span>
+{%- endmacro %}
+{% macro drive_dot(key, label) -%}
+{%- set acct = ((st.get("drives") or {}).get("accounts") or {}).get(key) or {} -%}
+<span class="dot dot-{{ acct.get("level", "warn") }}" data-drive-dot="{{ key }}" title="{{ label }}：{{ acct.get("state_label", "未知") }}" aria-hidden="true"></span>
+{%- endmacro %}
+{% set crumbs = [
+  ("/rapid/codes", "115 秒传", "秒传码"),
+  ("/rapid", "115 秒传", "秒传任务"),
+  ("/clean", "115 秒传", "清理"),
+  ("/p115", "115 秒传", "115 账号"),
+  ("/tasks", "归档", "归档任务"),
+  ("/history", "归档", "历史"),
+  ("/recognize", "归档", "识别测试"),
+  ("/mp/subtitles", "归档", "字幕补全"),
+  ("/mp/downloads", "归档", "下载"),
+  ("/sync", "同步", "STRM 同步"),
+  ("/mp/library-scan", "追更", "缺集扫描"),
+  ("/tesee/subs", "追更", "订阅"),
+  ("/tesee/rules", "追更", "规则"),
+  ("/tesee/unlocks", "追更", "解锁记录"),
+  ("/tesee/transfers", "追更", "转存"),
+  ("/tesee/checkins", "追更", "签到"),
+  ("/tesee/radar", "追更", "雷达"),
+  ("/tesee/accounts", "设置", "网盘账号"),
+  ("/tesee/logs", "追更", "日志"),
+  ("/tesee/settings", "设置", "订阅"),
+  ("/playback/records", "播放", "播放记录"),
+  ("/playback/cache", "播放", "直链缓存"),
+  ("/playback/settings", "设置", "播放"),
+  ("/playback", "播放", "反代服务器"),
+  ("/mp/discover", "发现", "发现"),
+  ("/mp/assistant", "助手", "助手"),
+  ("/mp/settings", "设置", "媒体服务"),
+  ("/accounts", "设置", "网盘账号"),
+  ("/settings", "设置", "设置中心"),
+] %}
+{% set crumb = namespace(group="概览", label="仪表盘") %}
+{% for prefix, group, label in crumbs %}
+  {% if current_path.startswith(prefix) and crumb.label == "仪表盘" %}
+    {% set crumb.group = group %}{% set crumb.label = label %}
+  {% endif %}
+{% endfor %}
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="sidebar-head">
+      <a class="brand" href="/" aria-label="Tesee 仪表盘"><img src="/static/icon.svg" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">see</span></span></a>
+      <button class="icon-btn collapse-btn" id="sidebar-collapse" type="button" aria-pressed="false" title="折叠/展开侧边栏" aria-label="折叠或展开侧边栏">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+      </button>
+    </div>
+    <div class="drawer-status" aria-label="状态概览">
+      <div class="drawer-status-row"><span>栖影积分</span><strong data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</strong></div>
+      <div class="drawer-status-row"><span>今日播放</span><strong><span data-status-bind="playback.today_total">{{ (st.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-status-bind="playback.hit_rate_display">{{ (st.get("playback") or {}).get("hit_rate_display") or "—" }}</span></strong></div>
+      <div class="drawer-status-row"><span>待处理</span><strong data-status-bind="pending.total">{{ (st.get("pending") or {}).get("total", 0) }}</strong></div>
+      <div class="drawer-status-drives">
+        <a href="/settings#pan-accounts">{{ drive_dot("p115", "115 网盘") }}115</a>
+        <a href="/settings#pan-accounts">{{ drive_dot("guangya", "光鸭云盘") }}光鸭</a>
+        <a href="/settings#pan-accounts">{{ drive_dot("p123", "123 云盘") }}123</a>
+      </div>
+    </div>
+    <nav class="nav">
+      <div class="nav-group"><span class="nav-group-label">概览</span>{{ dot("overall", "整体状态") }}</div>
+      <a href="/" title="仪表盘" class="{% if current_path == '/' %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg></span><span class="nav-label">仪表盘</span></a>
+      <a href="/mp/discover" title="发现" class="{% if current_path.startswith('/mp/discover') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg></span><span class="nav-label">发现</span></a>
+      <div class="nav-group"><span class="nav-group-label">归档</span>{{ dot("archive", "归档") }}</div>
+      <a href="/tasks" title="归档任务" class="{% if current_path.startswith('/tasks') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg></span><span class="nav-label">归档任务</span></a>
+      <a href="/history" title="历史" class="{% if current_path.startswith('/history') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5M12 8v4l3 2"/></svg></span><span class="nav-label">历史</span></a>
+      <a href="/recognize" title="识别测试" class="{% if current_path.startswith('/recognize') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/></svg></span><span class="nav-label">识别测试</span></a>
+      <a href="/mp/subtitles" title="字幕补全" class="{% if current_path.startswith('/mp/subtitles') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 12h4M13 12h4M7 16h7"/></svg></span><span class="nav-label">字幕补全</span></a>
+      <a href="/mp/downloads" title="下载" class="{% if current_path.startswith('/mp/downloads') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M6 10l6 6 6-6M4 21h16"/></svg></span><span class="nav-label">下载</span></a>
+      <div class="nav-group"><span class="nav-group-label">同步</span>{{ dot("sync", "同步") }}</div>
+      <a href="/sync" title="STRM 同步" class="{% if current_path.startswith('/sync') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.7M4 12a8 8 0 0 1 13.7-5.7"/><path d="M18 3v4h-4M6 21v-4h4"/></svg></span><span class="nav-label">STRM 同步</span></a>
+      <div class="nav-group"><span class="nav-group-label">115 秒传</span>{{ dot("rapid", "115 秒传") }}</div>
+      <a href="/p115" title="115 账号" class="{% if current_path.startswith('/p115') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5"/></svg></span><span class="nav-label">115 账号</span></a>
+      <a href="/rapid" title="秒传任务" class="{% if current_path.startswith('/rapid') and not current_path.startswith('/rapid/codes') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span><span class="nav-label">秒传任务</span></a>
+      <a href="/rapid/codes" title="秒传码" class="{% if current_path.startswith('/rapid/codes') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4L7 20M17 4l-2 16M4 9h17M3 15h17"/></svg></span><span class="nav-label">秒传码</span></a>
+      <a href="/clean" title="清理" class="{% if current_path.startswith('/clean') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/></svg></span><span class="nav-label">清理</span></a>
+      <div class="nav-group"><span class="nav-group-label">追更</span>{{ dot("tesee", "追更") }}</div>
+      <a href="/tesee/subs" title="订阅" class="{% if current_path.startswith('/tesee/subs') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 16H6c1.5-1.8 2-3.5 2-6a4 4 0 0 1 8 0c0 2.5.5 4.2 2 6z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg></span><span class="nav-label">订阅</span></a>
+      <a href="/tesee/rules" title="规则" class="{% if current_path.startswith('/tesee/rules') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg></span><span class="nav-label">规则</span></a>
+      <a href="/tesee/unlocks" title="解锁记录" class="{% if current_path.startswith('/tesee/unlocks') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg></span><span class="nav-label">解锁记录</span></a>
+      <a href="/tesee/transfers" title="转存" class="{% if current_path.startswith('/tesee/transfers') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg></span><span class="nav-label">转存</span></a>
+      <a href="/tesee/checkins" title="签到" class="{% if current_path.startswith('/tesee/checkins') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M9 16l2 2 4-4"/></svg></span><span class="nav-label">签到</span></a>
+      <a href="/tesee/radar" title="雷达" class="{% if current_path.startswith('/tesee/radar') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/><path d="M12 12L18 6"/></svg></span><span class="nav-label">雷达</span></a>
+      <a href="/mp/library-scan" title="缺集扫描" class="{% if current_path.startswith('/mp/library-scan') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8.5 11h5M11 8.5v5"/></svg></span><span class="nav-label">缺集扫描</span></a>
+      <a href="/settings#pan-accounts" title="账号绑定" class="{% if current_path.startswith('/tesee/accounts') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 1 0-6-6l-1.5 1.5M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 1 0 6 6L12.5 17.5"/></svg></span><span class="nav-label">账号绑定</span></a>
+      <a href="/tesee/logs" title="日志" class="{% if current_path.startswith('/tesee/logs') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></span><span class="nav-label">日志</span></a>
+      <div class="nav-group"><span class="nav-group-label">播放</span>{{ dot("playback", "播放") }}</div>
+      <a href="/playback" title="反代服务器" class="{% if current_path == '/playback' or current_path.startswith('/playback/servers') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span><span class="nav-label">反代服务器</span></a>
+      <a href="/playback/records" title="播放记录" class="{% if current_path.startswith('/playback/records') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5z"/></svg></span><span class="nav-label">播放记录</span></a>
+      <a href="/playback/cache" title="直链缓存" class="{% if current_path.startswith('/playback/cache') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg></span><span class="nav-label">直链缓存</span></a>
+      <a href="/settings#playback" title="播放设置" class="{% if current_path.startswith('/playback/settings') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg></span><span class="nav-label">播放设置</span></a>
+      <a href="/mp/assistant" title="助手" class="{% if current_path.startswith('/mp/assistant') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"/></svg></span><span class="nav-label">助手</span></a>
+      <div class="nav-group"><span class="nav-group-label">设置</span>{{ dot("drives", "网盘账号") }}</div>
+      <a href="/settings" title="设置中心" class="{% if current_path == '/settings' %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg></span><span class="nav-label">设置中心</span></a>
+      <a href="/settings#security" title="账户与安全"><span class="nav-icon"></span><span class="nav-label">账户与安全</span></a>
+      <a href="/settings#pan-accounts" title="网盘账号"><span class="nav-icon"></span><span class="nav-label">网盘账号</span></a>
+      <a href="/settings#media" title="媒体服务"><span class="nav-icon"></span><span class="nav-label">媒体服务</span></a>
+      <a href="/settings#downloader" title="下载器"><span class="nav-icon"></span><span class="nav-label">下载器</span></a>
+      <a href="/settings#notify" title="通知"><span class="nav-icon"></span><span class="nav-label">通知</span></a>
+      <a href="/settings#playback" title="播放"><span class="nav-icon"></span><span class="nav-label">播放</span></a>
+      <a href="/settings#subs" title="订阅"><span class="nav-icon"></span><span class="nav-label">订阅</span></a>
+      <a href="/settings#system" title="系统"><span class="nav-icon"></span><span class="nav-label">系统</span></a>
+    </nav>
+    <div class="sidebar-foot">
+      <span class="muted sidebar-user">{{ username }}</span>
+      <form method="post" action="/logout"><button class="btn btn-ghost btn-sm" type="submit">退出</button></form>
+    </div>
+  </aside>
+  <div class="drawer-overlay" id="drawer-overlay" aria-hidden="true"></div>
+  <div class="content">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="drawer-toggle" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="打开导航菜单">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <div class="topbar-title">
+        <nav class="breadcrumb" aria-label="面包屑"><span class="crumb-group">{{ crumb.group }}</span><span class="crumb-sep" aria-hidden="true">/</span><span class="crumb-current">{{ crumb.label }}</span></nav>
+      </div>
+      <div class="topbar-badges">
+        <a class="tb-badge tb-points" href="/tesee/checkins" title="栖影积分余额（最近已知值）"><span class="tb-label">栖影积分</span><span class="tb-value" data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</span></a>
+        <a class="tb-badge tb-play" href="/playback/records" title="今日播放与直链命中率"><span class="tb-label">今日播放</span><span class="tb-value" data-status-bind="playback.today_total">{{ (st.get("playback") or {}).get("today_total", 0) }}</span><span class="tb-label">命中率</span><span class="tb-value" data-status-bind="playback.hit_rate_display">{{ (st.get("playback") or {}).get("hit_rate_display") or "—" }}</span></a>
+        <a class="tb-badge tb-pending{% if (st.get("pending") or {}).get("total", 0) %} is-alert{% endif %}" href="/" data-pending-badge title="待处理计数（归档失败/待转存/播放失败/需上传）"><span class="tb-label">待处理</span><span class="tb-value" data-status-bind="pending.total">{{ (st.get("pending") or {}).get("total", 0) }}</span></a>
+        <div class="tb-drives" role="group" aria-label="网盘登录状态">
+          <a class="tb-drive" href="/settings#pan-accounts" title="115 网盘">{{ drive_dot("p115", "115 网盘") }}<span>115</span></a>
+          <a class="tb-drive" href="/settings#pan-accounts" title="光鸭云盘">{{ drive_dot("guangya", "光鸭云盘") }}<span>光鸭</span></a>
+          <a class="tb-drive" href="/settings#pan-accounts" title="123 云盘">{{ drive_dot("p123", "123 云盘") }}<span>123</span></a>
+        </div>
+      </div>
+    </header>
+    <main class="main">
+      {# 服务端 flash 经 data 属性注入，app.js 统一渲染为 toast；无 JS 时保留内联条幅可读 #}
+      {% if msg %}<div class="flash flash-ok" data-flash data-flash-type="success" data-flash-message="{{ msg }}" role="status">{{ msg }}</div>{% endif %}
+      {% if err %}<div class="flash flash-err" data-flash data-flash-type="error" data-flash-message="{{ err }}" role="alert">{{ err }}</div>{% endif %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+<div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+<script src="/static/app.js?v=20261208-8"></script>
+</body>
+</html>

@@ -1,0 +1,435 @@
+"""Tesee Web 层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
+
+核心层未就绪时 app.main 使用内置兜底实现，测试可独立运行；
+识别测试通过 monkeypatch 注入假的 TMDB/AI 客户端与 recognize，不依赖网络。
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app import main  # noqa: E402
+from app.main import create_app  # noqa: E402
+
+PASSWORD = "test-password-123"
+
+
+@pytest.fixture()
+def app(tmp_path):
+    return create_app(tmp_path / "data", start_watcher=False)
+
+
+@pytest.fixture()
+def client(app):
+    with TestClient(app) as c:
+        yield c
+
+
+def do_setup(client: TestClient, username: str = "admin", password: str = PASSWORD):
+    resp = client.post(
+        "/setup",
+        data={"username": username, "password": password, "confirm": password},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    return resp
+
+
+def do_login(client: TestClient, username: str = "admin", password: str = PASSWORD):
+    resp = client.post(
+        "/login",
+        data={"username": username, "password": password, "next": "/"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    return resp
+
+
+def create_task(client: TestClient, name: str = "测试任务", **overrides) -> int:
+    data = {
+        "name": name,
+        "watch_dir": "/tmp/watch",
+        "target_root": "/tmp/media",
+        "strm_root": "",
+        "category_rules": "",
+    }
+    data.update(overrides)
+    resp = client.post("/tasks", data=data, follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    listing = client.get("/tasks")
+    assert listing.status_code == 200
+    m = re.search(r"/tasks/(\d+)/edit", listing.text)
+    assert m, listing.text
+    return int(m.group(1))
+
+
+def checkbox_checked(html: str, field: str) -> bool:
+    m = re.search(rf'<input[^>]*name="{field}"[^>]*>', html)
+    assert m, f"未找到字段 {field}"
+    return "checked" in m.group(0)
+
+
+# ---------------------------------------------------------------------------
+# 健康检查 / 首次设置 / 登录守卫
+# ---------------------------------------------------------------------------
+
+def test_healthz(client):
+    resp = client.get("/healthz")
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+
+
+def test_root_redirects_to_setup_when_no_password(client):
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/setup")
+
+
+def test_tasks_redirects_to_setup_when_no_password(client):
+    resp = client.get("/tasks", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/setup")
+
+
+def test_setup_then_dashboard(client):
+    do_setup(client)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "仪表盘" in resp.text
+    assert "归档任务" in resp.text
+
+
+def test_setup_requires_username_no_default_admin(client):
+    # 公开版无默认管理员凭据：未填用户名不能完成首次设置
+    resp = client.post(
+        "/setup",
+        data={"username": "", "password": PASSWORD, "confirm": PASSWORD},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 400
+    assert "请输入用户名" in resp.text
+    # 仍停留在首次设置阶段（未被默认账号放行）
+    assert client.get("/", follow_redirects=False).headers["location"] == "/setup"
+
+
+def test_setup_password_mismatch_rejected(client):
+    resp = client.post(
+        "/setup",
+        data={"username": "admin", "password": "password1", "confirm": "password2"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 400
+    assert "不一致" in resp.text
+
+
+def test_unauthenticated_tasks_redirects_to_login(app, client):
+    do_setup(client)
+    fresh = TestClient(app)
+    resp = fresh.get("/tasks", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/login")
+
+
+def test_login_wrong_password_then_correct(app, client):
+    do_setup(client)
+    fresh = TestClient(app)
+    bad = fresh.post(
+        "/login",
+        data={"username": "admin", "password": "wrong-password", "next": "/"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 401
+    assert "用户名或密码错误" in bad.text
+    do_login(fresh)
+    resp = fresh.get("/")
+    assert resp.status_code == 200
+
+
+def test_logout_redirects_to_login(client):
+    do_setup(client)
+    resp = client.post("/logout", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/login")
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/login")
+
+
+# ---------------------------------------------------------------------------
+# 任务 CRUD
+# ---------------------------------------------------------------------------
+
+def test_task_create_defaults_dry_run_and_disabled(client):
+    do_setup(client)
+    task_id = create_task(client)
+    listing = client.get("/tasks")
+    assert "测试任务" in listing.text
+    assert "已停用" in listing.text
+    assert "演练" in listing.text
+
+    edit = client.get(f"/tasks/{task_id}/edit")
+    assert edit.status_code == 200
+    assert checkbox_checked(edit.text, "dry_run") is True
+    assert checkbox_checked(edit.text, "enabled") is False
+
+
+def test_task_update_and_delete(client):
+    do_setup(client)
+    task_id = create_task(client)
+    resp = client.post(
+        f"/tasks/{task_id}",
+        data={
+            "name": "改名后的任务",
+            "watch_dir": "/tmp/watch2",
+            "target_root": "/tmp/media2",
+            "strm_root": "/tmp/media2",
+            "category_rules": '{"movie": "电影"}',
+            "flags_present": "1",
+            "enabled": "1",
+            "use_ai": "1",
+            "delete_empty_dir": "1",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    listing = client.get("/tasks")
+    assert "改名后的任务" in listing.text
+    assert "已停用" not in listing.text
+
+    edit = client.get(f"/tasks/{task_id}/edit")
+    assert checkbox_checked(edit.text, "enabled") is True
+    assert checkbox_checked(edit.text, "dry_run") is False
+
+    resp = client.post(f"/tasks/{task_id}/delete", follow_redirects=False)
+    assert resp.status_code == 303
+    listing = client.get("/tasks")
+    assert "改名后的任务" not in listing.text
+
+
+def test_task_create_invalid_rules_rejected(client):
+    do_setup(client)
+    resp = client.post(
+        "/tasks",
+        data={
+            "name": "坏规则任务",
+            "watch_dir": "/tmp/watch",
+            "target_root": "/tmp/media",
+            "category_rules": "not-json",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert "err=" in resp.headers["location"]
+
+
+# ---------------------------------------------------------------------------
+# 设置：密钥不回显 / 改密码
+# ---------------------------------------------------------------------------
+
+def test_settings_secret_not_echoed(app, client):
+    do_setup(client)
+    secret = "test-tmdb-key-000"
+    resp = client.post(
+        "/settings",
+        data={
+            "tmdb_api_key": secret,
+            "ai_base_url": "https://example.invalid/v1",
+            "ai_model": "fake-model",
+            "poll_interval_sec": "120",
+            "max_files_per_run": "20",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    page = client.get("/settings")
+    assert page.status_code == 200
+    assert secret not in page.text
+    assert "已设置" in page.text
+    assert "fake-model" in page.text
+    # 密钥确实已保存（经 SettingsStore 读取，不出现在页面中）
+    assert app.state.settings.get_secret("tmdb_api_key") == secret
+
+
+def test_settings_secret_blank_keeps_existing(app, client):
+    do_setup(client)
+    client.post("/settings", data={"tmdb_api_key": "KEEP-ME-123"}, follow_redirects=False)
+    client.post("/settings", data={"tmdb_api_key": ""}, follow_redirects=False)
+    assert app.state.settings.get_secret("tmdb_api_key") == "KEEP-ME-123"
+
+
+def test_change_password(app, client):
+    do_setup(client)
+    bad = client.post(
+        "/settings/password",
+        data={"current_password": "nope-nope", "new_password": "newpass456",
+              "confirm_password": "newpass456"},
+        follow_redirects=False,
+    )
+    assert bad.status_code == 303
+    assert "err=" in bad.headers["location"]
+
+    ok = client.post(
+        "/settings/password",
+        data={"current_password": PASSWORD, "new_password": "newpass456",
+              "confirm_password": "newpass456"},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert "err=" not in ok.headers["location"]
+
+    client.post("/logout", follow_redirects=False)
+    fresh = TestClient(app)
+    do_login(fresh, password="newpass456")
+    assert fresh.get("/").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 识别测试（假客户端 + 假 recognize）
+# ---------------------------------------------------------------------------
+
+def test_recognize_page_three_segments(app, client, monkeypatch):
+    do_setup(client)
+
+    parsed = SimpleNamespace(
+        title="Test Movie", year=2024, season=None, episode=None,
+        media_type_hint="movie", resolution="1080p", source="WEB-DL",
+        release_group="GRP", raw="Test.Movie.2024.1080p.WEB-DL-GRP.mkv",
+    )
+    ai_result = {"title": "测试电影", "year": 2024, "media_type": "movie"}
+    match = SimpleNamespace(
+        id=12345, title="测试电影", original_title="Test Movie", year=2024,
+        media_type="movie", genre_ids=[18], origin_country=["US"], popularity=10.5,
+    )
+    recognition = SimpleNamespace(
+        parsed=parsed, ai_result=ai_result, match=match, confidence=0.92,
+        used_ai=True, season=None, episode=None, note="假识别结果",
+    )
+
+    async def fake_recognize(file_name, folder_hint, tmdb, ai, use_ai=True):
+        assert tmdb is not None
+        assert ai is not None
+        return recognition
+
+    class FakeTMDB:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+    class FakeAI:
+        def __init__(self, base_url, model, api_key):
+            self.base_url, self.model, self.api_key = base_url, model, api_key
+
+    monkeypatch.setattr(main, "recognize", fake_recognize)
+    monkeypatch.setattr(main, "TMDBClient", FakeTMDB)
+    monkeypatch.setattr(main, "AIClient", FakeAI)
+    monkeypatch.setattr(main, "parse_filename", lambda name, hint="": parsed)
+    monkeypatch.setattr(main, "extract_tmdb_hint", lambda name, hint="": None)
+    monkeypatch.setattr(main, "category_for", lambda match, rules: "电影")
+    monkeypatch.setattr(
+        main, "build_target_relpath",
+        lambda match, parsed, rules: "电影/测试电影 (2024)/Test.Movie.2024.1080p.mkv",
+    )
+
+    app.state.settings.set_secret("tmdb_api_key", "fake-tmdb-key")
+    app.state.settings.set_secret("ai_api_key", "fake-ai-key")
+    app.state.settings.set("ai_base_url", "https://example.invalid/v1")
+    app.state.settings.set("ai_model", "fake-model")
+
+    resp = client.post(
+        "/recognize",
+        data={"file_name": "Test.Movie.2024.1080p.WEB-DL-GRP.mkv",
+              "folder_hint": "", "use_ai": "1"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert "规则解析结果" in resp.text
+    assert "AI 解析结果" in resp.text
+    assert "TMDB 匹配结果" in resp.text
+    assert "Test Movie" in resp.text
+    assert "测试电影" in resp.text
+    assert "12345" in resp.text
+    assert "92%" in resp.text
+    assert "目标路径预览" in resp.text
+    assert "电影/测试电影 (2024)/Test.Movie.2024.1080p.mkv" in resp.text
+
+
+def test_recognize_page_without_tmdb_config_prompts_settings(client):
+    do_setup(client)
+    resp = client.post(
+        "/recognize",
+        data={"file_name": "Some.Movie.2023.720p.mkv", "folder_hint": ""},
+    )
+    assert resp.status_code == 200
+    assert "规则解析结果" in resp.text
+    assert "设置页" in resp.text
+
+
+# ---------------------------------------------------------------------------
+# 扫描 + 历史 + 重试（兜底 watcher / 核心 watcher 均应满足宽松断言）
+# ---------------------------------------------------------------------------
+
+def test_scan_creates_history_and_retry(client, tmp_path, monkeypatch):
+    do_setup(client)
+    # 核心 watcher 用真实 TMDB 客户端时注入空结果假实现，保持离线确定性
+    try:
+        import app.watcher as watcher_mod
+
+        class EmptyTMDB:
+            def __init__(self, api_key=""):
+                self.api_key = api_key
+
+            async def search_tv(self, title, year=None):
+                return []
+
+            async def search_movie(self, title, year=None):
+                return []
+
+            async def get_tv(self, tmdb_id):
+                return None
+
+            async def get_movie(self, tmdb_id):
+                return None
+
+        monkeypatch.setattr(watcher_mod, "TMDBClient", EmptyTMDB)
+    except Exception:
+        pass
+
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    (watch / "Unknown.Movie.2020.1080p.mkv").write_bytes(b"fake-video")
+    target = tmp_path / "media"
+    target.mkdir()
+
+    task_id = create_task(
+        client, name="扫描任务", watch_dir=str(watch), target_root=str(target),
+    )
+    # 核心稳定性门槛：首次扫描只记录文件状态，第二次扫描才处理
+    first = client.post(f"/tasks/{task_id}/scan", follow_redirects=False)
+    assert first.status_code == 303, first.text
+    resp = client.post(f"/tasks/{task_id}/scan", follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    assert "msg=" in resp.headers["location"]
+
+    history = client.get("/history")
+    assert history.status_code == 200
+    assert "Unknown.Movie.2020.1080p.mkv" in history.text
+
+    m = re.search(r"/history/(\d+)/retry", history.text)
+    if m:
+        retry = client.post(f"/history/{m.group(1)}/retry", follow_redirects=False)
+        assert retry.status_code == 303, retry.text
+        history2 = client.get("/history")
+        assert "Unknown.Movie.2020.1080p.mkv" in history2.text
+
+
+def test_dashboard_shows_watcher_state(client):
+    do_setup(client)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "守卫状态" in resp.text
+    assert "已关闭" in resp.text  # 测试以 start_watcher=False 启动

@@ -1,0 +1,66 @@
+<section class="card settings-section" id="media" data-search="媒体服务 TMDB Emby AI 字幕 OpenSubtitles 发现 media">
+  <h2>媒体服务</h2>
+  <form method="post" action="/settings/media" class="form">
+    <h3 data-search="TMDB">TMDB</h3>
+    <label data-search="tmdb_api_key TMDB API Key tmdb 识别 刮削">TMDB API Key
+      <input name="tmdb_api_key" type="password" autocomplete="off"
+             placeholder="{% if tmdb_set %}已设置（留空不修改）{% else %}未设置，请输入 TMDB API Key{% endif %}">
+    </label>
+
+    <h3 data-search="Emby">Emby</h3>
+    <div class="form-grid">
+      <label data-search="emby_url Emby 地址">Emby 地址<input name="emby_url" value="{{ emby_url }}" placeholder="http://127.0.0.1:8096"></label>
+    </div>
+    <label data-search="emby_api_key Emby API Key emby 密钥">Emby API Key
+      <input name="emby_api_key" type="password" autocomplete="off"
+             placeholder="{% if emby_set %}已设置（留空不修改）{% else %}未设置，请输入 Emby API Key{% endif %}">
+    </label>
+
+    <h3 data-search="AI 识别">AI 识别</h3>
+    <div class="form-grid">
+      <label data-search="ai_base_url AI 接口地址（Base URL）">AI 接口地址（Base URL）<input name="ai_base_url" value="{{ ai_base_url }}" placeholder="https://api.openai.com/v1"></label>
+      <label data-search="ai_model AI 模型">AI 模型<input name="ai_model" value="{{ ai_model }}" placeholder="如：gpt-4o-mini"></label>
+    </div>
+    <label data-search="ai_api_key AI API Key ai 大模型 识别">AI API Key
+      <input name="ai_api_key" type="password" autocomplete="off"
+             placeholder="{% if ai_set %}已设置（留空不修改）{% else %}未设置，请输入 AI API Key{% endif %}">
+    </label>
+
+    <h3 data-search="字幕补全（OpenSubtitles）">字幕补全（OpenSubtitles）</h3>
+    <div class="form-grid">
+      <label data-search="subtitle_provider 字幕源 OpenSubtitles（已实现） 射手网（预留接口，未实现）">字幕源
+        <select name="subtitle_provider">
+          <option value="opensubtitles" {% if subtitle_provider == "opensubtitles" %}selected{% endif %}>OpenSubtitles（已实现）</option>
+          <option value="shooter" {% if subtitle_provider == "shooter" %}selected{% endif %}>射手网（预留接口，未实现）</option>
+        </select>
+      </label>
+      <label data-search="subtitle_languages 语言优先级（逗号分隔）">语言优先级（逗号分隔）<input name="subtitle_languages" value="{{ subtitle_languages }}"></label>
+    </div>
+    <label data-search="opensubtitles_api_key OpenSubtitles API Key 字幕 opensubtitles">OpenSubtitles API Key
+      <input name="opensubtitles_api_key" type="password" autocomplete="off"
+             placeholder="{% if opensubtitles_set %}已设置（留空不修改）{% else %}未设置，请输入 API Key{% endif %}">
+    </label>
+    <div class="form-grid">
+      <label data-search="opensubtitles_username OpenSubtitles 用户名（下载字幕需要）">OpenSubtitles 用户名（下载字幕需要）<input name="opensubtitles_username" value="{{ opensubtitles_username }}"></label>
+      <label data-search="opensubtitles_password OpenSubtitles 密码">OpenSubtitles 密码
+        <input name="opensubtitles_password" type="password" autocomplete="off"
+               placeholder="{% if opensubtitles_password_set %}已设置（留空不修改）{% else %}未设置{% endif %}">
+      </label>
+    </div>
+    <label class="check" data-search="subtitle_auto_enabled 每日自动补全（只补缺失语言，简中优先）"><input type="checkbox" name="subtitle_auto_enabled" value="1" {% if subtitle_auto_enabled %}checked{% endif %}> 每日自动补全（只补缺失语言，简中优先）</label>
+    <div class="form-grid">
+      <label data-search="subtitle_daily_max 单日上限（0=暂停）">单日上限（0=暂停）<input name="subtitle_daily_max" type="number" min="0" value="{{ subtitle_daily_max }}"></label>
+      <label data-search="subtitle_auto_hour 自动补全时刻（小时）">自动补全时刻（小时）<input name="subtitle_auto_hour" type="number" min="0" max="23" value="{{ subtitle_auto_hour }}"></label>
+      <label data-search="subtitle_interval_sec 条目间隔（秒）">条目间隔（秒）<input name="subtitle_interval_sec" value="{{ subtitle_interval_sec }}"></label>
+    </div>
+
+    <h3 data-search="发现">发现</h3>
+    <label class="check" data-search="mp_discover_douban_enabled 启用豆瓣热门榜单（失败时自动降级只显示 TMDB）"><input type="checkbox" name="mp_discover_douban_enabled" value="1" {% if mp_discover_douban_enabled %}checked{% endif %}> 启用豆瓣热门榜单（失败时自动降级只显示 TMDB）</label>
+
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存媒体服务设置</button>
+      <button class="btn btn-sm" type="button" data-mp-test="/mp/settings/test-emby">测试 Emby</button>
+      <span id="mp-test-result" class="muted small"></span>
+    </div>
+  </form>
+</section>

@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% block title %}添加订阅 · Tesee
+<div class="card">
+  <h2>从 Emby 媒体库添加</h2>
+  {% if not emby_set %}
+  <p class="muted">尚未配置 Emby（主设置页填写 Emby 地址与 API Key 后可用）。配置后可列出媒体库已有剧集一键建订阅，并自动带已入库集数。</p>
+  {% elif not emby_loaded %}
+  <p class="muted">列出 Emby 媒体库中的剧集，选定即建订阅并自动带已入库集数。</p>
+  <div class="btn-row"><a class="btn btn-primary" href="/tesee/subs/new?emby=1">加载 Emby 剧集</a></div>
+  {% endif %}
+  {% if emby_error %}<div class="flash flash-err">Emby 查询失败：{{ emby_error }}</div>{% endif %}
+  {% for s in emby_series %}
+  <div class="result-item">
+    <div class="result-main">
+      <div class="result-title"><strong>{{ s.title }}</strong>{% if s.year %}（{{ s.year }}）{% endif %}</div>
+      <div class="muted small">剧集{% if s.tmdb_id %} · TMDB {{ s.tmdb_id }}{% endif %} · 已入库 {{ s.owned_count if s.owned_count is not none else "—" }} 集{% if s.subscribed %} · <span class="badge badge-ok">已订阅</span>{% endif %}</div>
+      {% if s.overview %}<p class="muted small">{{ s.overview }}</p>{% endif %}
+      {% if not s.subscribed %}
+      <form method="post" action="/tesee/subs/from-emby" class="form">
+        <input type="hidden" name="emby_id" value="{{ s.emby_id }}">
+        <div class="form-grid">
+          <label>规则
+            <select name="rule_id">
+              <option value="">（不绑定规则）</option>
+              {% for rule in rules %}<option value="{{ rule.id }}">{{ rule.name }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>目标网盘
+            <select name="pan_pref">
+              {% for p in pans %}<option value="{{ p }}">{{ pan_labels[p] }}</option>{% endfor %}
+            </select>
+          </label>
+        </div>
+        <div class="btn-row"><button class="btn btn-primary btn-sm" type="submit">一键订阅</button></div>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+  {% endfor %}
+  {% if emby_loaded and not emby_series and not emby_error %}<p class="muted">Emby 媒体库中暂无剧集。</p>{% endif %}
+</div>
+<script>
+document.querySelectorAll("[data-fill-tmdb]").forEach(function (btn) {
+  btn.addEventListener("click", function () {
+    document.getElementById("manual-title").value = btn.dataset.title || "";
+    document.getElementById("manual-tmdb-id").value = btn.dataset.tmdbId || "";
+    document.getElementById("manual-year").value = btn.dataset.year || "";
+    document.getElementById("manual-media-type").value = btn.dataset.mediaType || "tv";
+    document.getElementById("manual-poster-path").value = btn.dataset.posterPath || "";
+    document.getElementById("manual-title").scrollIntoView({behavior: "smooth", block: "center"});
+  });
+});
+</script>
+{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">添加订阅</h1>
+  <a class="btn" href="/tesee/subs">返回订阅列表</a>
+</div>
+{% include "tesee_nav.html" %}
+
+{% if not tmdb_set %}
+<div class="flash flash-warn">尚未配置 TMDB API Key，搜索不可用。前往<a href="/settings">设置页</a>填写后即可搜索选片；也可以用下方手动添加。</div>
+{% endif %}
+{% if search_error %}
+<div class="flash flash-err">TMDB 搜索失败：{{ search_error }}</div>
+{% endif %}
+
+<div class="card">
+  <h2>搜索 TMDB</h2>
+  <form method="get" action="/tesee/subs/new" class="form">
+    <div class="form-grid">
+      <label>关键词<input name="q" value="{{ q }}" placeholder="如：示例动画" required></label>
+      <label>类型
+        <select name="media_type">
+          <option value="tv" {% if media_type == "tv" %}selected{% endif %}>剧集</option>
+          <option value="movie" {% if media_type == "movie" %}selected{% endif %}>电影</option>
+          <option value="multi" {% if media_type == "multi" %}selected{% endif %}>全部</option>
+        </select>
+      </label>
+    </div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">搜索</button></div>
+  </form>
+
+  {% if q and not results and not search_error %}
+  <p class="muted">没有找到「{{ q }}」的相关条目，换个关键词试试。</p>
+  {% endif %}
+
+  {% for r in results %}
+  <div class="result-item">
+    {% if r.poster_url %}<img class="poster-lg" src="{{ r.poster_url }}" alt="{{ r.title }} 海报" loading="lazy" decoding="async" width="110" height="165">{% endif %}
+    <div class="result-main">
+      <div class="result-title"><strong>{{ r.title }}</strong>{% if r.year %}（{{ r.year }}）{% endif %}</div>
+      <div class="muted small">{{ r.media_label }} · TMDB {{ r.tmdb_id }}{% if r.vote_average %} · 评分 {{ r.vote_average }}{% endif %}</div>
+      {% if r.overview %}<p class="muted small">{{ r.overview }}</p>{% endif %}
+      <form method="post" action="/tesee/subs" class="form">
+        <input type="hidden" name="tmdb_id" value="{{ r.tmdb_id }}">
+        <input type="hidden" name="title" value="{{ r.title }}">
+        <input type="hidden" name="year" value="{{ r.year }}">
+        <input type="hidden" name="media_type" value="{{ r.media_type }}">
+        <input type="hidden" name="poster_path" value="{{ r.poster_path }}">
+        <div class="form-grid">
+          <label>规则
+            <select name="rule_id">
+              <option value="">（不绑定规则）</option>
+              {% for rule in rules %}<option value="{{ rule.id }}">{{ rule.name }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>目标网盘
+            <select name="pan_pref">
+              {% for p in pans %}<option value="{{ p }}">{{ pan_labels[p] }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>目标分辨率<input name="target_res" placeholder="如 1080p"></label>
+          <label class="check"><input type="checkbox" name="wait_upgrade" value="1"> 等目标分辨率再转存</label>
+        </div>
+        <div class="btn-row"><button class="btn btn-primary btn-sm" type="submit">订阅</button><button class="btn btn-sm" type="button" data-fill-tmdb data-tmdb-id="{{ r.tmdb_id }}" data-title="{{ r.title }}" data-year="{{ r.year }}" data-media-type="{{ r.media_type }}" data-poster-path="{{ r.poster_path }}">填入下方表单</button></div>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="card">
+  <h2>手动添加（高级入口：手填 TMDB ID）</h2>
+  <form method="post" action="/tesee/subs" class="form">
+    <div class="form-grid">
+      <label>标题<input id="manual-title" name="title" placeholder="影视标题" required></label>
+      <label>类型
+        <select id="manual-media-type" name="media_type">
+          <option value="tv">剧集</option>
+          <option value="movie">电影</option>
+        </select>
+      </label>
+      <label>TMDB ID（可选）<input id="manual-tmdb-id" name="tmdb_id" inputmode="numeric" placeholder="如 123456"></label>
+      <label>年份<input id="manual-year" name="year" inputmode="numeric" placeholder="如 2026"></label>
+      <input id="manual-poster-path" type="hidden" name="poster_path" value="">
+      <label>规则
+        <select name="rule_id">
+          <option value="">（不绑定规则）</option>
+          {% for rule in rules %}<option value="{{ rule.id }}">{{ rule.name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>目标网盘
+        <select name="pan_pref">
+          {% for p in pans %}<option value="{{ p }}">{{ pan_labels[p] }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>目标分辨率<input name="target_res" placeholder="如 1080p"></label>
+      <label class="check"><input type="checkbox" name="wait_upgrade" value="1"> 等目标分辨率再转存</label>
+    </div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">添加订阅</button></div>
+  </form>
+</div>
+{% endblock %}

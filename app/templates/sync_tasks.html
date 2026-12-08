@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}同步任务 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">STRM 同步任务</h1>
+  <a class="btn btn-primary" href="/sync/new">新建同步任务</a>
+</div>
+
+{% if not sync_ready %}
+<div class="flash flash-warn">同步模块未就绪</div>
+{% endif %}
+
+<div class="card">
+  {% if tasks %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr><th>名称</th><th>媒体目录 → STRM 目录</th><th>启用</th><th>演练</th><th>定时</th><th>上次运行</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for t in tasks %}
+        <tr>
+          <td data-label="名称"><strong>{{ t.name }}</strong></td>
+          <td data-label="媒体目录 → STRM 目录">
+            <div class="ellipsis" title="{{ t.media_dir }}">{{ t.media_dir }}</div>
+            <div class="ellipsis muted" title="{{ t.strm_dir }}">→ {{ t.strm_dir }}</div>
+          </td>
+          <td data-label="启用">{% if t.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}</td>
+          <td data-label="演练">{% if t.dry_run %}<span class="badge badge-warn">演练</span>{% else %}<span class="badge badge-muted">关闭</span>{% endif %}</td>
+          <td class="nowrap" data-label="定时">{% if t.interval_minutes > 0 %}每 {{ t.interval_minutes }} 分钟{% else %}手动{% endif %}</td>
+          <td data-label="上次运行">
+            {% if t.running %}
+            <span class="badge badge-warn">同步中</span>
+            {% elif t.last_status_label %}
+            <span class="badge badge-{{ t.badge }}">{{ t.last_status_label }}</span>
+            {% endif %}
+            <div class="nowrap">{{ t.last_run_at_fmt }}</div>
+            {% if t.last_stats_summary %}<div class="small muted">{{ t.last_stats_summary }}</div>{% endif %}
+          </td>
+          <td class="actions" data-label="操作">
+            <form method="post" action="/sync/{{ t.id }}/run"><button class="btn btn-sm" type="submit" {% if t.running %}disabled{% endif %}>立即同步</button></form>
+            <a class="btn btn-sm" href="/sync/{{ t.id }}/runs">运行记录</a>
+            <a class="btn btn-sm" href="/sync/{{ t.id }}/edit">编辑</a>
+            <form method="post" action="/sync/{{ t.id }}/delete" data-confirm="确定删除同步任务「{{ t.name }}」吗？运行记录会一并删除。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无同步任务。<a href="/sync/new">新建第一个同步任务</a>，指定媒体目录与 STRM 目录即可开始镜像生成。</p>
+  {% endif %}
+  <p class="hint">同步为镜像生成 STRM：按媒体目录的结构在 STRM 目录生成对应的 .strm 文件。演练模式只统计不写文件，可先演练确认扫描范围无误再实跑。与归档任务配合时，归档成功会自动触发覆盖目录的同步。</p>
+</div>
+{% endblock %}

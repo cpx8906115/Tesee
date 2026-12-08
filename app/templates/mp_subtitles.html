@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}字幕补全 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">字幕补全</h1>
+</div>
+{% include "mp_nav.html" %}
+
+<div class="card">
+  <div class="btn-row" style="margin-top:0">
+    <form method="post" action="/mp/subtitles/scan" class="js-scan"><button class="btn btn-sm btn-primary" type="submit">扫描缺字幕</button></form>
+    <form method="post" action="/mp/subtitles/fill-all" class="js-scan"><button class="btn btn-sm" type="submit">补全一批（最多 20 条）</button></form>
+  </div>
+  <dl class="kv">
+    <dt>字幕源</dt><dd>{{ subtitle_provider }}</dd>
+    <dt>OpenSubtitles Key</dt><dd>{% if opensubtitles_set %}<span class="badge badge-ok">已设置</span>{% else %}<span class="badge badge-muted">未设置</span>{% endif %}</dd>
+    <dt>每日自动补全</dt><dd>{{ "开" if auto_enabled else "关" }}，单日上限 {{ daily_max }}，今日已补 {{ filled_today }}</dd>
+  </dl>
+  <p class="hint">字幕源与 API Key 等配置在设置中心媒体分组修改，本页只读展示状态。
+    缺字幕判定：Emby 字幕轨语言 + 媒体目录旁挂字幕，简中优先。</p>
+  <div class="btn-row">
+    <a class="btn btn-sm" href="/settings#media">去设置中心修改字幕配置</a>
+  </div>
+  {% if missing %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>标题</th><th>季集</th><th>已有语言</th><th>缺失语言</th><th>旁挂</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for m in missing %}
+        <tr>
+          <td data-label="标题"><strong>{{ m.series_title or m.title }}</strong>{% if m.series_title %}<div class="muted small">{{ m.title }}</div>{% endif %}</td>
+          <td class="nowrap" data-label="季集">{% if m.season is not none and m.episode is not none %}S{{ "%02d"|format(m.season) }}E{{ "%02d"|format(m.episode) }}{% else %}电影{% endif %}</td>
+          <td class="nowrap" data-label="已有语言">{{ m.present_langs or "—" }}</td>
+          <td class="nowrap" data-label="缺失语言">{{ m.missing_langs }}</td>
+          <td class="nowrap" data-label="旁挂">{{ "有" if m.has_sidecar else "无" }}</td>
+          <td class="actions" data-label="操作">
+            <form method="post" action="/mp/subtitles/fill" class="js-scan">
+              <input type="hidden" name="item_id" value="{{ m.item_id }}">
+              <button class="btn btn-sm btn-primary" type="submit">补全</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">缺字幕清单为空。先点「扫描缺字幕」从 Emby 生成清单。</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>补全记录</h2>
+  {% if records %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>标题</th><th>季集</th><th>语言</th><th>字幕源</th><th>状态</th><th>说明</th></tr></thead>
+      <tbody>
+        {% for r in records %}
+        <tr>
+          <td class="nowrap" data-label="时间">{{ r.created|ts }}</td>
+          <td data-label="标题">{{ r.title }}</td>
+          <td class="nowrap" data-label="季集">{% if r.season is not none and r.episode is not none %}S{{ "%02d"|format(r.season) }}E{{ "%02d"|format(r.episode) }}{% else %}—{% endif %}</td>
+          <td class="nowrap" data-label="语言">{{ r.language or "—" }}</td>
+          <td class="nowrap" data-label="字幕源">{{ r.provider }}</td>
+          <td data-label="状态"><span class="badge badge-{{ 'ok' if r.status == 'ok' else 'err' }}">{{ r.status }}</span></td>
+          <td class="small" data-label="说明">{{ r.saved_path or r.error }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无补全记录。</p>
+  {% endif %}
+</div>
+{% endblock %}

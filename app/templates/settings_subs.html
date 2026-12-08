@@ -1,0 +1,75 @@
+<section class="card settings-section" id="subs" data-search="订阅 解锁 门控 签到 简报 转存 评分 subs">
+  <h2>订阅</h2>
+  {% if s.unlock_paused %}
+  <div class="flash flash-warn">自动解锁当前处于暂停状态：{% if not s.auto_unlock %}自动解锁已关闭{% elif s.unlock_daily_max <= 0 %}每日解锁上限为 0{% else %}单轮解锁上限为 0{% endif %}。暂停时匹配到资源只发通知，不花积分。</div>
+  {% else %}
+  <div class="flash flash-ok">自动解锁已开启：单轮最多 {{ s.unlock_max_per_run }} 条、每日最多 {{ s.unlock_daily_max }} 条{% if s.unlock_max_points_per_item %}、单条不超过 {{ s.unlock_max_points_per_item }} 积分{% endif %}{% if s.unlock_min_balance_reserve %}、余额保留 {{ s.unlock_min_balance_reserve }} 积分{% endif %}。</div>
+  {% endif %}
+
+  <form method="post" action="/settings/subs" class="form">
+    <h3 data-search="解锁门控">解锁门控</h3>
+    <div class="form-grid">
+      <label class="check" data-search="auto_unlock 自动解锁（关掉后只发通知，不花积分） 解锁 门控 自动"><input type="checkbox" name="auto_unlock" value="1" {% if s.auto_unlock %}checked{% endif %}> 自动解锁（关掉后只发通知，不花积分）</label>
+      <label data-search="unlock_daily_max 每日解锁上限（0 暂停） 解锁 门控 上限">每日解锁上限（0 暂停）<input name="unlock_daily_max" type="number" min="0" value="{{ s.unlock_daily_max }}"></label>
+      <label data-search="unlock_max_per_run 单轮解锁上限（0 暂停）">单轮解锁上限（0 暂停）<input name="unlock_max_per_run" type="number" min="0" value="{{ s.unlock_max_per_run }}"></label>
+      <label data-search="unlock_max_points_per_item 单条积分上限（0 不限）">单条积分上限（0 不限）<input name="unlock_max_points_per_item" type="number" min="0" value="{{ s.unlock_max_points_per_item }}"></label>
+      <label data-search="unlock_min_balance_reserve 积分保留下限">积分保留下限<input name="unlock_min_balance_reserve" type="number" min="0" value="{{ s.unlock_min_balance_reserve }}"></label>
+    </div>
+    <p class="hint">门控语义：自动解锁关闭，或每日 / 单轮上限为 0，即暂停解锁；单条积分上限 0 表示不限。规则内的自动解锁开关与此处同时生效。</p>
+
+    <h3 data-search="每日简报">每日简报</h3>
+    <div class="form-grid">
+      <label class="check" data-search="tg_notify_daily_briefing 每日追更简报"><input type="checkbox" name="tg_notify_daily_briefing" value="1" {% if tg_events and (tg_events | selectattr("event", "equalto", "daily_briefing") | first).enabled %}checked{% endif %}> 每日追更简报</label>
+      <label data-search="daily_briefing_time 每日简报时刻（HH:MM）">每日简报时刻（HH:MM）<input name="daily_briefing_time" value="{{ s.daily_briefing_time }}" placeholder="09:00"></label>
+    </div>
+
+    <h3 data-search="调度与签到">调度与签到</h3>
+    <div class="form-grid">
+      <label data-search="subs_interval_minutes 订阅轮询间隔（分钟）">订阅轮询间隔（分钟）<input name="subs_interval_minutes" type="number" min="1" value="{{ s.subs_interval_minutes }}"></label>
+      <label data-search="radar_interval_minutes 雷达轮询间隔（分钟）">雷达轮询间隔（分钟）<input name="radar_interval_minutes" type="number" min="1" value="{{ s.radar_interval_minutes }}"></label>
+      <label data-search="checkin_time 每日签到时刻（HH:MM）">每日签到时刻（HH:MM）<input name="checkin_time" value="{{ s.checkin_time }}" placeholder="06:13"></label>
+      <label class="check" data-search="checkin_enabled 每日自动签到"><input type="checkbox" name="checkin_enabled" value="1" {% if s.checkin_enabled %}checked{% endif %}> 每日自动签到</label>
+    </div>
+    <p class="hint">调度总开关在<a href="#system">系统</a>分组；手动触发在追更各页或下方按钮。</p>
+    <div class="btn-row">
+      <button class="btn btn-sm" type="submit" form="job-subs-form">立即轮询订阅</button>
+      <button class="btn btn-sm" type="submit" form="job-radar-form">立即雷达扫描</button>
+      <button class="btn btn-sm" type="submit" form="job-checkin-form">立即签到</button>
+      <button class="btn btn-sm" type="submit" form="job-briefing-form">立即发送简报</button>
+      <button class="btn btn-sm" type="submit" form="job-retry-form">立即处理转存重试</button>
+    </div>
+
+    <h3 data-search="转存目标目录">转存目标目录</h3>
+    <div class="form-grid">
+      <label data-search="guangya_target_dir 光鸭目标目录">光鸭目标目录<input name="guangya_target_dir" value="{{ s.guangya_target_dir }}"></label>
+      <label data-search="guangya_offline_dir 光鸭离线目录">光鸭离线目录<input name="guangya_offline_dir" value="{{ s.guangya_offline_dir }}"></label>
+      <label data-search="p115_target_dir 115 目标目录">115 目标目录<input name="p115_target_dir" value="{{ s.p115_target_dir }}"></label>
+      <label data-search="p115_offline_dir 115 离线目录">115 离线目录<input name="p115_offline_dir" value="{{ s.p115_offline_dir }}"></label>
+      <label data-search="p123_target_dir 123 目标目录">123 目标目录<input name="p123_target_dir" value="{{ s.p123_target_dir }}"></label>
+      <label data-search="p123_offline_dir 123 离线目录">123 离线目录<input name="p123_offline_dir" value="{{ s.p123_offline_dir }}"></label>
+      <label data-search="transfer_delay_sec 转存间隔（秒）">转存间隔（秒）<input name="transfer_delay_sec" type="number" min="0" value="{{ s.transfer_delay_sec }}"></label>
+      <label data-search="p115_offline_daily_max 115 每日离线上限">115 每日离线上限<input name="p115_offline_daily_max" type="number" min="0" value="{{ s.p115_offline_daily_max }}"></label>
+      <label data-search="transfer_retry_max 转存自动重试上限（0 不自动重试）">转存自动重试上限（0 不自动重试）<input name="transfer_retry_max" type="number" min="0" value="{{ s.transfer_retry_max }}"></label>
+      <label data-search="transfer_retry_base_sec 重试退避基数（秒）">重试退避基数（秒）<input name="transfer_retry_base_sec" type="number" min="1" value="{{ s.transfer_retry_base_sec }}"></label>
+    </div>
+
+    <h3 data-search="候选评分（同集多候选按评分取优）">候选评分（同集多候选按评分取优）</h3>
+    <div class="form-grid">
+      <label data-search="candidate_score_weight_resolution 分辨率权重">分辨率权重<input name="candidate_score_weight_resolution" type="number" min="0" step="any" value="{{ s.candidate_score_weight_resolution }}"></label>
+      <label data-search="candidate_score_weight_subtitle 字幕权重">字幕权重<input name="candidate_score_weight_subtitle" type="number" min="0" step="any" value="{{ s.candidate_score_weight_subtitle }}"></label>
+      <label data-search="candidate_score_weight_size 大小权重">大小权重<input name="candidate_score_weight_size" type="number" min="0" step="any" value="{{ s.candidate_score_weight_size }}"></label>
+      <label data-search="candidate_score_weight_source 来源权重">来源权重<input name="candidate_score_weight_source" type="number" min="0" step="any" value="{{ s.candidate_score_weight_source }}"></label>
+      <label data-search="candidate_source_priority 来源优先级（逗号分隔，越靠前越优先）">来源优先级（逗号分隔，越靠前越优先）<input name="candidate_source_priority" value="{{ s.candidate_source_priority }}" placeholder="hdhaven,jying,radar"></label>
+    </div>
+    <p class="hint">评分 = 分辨率/字幕/大小/来源四项加权；同集多个候选只解锁转存评分最高且覆盖缺集者。</p>
+
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存订阅设置</button>
+    </div>
+  </form>
+  <form id="job-subs-form" method="post" action="/tesee/jobs/subs/run"></form>
+  <form id="job-radar-form" method="post" action="/tesee/jobs/radar/run"></form>
+  <form id="job-checkin-form" method="post" action="/tesee/jobs/checkin/run"></form>
+  <form id="job-briefing-form" method="post" action="/tesee/jobs/briefing/run"></form>
+  <form id="job-retry-form" method="post" action="/tesee/jobs/retry/run"></form>
+</section>

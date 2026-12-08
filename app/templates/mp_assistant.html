@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}助手 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">AI 助手</h1>
+</div>
+{% include "mp_nav.html" %}
+
+<div class="card">
+  <p class="hint">助手只能使用白名单工具：查订阅状态、查缺集、查播放记录、查栖影积分、查归档历史；
+    建订阅、触发订阅轮询、触发字幕补全会先生成待确认动作，你点确认后才执行。任意命令/文件操作一律拒绝。
+    {% if ai_configured %}当前模型：{{ ai_model }}。{% else %}AI 未配置（在<a href="/settings">设置页</a>填写 AI 密钥后可用大模型对话；未配置时走关键词路由）。{% endif %}</p>
+  {% if history %}
+  <div class="chat-log">
+    {% for h in history %}
+    <div class="chat-msg chat-{{ h.role }}">
+      <div class="muted small">{{ "我" if h.role == "user" else "助手" }} · {{ h.created|ts }}</div>
+      <div>{{ h.content }}</div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">试试问：「我的订阅状态」「哪些剧缺集」「查一下积分」「建订阅《示例剧》」。</p>
+  {% endif %}
+  <form method="post" action="/mp/assistant/chat" class="form">
+    <label>消息<input name="message" placeholder="例如：哪些剧缺集？" autocomplete="off"></label>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">发送</button>
+    </div>
+  </form>
+</div>
+
+{% if pending %}
+<div class="card">
+  <h2>待确认动作</h2>
+  {% for a in pending %}
+  <div class="btn-row" style="align-items:center">
+    <span><strong>{{ a.summary }}</strong> <span class="muted small">{{ a.created|ts }}</span></span>
+    <form method="post" action="/mp/assistant/actions/{{ a.id }}/confirm">
+      <button class="btn btn-sm btn-primary" type="submit">确认执行</button>
+    </form>
+    <form method="post" action="/mp/assistant/actions/{{ a.id }}/reject">
+      <button class="btn btn-sm btn-danger" type="submit">取消</button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

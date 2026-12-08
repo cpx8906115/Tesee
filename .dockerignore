@@ -1,0 +1,61 @@
+# 构建上下文瘦身与敏感文件排除。
+# 注意：不要排除 app/ 与 requirements.txt，它们是构建运行镜像所必需的。
+
+# ---- 版本库与本地配置 ----
+.git
+.gitignore
+.github/
+.env
+.env.*
+docker-compose.yml
+
+# ---- 运行数据与密钥（切勿进入构建上下文）----
+data/
+media/
+cloud/
+secret.key
+**/secret.key
+*.key
+*.pem
+*.p12
+*.pfx
+*.db
+*.db-*
+*.db.*
+**/*.db
+**/*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+
+# ---- 测试与缓存 ----
+tests/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ---- 文档与独立迁移脚本（运行镜像不需要）----
+*.md
+migrate_from_myredia.py
+migrate_from_tesee.py
+
+# ---- 构建产物、日志与编辑器文件 ----
+build/
+dist/
+*.egg-info/
+.eggs/
+*.log
+logs/
+.cache/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

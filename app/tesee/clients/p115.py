@@ -1,0 +1,345 @@
+"""115 客户端（Tesee 融入适配层）。
+
+与秒传模块共用同一 115 账号会话：cookie 只存一份
+（settings ``p115_cookie``），底层走合并后的同步客户端
+``app.clients.p115.P115Client``（秒传 + 分享转存 + 离线）。
+本层只做异步接口适配（``asyncio.to_thread``），不维护第二份登录态，
+避免双登录互踢。
+
+接口形态与 Tesee 原 ``app.clients.p115.P115Client`` 一致：
+``start_qr_login`` / ``poll_qr_login`` / ``list_dir`` / ``get_dir_id`` /
+``ensure_dir`` / ``share_snap`` / ``transfer_share`` / ``offline_add`` /
+``offline_list`` / ``status``。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import Any
+
+from ...clients.p115 import P115Client as _SyncP115Client
+from ...clients.p115 import P115Error, qr_login, qr_status, qr_token
+from ..errors import ClientError
+from .common import AccountStatus, FileEntry, QRSession, TransferResult
+
+try:  # 分享链接解析（与转存引擎共用）
+    from ..engine.links import parse_share_links
+except Exception:  # pragma: no cover - 链接模块缺失时走正则兜底
+    parse_share_links = None  # type: ignore[assignment]
+
+
+def _err(kind: str, message: str, **kw: Any) -> ClientError:
+    return ClientError(message, kind=kind, **kw)
+
+
+def _kind_of_errno(errno: Any) -> str:
+    try:
+        code = int(errno)
+    except (TypeError, ValueError):
+        return "unknown"
+    if code == 99:
+        return "auth"
+    if code == 911:
+        return "manual"
+    if code == 10008:
+        return "invalid"
+    return "unknown"
+
+
+def _wrap_error(exc: P115Error) -> ClientError:
+    message = str(exc)
+    kind = _kind_of_errno(exc.errno)
+    if kind == "unknown":
+        if "未登录" in message or "登录已失效" in message:
+            kind = "auth"
+        elif "安全验证" in message or "验证码" in message:
+            kind = "manual"
+        elif "网络" in message:
+            kind = "network"
+        elif any(h in message for h in ("分享", "目录", "链接", "文件")):
+            kind = "invalid"
+    return ClientError(message, kind=kind, provider_code=exc.errno)
+
+
+def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
+    if settings is None:
+        return default
+    try:
+        if secret and hasattr(settings, "get_secret"):
+            value = settings.get_secret(key)
+        else:
+            value = settings.get(key, default)
+    except Exception:
+        return default
+    return str(value or default)
+
+
+def _sset_secret(settings: Any, key: str, value: str) -> None:
+    if settings is None:
+        return
+    try:
+        if hasattr(settings, "set_secret"):
+            settings.set_secret(key, value)
+        elif hasattr(settings, "set"):
+            settings.set(key, value, sensitive=True)
+    except TypeError:
+        settings.set(key, value)
+
+
+def _first_obj(obj: Any, *names: str) -> Any:
+    for name in names:
+        value = getattr(obj, name, None)
+        if value:
+            return value
+        if isinstance(obj, dict) and obj.get(name):
+            return obj.get(name)
+    return None
+
+
+def parse_115_link(link: Any) -> tuple[str, str]:
+    """从 ShareLink/str 解析 (share_code, receive_code)。"""
+    if link is not None and not isinstance(link, str):
+        key = str(_first_obj(link, "key", "share_code", "shareCode", "id") or "")
+        code = str(_first_obj(link, "code", "password", "receive_code", "pwd") or "")
+        url = str(_first_obj(link, "url", "link", "raw") or "")
+        if key:
+            return key, code
+        if url:
+            return parse_115_link(url)
+        raise _err("invalid", "无法从链接对象解析 115 分享码")
+    text = str(link or "").strip()
+    if not text:
+        raise _err("invalid", "115 链接为空")
+    if parse_share_links is not None:
+        try:
+            for item in parse_share_links(text):
+                if getattr(item, "pan", "") == "115" and getattr(item, "key", ""):
+                    return str(item.key), str(getattr(item, "code", "") or "")
+        except Exception:
+            pass
+    share_code = ""
+    match = re.search(r"(?:115\.com|115cdn\.com|anxia\.com)/s/([A-Za-z0-9_-]+)", text, re.I)
+    if match:
+        share_code = match.group(1)
+    else:
+        match = re.search(r"share\.115\.com/([A-Za-z0-9_-]+)", text, re.I)
+        if match:
+            share_code = match.group(1)
+    receive_code = ""
+    code_match = re.search(r"(?:访问码|提取码|password|pwd)[:：\s]*([A-Za-z0-9]{4,8})", text, re.I)
+    if code_match:
+        receive_code = code_match.group(1)
+    if not share_code:
+        raise _err("invalid", "无法解析 115 分享链接")
+    return share_code, receive_code
+
+
+def _to_entry(item: dict, parent_cid: str = "") -> FileEntry:
+    return FileEntry(
+        id=str(item.get("fid") or ""),
+        name=str(item.get("name") or ""),
+        size=int(item.get("size") or 0),
+        is_dir=bool(item.get("is_dir")),
+        parent_id=str(item.get("pid") or parent_cid or ""),
+        raw=dict(item.get("raw") or item),
+    )
+
+
+class P115Client:
+    """异步适配：所有调用经 ``asyncio.to_thread`` 走合并后的同步客户端。"""
+
+    def __init__(self, settings: Any, client: Any = None,
+                 transport: Any = None, **_kw: Any) -> None:
+        self.settings = settings
+        self._transport = transport
+        self._qr_sessions: dict[str, dict] = {}
+
+    # -- 基础 -------------------------------------------------------------
+    def _sync_client(self) -> _SyncP115Client:
+        cookie = _sget(self.settings, "p115_cookie", "", secret=True).strip()
+        try:
+            min_interval = float(_sget(self.settings, "p115_min_interval_sec", "0.3") or 0.3)
+        except ValueError:
+            min_interval = 0.3
+        return _SyncP115Client(cookie, transport=self._transport, min_interval=min_interval)
+
+    def _cookie(self) -> str:
+        return _sget(self.settings, "p115_cookie", "", secret=True).strip()
+
+    def _require_cookie(self) -> str:
+        cookie = self._cookie()
+        if not cookie:
+            raise _err("auth", "115 未登录，请先扫码登录")
+        return cookie
+
+    async def aclose(self) -> None:
+        return None
+
+    async def __aenter__(self) -> "P115Client":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    # -- 二维码登录（wechatmini 槽位，与秒传模块同一流程） ------------------
+    async def start_qr_login(self) -> QRSession:
+        try:
+            data = await asyncio.to_thread(qr_token, self._transport)
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+        uid = str(data.get("uid") or "")
+        session_id = uid or str(int(time.time() * 1000))
+        self._qr_sessions[session_id] = {
+            "uid": uid,
+            "sign": str(data.get("sign") or ""),
+            "time": data.get("time") or 0,
+        }
+        return QRSession(
+            session_id=session_id,
+            qr_content=str(data.get("qrcode") or ""),
+            status="waiting",
+            message="请用 115 手机端扫码",
+            expires_at=time.time() + 300,
+        )
+
+    async def poll_qr_login(self, session_id: str) -> QRSession:
+        session = self._qr_sessions.get(str(session_id))
+        if session is None:
+            return QRSession(session_id=str(session_id), qr_content="",
+                             status="failed", message="二维码会话不存在，请重新获取")
+        try:
+            status_data = await asyncio.to_thread(
+                qr_status, session["uid"], session["time"], session["sign"], self._transport)
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+        state = status_data.get("status")
+        try:
+            state_int = int(state)
+        except (TypeError, ValueError):
+            state_int = 0
+        if state_int == 2:  # 已确认登录
+            try:
+                cookie = await asyncio.to_thread(qr_login, session["uid"], self._transport)
+            except P115Error as exc:
+                raise _wrap_error(exc) from exc
+            if cookie:
+                _sset_secret(self.settings, "p115_cookie", cookie)
+            self._qr_sessions.pop(str(session_id), None)
+            return QRSession(session_id=str(session_id), qr_content="",
+                             status="confirmed", message="115 登录成功")
+        if state_int == 1:
+            return QRSession(session_id=str(session_id), qr_content="",
+                             status="scanned", message="已扫码，请在手机上确认")
+        if state_int in (-1, -2):
+            self._qr_sessions.pop(str(session_id), None)
+            return QRSession(session_id=str(session_id), qr_content="",
+                             status="expired", message="二维码已过期，请重新获取")
+        return QRSession(session_id=str(session_id), qr_content="",
+                         status="waiting", message="等待扫码")
+
+    # -- 目录 -------------------------------------------------------------
+    async def list_dir(self, cid: str = "0") -> list[FileEntry]:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            items = await asyncio.to_thread(client.list_all, str(cid or "0"))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+        return [_to_entry(item, str(cid or "0")) for item in items]
+
+    async def get_dir_id(self, name: str) -> str:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            return await asyncio.to_thread(client.get_dir_id_path, str(name or ""))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    async def ensure_dir(self, name: str) -> FileEntry:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            cid = await asyncio.to_thread(client.ensure_dir_path, str(name or ""))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+        segments = [s for s in str(name or "").split("/") if s]
+        return FileEntry(id=cid, name=segments[-1] if segments else "", is_dir=True)
+
+    # -- 分享转存 -----------------------------------------------------------
+    async def share_snap(self, share_code: str, receive_code: str = "",
+                         cid: str = "") -> dict:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            snap = await asyncio.to_thread(client.share_snap, share_code, receive_code, cid)
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+        return {
+            "shareinfo": snap["shareinfo"],
+            "files": [_to_entry(f, cid or "") for f in snap["files"]],
+            "count": snap["count"],
+        }
+
+    async def transfer_share(self, link: Any, target_dir: str = "") -> TransferResult:
+        self._require_cookie()
+        share_code, receive_code = parse_115_link(link)
+        client = self._sync_client()
+        dest = str(target_dir or "").strip() or _sget(self.settings, "p115_target_dir", "Tesee")
+        try:
+            result = await asyncio.to_thread(
+                client.transfer_share, share_code, receive_code, dest)
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+        return TransferResult(
+            ok=bool(result.get("ok")),
+            status=str(result.get("status") or "failed"),
+            detail=str(result.get("detail") or ""),
+            error="" if result.get("ok") else str(result.get("detail") or ""),
+            target_dir=str(result.get("target_dir") or dest),
+            landed_names=list(result.get("landed_names") or []),
+        )
+
+    # -- 离线下载 -----------------------------------------------------------
+    async def offline_add(self, url: str, save_dir_cid: str = "",
+                          target_dir: str | None = None) -> dict:
+        self._require_cookie()
+        dest = str(target_dir if target_dir is not None else save_dir_cid or "")
+        client = self._sync_client()
+        try:
+            return await asyncio.to_thread(client.offline_add, str(url or ""), dest)
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    async def offline_list(self, page: int = 1) -> list[dict]:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            return await asyncio.to_thread(client.offline_list, int(page))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    # -- 状态 -------------------------------------------------------------
+    async def status(self) -> AccountStatus:
+        if not self._cookie():
+            return AccountStatus(ok=False, configured=False, message="115 未登录",
+                                 needs_login=True)
+        client = self._sync_client()
+        try:
+            info = await asyncio.to_thread(client.status_dict)
+        except P115Error as exc:
+            wrapped = _wrap_error(exc)
+            return AccountStatus(ok=False, configured=True,
+                                 message=f"115 状态异常：{wrapped.message}",
+                                 needs_login=wrapped.kind == "auth",
+                                 needs_manual=wrapped.kind == "manual")
+        return AccountStatus(
+            ok=bool(info.get("ok")),
+            configured=bool(info.get("configured", True)),
+            message=str(info.get("message") or ""),
+            needs_login=bool(info.get("needs_login")),
+        )
+
+
+Pan115Client = P115Client

@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}{{ page_title }} · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">{{ page_title }}</h1>
+
+<div class="btn-row" style="margin-bottom:16px">
+  <a class="btn btn-sm" href="/rapid">秒传任务</a>
+  <a class="btn btn-sm" href="/rapid/codes">秒传码</a>
+  <a class="btn btn-sm" href="/clean">清理任务</a>
+  <a class="btn btn-sm" href="/p115">115 账号</a>
+</div>
+
+<div class="card">
+  <form method="post" action="/rapid/save" class="form">
+    <input type="hidden" name="flags_present" value="1">
+    <input type="hidden" name="id" value="{{ form.id }}">
+    <div class="form-grid">
+      <label>任务名称<input name="name" value="{{ form.name }}" placeholder="如：下载目录秒传" required></label>
+      <label>源目录<span class="hint">容器内本地路径，任务会扫描其中文件尝试秒传。</span><input name="source_dir" value="{{ form.source_dir }}" placeholder="/downloads" required></label>
+    </div>
+    <label>115 目标目录<span class="hint">点「浏览 115 目录」逐级选择；也可直接改路径文字（cid 以选择器为准）。</span>
+      <input id="target_path" name="target_path" value="{{ form.target_path }}" placeholder="/">
+    </label>
+    <input type="hidden" id="target_cid" name="target_cid" value="{{ form.target_cid }}">
+    <div class="dir-picker" data-cid-input="target_cid" data-path-input="target_path">
+      <div class="btn-row">
+        <button class="btn btn-sm js-picker-open" type="button">浏览 115 目录</button>
+        <span class="muted small js-picker-crumb">当前：{{ form.target_path }}（cid {{ form.target_cid }}）</span>
+      </div>
+      <div class="js-picker-list"></div>
+      <div class="btn-row js-picker-actions" style="display:none">
+        <button class="btn btn-sm js-picker-up" type="button">上一级</button>
+        <button class="btn btn-sm btn-primary js-picker-pick" type="button">选择此目录</button>
+      </div>
+    </div>
+    <label>定时间隔（分钟）<span class="hint">0 = 不定时，仅手动运行。</span>
+      <input name="interval_minutes" type="number" min="0" value="{{ form.interval_minutes }}">
+    </label>
+    <fieldset class="checks">
+      <legend>选项</legend>
+      <label class="check"><input type="checkbox" name="enabled" value="1" {% if form.enabled %}checked{% endif %}>启用（参与定时秒传）</label>
+      <label class="check"><input type="checkbox" name="dry_run" value="1" {% if form.dry_run %}checked{% endif %}>预演模式（只检测可秒传性，不真正转存/上传）</label>
+      <label class="check"><input type="checkbox" name="delete_source" value="1" {% if form.delete_source %}checked{% endif %}>成功后删除源文件</label>
+      <label class="check"><input type="checkbox" name="upload_fallback" value="1" {% if form.upload_fallback %}checked{% endif %}>未命中时普通上传（关闭则只记录「需普通上传」）</label>
+    </fieldset>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">{% if is_new %}创建秒传任务{% else %}保存修改{% endif %}</button>
+      <a class="btn" href="/rapid">返回列表</a>
+    </div>
+  </form>
+</div>
+<script>
+(function () {
+  function initPicker(picker) {
+    var cidInput = document.getElementById(picker.getAttribute("data-cid-input"));
+    var pathInput = document.getElementById(picker.getAttribute("data-path-input"));
+    var listEl = picker.querySelector(".js-picker-list");
+    var crumbEl = picker.querySelector(".js-picker-crumb");
+    var actionsEl = picker.querySelector(".js-picker-actions");
+    var stack = [{ cid: "0", name: "" }];
+
+    function crumbText() {
+      var names = stack.slice(1).map(function (s) { return s.name; });
+      return "/" + names.join("/");
+    }
+
+    function render(dirs) {
+      var top = stack[stack.length - 1];
+      crumbEl.textContent = "当前：" + crumbText() + "（cid " + top.cid + "）";
+      actionsEl.style.display = "flex";
+      if (!dirs.length) {
+        listEl.innerHTML = '<p class="muted small">此目录下没有子目录，可直接点「选择此目录」。</p>';
+        return;
+      }
+      listEl.innerHTML = "";
+      var row = document.createElement("div");
+      row.className = "btn-row";
+      dirs.forEach(function (d) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm";
+        btn.textContent = d.name;
+        btn.addEventListener("click", function () {
+          stack.push({ cid: d.fid, name: d.name });
+          load();
+        });
+        row.appendChild(btn);
+      });
+      listEl.appendChild(row);
+    }
+
+    function load() {
+      var top = stack[stack.length - 1];
+      listEl.innerHTML = '<p class="muted small">正在读取 115 目录…</p>';
+      fetch("/p115/dirs?cid=" + encodeURIComponent(top.cid))
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.error) {
+            listEl.innerHTML = '<p class="err-text small"></p>';
+            listEl.querySelector("p").textContent = data.error;
+            actionsEl.style.display = "none";
+            return;
+          }
+          render(data.dirs || []);
+        })
+        .catch(function () {
+          listEl.innerHTML = '<p class="err-text small">读取目录失败，请重试</p>';
+        });
+    }
+
+    picker.querySelector(".js-picker-open").addEventListener("click", function () {
+      stack = [{ cid: "0", name: "" }];
+      load();
+    });
+    picker.querySelector(".js-picker-up").addEventListener("click", function () {
+      if (stack.length > 1) { stack.pop(); load(); }
+    });
+    picker.querySelector(".js-picker-pick").addEventListener("click", function () {
+      var top = stack[stack.length - 1];
+      cidInput.value = top.cid;
+      pathInput.value = crumbText();
+      crumbEl.textContent = "已选择：" + crumbText() + "（cid " + top.cid + "）";
+      listEl.innerHTML = "";
+      actionsEl.style.display = "none";
+    });
+  }
+
+  document.querySelectorAll(".dir-picker").forEach(initPicker);
+})();
+</script>
+{% endblock %}

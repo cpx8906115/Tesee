@@ -1,0 +1,4206 @@
+"""Tesee Web 应用：FastAPI 页面层（仪表盘 / 任务 / 历史 / 识别测试 / 设置）。
+
+与核心层按契约对接：
+- app.db.Database(path) 与 list_tasks/get_task/create_task/update_task/delete_task/
+  add_history/list_history/get_history；tasks/history 字段见项目契约。
+- app.config.SettingsStore(db, cipher) get/set/get_secret/set_secret 与 DEFAULT_SETTINGS。
+- app.crypto.CredentialCipher(data_dir)。
+- app.recognize.recognize(file_name, folder_hint, tmdb, ai, use_ai=True)（async）。
+- app.parser.parse_filename / extract_tmdb_hint；app.tmdb.TMDBClient(api_key)；
+  app.ai.AIClient(base_url, model, api_key)。
+- app.watcher.process_task(task, db, settings) / run_once(db, settings)（async）。
+- app.archiver.default_category_rules / build_target_relpath / category_for。
+- app.db 同步 CRUD：list_sync_tasks/get_sync_task/create_sync_task/update_sync_task/
+  delete_sync_task/list_sync_runs/get_sync_run；app.syncer.start_sync/scan_and_sync/
+  scheduler_loop（STRM 同步任务，见 /sync 页面）。
+- app.db 秒传 CRUD：create_rapid_task/list_rapid_tasks/get_rapid_task/update_rapid_task/
+  delete_rapid_task/list_rapid_runs/list_rapid_history/rapid_counts 与
+  create_clean_task/list_clean_tasks/get_clean_task/update_clean_task/delete_clean_task/
+  list_clean_runs；app.rapid.run_rapid_task/run_clean_task/import_codes/export_codes/
+  run_due/make_client；app.clients.p115.qr_token/qr_status/qr_login/P115Client
+  （115 秒传，见 /p115、/rapid、/clean 页面）。
+
+核心层模块尚未就绪时，本文件内的最小兜底实现（_Fallback* / _fallback_*）保证
+Web 层可独立运行与测试；核心模块一旦可导入即自动切换为正式实现，兜底停用。
+兜底仅存在于本文件，不写核心模块文件。
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import importlib
+import inspect
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import quote, urlencode
+
+from fastapi import APIRouter, FastAPI, Form, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
+
+logger = logging.getLogger("mymedia.web")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+from .logredact import install_log_redaction  # noqa: E402
+
+install_log_redaction()
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+STATIC_DIR = BASE_DIR / "static"
+
+SESSION_COOKIE = "mymedia_session"
+COOKIE_MAX_AGE = 7 * 24 * 3600
+SESSION_SALT = "mymedia-session"
+
+SUCCESS_STATUSES = {"success", "ok", "done", "archived", "completed", "exists"}
+UNMATCHED_STATUSES = {"unmatched", "no_match", "not_found", "nomatch"}
+FAILED_STATUSES = {"failed", "error", "fail"}
+DRY_STATUSES = {"dry_run", "dryrun", "preview", "dry"}
+
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".flv", ".webm", ".rmvb", ".mpg", ".mpeg"}
+
+
+# ---------------------------------------------------------------------------
+# 通用辅助（不依赖核心层）
+# ---------------------------------------------------------------------------
+
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _truthy(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return False
+    if isinstance(v, (int, float)):
+        return v != 0
+    return str(v).strip().lower() in ("1", "true", "yes", "on", "ok")
+
+
+def _to_int(v: Any, default: int | None = None) -> int | None:
+    try:
+        if v is None or (isinstance(v, str) and v.strip() == ""):
+            return default
+        return int(float(v))
+    except Exception:
+        return default
+
+
+def _row(r: Any) -> dict[str, Any] | None:
+    if r is None:
+        return None
+    if isinstance(r, dict):
+        return dict(r)
+    try:
+        if dataclasses.is_dataclass(r) and not isinstance(r, type):
+            return dataclasses.asdict(r)
+    except Exception:
+        pass
+    dump = getattr(r, "model_dump", None)
+    if callable(dump):
+        try:
+            return dict(dump())
+        except Exception:
+            pass
+    keys = getattr(r, "keys", None)
+    if callable(keys):
+        try:
+            return {k: r[k] for k in keys()}
+        except Exception:
+            pass
+    if hasattr(r, "__dict__"):
+        return {k: v for k, v in vars(r).items() if not k.startswith("_")}
+    return {"value": r}
+
+
+def _rows(rs: Any) -> list[dict[str, Any]]:
+    if not rs:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rs:
+        d = _row(r)
+        if d is not None:
+            out.append(d)
+    return out
+
+
+def _obj_to_dict(obj: Any, fields: list[str] | None = None) -> dict[str, Any] | None:
+    if obj is None:
+        return None
+    d = _row(obj)
+    if d is not None and set(d.keys()) != {"value"}:
+        return d
+    if fields:
+        out = {f: getattr(obj, f) for f in fields if hasattr(obj, f)}
+        return out or None
+    return d
+
+
+# --- Settings 防御性读写 ---
+
+def sget(settings: Any, key: str, default: str = "") -> str:
+    try:
+        v = settings.get(key, default)
+    except TypeError:
+        try:
+            v = settings.get(key)
+        except Exception:
+            return default
+    except Exception:
+        return default
+    return default if v is None else str(v)
+
+
+def sget_secret(settings: Any, key: str) -> str:
+    try:
+        v = settings.get_secret(key)
+    except Exception:
+        try:
+            v = settings.get(key, "")
+        except Exception:
+            v = ""
+    return "" if v is None else str(v)
+
+
+def sset(settings: Any, key: str, value: str) -> None:
+    try:
+        settings.set(key, value)
+    except Exception:
+        logger.exception("settings.set 失败 key=%s", key)
+
+
+def sset_secret(settings: Any, key: str, value: str) -> None:
+    try:
+        settings.set_secret(key, value)
+    except Exception:
+        try:
+            settings.set(key, value)
+        except Exception:
+            logger.exception("settings.set_secret 失败 key=%s", key)
+
+
+def sget_int(settings: Any, key: str, default: int = 0) -> int:
+    try:
+        return int(settings.get_int(key, default))
+    except Exception:
+        pass
+    try:
+        return int(float(sget(settings, key, str(default))))
+    except Exception:
+        return default
+
+
+# --- DB 直查辅助（计数 / file_states 重置等 Web 层直操作） ---
+
+def _db_query_all(db: Any, sql: str, params: tuple = ()) -> list[dict[str, Any]] | None:
+    fn = getattr(db, "query_all", None)
+    if callable(fn):
+        for attempt in ((sql, tuple(params)), (sql, list(params)), (sql,)):
+            try:
+                return _rows(fn(*attempt))
+            except TypeError:
+                continue
+            except Exception:
+                return None
+        return None
+    conn = getattr(db, "_conn", None) or getattr(db, "conn", None) or getattr(db, "connection", None)
+    if conn is not None:
+        try:
+            cur = conn.execute(sql, tuple(params))
+            return _rows(cur.fetchall())
+        except Exception:
+            return None
+    fn = getattr(db, "execute", None)
+    if callable(fn):
+        try:
+            cur = fn(sql, tuple(params))
+            if cur is not None and hasattr(cur, "fetchall"):
+                return _rows(cur.fetchall())
+        except Exception:
+            return None
+    return None
+
+
+def _db_execute(db: Any, sql: str, params: tuple = ()) -> bool:
+    fn = getattr(db, "execute", None)
+    if callable(fn):
+        for attempt in ((sql, tuple(params)), (sql, list(params)), (sql,)):
+            try:
+                fn(*attempt)
+                return True
+            except TypeError:
+                continue
+            except Exception:
+                logger.exception("SQL 执行失败: %s", sql[:120])
+                return False
+        return False
+    conn = getattr(db, "_conn", None) or getattr(db, "conn", None) or getattr(db, "connection", None)
+    if conn is not None:
+        try:
+            conn.execute(sql, tuple(params))
+            conn.commit()
+            return True
+        except Exception:
+            logger.exception("SQL 执行失败: %s", sql[:120])
+            return False
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 核心层兜底实现（正式模块可导入时不使用）
+# ---------------------------------------------------------------------------
+
+_FALLBACK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, watch_dir TEXT,
+  target_root TEXT, strm_root TEXT, category_rules TEXT, enabled INTEGER DEFAULT 0,
+  use_ai INTEGER DEFAULT 1, dry_run INTEGER DEFAULT 1, delete_empty_dir INTEGER DEFAULT 0,
+  created TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER,
+  source_path TEXT, file_name TEXT, status TEXT, recognition_json TEXT, tmdb_id INTEGER,
+  title TEXT, season INTEGER, episode INTEGER, target_path TEXT, strm_path TEXT,
+  used_ai INTEGER DEFAULT 0, error TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS file_states (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER,
+  source_path TEXT, processed INTEGER DEFAULT 0, size INTEGER, mtime REAL, updated TEXT,
+  UNIQUE(task_id, source_path));
+CREATE TABLE IF NOT EXISTS sync_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT,
+  media_dir TEXT, strm_dir TEXT, strm_exts TEXT, metadata_exts TEXT, exclude_words TEXT,
+  enabled INTEGER DEFAULT 0, dry_run INTEGER DEFAULT 1, remove_orphans INTEGER DEFAULT 1,
+  copy_metadata INTEGER DEFAULT 1, interval_minutes INTEGER DEFAULT 0,
+  last_run_at TEXT, last_stats_json TEXT, created TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS sync_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER,
+  started_at TEXT, finished_at TEXT, status TEXT, stats_json TEXT, error TEXT);
+"""
+
+
+class _FallbackDatabase:
+    def __init__(self, path: Any) -> None:
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        self.init()
+
+    def init(self) -> None:
+        with self._lock:
+            self._conn.executescript(_FALLBACK_SCHEMA)
+            self._conn.commit()
+
+    def query_all(self, sql: str, params: Any = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(sql, tuple(params or ()))
+            return [dict(r) for r in cur.fetchall()]
+
+    def query_one(self, sql: str, params: Any = ()) -> dict[str, Any] | None:
+        rows = self.query_all(sql, params)
+        return rows[0] if rows else None
+
+    def execute(self, sql: str, params: Any = ()) -> None:
+        with self._lock:
+            self._conn.execute(sql, tuple(params or ()))
+            self._conn.commit()
+
+    def insert(self, table: str, data: dict[str, Any]) -> int:
+        names = list(data.keys())
+        sql = f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})"
+        with self._lock:
+            cur = self._conn.execute(sql, tuple(data[n] for n in names))
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+
+_TASK_COLUMNS = ["name", "watch_dir", "target_root", "strm_root", "category_rules",
+                 "enabled", "use_ai", "dry_run", "delete_empty_dir", "created", "updated"]
+_HISTORY_COLUMNS = ["task_id", "source_path", "file_name", "status", "recognition_json",
+                    "tmdb_id", "title", "season", "episode", "target_path", "strm_path",
+                    "used_ai", "error", "created"]
+
+
+def _fallback_list_tasks(db: Any) -> list[dict[str, Any]]:
+    return db.query_all("SELECT * FROM tasks ORDER BY id ASC")
+
+
+def _fallback_get_task(db: Any, task_id: int) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM tasks WHERE id=?", (task_id,))
+
+
+def _fallback_create_task(db: Any, data: dict[str, Any]) -> int:
+    row = {k: v for k, v in data.items() if k in _TASK_COLUMNS}
+    now = _now_str()
+    row.setdefault("created", now)
+    row.setdefault("updated", now)
+    return db.insert("tasks", row)
+
+
+def _fallback_update_task(db: Any, task_id: int, data: dict[str, Any]) -> None:
+    row = {k: v for k, v in data.items() if k in _TASK_COLUMNS}
+    if not row:
+        return
+    row["updated"] = _now_str()
+    sets = ", ".join(f"{k}=?" for k in row)
+    db.execute(f"UPDATE tasks SET {sets} WHERE id=?", tuple(row.values()) + (task_id,))
+
+
+def _fallback_delete_task(db: Any, task_id: int) -> None:
+    db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+
+
+def _fallback_add_history(db: Any, data: dict[str, Any]) -> int:
+    row = {k: v for k, v in data.items() if k in _HISTORY_COLUMNS}
+    row.setdefault("created", _now_str())
+    return db.insert("history", row)
+
+
+def _fallback_list_history(db: Any, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    return db.query_all("SELECT * FROM history ORDER BY id DESC LIMIT ? OFFSET ?", (int(limit), int(offset)))
+
+
+def _fallback_get_history(db: Any, history_id: int) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM history WHERE id=?", (history_id,))
+
+
+_SYNC_TASK_COLUMNS = ["name", "media_dir", "strm_dir", "strm_exts", "metadata_exts",
+                      "exclude_words", "enabled", "dry_run", "remove_orphans",
+                      "copy_metadata", "interval_minutes", "last_run_at",
+                      "last_stats_json", "created", "updated"]
+
+
+def _fallback_list_sync_tasks(db: Any) -> list[dict[str, Any]]:
+    return db.query_all("SELECT * FROM sync_tasks ORDER BY id ASC")
+
+
+def _fallback_get_sync_task(db: Any, task_id: int) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM sync_tasks WHERE id=?", (task_id,))
+
+
+def _fallback_create_sync_task(db: Any, data: dict[str, Any]) -> int:
+    row = {k: v for k, v in data.items() if k in _SYNC_TASK_COLUMNS}
+    now = _now_str()
+    row.setdefault("created", now)
+    row.setdefault("updated", now)
+    return db.insert("sync_tasks", row)
+
+
+def _fallback_update_sync_task(db: Any, task_id: int, data: dict[str, Any]) -> None:
+    row = {k: v for k, v in data.items() if k in _SYNC_TASK_COLUMNS}
+    if not row:
+        return
+    row["updated"] = _now_str()
+    sets = ", ".join(f"{k}=?" for k in row)
+    db.execute(f"UPDATE sync_tasks SET {sets} WHERE id=?", tuple(row.values()) + (task_id,))
+
+
+def _fallback_delete_sync_task(db: Any, task_id: int) -> None:
+    db.execute("DELETE FROM sync_runs WHERE task_id=?", (task_id,))
+    db.execute("DELETE FROM sync_tasks WHERE id=?", (task_id,))
+
+
+def _fallback_list_sync_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    return db.query_all(
+        "SELECT * FROM sync_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
+        (int(task_id), int(limit)),
+    )
+
+
+def _fallback_get_sync_run(db: Any, run_id: int) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM sync_runs WHERE id=?", (run_id,))
+
+
+class _FallbackCipher:
+    """Fernet 加密兜底；cryptography 缺失时退化为带密钥的异或混淆（仅应急）。"""
+
+    def __init__(self, data_dir: Any) -> None:
+        self.key_path = Path(data_dir) / "secret.key"
+        self.key_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.key_path.exists():
+            self._key = self.key_path.read_bytes().strip()
+        else:
+            try:
+                from cryptography.fernet import Fernet
+
+                self._key = Fernet.generate_key()
+            except Exception:
+                self._key = secrets.token_bytes(32)
+            self.key_path.write_bytes(self._key)
+            try:
+                os.chmod(self.key_path, 0o600)
+            except Exception:
+                pass
+        self._fernet = None
+        try:
+            from cryptography.fernet import Fernet
+
+            self._fernet = Fernet(self._key)
+        except Exception:
+            self._fernet = None
+
+    def encrypt(self, text: str) -> str:
+        if self._fernet is not None:
+            return self._fernet.encrypt(text.encode()).decode()
+        import base64
+
+        raw = text.encode()
+        x = bytes(b ^ self._key[i % len(self._key)] for i, b in enumerate(raw))
+        return "xor:" + base64.b64encode(x).decode()
+
+    def decrypt(self, token: str) -> str:
+        if token.startswith("xor:"):
+            import base64
+
+            raw = base64.b64decode(token[4:])
+            return bytes(b ^ self._key[i % len(self._key)] for i, b in enumerate(raw)).decode()
+        if self._fernet is not None:
+            return self._fernet.decrypt(token.encode()).decode()
+        return token
+
+    encrypt_text = encrypt
+    decrypt_text = decrypt
+
+
+class _FallbackSettings:
+    def __init__(self, db: Any, cipher: Any) -> None:
+        self._db = db
+        self._cipher = cipher
+
+    def get(self, key: str, default: str = "") -> str:
+        row = self._db.query_one("SELECT value FROM settings WHERE key=?", (key,))
+        if not row or row.get("value") is None:
+            return default
+        return str(row["value"])
+
+    def set(self, key: str, value: str) -> None:
+        self._db.execute(
+            "INSERT INTO settings (key, value, updated) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
+            (key, str(value), _now_str()),
+        )
+
+    def get_secret(self, key: str) -> str:
+        raw = self.get(key, "")
+        if raw.startswith("enc:"):
+            try:
+                return self._cipher.decrypt(raw[4:])
+            except Exception:
+                return ""
+        return raw
+
+    def set_secret(self, key: str, value: str) -> None:
+        self.set(key, "enc:" + self._cipher.encrypt(value))
+
+    def get_int(self, key: str, default: int = 0) -> int:
+        try:
+            return int(float(self.get(key, str(default))))
+        except Exception:
+            return default
+
+    def get_bool(self, key: str, default: bool = False) -> bool:
+        raw = self.get(key, "")
+        if raw == "":
+            return default
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+_FALLBACK_DEFAULT_SETTINGS: dict[str, str] = {
+    "tmdb_api_key": "", "ai_base_url": "https://api.openai.com/v1", "ai_model": "",
+    "ai_api_key": "", "emby_url": "", "emby_api_key": "", "tg_bot_token": "",
+    "tg_chat_id": "", "web_username": "", "web_password_hash": "",
+    "poll_interval_sec": "300", "max_files_per_run": "50", "session_secret": "",
+}
+
+
+@dataclasses.dataclass
+class _ParsedName:
+    title: str = ""
+    year: int | None = None
+    season: int | None = None
+    episode: int | None = None
+    media_type_hint: str = "movie"
+    resolution: str = ""
+    source: str = ""
+    release_group: str = ""
+    raw: str = ""
+
+
+_TMDB_HINT_RE = re.compile(r"\{tmdb[-= ]?(\d+)\}", re.IGNORECASE)
+_SE_RE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
+_EP_RE = re.compile(r"第\s*(\d{1,3})\s*[集话期]")
+_YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
+_RES_RE = re.compile(r"(2160p|1080p|720p|480p|4K|8K)", re.IGNORECASE)
+_SRC_RE = re.compile(r"(WEB-DL|WEBRip|BluRay|BDRip|HDTV|HDRip|DVDRip|REMUX)", re.IGNORECASE)
+
+
+def _fallback_extract_tmdb_hint(path: str, folder_hint: str = "") -> dict | None:
+    for text in (path or "", folder_hint or ""):
+        m = _TMDB_HINT_RE.search(text)
+        if m:
+            return {"tmdb_id": int(m.group(1)), "media_type": None, "season": None}
+    return None
+
+
+def _fallback_parse_filename(file_name: str, folder_hint: str = "") -> _ParsedName:
+    raw = file_name or ""
+    stem = Path(raw).stem if raw else ""
+    work = _TMDB_HINT_RE.sub(" ", stem)
+    parsed = _ParsedName(raw=raw)
+    m = _SE_RE.search(work)
+    if m:
+        parsed.season, parsed.episode = int(m.group(1)), int(m.group(2))
+        parsed.media_type_hint = "tv"
+        work = work[: m.start()] + " " + work[m.end():]
+    else:
+        m2 = _EP_RE.search(work)
+        if m2:
+            parsed.episode = int(m2.group(1))
+            parsed.media_type_hint = "tv"
+            work = work[: m2.start()] + " " + work[m2.end():]
+    ym = _YEAR_RE.search(work)
+    if ym:
+        parsed.year = int(ym.group(1))
+    rm = _RES_RE.search(work)
+    if rm:
+        parsed.resolution = rm.group(1)
+    sm = _SRC_RE.search(work)
+    if sm:
+        parsed.source = sm.group(1)
+    gm = re.search(r"-([A-Za-z0-9]+)$", work.strip())
+    if gm:
+        parsed.release_group = gm.group(1)
+        work = work[: gm.start()]
+    cut = len(work)
+    for pat in (_YEAR_RE, _RES_RE, _SRC_RE):
+        mm = pat.search(work)
+        if mm:
+            cut = min(cut, mm.start())
+    title = work[:cut]
+    title = re.sub(r"[._\[\]()]+", " ", title)
+    title = re.sub(r"\s+", " ", title).strip(" -")
+    parsed.title = title or stem
+    return parsed
+
+
+class _FallbackTMDBClient:
+    def __init__(self, api_key: str = "") -> None:
+        self.api_key = api_key
+
+
+class _FallbackAIClient:
+    def __init__(self, base_url: str = "", model: str = "", api_key: str = "") -> None:
+        self.base_url, self.model, self.api_key = base_url, model, api_key
+
+
+async def _fallback_recognize(file_name: str, folder_hint: Any = None, tmdb: Any = None,
+                              ai: Any = None, use_ai: bool = True) -> SimpleNamespace:
+    parsed = _fallback_parse_filename(file_name, folder_hint if isinstance(folder_hint, str) else "")
+    return SimpleNamespace(
+        parsed=parsed, ai_result=None, match=None, confidence=0.0, used_ai=False,
+        season=parsed.season, episode=parsed.episode,
+        note="核心识别引擎未就绪（Web 层兜底实现，仅规则解析）",
+    )
+
+
+def _fallback_default_category_rules() -> dict[str, str]:
+    return {"movie": "电影", "tv": "剧集", "anime": "国漫", "documentary": "纪录片"}
+
+
+def _fallback_category_for(match: Any = None, rules: Any = None, **kw: Any) -> str:
+    media_type = kw.get("media_type") or ""
+    md = _obj_to_dict(match) or {}
+    media_type = media_type or md.get("media_type") or "movie"
+    if isinstance(rules, dict) and rules.get(media_type):
+        return str(rules[media_type])
+    return "剧集" if media_type == "tv" else "电影"
+
+
+def _fallback_build_target_relpath(*args: Any, **kw: Any) -> str:
+    title = str(kw.get("title") or "")
+    year = kw.get("year")
+    season, episode = kw.get("season"), kw.get("episode")
+    media_type = str(kw.get("media_type") or "movie")
+    category = str(kw.get("category") or ("剧集" if media_type == "tv" else "电影"))
+    file_name = str(kw.get("file_name") or "")
+    md = _obj_to_dict(kw.get("match")) or {}
+    pd = _obj_to_dict(kw.get("parsed")) or {}
+    title = title or str(md.get("title") or pd.get("title") or "未命名")
+    year = year or md.get("year") or pd.get("year")
+    folder = f"{title} ({year})" if year else title
+    ext = Path(file_name).suffix if file_name else ""
+    if media_type == "tv" and season is not None and episode is not None:
+        return f"{category}/{folder}/Season {int(season):02d}/{title} - S{int(season):02d}E{int(episode):02d}{ext}"
+    return f"{category}/{folder}/{file_name or title}"
+
+
+async def _fallback_process_task(task: Any, db: Any, settings: Any) -> list[dict[str, Any]]:
+    t = _row(task) or {}
+    watch = Path(str(t.get("watch_dir") or ""))
+    if not str(watch) or not watch.is_dir():
+        return []
+    max_files = sget_int(settings, "max_files_per_run", 50)
+    if max_files <= 0:
+        max_files = 50
+    try:
+        files = sorted(p for p in watch.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTS)
+    except Exception:
+        return []
+    results: list[dict[str, Any]] = []
+    for p in files[:max_files]:
+        src = str(p)
+        rows = _db_query_all(db, "SELECT processed FROM file_states WHERE task_id=? AND source_path=?",
+                             (t.get("id"), src))
+        if rows and _truthy(rows[0].get("processed")):
+            continue
+        rec = await _fallback_recognize(p.name, p.parent.name, None, None,
+                                        use_ai=_truthy(t.get("use_ai", 1)))
+        parsed = rec.parsed
+        if rec.match is not None:
+            status = "success"
+        elif _truthy(t.get("dry_run", 1)):
+            status = "dry_run"
+        else:
+            status = "unmatched"
+        rec_json = json.dumps({"parsed": dataclasses.asdict(parsed), "note": rec.note},
+                              ensure_ascii=False, default=str)
+        _db_execute(
+            db,
+            "INSERT INTO history (task_id, source_path, file_name, status, recognition_json, "
+            "tmdb_id, title, season, episode, target_path, strm_path, used_ai, error, created) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (t.get("id"), src, p.name, status, rec_json, None, parsed.title,
+             parsed.season, parsed.episode, "", "", 0, "", _now_str()),
+        )
+        if rows:
+            _db_execute(db, "UPDATE file_states SET processed=1, updated=? WHERE task_id=? AND source_path=?",
+                        (_now_str(), t.get("id"), src))
+        else:
+            _db_execute(db, "INSERT INTO file_states (task_id, source_path, processed, updated) VALUES (?, ?, 1, ?)",
+                        (t.get("id"), src, _now_str()))
+        results.append({"file_name": p.name, "status": status, "source_path": src})
+    return results
+
+
+async def _fallback_run_once(db: Any, settings: Any) -> dict[str, Any]:
+    tasks = [t for t in _list_tasks(db) if _truthy(t.get("enabled"))]
+    total = 0
+    for t in tasks:
+        total += len(await _fallback_process_task(t, db, settings))
+    return {"tasks": len(tasks), "processed": total}
+
+
+# ---------------------------------------------------------------------------
+# 核心层导入（失败则启用兜底）
+# ---------------------------------------------------------------------------
+
+def _load_core(module_name: str, names: list[str]) -> dict[str, Any] | None:
+    mod = None
+    candidates: list[tuple[str, str | None]] = []
+    if __package__:
+        candidates.append((f".{module_name}", __package__))
+    candidates.append((f"app.{module_name}", None))
+    for cand, pkg in candidates:
+        try:
+            mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
+            break
+        except Exception:
+            mod = None
+    if mod is None:
+        return None
+    out: dict[str, Any] = {}
+    for n in names:
+        if not hasattr(mod, n):
+            logger.warning("核心模块 app.%s 缺少 %s，使用兜底", module_name, n)
+            return None
+        out[n] = getattr(mod, n)
+    return out
+
+
+_core_db = _load_core("db", ["Database", "list_tasks", "get_task", "create_task", "update_task",
+                             "delete_task", "add_history", "list_history", "get_history"])
+if _core_db:
+    Database = _core_db["Database"]
+    list_tasks = _core_db["list_tasks"]
+    get_task = _core_db["get_task"]
+    create_task = _core_db["create_task"]
+    update_task = _core_db["update_task"]
+    delete_task = _core_db["delete_task"]
+    add_history = _core_db["add_history"]
+    list_history = _core_db["list_history"]
+    get_history = _core_db["get_history"]
+else:
+    logger.warning("app.db 未就绪，使用 Web 层兜底实现")
+    Database = _FallbackDatabase
+    list_tasks = _fallback_list_tasks
+    get_task = _fallback_get_task
+    create_task = _fallback_create_task
+    update_task = _fallback_update_task
+    delete_task = _fallback_delete_task
+    add_history = _fallback_add_history
+    list_history = _fallback_list_history
+    get_history = _fallback_get_history
+
+_core_config = _load_core("config", ["SettingsStore", "DEFAULT_SETTINGS"])
+if _core_config:
+    SettingsStore = _core_config["SettingsStore"]
+    DEFAULT_SETTINGS = _core_config["DEFAULT_SETTINGS"]
+else:
+    logger.warning("app.config 未就绪，使用 Web 层兜底实现")
+    SettingsStore = _FallbackSettings
+    DEFAULT_SETTINGS = _FALLBACK_DEFAULT_SETTINGS
+
+_core_crypto = _load_core("crypto", ["CredentialCipher"])
+if _core_crypto:
+    CredentialCipher = _core_crypto["CredentialCipher"]
+else:
+    logger.warning("app.crypto 未就绪，使用 Web 层兜底实现")
+    CredentialCipher = _FallbackCipher
+
+_core_parser = _load_core("parser", ["parse_filename", "extract_tmdb_hint"])
+if _core_parser:
+    parse_filename = _core_parser["parse_filename"]
+    extract_tmdb_hint = _core_parser["extract_tmdb_hint"]
+else:
+    logger.warning("app.parser 未就绪，使用 Web 层兜底实现")
+    parse_filename = _fallback_parse_filename
+    extract_tmdb_hint = _fallback_extract_tmdb_hint
+
+_core_tmdb = _load_core("tmdb", ["TMDBClient"])
+TMDBClient = _core_tmdb["TMDBClient"] if _core_tmdb else _FallbackTMDBClient
+if not _core_tmdb:
+    logger.warning("app.tmdb 未就绪，使用 Web 层兜底实现")
+
+_core_ai = _load_core("ai", ["AIClient"])
+AIClient = _core_ai["AIClient"] if _core_ai else _FallbackAIClient
+if not _core_ai:
+    logger.warning("app.ai 未就绪，使用 Web 层兜底实现")
+
+_core_recognize = _load_core("recognize", ["recognize"])
+recognize = _core_recognize["recognize"] if _core_recognize else _fallback_recognize
+if not _core_recognize:
+    logger.warning("app.recognize 未就绪，使用 Web 层兜底实现")
+
+_core_archiver = _load_core("archiver", ["default_category_rules", "build_target_relpath", "category_for"])
+if _core_archiver:
+    default_category_rules = _core_archiver["default_category_rules"]
+    build_target_relpath = _core_archiver["build_target_relpath"]
+    category_for = _core_archiver["category_for"]
+else:
+    logger.warning("app.archiver 未就绪，使用 Web 层兜底实现")
+    default_category_rules = _fallback_default_category_rules
+    build_target_relpath = _fallback_build_target_relpath
+    category_for = _fallback_category_for
+
+_core_watcher = _load_core("watcher", ["process_task", "run_once"])
+if _core_watcher:
+    process_task = _core_watcher["process_task"]
+    run_once = _core_watcher["run_once"]
+else:
+    logger.warning("app.watcher 未就绪，使用 Web 层兜底实现")
+    process_task = _fallback_process_task
+    run_once = _fallback_run_once
+
+CORE_READY = {
+    "db": bool(_core_db), "config": bool(_core_config), "crypto": bool(_core_crypto),
+    "parser": bool(_core_parser), "tmdb": bool(_core_tmdb), "ai": bool(_core_ai),
+    "recognize": bool(_core_recognize), "archiver": bool(_core_archiver),
+    "watcher": bool(_core_watcher),
+}
+
+# --- STRM 同步模块（db 同步 CRUD + syncer 引擎） ---
+_core_sync_db = _load_core("db", ["list_sync_tasks", "get_sync_task", "create_sync_task",
+                                  "update_sync_task", "delete_sync_task",
+                                  "list_sync_runs", "get_sync_run"])
+if _core_sync_db:
+    list_sync_tasks = _core_sync_db["list_sync_tasks"]
+    get_sync_task = _core_sync_db["get_sync_task"]
+    create_sync_task = _core_sync_db["create_sync_task"]
+    update_sync_task = _core_sync_db["update_sync_task"]
+    delete_sync_task = _core_sync_db["delete_sync_task"]
+    list_sync_runs = _core_sync_db["list_sync_runs"]
+    get_sync_run = _core_sync_db["get_sync_run"]
+else:
+    logger.warning("app.db 同步 CRUD 未就绪，使用 Web 层兜底实现")
+    list_sync_tasks = _fallback_list_sync_tasks
+    get_sync_task = _fallback_get_sync_task
+    create_sync_task = _fallback_create_sync_task
+    update_sync_task = _fallback_update_sync_task
+    delete_sync_task = _fallback_delete_sync_task
+    list_sync_runs = _fallback_list_sync_runs
+    get_sync_run = _fallback_get_sync_run
+
+_core_syncer = _load_core("syncer", ["scan_and_sync", "start_sync", "is_due",
+                                     "scheduler_loop", "trigger_sync_for_path",
+                                     "parse_exts", "VIDEO_EXT_TEMPLATE",
+                                     "AUDIO_EXT_TEMPLATE", "METADATA_EXT_TEMPLATE"])
+if _core_syncer:
+    scan_and_sync = _core_syncer["scan_and_sync"]
+    start_sync = _core_syncer["start_sync"]
+    sync_is_due = _core_syncer["is_due"]
+    sync_scheduler_loop = _core_syncer["scheduler_loop"]
+    trigger_sync_for_path = _core_syncer["trigger_sync_for_path"]
+    sync_parse_exts = _core_syncer["parse_exts"]
+    VIDEO_EXT_TEMPLATE = _core_syncer["VIDEO_EXT_TEMPLATE"]
+    AUDIO_EXT_TEMPLATE = _core_syncer["AUDIO_EXT_TEMPLATE"]
+    METADATA_EXT_TEMPLATE = _core_syncer["METADATA_EXT_TEMPLATE"]
+else:
+    logger.warning("app.syncer 未就绪，STRM 同步功能不可用")
+    scan_and_sync = None
+    start_sync = None
+    sync_is_due = None
+    sync_scheduler_loop = None
+    trigger_sync_for_path = None
+    sync_parse_exts = None
+    VIDEO_EXT_TEMPLATE = "mkv;mp4;avi;ts;m2ts;mov;wmv;flv;webm;m4v;mpg;mpeg;rmvb"
+    AUDIO_EXT_TEMPLATE = "mp3;flac;wav;aac;mka;ogg;wma;dsf;dff;m4b"
+    METADATA_EXT_TEMPLATE = "nfo;jpg;jpeg;png;webp;ass;srt;ssa;sup;vtt"
+
+SYNC_READY = bool(_core_syncer)
+CORE_READY["syncer"] = SYNC_READY
+
+# --- 115 秒传模块（db rapid/clean CRUD + p115 客户端 + rapid 引擎） ---
+# db 层契约函数（子代理 B）未就绪时启用本文件兜底实现（建 rapid_*/clean_* 表，
+# 与同步兜底同风格）；正式函数可导入后自动切换，兜底停用。
+
+_RAPID_TASK_COLUMNS = ["name", "source_dir", "target_cid", "target_path",
+                       "enabled", "dry_run", "delete_source", "upload_fallback",
+                       "interval_minutes", "last_run_at", "created_at", "updated_at"]
+_CLEAN_TASK_COLUMNS = ["name", "root_cid", "root_path", "clean_recycle",
+                       "clean_empty_dirs", "enabled", "daily_time", "max_delete",
+                       "last_run_date", "created_at", "updated_at"]
+
+_RAPID_SCHEMA = """
+CREATE TABLE IF NOT EXISTS rapid_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT,
+  source_dir TEXT, target_cid TEXT, target_path TEXT, enabled INTEGER DEFAULT 0,
+  dry_run INTEGER DEFAULT 1, delete_source INTEGER DEFAULT 0,
+  upload_fallback INTEGER DEFAULT 0, interval_minutes INTEGER DEFAULT 0,
+  last_run_at TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS rapid_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER,
+  started_at TEXT, finished_at TEXT, status TEXT, total INTEGER DEFAULT 0,
+  rapid_ok INTEGER DEFAULT 0, uploaded INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0,
+  need_upload INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, message TEXT);
+CREATE TABLE IF NOT EXISTS rapid_history (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER,
+  run_id INTEGER, file_name TEXT, rel_path TEXT, size INTEGER, sha1 TEXT, preid TEXT,
+  status TEXT, target_path TEXT, pickcode TEXT, duration_ms INTEGER, error TEXT,
+  created_at TEXT);
+CREATE TABLE IF NOT EXISTS rapid_states (task_id INTEGER, rel_path TEXT, size INTEGER,
+  mtime_ns INTEGER, sha1 TEXT, preid TEXT, status TEXT, updated_at TEXT,
+  PRIMARY KEY (task_id, rel_path));
+CREATE TABLE IF NOT EXISTS clean_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT,
+  root_cid TEXT, root_path TEXT, clean_recycle INTEGER DEFAULT 1,
+  clean_empty_dirs INTEGER DEFAULT 0, enabled INTEGER DEFAULT 0, daily_time TEXT,
+  max_delete INTEGER DEFAULT 0, last_run_date TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS clean_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER,
+  started_at TEXT, finished_at TEXT, status TEXT, dry_run INTEGER DEFAULT 0,
+  recycle_count INTEGER DEFAULT 0, recycle_cleaned INTEGER DEFAULT 0,
+  empty_dirs_found INTEGER DEFAULT 0, empty_dirs_deleted INTEGER DEFAULT 0, message TEXT);
+CREATE INDEX IF NOT EXISTS idx_rapid_runs_task ON rapid_runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_rapid_history_task ON rapid_history(task_id);
+CREATE INDEX IF NOT EXISTS idx_clean_runs_task ON clean_runs(task_id);
+"""
+
+
+def _utc_now_iso() -> str:
+    from datetime import timezone
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _ensure_rapid_tables(db: Any) -> None:
+    fn = getattr(db, "executescript", None)
+    if callable(fn):
+        try:
+            fn(_RAPID_SCHEMA)
+            return
+        except Exception:
+            logger.exception("rapid 建表失败")
+            return
+    for stmt in _RAPID_SCHEMA.split(";"):
+        stmt = stmt.strip()
+        if stmt:
+            _db_execute(db, stmt)
+
+
+def _rapid_insert(db: Any, table: str, data: dict[str, Any]) -> int:
+    names = list(data.keys())
+    sql = f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})"
+    fn = getattr(db, "execute", None)
+    if callable(fn):
+        for attempt in ((sql, tuple(data[n] for n in names)), (sql, [data[n] for n in names])):
+            try:
+                res = fn(*attempt)
+                if isinstance(res, int) and res:
+                    return res
+                break
+            except TypeError:
+                continue
+    rows = _db_query_all(db, "SELECT last_insert_rowid() AS id")
+    return int(rows[0]["id"]) if rows else 0
+
+
+def _fallback_list_rapid_tasks(db: Any) -> list[dict[str, Any]]:
+    _ensure_rapid_tables(db)
+    return _db_query_all(db, "SELECT * FROM rapid_tasks ORDER BY id ASC") or []
+
+
+def _fallback_get_rapid_task(db: Any, task_id: int) -> dict[str, Any] | None:
+    _ensure_rapid_tables(db)
+    rows = _db_query_all(db, "SELECT * FROM rapid_tasks WHERE id=?", (int(task_id),))
+    return rows[0] if rows else None
+
+
+def _fallback_create_rapid_task(db: Any, data: dict[str, Any]) -> int:
+    _ensure_rapid_tables(db)
+    row = {k: v for k, v in data.items() if k in _RAPID_TASK_COLUMNS}
+    now = _utc_now_iso()
+    row.setdefault("created_at", now)
+    row.setdefault("updated_at", now)
+    return _rapid_insert(db, "rapid_tasks", row)
+
+
+def _fallback_update_rapid_task(db: Any, task_id: int, data: dict[str, Any]) -> None:
+    _ensure_rapid_tables(db)
+    row = {k: v for k, v in data.items() if k in _RAPID_TASK_COLUMNS}
+    if not row:
+        return
+    row["updated_at"] = _utc_now_iso()
+    sets = ", ".join(f"{k}=?" for k in row)
+    _db_execute(db, f"UPDATE rapid_tasks SET {sets} WHERE id=?",
+                tuple(row.values()) + (int(task_id),))
+
+
+def _fallback_delete_rapid_task(db: Any, task_id: int) -> None:
+    _ensure_rapid_tables(db)
+    _db_execute(db, "DELETE FROM rapid_history WHERE task_id=?", (int(task_id),))
+    _db_execute(db, "DELETE FROM rapid_runs WHERE task_id=?", (int(task_id),))
+    _db_execute(db, "DELETE FROM rapid_tasks WHERE id=?", (int(task_id),))
+
+
+def _fallback_list_rapid_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    _ensure_rapid_tables(db)
+    return _db_query_all(
+        db, "SELECT * FROM rapid_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
+        (int(task_id), int(limit))) or []
+
+
+def _fallback_list_rapid_history(db: Any, task_id: int | None = None,
+                                 limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
+    _ensure_rapid_tables(db)
+    if task_id is None:
+        return _db_query_all(
+            db, "SELECT * FROM rapid_history ORDER BY id DESC LIMIT ? OFFSET ?",
+            (int(limit), int(offset))) or []
+    return _db_query_all(
+        db, "SELECT * FROM rapid_history WHERE task_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+        (int(task_id), int(limit), int(offset))) or []
+
+
+def _fallback_rapid_counts(db: Any) -> dict[str, int]:
+    _ensure_rapid_tables(db)
+    from datetime import timezone
+
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    def _count(sql: str, params: tuple = ()) -> int:
+        rows = _db_query_all(db, sql, params)
+        return _to_int(rows[0].get("c"), 0) or 0 if rows else 0
+
+    return {
+        "total_success": _count(
+            "SELECT COUNT(*) AS c FROM rapid_history WHERE status='rapid_ok'"),
+        "today_success": _count(
+            "SELECT COUNT(*) AS c FROM rapid_history WHERE status='rapid_ok' "
+            "AND substr(created_at,1,10)=?", (today,)),
+        "need_upload": _count(
+            "SELECT COUNT(*) AS c FROM rapid_states WHERE status='need_upload'"),
+    }
+
+
+def _fallback_list_clean_tasks(db: Any) -> list[dict[str, Any]]:
+    _ensure_rapid_tables(db)
+    return _db_query_all(db, "SELECT * FROM clean_tasks ORDER BY id ASC") or []
+
+
+def _fallback_get_clean_task(db: Any, task_id: int) -> dict[str, Any] | None:
+    _ensure_rapid_tables(db)
+    rows = _db_query_all(db, "SELECT * FROM clean_tasks WHERE id=?", (int(task_id),))
+    return rows[0] if rows else None
+
+
+def _fallback_create_clean_task(db: Any, data: dict[str, Any]) -> int:
+    _ensure_rapid_tables(db)
+    row = {k: v for k, v in data.items() if k in _CLEAN_TASK_COLUMNS}
+    now = _utc_now_iso()
+    row.setdefault("created_at", now)
+    row.setdefault("updated_at", now)
+    return _rapid_insert(db, "clean_tasks", row)
+
+
+def _fallback_update_clean_task(db: Any, task_id: int, data: dict[str, Any]) -> None:
+    _ensure_rapid_tables(db)
+    row = {k: v for k, v in data.items() if k in _CLEAN_TASK_COLUMNS}
+    if not row:
+        return
+    row["updated_at"] = _utc_now_iso()
+    sets = ", ".join(f"{k}=?" for k in row)
+    _db_execute(db, f"UPDATE clean_tasks SET {sets} WHERE id=?",
+                tuple(row.values()) + (int(task_id),))
+
+
+def _fallback_delete_clean_task(db: Any, task_id: int) -> None:
+    _ensure_rapid_tables(db)
+    _db_execute(db, "DELETE FROM clean_runs WHERE task_id=?", (int(task_id),))
+    _db_execute(db, "DELETE FROM clean_tasks WHERE id=?", (int(task_id),))
+
+
+def _fallback_list_clean_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    _ensure_rapid_tables(db)
+    return _db_query_all(
+        db, "SELECT * FROM clean_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
+        (int(task_id), int(limit))) or []
+
+
+def _load_module_attr(module_names: list[str], attr: str) -> Any:
+    for name in module_names:
+        try:
+            mod = importlib.import_module(name)
+        except Exception:
+            continue
+        if hasattr(mod, attr):
+            return getattr(mod, attr)
+    return None
+
+
+def _load_db_fn(names: list[str], fallback: Any) -> Any:
+    """逐函数加载 db 层实现：正式函数存在即用，缺失才用兜底（计数函数兼容 get_rapid_stats 名）。"""
+    for name in names:
+        fn = _load_module_attr(["app.db", "db"], name)
+        if fn is not None:
+            return fn
+    logger.warning("app.db 缺少 %s，使用 Web 层兜底实现", "/".join(names))
+    return fallback
+
+
+create_rapid_task = _load_db_fn(["create_rapid_task"], _fallback_create_rapid_task)
+list_rapid_tasks = _load_db_fn(["list_rapid_tasks"], _fallback_list_rapid_tasks)
+get_rapid_task = _load_db_fn(["get_rapid_task"], _fallback_get_rapid_task)
+update_rapid_task = _load_db_fn(["update_rapid_task"], _fallback_update_rapid_task)
+delete_rapid_task = _load_db_fn(["delete_rapid_task"], _fallback_delete_rapid_task)
+list_rapid_runs = _load_db_fn(["list_rapid_runs"], _fallback_list_rapid_runs)
+list_rapid_history = _load_db_fn(["list_rapid_history"], _fallback_list_rapid_history)
+rapid_counts = _load_db_fn(["rapid_counts", "get_rapid_stats"], _fallback_rapid_counts)
+create_clean_task = _load_db_fn(["create_clean_task"], _fallback_create_clean_task)
+list_clean_tasks = _load_db_fn(["list_clean_tasks"], _fallback_list_clean_tasks)
+get_clean_task = _load_db_fn(["get_clean_task"], _fallback_get_clean_task)
+update_clean_task = _load_db_fn(["update_clean_task"], _fallback_update_clean_task)
+delete_clean_task = _load_db_fn(["delete_clean_task"], _fallback_delete_clean_task)
+list_clean_runs = _load_db_fn(["list_clean_runs"], _fallback_list_clean_runs)
+
+RAPID_DB_READY = create_rapid_task is not _fallback_create_rapid_task
+CORE_READY["rapid_db"] = RAPID_DB_READY
+
+
+def _p115_stub(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("115 客户端模块未就绪")
+
+
+def _rapid_stub(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("秒传模块未就绪")
+
+
+class _P115ErrorStub(Exception):
+    pass
+
+
+p115_qr_token = _load_module_attr(["app.clients.p115", "clients.p115"], "qr_token") or _p115_stub
+p115_qr_status = _load_module_attr(["app.clients.p115", "clients.p115"], "qr_status") or _p115_stub
+p115_qr_login = _load_module_attr(["app.clients.p115", "clients.p115"], "qr_login") or _p115_stub
+P115Client = _load_module_attr(["app.clients.p115", "clients.p115"], "P115Client")
+P115Error = _load_module_attr(["app.clients.p115", "clients.p115"], "P115Error") or _P115ErrorStub
+P115_READY = P115Client is not None and p115_qr_token is not _p115_stub
+if not P115_READY:
+    logger.warning("app.clients.p115 未就绪，115 扫码登录不可用")
+
+rapid_run_task = _load_module_attr(["app.rapid", "rapid"], "run_rapid_task") or _rapid_stub
+rapid_run_clean = _load_module_attr(["app.rapid", "rapid"], "run_clean_task") or _rapid_stub
+rapid_import_codes = _load_module_attr(["app.rapid", "rapid"], "import_codes") or _rapid_stub
+rapid_export_codes = _load_module_attr(["app.rapid", "rapid"], "export_codes") or _rapid_stub
+rapid_run_due = _load_module_attr(["app.rapid", "rapid"], "run_due") or _rapid_stub
+rapid_make_client = _load_module_attr(["app.rapid", "rapid"], "make_client") or _rapid_stub
+RAPID_READY = rapid_run_task is not _rapid_stub
+if not RAPID_READY:
+    logger.warning("app.rapid 未就绪，秒传引擎不可用")
+CORE_READY["p115"] = P115_READY
+CORE_READY["rapid"] = RAPID_READY
+
+
+def _alias(t: dict[str, Any], *keys: str, default: Any = "") -> Any:
+    for k in keys:
+        v = t.get(k)
+        if v not in (None, ""):
+            return v
+    return default
+
+
+def _normalize_rapid_task(t: dict[str, Any]) -> dict[str, Any]:
+    t = dict(t)
+    out: dict[str, Any] = {
+        "id": _to_int(t.get("id"), 0) or 0,
+        "name": str(t.get("name") or ""),
+        "source_dir": str(_alias(t, "source_dir", "src_dir", "watch_dir", "local_dir")),
+        "target_cid": str(_alias(t, "target_cid", "cid", "dest_cid", "target_id", default="0")),
+        "target_path": str(_alias(t, "target_path", "dest_path", default="/")),
+        "enabled": 1 if _truthy(t.get("enabled")) else 0,
+        "dry_run": 1 if _truthy(t.get("dry_run", 1)) else 0,
+        "delete_source": 1 if _truthy(_alias(t, "delete_source", "delete_after_success",
+                                             "remove_source", default=0)) else 0,
+        "upload_fallback": 1 if _truthy(_alias(t, "upload_fallback", "upload_on_miss",
+                                               "normal_upload", default=0)) else 0,
+        "interval_minutes": _to_int(_alias(t, "interval_minutes", "interval", default=0), 0) or 0,
+        "last_run_at": str(t.get("last_run_at") or ""),
+        "last_stats_json": str(t.get("last_stats_json") or ""),
+        "created": str(_alias(t, "created_at", "created", default="")),
+        "updated": str(_alias(t, "updated_at", "updated", default="")),
+    }
+    return out
+
+
+def _normalize_clean_task(t: dict[str, Any]) -> dict[str, Any]:
+    t = dict(t)
+    return {
+        "id": _to_int(t.get("id"), 0) or 0,
+        "name": str(t.get("name") or ""),
+        "root_cid": str(_alias(t, "root_cid", "cid", "root_id", default="0")),
+        "root_path": str(_alias(t, "root_path", "path", default="/")),
+        "clean_recycle": 1 if _truthy(_alias(t, "clean_recycle", "recycle",
+                                             "clean_trash", default=0)) else 0,
+        "clear_dirs": 1 if _truthy(_alias(t, "clean_empty_dirs", "clear_dirs", "empty_dirs",
+                                          "clear_empty_dirs", "clear_dir", default=0)) else 0,
+        "enabled": 1 if _truthy(t.get("enabled")) else 0,
+        "daily_time": str(_alias(t, "daily_time", "run_time", "time")),
+        "max_items": _to_int(_alias(t, "max_delete", "max_items", "limit", "max_count",
+                                    default=0), 0) or 0,
+        "last_run_at": str(_alias(t, "last_run_at", "last_run_date", default="")),
+        "created": str(t.get("created") or ""),
+        "updated": str(t.get("updated") or ""),
+    }
+
+
+def _list_rapid_tasks(db: Any) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_rapid_tasks, [((db,), {}), ((), {"db": db}), ((), {})])
+    except Exception:
+        logger.exception("list_rapid_tasks 调用失败")
+        return []
+    return [_normalize_rapid_task(t) for t in _rows(res)]
+
+
+def _get_rapid_task_pair(db: Any, task_id: int) -> tuple[Any, dict[str, Any] | None]:
+    try:
+        raw = _call(get_rapid_task, [((db, task_id), {}),
+                                     ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+    except Exception:
+        logger.exception("get_rapid_task 调用失败")
+        return None, None
+    d = _row(raw)
+    return raw, (_normalize_rapid_task(d) if d else None)
+
+
+def _create_rapid_task(db: Any, data: dict[str, Any]) -> Any:
+    return _call(create_rapid_task, [((db, data), {}), ((db,), dict(data)), ((data,), {}),
+                                     ((), {**data, "db": db})])
+
+
+def _update_rapid_task(db: Any, task_id: int, data: dict[str, Any]) -> Any:
+    return _call(update_rapid_task, [((db, task_id, data), {}), ((db, task_id), dict(data)),
+                                     ((task_id, data), {}),
+                                     ((), {"db": db, "task_id": task_id, **data})])
+
+
+def _delete_rapid_task(db: Any, task_id: int) -> Any:
+    return _call(delete_rapid_task, [((db, task_id), {}),
+                                     ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+
+
+def _list_rapid_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_rapid_runs, [((db, task_id), {"limit": limit}),
+                                      ((db, task_id, limit), {}), ((db, task_id), {})])
+    except Exception:
+        logger.exception("list_rapid_runs 调用失败")
+        return []
+    return _rows(res)
+
+
+def _list_rapid_history(db: Any, task_id: int | None = None,
+                        limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
+    try:
+        params = inspect.signature(list_rapid_history).parameters
+    except (TypeError, ValueError):
+        params = {}
+    try:
+        if "offset" in params:
+            res = _call(list_rapid_history,
+                        [((db,), {"task_id": task_id, "limit": limit, "offset": offset}),
+                         ((db, task_id, limit, offset), {})])
+            return _rows(res)
+        res = _call(list_rapid_history,
+                    [((db,), {"task_id": task_id, "limit": limit + offset}),
+                     ((db, task_id), {"limit": limit + offset}),
+                     ((db, task_id, limit + offset), {})])
+    except Exception:
+        logger.exception("list_rapid_history 调用失败")
+        return []
+    rows = _rows(res)
+    return rows[offset:offset + limit]
+
+
+def _rapid_counts(db: Any) -> dict[str, int]:
+    raw: Any = None
+    try:
+        raw = _call(rapid_counts, [((db,), {}), ((), {"db": db}), ((), {})])
+    except Exception:
+        logger.exception("rapid_counts 调用失败")
+    d = _row(raw) or {}
+    total = _to_int(_alias(d, "rapid_ok_total", "total_success", "success_total",
+                           "rapid_ok", "ok_total", "total", default=0), 0) or 0
+    today = _to_int(_alias(d, "today_rapid_ok", "today_success", "today_rapid",
+                           "today_ok", "today", default=0), 0) or 0
+    need = _to_int(_alias(d, "pending_upload", "need_upload_total", "need_upload",
+                          "need_upload_count", "pending", default=0), 0) or 0
+    return {"total": total, "today": today, "need_upload": need}
+
+
+def _list_clean_tasks(db: Any) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_clean_tasks, [((db,), {}), ((), {"db": db}), ((), {})])
+    except Exception:
+        logger.exception("list_clean_tasks 调用失败")
+        return []
+    return [_normalize_clean_task(t) for t in _rows(res)]
+
+
+def _get_clean_task_pair(db: Any, task_id: int) -> tuple[Any, dict[str, Any] | None]:
+    try:
+        raw = _call(get_clean_task, [((db, task_id), {}),
+                                     ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+    except Exception:
+        logger.exception("get_clean_task 调用失败")
+        return None, None
+    d = _row(raw)
+    return raw, (_normalize_clean_task(d) if d else None)
+
+
+def _create_clean_task(db: Any, data: dict[str, Any]) -> Any:
+    return _call(create_clean_task, [((db, data), {}), ((db,), dict(data)), ((data,), {}),
+                                     ((), {**data, "db": db})])
+
+
+def _update_clean_task(db: Any, task_id: int, data: dict[str, Any]) -> Any:
+    return _call(update_clean_task, [((db, task_id, data), {}), ((db, task_id), dict(data)),
+                                     ((task_id, data), {}),
+                                     ((), {"db": db, "task_id": task_id, **data})])
+
+
+def _delete_clean_task(db: Any, task_id: int) -> Any:
+    return _call(delete_clean_task, [((db, task_id), {}),
+                                     ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+
+
+def _list_clean_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_clean_runs, [((db, task_id), {"limit": limit}),
+                                      ((db, task_id, limit), {}), ((db, task_id), {})])
+    except Exception:
+        logger.exception("list_clean_runs 调用失败")
+        return []
+    return _rows(res)
+RAPID_STATUS_LABELS = {
+    "rapid_ok": "秒传成功",
+    "uploaded": "普通上传成功",
+    "skipped_exists": "已存在跳过",
+    "need_upload": "需普通上传",
+    "failed": "失败",
+    "dry_hit": "预演·可秒传",
+    "dry_miss": "预演·需上传",
+    "dry_exists": "预演·已存在",
+}
+
+_RAPID_BADGES = {
+    "rapid_ok": "ok", "uploaded": "ok", "skipped_exists": "muted",
+    "need_upload": "warn", "failed": "err", "dry_hit": "ok",
+    "dry_miss": "warn", "dry_exists": "muted",
+}
+
+_RAPID_STAT_LABELS = [
+    ("scanned", "扫描"), ("scanned_files", "扫描"), ("total_files", "扫描"),
+    ("total", "扫描"), ("rapid_ok", "秒传成功"), ("uploaded", "普通上传"),
+    ("skipped_exists", "已存在跳过"), ("skipped", "跳过"),
+    ("need_upload", "需普通上传"), ("failed", "失败"), ("errors", "错误"),
+    ("dry_hit", "预演可秒传"), ("dry_miss", "预演需上传"), ("dry_exists", "预演已存在"),
+    ("recycle_count", "回收站项数"), ("recycle_cleaned", "回收站清理"),
+    ("empty_dirs_found", "空目录"), ("empty_dirs_deleted", "删除空目录"),
+    ("deleted", "删除"),
+]
+
+_RUN_INT_FIELDS = ("total", "rapid_ok", "uploaded", "skipped", "need_upload", "failed",
+                   "recycle_count", "recycle_cleaned", "empty_dirs_found",
+                   "empty_dirs_deleted")
+
+
+def _fmt_size(value: Any) -> str:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if n < 0:
+        return "—"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    i = 0
+    while n >= 1024 and i < len(units) - 1:
+        n /= 1024
+        i += 1
+    if i == 0:
+        return f"{int(n)} B"
+    return f"{n:.1f} {units[i]}"
+
+
+def _fmt_duration_sec(value: Any) -> str:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if seconds < 0:
+        return "—"
+    if seconds < 60:
+        return f"{seconds:.1f} 秒"
+    return f"{int(seconds // 60)} 分 {int(seconds % 60)} 秒"
+
+
+def _rapid_run_status_meta(status: Any) -> tuple[str, str]:
+    s = str(status or "").lower()
+    if s == "running":
+        return "运行中", "warn"
+    if s in ("done", "ok", "success", "completed"):
+        return "完成", "ok"
+    if s in ("failed", "error", "fail"):
+        return "失败", "err"
+    return (str(status) if status else "—"), "muted"
+
+
+def _parse_generic_stats(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return {}
+    return {}
+
+
+def _generic_stats_summary(stats: dict[str, Any]) -> str:
+    parts: list[str] = []
+    seen: set[str] = set()
+    for key, label in _RAPID_STAT_LABELS:
+        if key in stats and label not in seen:
+            seen.add(label)
+            parts.append(f"{label} {_to_int(stats.get(key), 0) or 0}")
+    return " · ".join(parts)
+
+
+def _enrich_rapid_run(run: dict[str, Any]) -> dict[str, Any]:
+    run = dict(run)
+    label, badge = _rapid_run_status_meta(run.get("status"))
+    stats = _parse_generic_stats(run.get("stats_json") or run.get("stats"))
+    for key in _RUN_INT_FIELDS:
+        if key in run and run.get(key) is not None and key not in stats:
+            stats[key] = run.get(key)
+    run["status_label"] = label
+    run["badge"] = badge
+    run["started_fmt"] = _fmt_ts(run.get("started_at"))
+    run["finished_fmt"] = _fmt_ts(run.get("finished_at"))
+    run["duration"] = _duration_str(run.get("started_at"), run.get("finished_at"))
+    run["dry_run"] = (_truthy(stats.get("dry_run")) or _truthy(run.get("dry_run"))
+                      or str(run.get("message") or "").startswith("预演"))
+    run["stats"] = stats
+    run["stats_summary"] = _generic_stats_summary(stats)
+    run["error"] = str(run.get("error") or run.get("message") or "")
+    return run
+
+
+def _enrich_clean_run(run: dict[str, Any]) -> dict[str, Any]:
+    return _enrich_rapid_run(run)
+
+
+def _enrich_rapid_history(h: dict[str, Any]) -> dict[str, Any]:
+    h = dict(h)
+    status = str(h.get("status") or "").lower()
+    h["status_label"] = RAPID_STATUS_LABELS.get(status, str(h.get("status") or "—"))
+    h["badge"] = _RAPID_BADGES.get(status, "muted")
+    h["file_name"] = str(_alias(h, "file_name", "name"))
+    h["size_fmt"] = _fmt_size(h.get("size"))
+    h["target_path"] = str(h.get("target_path") or "")
+    h["error"] = str(h.get("error") or "")
+    h["created_fmt"] = _fmt_ts(h.get("created") or h.get("created_at"))
+    duration_ms = _to_int(h.get("duration_ms"))
+    duration = _alias(h, "duration_sec", "elapsed_sec", "elapsed", "duration", default=None)
+    if duration_ms is not None:
+        h["duration"] = _fmt_duration_sec(duration_ms / 1000)
+    elif duration in (None, ""):
+        h["duration"] = _duration_str(h.get("started_at"), h.get("finished_at"))
+    else:
+        h["duration"] = _fmt_duration_sec(duration)
+    return h
+
+
+_rapid_running: set[int] = set()
+_clean_running: set[int] = set()
+_rapid_run_lock = threading.Lock()
+
+
+def _enrich_rapid_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+    task = dict(task)
+    runs = _list_rapid_runs(db, int(task["id"]), limit=1)
+    latest = _enrich_rapid_run(runs[0]) if runs else None
+    with _rapid_run_lock:
+        in_thread = int(task["id"]) in _rapid_running
+    task["running"] = bool(in_thread or (latest and str(latest.get("status") or "").lower() == "running"))
+    if latest:
+        task["last_status_label"] = latest["status_label"]
+        task["badge"] = latest["badge"]
+        task["last_stats_summary"] = latest["stats_summary"]
+        task["last_run_at_fmt"] = latest["started_fmt"]
+    else:
+        task["last_status_label"] = "未运行"
+        task["badge"] = "muted"
+        task["last_stats_summary"] = ""
+        task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
+    return task
+
+
+def _enrich_clean_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+    task = dict(task)
+    runs = _list_clean_runs(db, int(task["id"]), limit=1)
+    latest = _enrich_clean_run(runs[0]) if runs else None
+    with _rapid_run_lock:
+        in_thread = int(task["id"]) in _clean_running
+    task["running"] = bool(in_thread or (latest and str(latest.get("status") or "").lower() == "running"))
+    if latest:
+        task["last_status_label"] = latest["status_label"]
+        task["badge"] = latest["badge"]
+        task["last_stats_summary"] = latest["stats_summary"]
+        task["last_run_at_fmt"] = latest["started_fmt"]
+    else:
+        task["last_status_label"] = "未运行"
+        task["badge"] = "muted"
+        task["last_stats_summary"] = ""
+        task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
+    return task
+
+
+def _start_rapid_run(db: Any, settings: Any, task_id: int) -> bool:
+    """后台线程执行一轮秒传；同任务运行中返回 False 不重入。"""
+    with _rapid_run_lock:
+        if task_id in _rapid_running:
+            return False
+        _rapid_running.add(task_id)
+
+    def _worker() -> None:
+        try:
+            rapid_run_task(db, settings, task_id)
+        except Exception:
+            logger.exception("run_rapid_task 失败 task=%s", task_id)
+        finally:
+            with _rapid_run_lock:
+                _rapid_running.discard(task_id)
+
+    threading.Thread(target=_worker, name=f"rapid-task-{task_id}", daemon=True).start()
+    return True
+
+
+def _start_clean_run(db: Any, settings: Any, task_id: int, dry_run: bool) -> bool:
+    """后台线程执行一轮清理（dry_run=True 为预演）；同任务运行中返回 False。"""
+    with _rapid_run_lock:
+        if task_id in _clean_running:
+            return False
+        _clean_running.add(task_id)
+
+    def _worker() -> None:
+        try:
+            rapid_run_clean(db, settings, task_id, dry_run=dry_run)
+        except Exception:
+            logger.exception("run_clean_task 失败 task=%s", task_id)
+        finally:
+            with _rapid_run_lock:
+                _clean_running.discard(task_id)
+
+    threading.Thread(target=_worker, name=f"clean-task-{task_id}", daemon=True).start()
+    return True
+
+
+def _normalize_import_result(result: Any) -> dict[str, Any]:
+    d = _row(result) or {}
+    raw_results = d.get("results") if isinstance(d.get("results"), list) else []
+    raw_errors = d.get("errors") if isinstance(d.get("errors"), list) else []
+    items: list[dict[str, Any]] = []
+    ok_count = 0
+    need_count = 0
+    for item in raw_results:
+        row = _row(item) or {"value": item}
+        status = str(_alias(row, "status", "result", default="")).lower()
+        ok = _truthy(row.get("ok")) or status in ("rapid_ok", "uploaded", "ok", "success", "done")
+        if ok:
+            ok_count += 1
+        elif status == "need_upload":
+            need_count += 1
+        items.append({
+            "code": str(_alias(row, "code", "rapid_code", "sha1", "line", default=""))[:120],
+            "file_name": str(_alias(row, "file_name", "name", default="")),
+            "status_label": RAPID_STATUS_LABELS.get(status, "成功" if ok else (status or "失败")),
+            "badge": _RAPID_BADGES.get(status, "ok" if ok else "err"),
+            "error": str(row.get("error") or ""),
+        })
+    errors = [str(e.get("error") or e) if isinstance(e, dict) else str(e) for e in raw_errors]
+    fail_count = len(items) - ok_count - need_count + len(errors)
+    summary = f"导入完成：秒传成功 {ok_count} 条"
+    if need_count:
+        summary += f"，需普通上传 {need_count} 条"
+    summary += f"，失败 {fail_count} 条"
+    return {
+        "ts": _now_str(),
+        "summary": summary,
+        "ok_count": ok_count,
+        "need_count": need_count,
+        "fail_count": fail_count,
+        "rows": items,
+        "errors": errors,
+    }
+
+
+def _start_codes_import(app: FastAPI, text: str, target_cid: str, target_path: str) -> None:
+    """后台线程导入秒传码，结果存 app.state.rapid_import_result 供页面展示。"""
+    db, settings = app.state.db, app.state.settings
+
+    def _worker() -> None:
+        try:
+            result = rapid_import_codes(db, settings, text, target_cid, target_path)
+            app.state.rapid_import_result = _normalize_import_result(result)
+        except Exception as exc:
+            logger.exception("import_codes 失败")
+            app.state.rapid_import_result = {
+                "ts": _now_str(),
+                "summary": f"导入失败：{str(exc)[:200]}",
+                "ok_count": 0, "need_count": 0, "fail_count": 0, "rows": [], "errors": [str(exc)[:500]],
+            }
+
+    threading.Thread(target=_worker, name="rapid-import", daemon=True).start()
+
+
+def _rapid_scheduler_loop(app: FastAPI, stop_event: threading.Event) -> None:
+    """秒传调度线程：每 60 秒调 rapid.run_due；异常只打日志不崩线程。"""
+    while not stop_event.is_set():
+        try:
+            rapid_run_due(app.state.db, app.state.settings)
+        except Exception:
+            logger.exception("rapid run_due 失败")
+        stop_event.wait(60)
+
+
+# --- 115 账号 / 扫码登录 ---
+
+_qr_sessions: dict[str, dict[str, Any]] = {}
+_qr_lock = threading.Lock()
+_QR_TTL_SEC = 300
+
+
+def _qr_svg(content: str) -> str:
+    """用 segno 生成二维码 SVG 字符串（内容为 115 扫码链接）。"""
+    try:
+        import io
+
+        import segno
+
+        buf = io.BytesIO()
+        segno.make(content, error="m").save(buf, kind="svg", scale=6, border=2)
+        svg = buf.getvalue().decode("utf-8")
+        if svg.startswith("<?xml"):
+            svg = svg.split("?>", 1)[-1].lstrip()
+        return svg
+    except Exception:
+        logger.exception("segno 生成二维码失败")
+        from xml.sax.saxutils import escape as _xml_escape
+
+        return (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="220">'
+            '<rect width="220" height="220" fill="#fff"/>'
+            f'<text x="10" y="110" font-size="11" fill="#111">{_xml_escape(content[:80])}</text>'
+            "</svg>"
+        )
+
+
+def _p115_cookie(settings: Any) -> str:
+    return sget_secret(settings, "p115_cookie").strip()
+
+
+def _p115_client(settings: Any) -> Any:
+    """构造 115 客户端：优先 rapid.make_client(settings)，否则 P115Client(cookie)。"""
+    cookie = _p115_cookie(settings)
+    if not cookie:
+        raise RuntimeError("115 未登录")
+    try:
+        client = rapid_make_client(settings)
+        if client is not None:
+            return client
+    except Exception:
+        pass
+    if P115Client is None:
+        raise RuntimeError("115 客户端模块未就绪")
+    return P115Client(cookie)
+
+
+def _p115_login_state(settings: Any, check: bool = False) -> dict[str, Any]:
+    """115 登录状态：check=True 时实时调 check_login 并回写 settings 检测结果。"""
+    cookie = _p115_cookie(settings)
+    userid = sget(settings, "p115_userid", "")
+    login_at = sget(settings, "p115_login_at", "")
+    if not cookie:
+        return {"state": "logged_out", "label": "未登录", "badge": "muted",
+                "userid": userid, "login_at": login_at, "msg": ""}
+    if not check:
+        expired = sget(settings, "p115_check_ok", "") == "0"
+        return {"state": "expired" if expired else "logged_in",
+                "label": "已过期" if expired else "已登录",
+                "badge": "err" if expired else "ok",
+                "userid": userid, "login_at": login_at, "msg": ""}
+    try:
+        result = _row(_p115_client(settings).check_login()) or {}
+    except Exception as exc:
+        sset(settings, "p115_check_ok", "0")
+        sset(settings, "p115_check_at", _utc_now_iso())
+        return {"state": "expired", "label": "已过期", "badge": "err",
+                "userid": userid, "login_at": login_at, "msg": str(exc)[:200]}
+    if _truthy(result.get("ok")):
+        new_userid = str(_alias(result, "userid", "user_id", "uid", default="") or userid)
+        if new_userid:
+            sset(settings, "p115_userid", new_userid)
+            userid = new_userid
+        sset(settings, "p115_check_ok", "1")
+        sset(settings, "p115_check_at", _utc_now_iso())
+        return {"state": "logged_in", "label": "已登录", "badge": "ok",
+                "userid": userid, "login_at": login_at,
+                "msg": str(result.get("msg") or "")}
+    sset(settings, "p115_check_ok", "0")
+    sset(settings, "p115_check_at", _utc_now_iso())
+    return {"state": "expired", "label": "已过期", "badge": "err",
+            "userid": userid, "login_at": login_at,
+            "msg": str(result.get("msg") or "登录已失效，请重新扫码")}
+
+
+def _p115_dashboard_state(settings: Any) -> dict[str, Any]:
+    """仪表盘用 115 状态：只读 settings，不发网络请求。"""
+    return _p115_login_state(settings, check=False)
+
+
+def _default(key: str, fallback: str = "") -> str:
+    try:
+        if isinstance(DEFAULT_SETTINGS, dict):
+            v = DEFAULT_SETTINGS.get(key, fallback)
+        else:
+            v = getattr(DEFAULT_SETTINGS, key, fallback)
+    except Exception:
+        v = fallback
+    return fallback if v is None else str(v)
+
+
+# ---------------------------------------------------------------------------
+# 核心层调用适配（签名防御）
+# ---------------------------------------------------------------------------
+
+def _call(fn: Any, attempts: list[tuple[tuple, dict]]) -> Any:
+    last: Exception | None = None
+    for args, kwargs in attempts:
+        try:
+            return fn(*args, **kwargs)
+        except TypeError as exc:
+            last = exc
+            continue
+    if last is not None:
+        raise last
+    raise RuntimeError("核心函数调用失败")
+
+
+def _normalize_task(t: dict[str, Any]) -> dict[str, Any]:
+    t = dict(t)
+    for k in ("name", "watch_dir", "target_root", "strm_root", "category_rules", "created", "updated"):
+        t[k] = "" if t.get(k) is None else str(t.get(k))
+    t["id"] = _to_int(t.get("id"), 0) or 0
+    t["enabled"] = 1 if _truthy(t.get("enabled")) else 0
+    t["use_ai"] = 1 if _truthy(t.get("use_ai", 1)) else 0
+    t["dry_run"] = 1 if _truthy(t.get("dry_run", 1)) else 0
+    t["delete_empty_dir"] = 1 if _truthy(t.get("delete_empty_dir")) else 0
+    return t
+
+
+def _list_tasks(db: Any) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_tasks, [((db,), {}), ((), {"db": db}), ((), {})])
+    except Exception:
+        logger.exception("list_tasks 调用失败")
+        return []
+    return [_normalize_task(t) for t in _rows(res)]
+
+
+def _get_task_pair(db: Any, task_id: int) -> tuple[Any, dict[str, Any] | None]:
+    try:
+        raw = _call(get_task, [((db, task_id), {}), ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+    except Exception:
+        logger.exception("get_task 调用失败")
+        return None, None
+    d = _row(raw)
+    return raw, (_normalize_task(d) if d else None)
+
+
+def _create_task(db: Any, data: dict[str, Any]) -> Any:
+    return _call(create_task, [((db, data), {}), ((db,), dict(data)), ((data,), {}),
+                                ((), {**data, "db": db})])
+
+
+def _update_task(db: Any, task_id: int, data: dict[str, Any]) -> Any:
+    return _call(update_task, [((db, task_id, data), {}), ((db, task_id), dict(data)),
+                                ((task_id, data), {}), ((), {"db": db, "task_id": task_id, **data})])
+
+
+def _delete_task(db: Any, task_id: int) -> Any:
+    return _call(delete_task, [((db, task_id), {}), ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+
+
+def _list_history(db: Any, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    # 核心签名 list_history(db, limit=100, task_id=None) 无 offset：
+    # 按签名区分，避免把 offset 误传为 task_id。无 offset 时多取后切片。
+    try:
+        params = inspect.signature(list_history).parameters
+    except (TypeError, ValueError):
+        params = {}
+    try:
+        if "offset" in params:
+            res = _call(list_history, [((db, limit, offset), {}),
+                                       ((db,), {"limit": limit, "offset": offset})])
+            return _rows(res)
+        res = _call(list_history, [((db,), {"limit": limit + offset}),
+                                   ((db, limit + offset), {}), ((db,), {})])
+    except Exception:
+        logger.exception("list_history 调用失败")
+        return []
+    rows = _rows(res)
+    return rows[offset:offset + limit]
+
+
+def _get_history(db: Any, history_id: int) -> dict[str, Any] | None:
+    try:
+        raw = _call(get_history, [((db, history_id), {}),
+                                  ((), {"db": db, "history_id": history_id}), ((history_id,), {})])
+    except Exception:
+        logger.exception("get_history 调用失败")
+        return None
+    return _row(raw)
+
+
+def _history_total(db: Any) -> int | None:
+    rows = _db_query_all(db, "SELECT COUNT(*) AS c FROM history")
+    if rows:
+        return _to_int(rows[0].get("c"), None)
+    return None
+
+
+# --- STRM 同步任务调用适配 ---
+
+def _normalize_sync_task(t: dict[str, Any]) -> dict[str, Any]:
+    t = dict(t)
+    for k in ("name", "media_dir", "strm_dir", "strm_exts", "metadata_exts",
+              "exclude_words", "last_run_at", "last_stats_json", "created", "updated"):
+        t[k] = "" if t.get(k) is None else str(t.get(k))
+    t["id"] = _to_int(t.get("id"), 0) or 0
+    t["enabled"] = 1 if _truthy(t.get("enabled")) else 0
+    t["dry_run"] = 1 if _truthy(t.get("dry_run", 1)) else 0
+    t["remove_orphans"] = 1 if _truthy(t.get("remove_orphans", 1)) else 0
+    t["copy_metadata"] = 1 if _truthy(t.get("copy_metadata", 1)) else 0
+    t["interval_minutes"] = _to_int(t.get("interval_minutes"), 0) or 0
+    return t
+
+
+def _list_sync_tasks(db: Any) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_sync_tasks, [((db,), {}), ((), {"db": db}), ((), {})])
+    except Exception:
+        logger.exception("list_sync_tasks 调用失败")
+        return []
+    return [_normalize_sync_task(t) for t in _rows(res)]
+
+
+def _get_sync_task_pair(db: Any, task_id: int) -> tuple[Any, dict[str, Any] | None]:
+    try:
+        raw = _call(get_sync_task, [((db, task_id), {}),
+                                    ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+    except Exception:
+        logger.exception("get_sync_task 调用失败")
+        return None, None
+    d = _row(raw)
+    return raw, (_normalize_sync_task(d) if d else None)
+
+
+def _create_sync_task(db: Any, data: dict[str, Any]) -> Any:
+    return _call(create_sync_task, [((db, data), {}), ((db,), dict(data)), ((data,), {}),
+                                    ((), {**data, "db": db})])
+
+
+def _update_sync_task(db: Any, task_id: int, data: dict[str, Any]) -> Any:
+    return _call(update_sync_task, [((db, task_id, data), {}), ((db, task_id), dict(data)),
+                                    ((task_id, data), {}),
+                                    ((), {"db": db, "task_id": task_id, **data})])
+
+
+def _delete_sync_task(db: Any, task_id: int) -> Any:
+    return _call(delete_sync_task, [((db, task_id), {}),
+                                    ((), {"db": db, "task_id": task_id}), ((task_id,), {})])
+
+
+def _list_sync_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    try:
+        res = _call(list_sync_runs, [((db, task_id), {"limit": limit}),
+                                     ((db, task_id, limit), {}), ((db, task_id), {})])
+    except Exception:
+        logger.exception("list_sync_runs 调用失败")
+        return []
+    return _rows(res)
+
+
+def _get_sync_run(db: Any, run_id: int) -> dict[str, Any] | None:
+    try:
+        raw = _call(get_sync_run, [((db, run_id), {}),
+                                   ((), {"db": db, "run_id": run_id}), ((run_id,), {})])
+    except Exception:
+        logger.exception("get_sync_run 调用失败")
+        return None
+    return _row(raw)
+
+
+def _parse_stats(raw: Any) -> dict[str, Any]:
+    stats: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        stats = dict(raw)
+    elif isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                stats = parsed
+        except Exception:
+            stats = {}
+    for k in ("scanned_files", "strm_created", "strm_updated", "strm_skipped",
+              "strm_reused", "orphans_removed", "metadata_copied", "errors"):
+        stats[k] = _to_int(stats.get(k), 0) or 0
+    items = stats.get("error_items")
+    stats["error_items"] = items if isinstance(items, list) else []
+    stats["dry_run"] = _truthy(stats.get("dry_run"))
+    return stats
+
+
+def _sync_stats_summary(stats: dict[str, Any]) -> str:
+    return (
+        f"扫描 {stats['scanned_files']} · 沿用现有 {stats['strm_reused']} · "
+        f"新建 {stats['strm_created']} · 更新 {stats['strm_updated']} · "
+        f"跳过 {stats['strm_skipped']} · 孤儿 {stats['orphans_removed']} · "
+        f"元数据 {stats['metadata_copied']} · 错误 {stats['errors']}"
+    )
+
+
+def _sync_status_meta(status: Any) -> tuple[str, str]:
+    s = str(status or "").lower()
+    if s == "running":
+        return "同步中", "warn"
+    if s == "done":
+        return "完成", "ok"
+    if s == "failed":
+        return "失败", "err"
+    return "—", "muted"
+
+
+def _duration_str(started: Any, finished: Any) -> str:
+    start_dt = _parse_ts(started)
+    if start_dt is None:
+        return "—"
+    finish_dt = _parse_ts(finished)
+    if finish_dt is None:
+        return "进行中"
+    seconds = (finish_dt - start_dt).total_seconds()
+    if seconds < 0:
+        return "—"
+    if seconds < 60:
+        return f"{seconds:.1f} 秒"
+    return f"{int(seconds // 60)} 分 {int(seconds % 60)} 秒"
+
+
+def _enrich_sync_run(run: dict[str, Any]) -> dict[str, Any]:
+    run = dict(run)
+    label, badge = _sync_status_meta(run.get("status"))
+    stats = _parse_stats(run.get("stats_json"))
+    run["status_label"] = label
+    run["badge"] = badge
+    run["started_fmt"] = _fmt_ts(run.get("started_at"))
+    run["finished_fmt"] = _fmt_ts(run.get("finished_at"))
+    run["duration"] = _duration_str(run.get("started_at"), run.get("finished_at"))
+    run["dry_run"] = bool(stats.get("dry_run"))
+    run["stats"] = stats
+    run["stats_summary"] = _sync_stats_summary(stats)
+    run["error"] = str(run.get("error") or "")
+    return run
+
+
+def _enrich_sync_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+    task = dict(task)
+    runs = _list_sync_runs(db, int(task["id"]), limit=1)
+    latest = _enrich_sync_run(runs[0]) if runs else None
+    task["running"] = bool(latest and str(latest.get("status") or "").lower() == "running")
+    task["last_run_id"] = latest.get("id") if latest else None
+    if latest:
+        task["last_status_label"] = latest["status_label"]
+        task["badge"] = latest["badge"]
+        task["last_stats_summary"] = latest["stats_summary"]
+        task["last_run_at_fmt"] = latest["started_fmt"]
+    else:
+        task["last_status_label"] = "未运行"
+        task["badge"] = "muted"
+        task["last_stats_summary"] = ""
+        task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
+    return task
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+async def _process_task(task_raw: Any, db: Any, settings: Any) -> list[dict[str, Any]]:
+    res = await _maybe_await(process_task(task_raw, db, settings))
+    return _rows(res) if isinstance(res, (list, tuple)) else []
+
+
+async def _run_once(db: Any, settings: Any) -> Any:
+    return await _maybe_await(run_once(db, settings))
+
+
+def _summarize_results(results: list[dict[str, Any]]) -> str:
+    total = len(results)
+    ok = sum(1 for r in results if str(r.get("status") or "").lower() in SUCCESS_STATUSES)
+    un = sum(1 for r in results if str(r.get("status") or "").lower() in UNMATCHED_STATUSES)
+    dry = sum(1 for r in results if str(r.get("status") or "").lower() in DRY_STATUSES)
+    conflict = sum(1 for r in results if str(r.get("status") or "").lower() == "skipped_conflict")
+    fail = sum(1 for r in results if str(r.get("status") or "").lower() in FAILED_STATUSES)
+    parts = [f"处理 {total} 个文件"]
+    if ok:
+        parts.append(f"成功 {ok}")
+    if un:
+        parts.append(f"未匹配 {un}")
+    if dry:
+        parts.append(f"演练 {dry}")
+    if conflict:
+        parts.append(f"冲突跳过 {conflict}")
+    if fail:
+        parts.append(f"失败 {fail}")
+    return "扫描完成：" + "，".join(parts)
+
+
+def _summarize_run(result: Any) -> str:
+    if isinstance(result, dict):
+        labels = {"tasks": "任务", "processed": "处理", "files": "处理", "success": "成功",
+                  "unmatched": "未匹配", "failed": "失败", "dry_run": "演练",
+                  "skipped_conflict": "冲突跳过"}
+        parts = [f"{labels[k]} {result[k]}" for k in labels if k in result]
+        return " · ".join(parts) if parts else "完成"
+    if isinstance(result, (list, tuple)):
+        return f"处理 {len(result)} 个文件"
+    return "完成"
+
+
+def _poll_interval(settings: Any) -> int:
+    default = _to_int(_default("poll_interval_sec", "300"), 300) or 300
+    v = sget_int(settings, "poll_interval_sec", default)
+    return max(10, min(v, 86400))
+
+
+# --- 历史行富化 ---
+
+def _status_meta(status: Any) -> tuple[str, str, bool]:
+    s = str(status or "").lower()
+    if s in SUCCESS_STATUSES:
+        return "成功", "ok", False
+    if s in UNMATCHED_STATUSES:
+        return "未匹配", "warn", True
+    if s in FAILED_STATUSES:
+        return "失败", "err", True
+    if s in DRY_STATUSES:
+        return "演练", "muted", True
+    if s == "skipped_conflict":
+        return "冲突跳过", "warn", True
+    return (str(status) if status else "—"), "muted", True
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    """解析时间值：核心层为 UTC ISO 字符串，转本地时间；无时区按本地处理。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and value > 1_000_000_000:
+        return datetime.fromtimestamp(value)
+    text = str(value).strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def _created_date_str(value: Any) -> str:
+    dt = _parse_ts(value)
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d")
+    return str(value)[:10] if value else ""
+
+
+def _fmt_ts(value: Any) -> str:
+    if value is None or value == "":
+        return "—"
+    dt = _parse_ts(value)
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return str(value)[:19].replace("T", " ")
+
+
+def _enrich_history(h: dict[str, Any]) -> dict[str, Any]:
+    h = dict(h)
+    label, badge, can_retry = _status_meta(h.get("status"))
+    h["status_label"] = label
+    h["badge"] = badge
+    h["can_retry"] = can_retry
+    h["used_ai_bool"] = _truthy(h.get("used_ai"))
+    h["created_fmt"] = _fmt_ts(h.get("created"))
+    season, episode = _to_int(h.get("season")), _to_int(h.get("episode"))
+    if season is not None and episode is not None:
+        h["season_episode"] = f"S{season:02d}E{episode:02d}"
+    elif episode is not None:
+        h["season_episode"] = f"E{episode:02d}"
+    else:
+        h["season_episode"] = "—"
+    h["title"] = str(h.get("title") or "")
+    h["file_name"] = str(h.get("file_name") or "")
+    h["target_path"] = str(h.get("target_path") or "")
+    h["error"] = str(h.get("error") or "")
+    return h
+
+
+def _today_success_count(db: Any) -> int:
+    today = date.today().isoformat()
+    rows = _list_history(db, limit=1000, offset=0)
+    return sum(1 for r in rows
+               if _created_date_str(r.get("created")) == today
+               and str(r.get("status") or "").lower() in SUCCESS_STATUSES)
+
+
+# --- 分类规则 / 目标路径预览 ---
+
+def _safe_default_rules() -> Any:
+    try:
+        return default_category_rules()
+    except Exception:
+        logger.exception("default_category_rules 调用失败")
+        return _fallback_default_category_rules()
+
+
+def _rules_to_json(rules: Any) -> str:
+    if isinstance(rules, str):
+        return rules
+    try:
+        return json.dumps(rules, ensure_ascii=False, indent=2)
+    except Exception:
+        return "{}"
+
+
+def _parse_rules(raw: Any) -> Any:
+    if raw is None or raw == "":
+        return _safe_default_rules()
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except Exception:
+            return _safe_default_rules()
+    return raw
+
+
+def _call_by_pool(fn: Any, pool: dict[str, Any]) -> Any:
+    if fn is None or not callable(fn):
+        return None
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        kwargs: dict[str, Any] = {}
+        ok = True
+        for name, param in sig.parameters.items():
+            if param.kind == inspect.Parameter.VAR_POSITIONAL:
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                for k in ("title", "year", "season", "episode", "media_type", "category",
+                          "file_name", "ext", "match", "parsed", "rules", "recognition"):
+                    if k in pool:
+                        kwargs[k] = pool[k]
+                continue
+            if name in pool:
+                kwargs[name] = pool[name]
+            elif param.default is inspect.Parameter.empty:
+                ok = False
+                break
+        if ok:
+            try:
+                return fn(**kwargs)
+            except Exception:
+                pass
+    attempts = [
+        (pool.get("match"), pool.get("parsed"), pool.get("rules")),
+        (pool.get("recognition"), pool.get("rules")),
+        (pool.get("match"), pool.get("rules")),
+        (pool.get("title"), pool.get("year"), pool.get("season"), pool.get("episode"),
+         pool.get("media_type"), pool.get("rules")),
+    ]
+    for args in attempts:
+        try:
+            return fn(*args)
+        except TypeError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def _as_text(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, dict):
+        return str(v.get("name") or v.get("category") or "")
+    return str(v)
+
+
+def _heuristic_category(match_d: dict[str, Any], parsed_d: dict[str, Any], rules: Any) -> str:
+    media_type = str(match_d.get("media_type") or parsed_d.get("media_type_hint") or "movie")
+    if isinstance(rules, dict) and rules.get(media_type):
+        return str(rules[media_type])
+    return "剧集" if media_type == "tv" else "电影"
+
+
+def _web_relpath(category: str, title: str, year: Any, season: Any, episode: Any,
+                 media_type: str, file_name: str) -> str:
+    folder = f"{title} ({year})" if year else title
+    ext = Path(file_name).suffix if file_name else ""
+    s, e = _to_int(season), _to_int(episode)
+    if media_type == "tv" and s is not None and e is not None:
+        return f"{category}/{folder}/Season {s:02d}/{title} - S{s:02d}E{e:02d}{ext}"
+    return f"{category}/{folder}/{file_name or title}"
+
+
+def _preview_target(rec_obj: Any, parsed_obj: Any, match_obj: Any, rules: Any,
+                    file_name: str, season: Any, episode: Any) -> tuple[str, str]:
+    pd = _obj_to_dict(parsed_obj) or {}
+    md = _obj_to_dict(match_obj) or {}
+    title = str(md.get("title") or pd.get("title") or "")
+    year = md.get("year") or pd.get("year")
+    media_type = str(md.get("media_type") or pd.get("media_type_hint") or "movie")
+    pool: dict[str, Any] = {
+        "recognition": rec_obj, "rec": rec_obj, "result": rec_obj,
+        "match": match_obj, "parsed": parsed_obj,
+        "rules": rules, "category_rules": rules,
+        "season": season, "episode": episode,
+        "title": title, "year": year, "media_type": media_type,
+        "file_name": file_name, "filename": file_name,
+        "ext": Path(file_name).suffix if file_name else "",
+        "extension": Path(file_name).suffix if file_name else "",
+    }
+    category = _as_text(_call_by_pool(category_for, pool))
+    if not category:
+        category = _heuristic_category(md, pd, rules)
+    pool["category"] = category
+    pool["subdir"] = category
+    rel = _as_text(_call_by_pool(build_target_relpath, pool))
+    if not rel:
+        rel = _web_relpath(category, title or "未命名", year, season, episode, media_type, file_name)
+    return category, rel
+
+
+# ---------------------------------------------------------------------------
+# 认证：argon2 密码 + itsdangerous 签名会话 cookie
+# ---------------------------------------------------------------------------
+
+try:
+    from argon2 import PasswordHasher as _Argon2Hasher
+    from argon2.exceptions import VerificationError as _Argon2VerificationError
+
+    # 性能取舍：容器 CPU 限额仅 0.03–0.05 核，argon2 默认参数
+    # （m=64MiB, t=3, p=4）单次验证要数秒且会长时间占满配额；
+    # 改用 OWASP 认可的 argon2id 最低推荐档（m=19MiB, t=2, p=1），
+    # 仍满足 OWASP Password Storage Cheat Sheet 下限。
+    # 旧哈希按其存储参数验证（argon2 verify 天然兼容），登录成功后
+    # 经 check_needs_rehash 渐进迁移到新档。
+    _ph = _Argon2Hasher(memory_cost=19456, time_cost=2, parallelism=1)
+except Exception:  # pragma: no cover - argon2 未安装时走 pbkdf2 兜底
+    _ph = None
+    _Argon2VerificationError = Exception  # type: ignore[assignment]
+
+_PBKDF2_ITER = 260_000
+
+
+def hash_password(password: str) -> str:
+    if _ph is not None:
+        return _ph.hash(password)
+    import hashlib
+
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), _PBKDF2_ITER)
+    return f"pbkdf2${_PBKDF2_ITER}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    if not stored:
+        return False
+    try:
+        if stored.startswith("$argon2"):
+            if _ph is None:
+                return False
+            try:
+                return bool(_ph.verify(stored, password))
+            except _Argon2VerificationError:
+                return False
+            except Exception:
+                return False
+        if stored.startswith("pbkdf2$"):
+            import hashlib
+            import hmac
+
+            _, iters, salt, hexhash = stored.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(iters))
+            return hmac.compare_digest(dk.hex(), hexhash)
+        return False
+    except Exception:
+        return False
+
+
+def password_needs_rehash(stored: str | None) -> bool:
+    """存储哈希参数高于当前档（或为 pbkdf2 兜底格式）时建议迁移。"""
+    if not stored or _ph is None:
+        return False
+    if stored.startswith("pbkdf2$"):
+        return True
+    if stored.startswith("$argon2"):
+        try:
+            return bool(_ph.check_needs_rehash(stored))
+        except Exception:
+            return False
+    return False
+
+
+def _verify_and_maybe_rehash(password: str,
+                             stored: str | None) -> tuple[bool, str | None]:
+    """验证密码；通过且哈希参数过高时顺带生成新档哈希（同步重活）。
+
+    调用方须经 asyncio.to_thread 执行，避免阻塞事件循环。
+    返回 (是否通过, 新哈希或 None)。
+    """
+    if not verify_password(password, stored):
+        return False, None
+    if password_needs_rehash(stored):
+        try:
+            return True, hash_password(password)
+        except Exception:
+            return True, None
+    return True, None
+
+
+def _serializer(secret: str) -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(secret, salt=SESSION_SALT)
+
+
+def make_session_cookie(secret: str, username: str) -> str:
+    return _serializer(secret).dumps({"u": username})
+
+
+def parse_session_cookie(secret: str, value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        data = _serializer(secret).loads(value, max_age=COOKIE_MAX_AGE)
+    except (SignatureExpired, BadSignature):
+        return None
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        user = data.get("u")
+        return user if isinstance(user, str) and user else None
+    return None
+
+
+_PUBLIC_PATHS = {"/healthz", "/login", "/setup", "/favicon.ico", "/sw.js"}
+
+
+class AuthMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if path in _PUBLIC_PATHS or path.startswith("/static/"):
+            return await call_next(request)
+        settings = request.app.state.settings
+        if not sget(settings, "web_password_hash", ""):
+            return RedirectResponse("/setup", status_code=303)
+        user = parse_session_cookie(request.app.state.session_secret,
+                                    request.cookies.get(SESSION_COOKIE))
+        expected = sget(settings, "web_username", "")
+        if user != expected:
+            return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
+        return await call_next(request)
+
+
+class CacheHeadersMiddleware:
+    """统一缓存头（纯 ASGI，不缓冲响应体）：
+
+    - HTML 页面（text/html）：``Cache-Control: no-cache``，浏览器每次
+      重验，避免部署后拿到旧页面外壳（静态资源靠 ?v= 版本号长缓存）。
+    - API JSON（/api/ 下的 application/json）：``private, no-cache``，
+      与状态接口的 ETag 配合走条件请求。
+    - 已有 Cache-Control 的响应不覆盖：静态资源 immutable、状态接口
+      的 ETag 头、代理 no-store 均保持原样。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+
+        async def send_with_cache_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = message.setdefault("headers", [])
+                names = {k.lower() for k, _v in headers}
+                if b"cache-control" not in names:
+                    content_type = ""
+                    for key, value in headers:
+                        if key.lower() == b"content-type":
+                            content_type = value.decode("latin-1").lower()
+                            break
+                    cache_value = None
+                    if content_type.startswith("text/html"):
+                        cache_value = b"no-cache"
+                    elif path.startswith("/api/") and "application/json" in content_type:
+                        cache_value = b"private, no-cache"
+                    if cache_value is not None:
+                        headers.append((b"cache-control", cache_value))
+            await send(message)
+
+        await self.app(scope, receive, send_with_cache_headers)
+
+
+# ---------------------------------------------------------------------------
+# 后台轮询
+# ---------------------------------------------------------------------------
+
+async def _watcher_loop(app: FastAPI) -> None:
+    while True:
+        try:
+            result = await _run_once(app.state.db, app.state.settings)
+            app.state.last_poll = {"ts": _now_str(), "summary": _summarize_run(result), "ok": True}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("run_once 失败")
+            app.state.last_poll = {"ts": _now_str(), "summary": f"失败：{str(exc)[:200]}", "ok": False}
+        await asyncio.sleep(_poll_interval(app.state.settings))
+
+
+# ---------------------------------------------------------------------------
+# 路由
+# ---------------------------------------------------------------------------
+
+router = APIRouter()
+
+
+def _settings(request: Request) -> Any:
+    return request.app.state.settings
+
+
+def _db(request: Request) -> Any:
+    return request.app.state.db
+
+
+def _username(request: Request) -> str:
+    return sget(_settings(request), "web_username", "")
+
+
+def _has_password(request: Request) -> bool:
+    return bool(sget(_settings(request), "web_password_hash", ""))
+
+
+def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
+    qs: dict[str, str] = {}
+    if msg:
+        qs["msg"] = msg
+    if err:
+        qs["err"] = err
+    url = path + (("?" + urlencode(qs)) if qs else "")
+    return RedirectResponse(url, status_code=303)
+
+
+def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
+    templates = request.app.state.templates
+    from .status import ui_status_context
+
+    base: dict[str, Any] = {
+        "username": _username(request),
+        "current_path": request.url.path,
+        "msg": request.query_params.get("msg", ""),
+        "err": request.query_params.get("err", ""),
+        "ui_status": ui_status_context(request),
+    }
+    base.update(ctx)
+    return templates.TemplateResponse(request, name, base, status_code=status_code)
+
+
+def _set_session(request: Request, response: RedirectResponse, username: str) -> RedirectResponse:
+    response.set_cookie(
+        SESSION_COOKIE, make_session_cookie(request.app.state.session_secret, username),
+        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax", path="/",
+    )
+    return response
+
+
+@router.get("/healthz")
+async def healthz() -> JSONResponse:
+    return JSONResponse({"ok": True})
+
+
+@router.get("/favicon.ico")
+async def favicon() -> FileResponse:
+    return FileResponse(STATIC_DIR / "icon.svg")
+
+
+@router.get("/sw.js")
+async def service_worker() -> FileResponse:
+    """PWA service worker 必须从根路径下发才能控制全站页面作用域；
+    显式 no-cache 让浏览器及时发现新版本（静态长缓存不适用于 SW）。"""
+    return FileResponse(
+        STATIC_DIR / "sw.js", media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+# --- 首次设置 / 登录 / 退出 ---
+
+@router.get("/setup")
+async def setup_page(request: Request):
+    if _has_password(request):
+        return _redirect("/login")
+    return _render(request, "setup.html")
+
+
+@router.post("/setup")
+async def setup_submit(request: Request, username: str = Form(""),
+                       password: str = Form(""), confirm: str = Form("")):
+    if _has_password(request):
+        return _redirect("/login", err="已完成首次设置，请直接登录")
+    username = (username or "").strip()
+    if not username:
+        return _render(request, "setup.html", status_code=400, error="请输入用户名")
+    if len(password) < 8:
+        return _render(request, "setup.html", status_code=400, error="密码至少 8 位")
+    if password != confirm:
+        return _render(request, "setup.html", status_code=400, error="两次输入的密码不一致")
+    settings = _settings(request)
+    sset(settings, "web_username", username)
+    # argon2 哈希为 CPU 重活，放线程池不阻塞事件循环
+    hashed = await asyncio.to_thread(hash_password, password)
+    sset(settings, "web_password_hash", hashed)
+    logger.info("首次设置完成，管理员账号 %s 已创建", username)
+    return _set_session(request, _redirect("/", msg="设置完成，欢迎使用 Tesee"), username)
+
+
+@router.get("/login")
+async def login_page(request: Request):
+    if not _has_password(request):
+        return _redirect("/setup")
+    return _render(request, "login.html", next=request.query_params.get("next", "/"))
+
+
+@router.post("/login")
+async def login_submit(request: Request, username: str = Form(""), password: str = Form(""),
+                       next: str = Form("/")):
+    if not _has_password(request):
+        return _redirect("/setup")
+    stored = sget(_settings(request), "web_password_hash", "")
+    # argon2 验证为 CPU 重活：放线程池执行，登录期间 /healthz 等
+    # 请求不被阻塞；旧参数哈希验证通过后顺带 rehash 到新档。
+    verified, new_hash = await asyncio.to_thread(
+        _verify_and_maybe_rehash, password, stored)
+    if (username or "").strip() != _username(request) or not verified:
+        return _render(request, "login.html", status_code=401, error="用户名或密码错误", next=next)
+    if new_hash:
+        sset(_settings(request), "web_password_hash", new_hash)
+    target = next if next.startswith("/") and not next.startswith("//") else "/"
+    return _set_session(request, _redirect(target, msg="登录成功"), _username(request))
+
+
+@router.post("/logout")
+async def logout(request: Request):
+    resp = _redirect("/login", msg="已退出登录")
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
+# --- 仪表盘 ---
+
+def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
+    """仪表盘同步组装（多次 SQLite 查询），经 to_thread 执行。
+
+    已知 N+1（本次未大改，见性能报告）：_enrich_sync_task 对每个同步
+    任务各查一次最近运行记录；_today_success_count 拉最近 1000 条
+    历史在内存计数。任务量小（个位数）时影响有限。
+    """
+    tasks = _list_tasks(db)
+    sync_tasks = [_enrich_sync_task(db, t) for t in _list_sync_tasks(db)]
+    recent = [_enrich_history(h) for h in _list_history(db, limit=10, offset=0)]
+    rapid_counts_data = _rapid_counts(db)
+    p115_state = _p115_dashboard_state(settings)
+    redia_stats: dict[str, Any] = {
+        "total": 0, "redirect": 0, "proxy": 0, "failed": 0, "error": 0,
+        "failures": 0, "hit_rate": None, "hit_rate_display": "—",
+    }
+    timeline: list[dict[str, Any]] = []
+    try:
+        from .redia.runtime import today_play_stats
+        from .status import recent_timeline
+
+        redia_stats = today_play_stats(db)
+        timeline = recent_timeline(db, limit=10)
+    except Exception:
+        logger.exception("播放仪表盘统计失败（不影响页面）")
+    return {
+        "tasks": tasks,
+        "sync_tasks": sync_tasks,
+        "recent": recent,
+        "rapid_counts_data": rapid_counts_data,
+        "p115_state": p115_state,
+        "redia_stats": redia_stats,
+        "timeline": timeline,
+        "today_success": _today_success_count(db),
+    }
+
+
+@router.get("/")
+async def dashboard(request: Request):
+    db = _db(request)
+    settings = _settings(request)
+    sync_data = await asyncio.to_thread(_dashboard_sync_data, db, settings)
+    tasks = sync_data["tasks"]
+    sync_tasks = sync_data["sync_tasks"]
+    recent = sync_data["recent"]
+    rapid_counts_data = sync_data["rapid_counts_data"]
+    p115_state = sync_data["p115_state"]
+    redia_stats = sync_data["redia_stats"]
+    timeline = sync_data["timeline"]
+    tesee_stats: dict[str, Any] = {
+        "subs_total": 0, "subs_enabled": 0, "subs_following": 0, "subs_done": 0,
+        "unlocks_today": 0, "unlocks_total": 0, "transfers_today": 0,
+        "transfers_pending": 0, "transfers_total": 0, "checkins_today": 0,
+        "points": None, "points_display": "—",
+    }
+    try:
+        tesee_web = _load_tesee_web()
+        if tesee_web is not None:
+            tesee_stats = await tesee_web.tesee_dashboard_stats(request)
+    except Exception:
+        logger.exception("追更仪表盘统计失败（不影响页面）")
+    system_status: dict[str, Any] = {}
+    try:
+        from .system_status import system_status_from_request
+
+        system_status = await system_status_from_request(request)
+    except Exception:
+        logger.exception("系统情况聚合失败（不影响页面）")
+    return _render(
+        request, "dashboard.html",
+        tasks_total=len(tasks),
+        tasks_enabled=sum(1 for t in tasks if t["enabled"]),
+        sync_total=len(sync_tasks),
+        sync_enabled=sum(1 for t in sync_tasks if t["enabled"]),
+        sync_running=sum(1 for t in sync_tasks if t.get("running")),
+        sync_ready=SYNC_READY,
+        rapid_total=rapid_counts_data["total"],
+        rapid_today=rapid_counts_data["today"],
+        rapid_need_upload=rapid_counts_data["need_upload"],
+        rapid_ready=RAPID_READY,
+        p115_status_label=p115_state["label"],
+        p115_badge=p115_state["badge"],
+        p115_userid=p115_state["userid"],
+        p115_login_at=p115_state["login_at"],
+        today_success=sync_data["today_success"],
+        recent=recent,
+        watcher_enabled=bool(getattr(request.app.state, "watcher_enabled", False)),
+        poll_interval=_poll_interval(settings),
+        last_poll=getattr(request.app.state, "last_poll", {"ts": "", "summary": "尚未运行", "ok": True}),
+        last_scan=getattr(request.app.state, "last_scan", None),
+        tmdb_configured=bool(sget_secret(settings, "tmdb_api_key")),
+        core_ready=CORE_READY,
+        tesee_stats=tesee_stats,
+        redia_stats=redia_stats,
+        timeline=timeline,
+        system_status=system_status,
+    )
+
+
+# --- 任务 ---
+
+def _task_form_defaults() -> dict[str, Any]:
+    return {
+        "name": "", "watch_dir": "", "target_root": "", "strm_root": "",
+        "category_rules": _rules_to_json(_safe_default_rules()),
+        "enabled": False, "use_ai": True, "dry_run": True, "delete_empty_dir": False,
+    }
+
+
+def _task_form_from_task(task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": task.get("name", ""), "watch_dir": task.get("watch_dir", ""),
+        "target_root": task.get("target_root", ""), "strm_root": task.get("strm_root", ""),
+        "category_rules": task.get("category_rules") or _rules_to_json(_safe_default_rules()),
+        "enabled": bool(task.get("enabled")), "use_ai": bool(task.get("use_ai")),
+        "dry_run": bool(task.get("dry_run")), "delete_empty_dir": bool(task.get("delete_empty_dir")),
+    }
+
+
+def _parse_task_form(name: str, watch_dir: str, target_root: str, strm_root: str,
+                     category_rules: str, enabled: Any, use_ai: Any, dry_run: Any,
+                     delete_empty_dir: Any, flags_present: Any,
+                     existing: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
+    name = (name or "").strip()
+    watch_dir = (watch_dir or "").strip()
+    target_root = (target_root or "").strip()
+    strm_root = (strm_root or "").strip()
+    if not name:
+        return None, "任务名称不能为空"
+    if not watch_dir:
+        return None, "监控目录不能为空"
+    if not target_root:
+        return None, "目标根目录不能为空"
+    rules_text = (category_rules or "").strip()
+    if not rules_text:
+        rules_text = _rules_to_json(_safe_default_rules())
+    else:
+        try:
+            json.loads(rules_text)
+        except Exception:
+            return None, "分类规则不是合法 JSON，请修正后重试"
+    if flags_present:
+        enabled_v = 1 if _truthy(enabled) else 0
+        use_ai_v = 1 if _truthy(use_ai) else 0
+        dry_run_v = 1 if _truthy(dry_run) else 0
+        delete_v = 1 if _truthy(delete_empty_dir) else 0
+    elif existing is not None:
+        enabled_v = int(existing.get("enabled", 0))
+        use_ai_v = int(existing.get("use_ai", 1))
+        dry_run_v = int(existing.get("dry_run", 1))
+        delete_v = int(existing.get("delete_empty_dir", 0))
+    else:
+        enabled_v, use_ai_v, dry_run_v, delete_v = 0, 1, 1, 0
+    return {
+        "name": name, "watch_dir": watch_dir, "target_root": target_root,
+        "strm_root": strm_root, "category_rules": rules_text,
+        "enabled": enabled_v, "use_ai": use_ai_v, "dry_run": dry_run_v,
+        "delete_empty_dir": delete_v,
+    }, ""
+
+
+@router.get("/tasks")
+async def tasks_page(request: Request):
+    return _render(request, "tasks.html", tasks=_list_tasks(_db(request)))
+
+
+@router.get("/tasks/new")
+async def tasks_new_page(request: Request):
+    return _render(request, "task_form.html", form=_task_form_defaults(),
+                   is_new=True, action="/tasks", page_title="新建任务")
+
+
+@router.post("/tasks")
+async def tasks_create(request: Request, name: str = Form(""), watch_dir: str = Form(""),
+                       target_root: str = Form(""), strm_root: str = Form(""),
+                       category_rules: str = Form(""), enabled: str | None = Form(None),
+                       use_ai: str | None = Form(None), dry_run: str | None = Form(None),
+                       delete_empty_dir: str | None = Form(None),
+                       flags_present: str | None = Form(None)):
+    data, err = _parse_task_form(name, watch_dir, target_root, strm_root, category_rules,
+                                 enabled, use_ai, dry_run, delete_empty_dir, flags_present, None)
+    if data is None:
+        return _redirect("/tasks/new", err=err)
+    try:
+        _create_task(_db(request), data)
+    except Exception:
+        logger.exception("create_task 失败")
+        return _redirect("/tasks/new", err="任务创建失败，请查看日志")
+    return _redirect("/tasks", msg=f"任务「{data['name']}」已创建（默认停用、演练模式，确认无误后在编辑页启用）")
+
+
+@router.get("/tasks/{task_id:int}/edit")
+async def tasks_edit_page(request: Request, task_id: int):
+    _, task = _get_task_pair(_db(request), task_id)
+    if task is None:
+        return _redirect("/tasks", err="任务不存在")
+    return _render(request, "task_form.html", form=_task_form_from_task(task),
+                   is_new=False, action=f"/tasks/{task_id}", page_title=f"编辑任务 · {task['name']}")
+
+
+@router.post("/tasks/{task_id:int}")
+async def tasks_update(request: Request, task_id: int, name: str = Form(""),
+                       watch_dir: str = Form(""), target_root: str = Form(""),
+                       strm_root: str = Form(""), category_rules: str = Form(""),
+                       enabled: str | None = Form(None), use_ai: str | None = Form(None),
+                       dry_run: str | None = Form(None),
+                       delete_empty_dir: str | None = Form(None),
+                       flags_present: str | None = Form(None)):
+    db = _db(request)
+    _, existing = _get_task_pair(db, task_id)
+    if existing is None:
+        return _redirect("/tasks", err="任务不存在")
+    data, err = _parse_task_form(name, watch_dir, target_root, strm_root, category_rules,
+                                 enabled, use_ai, dry_run, delete_empty_dir, flags_present, existing)
+    if data is None:
+        return _redirect(f"/tasks/{task_id}/edit", err=err)
+    try:
+        _update_task(db, task_id, data)
+    except Exception:
+        logger.exception("update_task 失败")
+        return _redirect(f"/tasks/{task_id}/edit", err="任务更新失败，请查看日志")
+    return _redirect("/tasks", msg=f"任务「{data['name']}」已更新")
+
+
+@router.post("/tasks/{task_id:int}/delete")
+async def tasks_delete(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_task_pair(db, task_id)
+    try:
+        _delete_task(db, task_id)
+    except Exception:
+        logger.exception("delete_task 失败")
+        return _redirect("/tasks", err="任务删除失败，请查看日志")
+    return _redirect("/tasks", msg=f"任务「{task['name'] if task else task_id}」已删除")
+
+
+@router.post("/tasks/{task_id:int}/scan")
+async def tasks_scan(request: Request, task_id: int):
+    db = _db(request)
+    raw, task = _get_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/tasks", err="任务不存在")
+    try:
+        results = await _process_task(raw if raw is not None else task, db, _settings(request))
+    except Exception as exc:
+        logger.exception("process_task 失败")
+        return _redirect("/tasks", err=f"扫描失败：{str(exc)[:200]}")
+    if results:
+        summary = _summarize_results(results)
+    else:
+        summary = "扫描完成：未发现可处理文件（新文件需再次扫描确认稳定后才会处理）"
+    request.app.state.last_scan = {"ts": _now_str(), "task": task["name"], "summary": summary}
+    return _redirect("/tasks", msg=f"「{task['name']}」{summary}")
+
+
+# --- STRM 同步任务 ---
+
+def _sync_form_defaults() -> dict[str, Any]:
+    return {
+        "name": "", "media_dir": "", "strm_dir": "",
+        "strm_exts": VIDEO_EXT_TEMPLATE, "metadata_exts": METADATA_EXT_TEMPLATE,
+        "exclude_words": "", "enabled": False, "dry_run": True,
+        "remove_orphans": True, "copy_metadata": True, "interval_minutes": 0,
+    }
+
+
+def _sync_form_from_task(task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": task.get("name", ""), "media_dir": task.get("media_dir", ""),
+        "strm_dir": task.get("strm_dir", ""),
+        "strm_exts": task.get("strm_exts") or VIDEO_EXT_TEMPLATE,
+        "metadata_exts": task.get("metadata_exts") or METADATA_EXT_TEMPLATE,
+        "exclude_words": task.get("exclude_words", ""),
+        "enabled": bool(task.get("enabled")), "dry_run": bool(task.get("dry_run")),
+        "remove_orphans": bool(task.get("remove_orphans")),
+        "copy_metadata": bool(task.get("copy_metadata")),
+        "interval_minutes": int(task.get("interval_minutes") or 0),
+    }
+
+
+def _parse_sync_form(name: str, media_dir: str, strm_dir: str, strm_exts: str,
+                     metadata_exts: str, exclude_words: str, interval_minutes: str,
+                     enabled: Any, dry_run: Any, remove_orphans: Any,
+                     copy_metadata: Any, flags_present: Any,
+                     existing: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
+    name = (name or "").strip()
+    media_dir = (media_dir or "").strip()
+    strm_dir = (strm_dir or "").strip()
+    if not name:
+        return None, "任务名称不能为空"
+    if not media_dir:
+        return None, "媒体目录不能为空"
+    if not strm_dir:
+        return None, "STRM 目录不能为空"
+    strm_exts = (strm_exts or "").strip()
+    if sync_parse_exts is not None:
+        if not sync_parse_exts(strm_exts):
+            return None, "STRM 扩展名不能为空（分号分隔，如 mkv;mp4）"
+    elif not strm_exts:
+        return None, "STRM 扩展名不能为空（分号分隔，如 mkv;mp4）"
+    interval_v = _to_int(interval_minutes, 0)
+    if interval_v is None or interval_v < 0 or interval_v > 10080:
+        return None, "定时间隔须为 0–10080 分钟之间的整数（0=不定时）"
+    if flags_present:
+        enabled_v = 1 if _truthy(enabled) else 0
+        dry_run_v = 1 if _truthy(dry_run) else 0
+        orphans_v = 1 if _truthy(remove_orphans) else 0
+        metadata_v = 1 if _truthy(copy_metadata) else 0
+    elif existing is not None:
+        enabled_v = int(existing.get("enabled", 0))
+        dry_run_v = int(existing.get("dry_run", 1))
+        orphans_v = int(existing.get("remove_orphans", 1))
+        metadata_v = int(existing.get("copy_metadata", 1))
+    else:
+        enabled_v, dry_run_v, orphans_v, metadata_v = 0, 1, 1, 1
+    return {
+        "name": name, "media_dir": media_dir, "strm_dir": strm_dir,
+        "strm_exts": strm_exts, "metadata_exts": (metadata_exts or "").strip(),
+        "exclude_words": (exclude_words or "").strip(),
+        "enabled": enabled_v, "dry_run": dry_run_v, "remove_orphans": orphans_v,
+        "copy_metadata": metadata_v, "interval_minutes": interval_v,
+    }, ""
+
+
+@router.get("/sync")
+async def sync_tasks_page(request: Request):
+    db = _db(request)
+    tasks = [_enrich_sync_task(db, t) for t in _list_sync_tasks(db)]
+    return _render(request, "sync_tasks.html", tasks=tasks, sync_ready=SYNC_READY)
+
+
+@router.get("/sync/new")
+async def sync_tasks_new_page(request: Request):
+    return _render(request, "sync_task_form.html", form=_sync_form_defaults(),
+                   is_new=True, action="/sync", page_title="新建同步任务",
+                   video_template=VIDEO_EXT_TEMPLATE, audio_template=AUDIO_EXT_TEMPLATE,
+                   metadata_template=METADATA_EXT_TEMPLATE)
+
+
+@router.post("/sync")
+async def sync_tasks_create(request: Request, name: str = Form(""),
+                            media_dir: str = Form(""), strm_dir: str = Form(""),
+                            strm_exts: str = Form(""), metadata_exts: str = Form(""),
+                            exclude_words: str = Form(""),
+                            interval_minutes: str = Form("0"),
+                            enabled: str | None = Form(None),
+                            dry_run: str | None = Form(None),
+                            remove_orphans: str | None = Form(None),
+                            copy_metadata: str | None = Form(None),
+                            flags_present: str | None = Form(None)):
+    data, err = _parse_sync_form(name, media_dir, strm_dir, strm_exts, metadata_exts,
+                                 exclude_words, interval_minutes, enabled, dry_run,
+                                 remove_orphans, copy_metadata, flags_present, None)
+    if data is None:
+        return _redirect("/sync/new", err=err)
+    try:
+        _create_sync_task(_db(request), data)
+    except Exception:
+        logger.exception("create_sync_task 失败")
+        return _redirect("/sync/new", err="同步任务创建失败，请查看日志")
+    return _redirect("/sync", msg=f"同步任务「{data['name']}」已创建（默认停用、演练模式，确认无误后在编辑页启用）")
+
+
+@router.get("/sync/{task_id:int}/edit")
+async def sync_tasks_edit_page(request: Request, task_id: int):
+    _, task = _get_sync_task_pair(_db(request), task_id)
+    if task is None:
+        return _redirect("/sync", err="同步任务不存在")
+    return _render(request, "sync_task_form.html", form=_sync_form_from_task(task),
+                   is_new=False, action=f"/sync/{task_id}",
+                   page_title=f"编辑同步任务 · {task['name']}",
+                   video_template=VIDEO_EXT_TEMPLATE, audio_template=AUDIO_EXT_TEMPLATE,
+                   metadata_template=METADATA_EXT_TEMPLATE)
+
+
+@router.post("/sync/{task_id:int}")
+async def sync_tasks_update(request: Request, task_id: int, name: str = Form(""),
+                            media_dir: str = Form(""), strm_dir: str = Form(""),
+                            strm_exts: str = Form(""), metadata_exts: str = Form(""),
+                            exclude_words: str = Form(""),
+                            interval_minutes: str = Form("0"),
+                            enabled: str | None = Form(None),
+                            dry_run: str | None = Form(None),
+                            remove_orphans: str | None = Form(None),
+                            copy_metadata: str | None = Form(None),
+                            flags_present: str | None = Form(None)):
+    db = _db(request)
+    _, existing = _get_sync_task_pair(db, task_id)
+    if existing is None:
+        return _redirect("/sync", err="同步任务不存在")
+    data, err = _parse_sync_form(name, media_dir, strm_dir, strm_exts, metadata_exts,
+                                 exclude_words, interval_minutes, enabled, dry_run,
+                                 remove_orphans, copy_metadata, flags_present, existing)
+    if data is None:
+        return _redirect(f"/sync/{task_id}/edit", err=err)
+    try:
+        _update_sync_task(db, task_id, data)
+    except Exception:
+        logger.exception("update_sync_task 失败")
+        return _redirect(f"/sync/{task_id}/edit", err="同步任务更新失败，请查看日志")
+    return _redirect("/sync", msg=f"同步任务「{data['name']}」已更新")
+
+
+@router.post("/sync/{task_id:int}/delete")
+async def sync_tasks_delete(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_sync_task_pair(db, task_id)
+    try:
+        _delete_sync_task(db, task_id)
+    except Exception:
+        logger.exception("delete_sync_task 失败")
+        return _redirect("/sync", err="同步任务删除失败，请查看日志")
+    return _redirect("/sync", msg=f"同步任务「{task['name'] if task else task_id}」已删除")
+
+
+@router.post("/sync/{task_id:int}/run")
+async def sync_tasks_run(request: Request, task_id: int):
+    db = _db(request)
+    raw, task = _get_sync_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/sync", err="同步任务不存在")
+    if not SYNC_READY or start_sync is None:
+        return _redirect("/sync", err="同步模块未就绪，无法运行同步")
+    try:
+        result = start_sync(raw if isinstance(raw, dict) else task, db)
+    except Exception as exc:
+        logger.exception("start_sync 失败")
+        return _redirect("/sync", err=f"同步启动失败：{str(exc)[:200]}")
+    if result.get("already_running"):
+        return _redirect("/sync", msg=f"「{task['name']}」正在同步中，请稍后在运行记录查看结果")
+    mode = "演练" if result.get("dry_run") else "实跑"
+    return _redirect("/sync", msg=f"「{task['name']}」同步已启动（{mode}），稍后在运行记录查看结果")
+
+
+@router.get("/sync/{task_id:int}/runs")
+async def sync_runs_page(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_sync_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/sync", err="同步任务不存在")
+    runs = [_enrich_sync_run(r) for r in _list_sync_runs(db, task_id, limit=50)]
+    return _render(request, "sync_runs.html", task=task, runs=runs)
+
+
+@router.get("/sync/{task_id:int}/runs/{run_id:int}")
+async def sync_run_detail_page(request: Request, task_id: int, run_id: int):
+    db = _db(request)
+    _, task = _get_sync_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/sync", err="同步任务不存在")
+    run_raw = _get_sync_run(db, run_id)
+    if run_raw is None or _to_int(run_raw.get("task_id")) != task_id:
+        return _redirect(f"/sync/{task_id}/runs", err="运行记录不存在")
+    run = _enrich_sync_run(run_raw)
+    stats = run["stats"]
+    return _render(
+        request, "sync_run.html", task=task, run=run, stats=stats,
+        error_items=stats["error_items"][:50], errors_total=stats["errors"],
+    )
+
+
+# --- 115 账号 ---
+
+@router.get("/p115")
+async def p115_page(request: Request):
+    settings = _settings(request)
+    state = _p115_login_state(settings, check=bool(_p115_cookie(settings)))
+    return _render(request, "p115.html", state=state, p115_ready=P115_READY)
+
+
+@router.post("/p115/qr/start")
+async def p115_qr_start(request: Request):
+    try:
+        tok = _row(p115_qr_token()) or {}
+    except Exception as exc:
+        logger.exception("qr_token 失败")
+        return JSONResponse({"error": f"获取扫码链接失败：{str(exc)[:200]}"}, status_code=500)
+    qrcode_url = str(_alias(tok, "qrcode", "qrcode_url", "url", default=""))
+    if not qrcode_url or tok.get("uid") in (None, ""):
+        return JSONResponse({"error": "115 未返回扫码信息，请稍后重试"}, status_code=502)
+    token = secrets.token_urlsafe(24)
+    with _qr_lock:
+        now = time.time()
+        for key in [k for k, v in _qr_sessions.items() if v["expires"] <= now]:
+            _qr_sessions.pop(key, None)
+        _qr_sessions[token] = {
+            "uid": tok.get("uid"), "sign": tok.get("sign"), "time": tok.get("time"),
+            "expires": now + _QR_TTL_SEC,
+        }
+    return JSONResponse({"token": token, "qrcode_url": qrcode_url, "svg": _qr_svg(qrcode_url)})
+
+
+@router.get("/p115/qr/status")
+async def p115_qr_status_page(request: Request):
+    token = request.query_params.get("token", "")
+    with _qr_lock:
+        session = _qr_sessions.get(token)
+        if session is not None and session["expires"] <= time.time():
+            _qr_sessions.pop(token, None)
+            session = None
+    if session is None:
+        return JSONResponse({"status": "expired", "msg": "二维码已过期，请重新扫码"})
+    try:
+        res = _row(p115_qr_status(session["uid"], session["time"], session["sign"])) or {}
+    except Exception as exc:
+        logger.exception("qr_status 失败")
+        return JSONResponse({"status": "error", "msg": str(exc)[:200]})
+    status = _to_int(res.get("status"), 0) or 0
+    msg = str(res.get("msg") or "")
+    if status == 2:
+        try:
+            cookie = str(p115_qr_login(session["uid"]) or "")
+        except Exception as exc:
+            logger.exception("qr_login 失败")
+            return JSONResponse({"status": "error", "msg": f"换取登录态失败：{str(exc)[:200]}"})
+        if not cookie:
+            return JSONResponse({"status": "error", "msg": "115 未返回登录态，请重新扫码"})
+        settings = _settings(request)
+        sset_secret(settings, "p115_cookie", cookie)
+        sset(settings, "p115_login_at", _now_str())
+        sset(settings, "p115_check_ok", "1")
+        try:
+            check = _row(_p115_client(settings).check_login()) or {}
+            userid = str(_alias(check, "userid", "user_id", "uid", default=""))
+            if userid:
+                sset(settings, "p115_userid", userid)
+        except Exception:
+            logger.exception("扫码后 check_login 失败（cookie 已保存）")
+        with _qr_lock:
+            _qr_sessions.pop(token, None)
+        return JSONResponse({"status": "done", "msg": "登录成功"})
+    if status < 0:
+        with _qr_lock:
+            _qr_sessions.pop(token, None)
+        return JSONResponse({"status": "expired", "msg": msg or "二维码已失效，请重新扫码"})
+    if status == 1:
+        return JSONResponse({"status": "scanned", "msg": msg or "已扫码，请在 115 客户端确认"})
+    return JSONResponse({"status": "waiting", "msg": msg or "等待扫码"})
+
+
+@router.post("/p115/logout")
+async def p115_logout(request: Request):
+    settings = _settings(request)
+    delete_fn = getattr(settings, "delete", None)
+    if callable(delete_fn):
+        try:
+            delete_fn("p115_cookie")
+        except Exception:
+            sset_secret(settings, "p115_cookie", "")
+    else:
+        sset_secret(settings, "p115_cookie", "")
+    sset(settings, "p115_userid", "")
+    sset(settings, "p115_login_at", "")
+    sset(settings, "p115_check_ok", "")
+    return _redirect("/p115", msg="已退出 115 登录")
+
+
+@router.get("/p115/dirs")
+async def p115_dirs(request: Request):
+    settings = _settings(request)
+    if not _p115_cookie(settings):
+        return JSONResponse({"error": "115 未登录，请先到账号页扫码登录"}, status_code=400)
+    cid = request.query_params.get("cid", "0") or "0"
+    try:
+        client = _p115_client(settings)
+        try:
+            data = client.list_dir(cid, 0, 1000)
+        except TypeError:
+            data = client.list_dir(cid)
+    except Exception as exc:
+        logger.exception("list_dir 失败 cid=%s", cid)
+        return JSONResponse({"error": f"读取 115 目录失败：{str(exc)[:200]}"}, status_code=502)
+    d = _row(data) or {}
+    items = d.get("items") if isinstance(d.get("items"), list) else (
+        data if isinstance(data, list) else [])
+    dirs: list[dict[str, str]] = []
+    for item in items:
+        row = _row(item) or {}
+        if _truthy(row.get("is_dir")):
+            dirs.append({
+                "fid": str(_alias(row, "fid", "cid", "id", default="")),
+                "name": str(row.get("name") or ""),
+            })
+    return JSONResponse({"cid": str(cid), "dirs": dirs})
+
+
+# --- 115 秒传任务 ---
+
+def _rapid_form_defaults() -> dict[str, Any]:
+    return {
+        "id": "", "name": "", "source_dir": "", "target_cid": "0", "target_path": "/",
+        "enabled": False, "dry_run": True, "delete_source": False,
+        "upload_fallback": False, "interval_minutes": 0,
+    }
+
+
+def _rapid_form_from_task(task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": task.get("id", ""), "name": task.get("name", ""),
+        "source_dir": task.get("source_dir", ""),
+        "target_cid": task.get("target_cid", "0"), "target_path": task.get("target_path", "/"),
+        "enabled": bool(task.get("enabled")), "dry_run": bool(task.get("dry_run")),
+        "delete_source": bool(task.get("delete_source")),
+        "upload_fallback": bool(task.get("upload_fallback")),
+        "interval_minutes": int(task.get("interval_minutes") or 0),
+    }
+
+
+def _parse_rapid_form(name: str, source_dir: str, target_cid: str, target_path: str,
+                      interval_minutes: str, enabled: Any, dry_run: Any,
+                      delete_source: Any, upload_fallback: Any, flags_present: Any,
+                      existing: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
+    name = (name or "").strip()
+    source_dir = (source_dir or "").strip()
+    if not name:
+        return None, "任务名称不能为空"
+    if not source_dir:
+        return None, "源目录不能为空"
+    target_cid = (target_cid or "0").strip() or "0"
+    target_path = (target_path or "/").strip() or "/"
+    interval_v = _to_int(interval_minutes, 0)
+    if interval_v is None or interval_v < 0 or interval_v > 10080:
+        return None, "定时间隔须为 0–10080 分钟之间的整数（0=不定时）"
+    if flags_present:
+        enabled_v = 1 if _truthy(enabled) else 0
+        dry_run_v = 1 if _truthy(dry_run) else 0
+        delete_v = 1 if _truthy(delete_source) else 0
+        upload_v = 1 if _truthy(upload_fallback) else 0
+    elif existing is not None:
+        enabled_v = int(existing.get("enabled", 0))
+        dry_run_v = int(existing.get("dry_run", 1))
+        delete_v = int(existing.get("delete_source", 0))
+        upload_v = int(existing.get("upload_fallback", 0))
+    else:
+        enabled_v, dry_run_v, delete_v, upload_v = 0, 1, 0, 0
+    return {
+        "name": name, "source_dir": source_dir, "target_cid": target_cid,
+        "target_path": target_path, "enabled": enabled_v, "dry_run": dry_run_v,
+        "delete_source": delete_v, "upload_fallback": upload_v,
+        "interval_minutes": interval_v,
+    }, ""
+
+
+@router.get("/rapid")
+async def rapid_tasks_page(request: Request):
+    db = _db(request)
+    tasks = [_enrich_rapid_task(db, t) for t in _list_rapid_tasks(db)]
+    return _render(request, "rapid.html", tasks=tasks, rapid_ready=RAPID_READY,
+                   p115_state=_p115_dashboard_state(_settings(request)))
+
+
+@router.get("/rapid/new")
+async def rapid_tasks_new_page(request: Request):
+    return _render(request, "rapid_edit.html", form=_rapid_form_defaults(),
+                   is_new=True, page_title="新建秒传任务")
+
+
+@router.get("/rapid/{task_id:int}/edit")
+async def rapid_tasks_edit_page(request: Request, task_id: int):
+    _, task = _get_rapid_task_pair(_db(request), task_id)
+    if task is None:
+        return _redirect("/rapid", err="秒传任务不存在")
+    return _render(request, "rapid_edit.html", form=_rapid_form_from_task(task),
+                   is_new=False, page_title=f"编辑秒传任务 · {task['name']}")
+
+
+@router.post("/rapid/save")
+async def rapid_tasks_save(request: Request, id: str = Form(""), name: str = Form(""),
+                           source_dir: str = Form(""), target_cid: str = Form("0"),
+                           target_path: str = Form("/"),
+                           interval_minutes: str = Form("0"),
+                           enabled: str | None = Form(None),
+                           dry_run: str | None = Form(None),
+                           delete_source: str | None = Form(None),
+                           upload_fallback: str | None = Form(None),
+                           flags_present: str | None = Form(None)):
+    db = _db(request)
+    task_id = _to_int(id)
+    existing = None
+    if task_id:
+        _, existing = _get_rapid_task_pair(db, task_id)
+        if existing is None:
+            return _redirect("/rapid", err="秒传任务不存在")
+    data, err = _parse_rapid_form(name, source_dir, target_cid, target_path,
+                                  interval_minutes, enabled, dry_run, delete_source,
+                                  upload_fallback, flags_present, existing)
+    if data is None:
+        back = f"/rapid/{task_id}/edit" if task_id else "/rapid/new"
+        return _redirect(back, err=err)
+    try:
+        if task_id:
+            _update_rapid_task(db, task_id, data)
+            return _redirect("/rapid", msg=f"秒传任务「{data['name']}」已更新")
+        _create_rapid_task(db, data)
+    except Exception:
+        logger.exception("秒传任务保存失败")
+        back = f"/rapid/{task_id}/edit" if task_id else "/rapid/new"
+        return _redirect(back, err="秒传任务保存失败，请查看日志")
+    return _redirect("/rapid", msg=f"秒传任务「{data['name']}」已创建（默认停用、预演模式，确认无误后在编辑页启用）")
+
+
+@router.post("/rapid/{task_id:int}/run")
+async def rapid_tasks_run(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_rapid_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/rapid", err="秒传任务不存在")
+    if not RAPID_READY:
+        return _redirect("/rapid", err="秒传模块未就绪，无法运行")
+    if not _start_rapid_run(db, _settings(request), task_id):
+        return _redirect("/rapid", msg=f"「{task['name']}」正在运行中，请稍后在历史页查看结果")
+    mode = "预演" if task.get("dry_run") else "实跑"
+    return _redirect("/rapid", msg=f"「{task['name']}」秒传已启动（{mode}），稍后在历史页查看结果")
+
+
+@router.post("/rapid/{task_id:int}/delete")
+async def rapid_tasks_delete(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_rapid_task_pair(db, task_id)
+    try:
+        _delete_rapid_task(db, task_id)
+    except Exception:
+        logger.exception("delete_rapid_task 失败")
+        return _redirect("/rapid", err="秒传任务删除失败，请查看日志")
+    return _redirect("/rapid", msg=f"秒传任务「{task['name'] if task else task_id}」已删除")
+
+
+@router.get("/rapid/{task_id:int}/history")
+async def rapid_history_page(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_rapid_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/rapid", err="秒传任务不存在")
+    runs = [_enrich_rapid_run(r) for r in _list_rapid_runs(db, task_id, limit=20)]
+    history = [_enrich_rapid_history(h)
+               for h in _list_rapid_history(db, task_id=task_id, limit=200, offset=0)]
+    return _render(request, "rapid_history.html", task=task, runs=runs, history=history)
+
+
+# --- 秒传码 ---
+
+@router.get("/rapid/codes")
+async def rapid_codes_page(request: Request):
+    db = _db(request)
+    return _render(
+        request, "codes.html", tasks=_list_rapid_tasks(db), rapid_ready=RAPID_READY,
+        p115_state=_p115_dashboard_state(_settings(request)),
+        last_import=getattr(request.app.state, "rapid_import_result", None),
+        export_text="", export_task_id=request.query_params.get("task_id", ""),
+    )
+
+
+@router.get("/rapid/codes/export")
+async def rapid_codes_export(request: Request):
+    db = _db(request)
+    task_id = _to_int(request.query_params.get("task_id"))
+    if not RAPID_READY:
+        return _redirect("/rapid/codes", err="秒传模块未就绪，无法导出")
+    try:
+        text = _call(rapid_export_codes,
+                     [((db,), {"task_id": task_id, "limit": 500}),
+                      ((db, task_id), {"limit": 500}),
+                      ((db, task_id, 500), {})])
+    except Exception as exc:
+        logger.exception("export_codes 失败")
+        return _redirect("/rapid/codes", err=f"导出失败：{str(exc)[:200]}")
+    text = "" if text is None else str(text)
+    if request.query_params.get("view") == "1":
+        return _render(
+            request, "codes.html", tasks=_list_rapid_tasks(db), rapid_ready=RAPID_READY,
+            p115_state=_p115_dashboard_state(_settings(request)),
+            last_import=getattr(request.app.state, "rapid_import_result", None),
+            export_text=text, export_task_id=str(task_id or ""),
+        )
+    filename = f"rapid-codes-{task_id or 'all'}.txt"
+    return PlainTextResponse(
+        text, media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/rapid/codes/import")
+async def rapid_codes_import(request: Request, codes_text: str = Form(""),
+                             target_cid: str = Form("0"), target_path: str = Form("/")):
+    if not (codes_text or "").strip():
+        return _redirect("/rapid/codes", err="请先粘贴秒传码")
+    if not RAPID_READY:
+        return _redirect("/rapid/codes", err="秒传模块未就绪，无法导入")
+    if not _p115_cookie(_settings(request)):
+        return _redirect("/rapid/codes", err="115 未登录，请先到账号页扫码登录")
+    _start_codes_import(request.app, codes_text.strip(),
+                        (target_cid or "0").strip() or "0",
+                        (target_path or "/").strip() or "/")
+    return _redirect("/rapid/codes", msg="秒传码导入已启动，稍后刷新本页查看结果")
+
+
+# --- 115 清理任务 ---
+
+def _clean_form_defaults() -> dict[str, Any]:
+    return {
+        "id": "", "name": "", "root_cid": "0", "root_path": "/",
+        "clean_recycle": True, "clear_dirs": False, "enabled": False,
+        "daily_time": "03:00", "max_items": 0,
+    }
+
+
+def _clean_form_from_task(task: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": task.get("id", ""), "name": task.get("name", ""),
+        "root_cid": task.get("root_cid", "0"), "root_path": task.get("root_path", "/"),
+        "clean_recycle": bool(task.get("clean_recycle")),
+        "clear_dirs": bool(task.get("clear_dirs")),
+        "enabled": bool(task.get("enabled")),
+        "daily_time": task.get("daily_time", ""),
+        "max_items": int(task.get("max_items") or 0),
+    }
+
+
+def _parse_clean_form(name: str, root_cid: str, root_path: str, daily_time: str,
+                      max_items: str, clean_recycle: Any, clear_dirs: Any,
+                      enabled: Any, flags_present: Any,
+                      existing: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
+    name = (name or "").strip()
+    if not name:
+        return None, "任务名称不能为空"
+    root_cid = (root_cid or "0").strip() or "0"
+    root_path = (root_path or "/").strip() or "/"
+    daily_time = (daily_time or "").strip()
+    if daily_time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", daily_time):
+        return None, "每日时间须为 HH:MM 格式（如 03:00），留空表示不定时"
+    max_v = _to_int(max_items, 0)
+    if max_v is None or max_v < 0 or max_v > 100000:
+        return None, "单次上限须为 0–100000 之间的整数（0=不限）"
+    if flags_present:
+        recycle_v = 1 if _truthy(clean_recycle) else 0
+        clear_v = 1 if _truthy(clear_dirs) else 0
+        enabled_v = 1 if _truthy(enabled) else 0
+    elif existing is not None:
+        recycle_v = int(existing.get("clean_recycle", 1))
+        clear_v = int(existing.get("clear_dirs", 0))
+        enabled_v = int(existing.get("enabled", 0))
+    else:
+        recycle_v, clear_v, enabled_v = 1, 0, 0
+    return {
+        "name": name, "root_cid": root_cid, "root_path": root_path,
+        "clean_recycle": recycle_v, "clear_dirs": clear_v,
+        "clean_empty_dirs": clear_v, "enabled": enabled_v,
+        "daily_time": daily_time, "max_items": max_v, "max_delete": max_v,
+    }, ""
+
+
+@router.get("/clean")
+async def clean_tasks_page(request: Request):
+    db = _db(request)
+    tasks = [_enrich_clean_task(db, t) for t in _list_clean_tasks(db)]
+    return _render(request, "clean.html", tasks=tasks, rapid_ready=RAPID_READY,
+                   p115_state=_p115_dashboard_state(_settings(request)))
+
+
+@router.get("/clean/new")
+async def clean_tasks_new_page(request: Request):
+    return _render(request, "clean_edit.html", form=_clean_form_defaults(),
+                   is_new=True, page_title="新建清理任务")
+
+
+@router.get("/clean/{task_id:int}/edit")
+async def clean_tasks_edit_page(request: Request, task_id: int):
+    _, task = _get_clean_task_pair(_db(request), task_id)
+    if task is None:
+        return _redirect("/clean", err="清理任务不存在")
+    return _render(request, "clean_edit.html", form=_clean_form_from_task(task),
+                   is_new=False, page_title=f"编辑清理任务 · {task['name']}")
+
+
+@router.post("/clean/save")
+async def clean_tasks_save(request: Request, id: str = Form(""), name: str = Form(""),
+                           root_cid: str = Form("0"), root_path: str = Form("/"),
+                           daily_time: str = Form(""), max_items: str = Form("0"),
+                           clean_recycle: str | None = Form(None),
+                           clear_dirs: str | None = Form(None),
+                           enabled: str | None = Form(None),
+                           flags_present: str | None = Form(None)):
+    db = _db(request)
+    task_id = _to_int(id)
+    existing = None
+    if task_id:
+        _, existing = _get_clean_task_pair(db, task_id)
+        if existing is None:
+            return _redirect("/clean", err="清理任务不存在")
+    data, err = _parse_clean_form(name, root_cid, root_path, daily_time, max_items,
+                                  clean_recycle, clear_dirs, enabled, flags_present, existing)
+    if data is None:
+        back = f"/clean/{task_id}/edit" if task_id else "/clean/new"
+        return _redirect(back, err=err)
+    try:
+        if task_id:
+            _update_clean_task(db, task_id, data)
+            return _redirect("/clean", msg=f"清理任务「{data['name']}」已更新")
+        _create_clean_task(db, data)
+    except Exception:
+        logger.exception("清理任务保存失败")
+        back = f"/clean/{task_id}/edit" if task_id else "/clean/new"
+        return _redirect(back, err="清理任务保存失败，请查看日志")
+    return _redirect("/clean", msg=f"清理任务「{data['name']}」已创建（默认停用，先预演确认范围再启用执行）")
+
+
+@router.post("/clean/{task_id:int}/run")
+async def clean_tasks_run(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_clean_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/clean", err="清理任务不存在")
+    dry_raw = request.query_params.get("dry")
+    if dry_raw is None:
+        form = await request.form()
+        dry_raw = form.get("dry", "1")
+    dry_run = _truthy(dry_raw)
+    if not RAPID_READY:
+        return _redirect("/clean", err="秒传模块未就绪，无法运行清理")
+    if not dry_run and not task.get("enabled"):
+        return _redirect("/clean", err=f"「{task['name']}」未启用，拒绝执行清理（预演不受限，请先启用任务再执行）")
+    if not _start_clean_run(db, _settings(request), task_id, dry_run):
+        return _redirect("/clean", msg=f"「{task['name']}」正在运行中，请稍后在历史页查看结果")
+    mode = "预演" if dry_run else "执行"
+    return _redirect("/clean", msg=f"「{task['name']}」清理{mode}已启动，稍后在历史页查看结果")
+
+
+@router.post("/clean/{task_id:int}/delete")
+async def clean_tasks_delete(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_clean_task_pair(db, task_id)
+    try:
+        _delete_clean_task(db, task_id)
+    except Exception:
+        logger.exception("delete_clean_task 失败")
+        return _redirect("/clean", err="清理任务删除失败，请查看日志")
+    return _redirect("/clean", msg=f"清理任务「{task['name'] if task else task_id}」已删除")
+
+
+@router.get("/clean/{task_id:int}/history")
+async def clean_history_page(request: Request, task_id: int):
+    db = _db(request)
+    _, task = _get_clean_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/clean", err="清理任务不存在")
+    runs = [_enrich_clean_run(r) for r in _list_clean_runs(db, task_id, limit=50)]
+    return _render(request, "clean_history.html", task=task, runs=runs)
+
+
+# --- 历史 ---
+
+@router.get("/history")
+async def history_page(request: Request, page: int = 1):
+    db = _db(request)
+    per_page = 50
+    page = max(1, int(page or 1))
+    # 分页查询走 DB 层 LIMIT/OFFSET + COUNT（旧 DB 对象无新方法时回退旧路径）
+    count_fn = getattr(db, "count_history", None)
+    total = count_fn() if callable(count_fn) else _history_total(db)
+    if total is not None:
+        total_pages = max(1, (int(total) + per_page - 1) // per_page)
+        page = min(page, total_pages)
+    offset = (page - 1) * per_page
+    list_fn = getattr(db, "list_history", None)
+    if callable(list_fn):
+        try:
+            raw_rows = list_fn(limit=per_page, offset=offset)
+        except TypeError:
+            raw_rows = _list_history(db, limit=per_page, offset=offset)
+    else:
+        raw_rows = _list_history(db, limit=per_page, offset=offset)
+    rows = [_enrich_history(h) for h in raw_rows]
+    if total is None:
+        total_pages = page + 1 if len(rows) == per_page else page
+    page_numbers = list(range(max(1, page - 2), min(total_pages, page + 2) + 1))
+    return _render(request, "history.html", rows=rows, page=page,
+                   total_pages=total_pages, total=total, per_page=per_page,
+                   page_numbers=page_numbers,
+                   has_prev=page > 1, has_next=page < total_pages)
+
+
+def _execute_rc(db: Any, sql: str, params: tuple = ()) -> int | None:
+    """执行写 SQL 并返回受影响行数；行数未知返回 -1，执行失败返回 None。"""
+    fn = getattr(db, "execute", None)
+    if not callable(fn):
+        return None
+    for attempt in ((sql, tuple(params)), (sql, list(params))):
+        try:
+            result = fn(*attempt)
+            return int(result) if isinstance(result, int) else -1
+        except TypeError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def _reset_file_state(db: Any, source_path: str, task_id: int | None) -> None:
+    """把 file_states 中该文件的 processed 置 0，使其可被重新处理。
+
+    核心表结构为 file_states(path PK, size, mtime, stable_count, processed)；
+    无状态行时按当前文件信息补一行 stable_count=1，保证本次重试即成为候选。
+    """
+    attempts = [
+        ("UPDATE file_states SET processed=0 WHERE path=?", (source_path,)),
+        ("UPDATE file_states SET processed=0 WHERE source_path=? AND task_id=?",
+         (source_path, task_id)),
+        ("UPDATE file_states SET processed=0 WHERE source_path=?", (source_path,)),
+    ]
+    for sql, params in attempts:
+        rc = _execute_rc(db, sql, params)
+        if rc is not None and rc != 0:
+            return
+    p = Path(source_path)
+    if p.is_file():
+        try:
+            stat = p.stat()
+            _execute_rc(
+                db,
+                "INSERT INTO file_states (path, size, mtime, stable_count, processed) "
+                "VALUES (?, ?, ?, 1, 0) ON CONFLICT(path) DO UPDATE SET processed=0",
+                (source_path, int(stat.st_size), float(stat.st_mtime)),
+            )
+        except Exception:
+            pass
+
+
+@router.post("/history/{history_id:int}/retry")
+async def history_retry(request: Request, history_id: int):
+    db = _db(request)
+    hist = _get_history(db, history_id)
+    if hist is None:
+        return _redirect("/history", err="历史记录不存在")
+    task_id = _to_int(hist.get("task_id"))
+    source_path = str(hist.get("source_path") or "")
+    if task_id is None:
+        return _redirect("/history", err="该记录没有关联任务，无法重试")
+    raw, task = _get_task_pair(db, task_id)
+    if task is None:
+        return _redirect("/history", err="关联任务已不存在，无法重试")
+    if source_path:
+        _reset_file_state(db, source_path, task_id)
+    try:
+        results = await _process_task(raw if raw is not None else task, db, _settings(request))
+    except Exception as exc:
+        logger.exception("重试 process_task 失败")
+        return _redirect("/history", err=f"重试失败：{str(exc)[:200]}")
+    return _redirect("/history", msg=f"已重试「{hist.get('file_name') or history_id}」：{_summarize_results(results)}")
+
+
+# --- 识别测试 ---
+
+def _safe_parse(file_name: str, folder_hint: str) -> Any:
+    try:
+        try:
+            return parse_filename(file_name)
+        except TypeError:
+            return parse_filename(file_name, folder_hint)
+    except Exception:
+        logger.exception("parse_filename 失败")
+        return None
+
+
+def _safe_hint_obj(file_name: str, folder_hint: str) -> dict | None:
+    """提取 TMDB 标记 dict（核心 extract_tmdb_hint(path) 返回 dict|None）。
+
+    recognize 的 folder_hint 参数即此 dict；无标记返回 None。
+    """
+    combined = f"{folder_hint}/{file_name}" if folder_hint else file_name
+    try:
+        try:
+            res = extract_tmdb_hint(combined)
+        except TypeError:
+            res = extract_tmdb_hint(file_name, folder_hint)
+    except Exception:
+        return None
+    if res is None:
+        return None
+    if isinstance(res, dict):
+        return res if res.get("tmdb_id") else None
+    if isinstance(res, (int, float)):
+        return {"tmdb_id": int(res), "media_type": None, "season": None}
+    v = getattr(res, "tmdb_id", None) or getattr(res, "id", None)
+    tid = _to_int(v) if v is not None else _to_int(str(res))
+    return {"tmdb_id": tid, "media_type": None, "season": None} if tid else None
+
+
+def _make_tmdb(api_key: str) -> Any:
+    try:
+        return TMDBClient(api_key)
+    except TypeError:
+        return TMDBClient(api_key=api_key)
+
+
+def _make_ai(base_url: str, model: str, api_key: str) -> Any:
+    try:
+        return AIClient(base_url, model, api_key)
+    except TypeError:
+        return AIClient(base_url=base_url, model=model, api_key=api_key)
+
+
+def _confidence_pct(value: Any) -> str:
+    try:
+        v = float(value)
+    except Exception:
+        return "—"
+    pct = v * 100 if v <= 1 else v
+    pct = max(0.0, min(pct, 100.0))
+    return f"{pct:.0f}%" if abs(pct - round(pct)) < 0.05 else f"{pct:.1f}%"
+
+
+@router.get("/recognize")
+async def recognize_page(request: Request):
+    settings = _settings(request)
+    return _render(
+        request, "recognize.html", submitted=False, file_name="", folder_hint="",
+        use_ai=True, tmdb_configured=bool(sget_secret(settings, "tmdb_api_key")),
+        ai_configured=bool(sget_secret(settings, "ai_api_key")),
+    )
+
+
+@router.post("/recognize")
+async def recognize_submit(request: Request, file_name: str = Form(""),
+                           folder_hint: str = Form(""), use_ai: str | None = Form(None)):
+    settings = _settings(request)
+    db = _db(request)
+    file_name = (file_name or "").strip()
+    folder_hint = (folder_hint or "").strip()
+    use_ai_flag = _truthy(use_ai)
+    tmdb_key = sget_secret(settings, "tmdb_api_key")
+    ai_key = sget_secret(settings, "ai_api_key")
+    ctx: dict[str, Any] = {
+        "submitted": True, "file_name": file_name, "folder_hint": folder_hint,
+        "use_ai": use_ai_flag, "tmdb_configured": bool(tmdb_key), "ai_configured": bool(ai_key),
+        "parsed": None, "tmdb_hint": None, "ai_result": None, "ai_state": "no_result",
+        "match": None, "confidence_pct": "—", "used_ai": False, "note": "",
+        "rec_error": "", "category": "", "preview": "", "preview_task": "",
+    }
+    if not file_name:
+        ctx["rec_error"] = "请输入文件名"
+        return _render(request, "recognize.html", status_code=400, **ctx)
+
+    parsed_obj = _safe_parse(file_name, folder_hint)
+    hint_obj = _safe_hint_obj(file_name, folder_hint)
+    ctx["tmdb_hint"] = hint_obj.get("tmdb_id") if hint_obj else None
+
+    tmdb_client = None
+    ai_client = None
+    client_error = ""
+    if tmdb_key:
+        try:
+            tmdb_client = _make_tmdb(tmdb_key)
+        except Exception as exc:
+            client_error = f"TMDB 客户端构造失败：{str(exc)[:200]}"
+    if ai_key and use_ai_flag:
+        try:
+            ai_client = _make_ai(sget(settings, "ai_base_url", "") or _default("ai_base_url"),
+                                 sget(settings, "ai_model", "") or _default("ai_model"), ai_key)
+        except Exception as exc:
+            client_error = f"AI 客户端构造失败：{str(exc)[:200]}"
+
+    rec_obj = None
+    if client_error:
+        ctx["rec_error"] = client_error
+    elif tmdb_client is not None or ai_client is not None:
+        try:
+            rec_obj = await _maybe_await(
+                recognize(file_name, hint_obj, tmdb_client, ai_client, use_ai=use_ai_flag))
+        except Exception as exc:
+            logger.exception("recognize 失败")
+            ctx["rec_error"] = f"识别失败：{str(exc)[:300]}"
+
+    rec_d = _obj_to_dict(rec_obj, ["parsed", "ai_result", "match", "confidence",
+                                   "used_ai", "season", "episode", "note"]) or {}
+    effective_parsed = rec_d.get("parsed") if rec_d.get("parsed") is not None else parsed_obj
+    ctx["parsed"] = _obj_to_dict(effective_parsed, ["title", "year", "season", "episode",
+                                                    "media_type_hint", "resolution", "source",
+                                                    "release_group", "raw"])
+    ai_result = rec_d.get("ai_result")
+    ctx["ai_result"] = _obj_to_dict(ai_result, ["title", "year", "season", "episode",
+                                                "media_type", "media_type_hint", "confidence", "note"])
+    if not use_ai_flag:
+        ctx["ai_state"] = "disabled"
+    elif not ai_key:
+        ctx["ai_state"] = "not_configured"
+    elif ctx["ai_result"]:
+        ctx["ai_state"] = "ok"
+    else:
+        ctx["ai_state"] = "no_result"
+
+    match_obj = rec_d.get("match")
+    ctx["match"] = _obj_to_dict(match_obj, ["id", "title", "original_title", "year",
+                                            "media_type", "genre_ids", "origin_country", "popularity"])
+    ctx["confidence_pct"] = _confidence_pct(rec_d.get("confidence"))
+    ctx["used_ai"] = _truthy(rec_d.get("used_ai"))
+    ctx["note"] = str(rec_d.get("note") or "")
+
+    season = rec_d.get("season")
+    episode = rec_d.get("episode")
+    if season is None and ctx["parsed"]:
+        season = ctx["parsed"].get("season")
+    if episode is None and ctx["parsed"]:
+        episode = ctx["parsed"].get("episode")
+
+    tasks = _list_tasks(db)
+    if tasks:
+        rules = _parse_rules(tasks[0].get("category_rules"))
+        ctx["preview_task"] = tasks[0].get("name", "")
+    else:
+        rules = _safe_default_rules()
+    if ctx["parsed"] or ctx["match"]:
+        category, preview = _preview_target(rec_obj, effective_parsed, match_obj, rules,
+                                            file_name, season, episode)
+        ctx["category"] = category
+        ctx["preview"] = preview
+    return _render(request, "recognize.html", **ctx)
+
+
+# --- 设置 ---
+
+async def _change_password(request: Request, current_password: str, new_password: str,
+                           confirm_password: str) -> tuple[bool, str]:
+    settings = _settings(request)
+    stored = sget(settings, "web_password_hash", "")
+    # argon2 验证/哈希放线程池，不阻塞事件循环
+    if not await asyncio.to_thread(verify_password, current_password or "", stored):
+        return False, "当前密码不正确"
+    if len(new_password or "") < 8:
+        return False, "新密码至少 8 位"
+    if new_password != confirm_password:
+        return False, "两次输入的新密码不一致"
+    hashed = await asyncio.to_thread(hash_password, new_password)
+    sset(settings, "web_password_hash", hashed)
+    return True, "密码已修改"
+
+
+# 设置中心（GET/POST /settings 及各分组保存）已迁至 app.settings_center.router，
+# 在 create_app 中挂载；旧 POST /settings 与 POST /settings/password 兼容端点
+# 同样由 settings_center 提供。_change_password 保留供本模块内部复用参考。
+
+
+# ---------------------------------------------------------------------------
+# 应用工厂
+# ---------------------------------------------------------------------------
+
+def _build_database(db_path: Path) -> Any:
+    db: Any = None
+    for attempt in ((db_path,), (str(db_path),)):
+        try:
+            db = Database(*attempt)
+            break
+        except Exception:
+            db = None
+    if db is None:
+        logger.warning("Database 构造失败，回退到兜底 Database")
+        db = _FallbackDatabase(db_path)
+    init_fn = getattr(db, "init", None)
+    if callable(init_fn):
+        try:
+            init_fn()
+        except TypeError:
+            pass
+        except Exception:
+            logger.exception("Database.init 失败")
+    return db
+
+
+def _build_cipher(data_path: Path) -> Any:
+    for attempt in ((data_path,), (str(data_path),)):
+        try:
+            return CredentialCipher(*attempt)
+        except Exception:
+            continue
+    logger.warning("CredentialCipher 构造失败，回退到兜底 Cipher")
+    return _FallbackCipher(data_path)
+
+
+def _build_settings(db: Any, cipher: Any) -> Any:
+    try:
+        return SettingsStore(db, cipher)
+    except Exception:
+        logger.exception("SettingsStore 构造失败，回退到兜底 SettingsStore")
+        fallback_db = db if isinstance(db, _FallbackDatabase) else _FallbackDatabase(
+            Path(getattr(db, "path", "data/mymedia.db")))
+        return _FallbackSettings(fallback_db, cipher)
+
+
+_TESEE_WEB_MODULE: Any = None
+_TESEE_WEB_LOADED = False
+
+
+def _load_tesee_web() -> Any:
+    """加载 app.tesee.web（追更 Web 层）；失败返回 None 且只尝试一次。"""
+    global _TESEE_WEB_MODULE, _TESEE_WEB_LOADED
+    if _TESEE_WEB_LOADED:
+        return _TESEE_WEB_MODULE
+    _TESEE_WEB_LOADED = True
+    candidates: list[tuple[str, str | None]] = []
+    if __package__:
+        candidates.append((f".tesee.web", __package__))
+    candidates.append(("app.tesee.web", None))
+    for cand, pkg in candidates:
+        try:
+            _TESEE_WEB_MODULE = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
+            return _TESEE_WEB_MODULE
+        except Exception:
+            continue
+    logger.exception("app.tesee.web 加载失败，追更页面不可用")
+    _TESEE_WEB_MODULE = None
+    return None
+
+
+def _build_tesee_runtime(db: Any, settings: Any) -> Any:
+    """构建 Tesee 运行时（app.state.tesee）；失败返回 None，不阻断主应用。"""
+    candidates: list[tuple[str, str | None]] = []
+    if __package__:
+        candidates.append((".tesee.runtime", __package__))
+    candidates.append(("app.tesee.runtime", None))
+    for cand, pkg in candidates:
+        try:
+            mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
+            return mod.build_runtime(db, settings)
+        except Exception:
+            continue
+    logger.exception("Tesee 运行时构建失败，追更功能不可用")
+    return None
+
+
+def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None) -> Any:
+    """构建播放运行时（app.state.redia）；失败返回 None，不阻断主应用。
+
+    光鸭客户端优先复用 Tesee 运行时的同一实例（同一令牌、同一刷新锁）。
+    """
+    guangya_client = None
+    if tesee_runtime is not None:
+        clients = getattr(tesee_runtime, "clients", {}) or {}
+        guangya_client = clients.get("guangya")
+    candidates: list[tuple[str, str | None]] = []
+    if __package__:
+        candidates.append((".redia.runtime", __package__))
+    candidates.append(("app.redia.runtime", None))
+    for cand, pkg in candidates:
+        try:
+            mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
+            return mod.build_runtime(db, settings, guangya_client=guangya_client)
+        except Exception:
+            continue
+    logger.exception("播放运行时构建失败，播放功能不可用")
+    return None
+
+
+def _build_mp_runtime(db: Any, settings: Any) -> Any:
+    """构建 MP 运行时（app.state.mp）；失败返回 None，不阻断主应用。"""
+    candidates: list[tuple[str, str | None]] = []
+    if __package__:
+        candidates.append((".mp.runtime", __package__))
+    candidates.append(("app.mp.runtime", None))
+    for cand, pkg in candidates:
+        try:
+            mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
+            return mod.build_runtime(db, settings)
+        except Exception:
+            continue
+    logger.exception("MP 运行时构建失败，MP 后台调度不可用")
+    return None
+
+
+class _CachedStaticFiles(StaticFiles):
+    """静态资源长缓存：模板引用均带 ?v= 版本号，内容变更即换 URL，
+    故可安全下发 immutable 一年缓存，登录页同样受益。"""
+
+    async def get_response(self, path: str, scope: Any):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 206, 304):
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable")
+        return response
+
+
+# 后台调度延迟启动秒数（Web 监听先就绪，调度随后跟上）；
+# 可经环境变量 TESEE_STARTUP_DELAY_SEC 或 create_app 参数调整，测试可设 0。
+STARTUP_DELAY_SEC = 30.0
+
+
+def _startup_delay(explicit: float | None) -> float:
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    raw = os.environ.get("TESEE_STARTUP_DELAY_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return STARTUP_DELAY_SEC
+
+
+def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
+               start_proxies: bool | None = None,
+               startup_delay: float | None = None) -> FastAPI:
+    # start_proxies=None 时跟随 start_watcher（测试关 watcher 即不绑反代端口）
+    if start_proxies is None:
+        start_proxies = start_watcher
+    data_path = Path(data_dir)
+    data_path.mkdir(parents=True, exist_ok=True)
+    db = _build_database(data_path / "mymedia.db")
+    cipher = _build_cipher(data_path)
+    settings = _build_settings(db, cipher)
+
+    session_secret = sget_secret(settings, "session_secret") or sget(settings, "session_secret", "")
+    if not session_secret:
+        session_secret = secrets.token_urlsafe(32)
+        sset_secret(settings, "session_secret", session_secret)
+
+    tesee_runtime = _build_tesee_runtime(db, settings)
+    redia_runtime = _build_redia_runtime(db, settings, tesee_runtime)
+    mp_runtime = _build_mp_runtime(db, settings)
+
+    delay = _startup_delay(startup_delay)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        install_log_redaction()  # 幂等：补上 uvicorn 启动后新建的 handler
+        task: asyncio.Task | None = None
+        sync_stop = threading.Event()
+        rapid_stop = threading.Event()
+        app.state.sync_stop_event = sync_stop
+        app.state.rapid_stop_event = rapid_stop
+        app.state.startup_delay = delay
+        app.state.background_started = False
+
+        def _start_background() -> None:
+            nonlocal task
+            if start_watcher:
+                task = asyncio.create_task(_watcher_loop(app))
+                logger.info("后台轮询已启动，间隔 %s 秒", _poll_interval(settings))
+                if SYNC_READY and sync_scheduler_loop is not None:
+                    threading.Thread(
+                        target=sync_scheduler_loop, args=(db, sync_stop),
+                        name="sync-scheduler", daemon=True,
+                    ).start()
+                    logger.info("STRM 同步调度线程已启动")
+                threading.Thread(
+                    target=_rapid_scheduler_loop, args=(app, rapid_stop),
+                    name="rapid-scheduler", daemon=True,
+                ).start()
+                logger.info("115 秒传调度线程已启动（每 60 秒检查到期任务）")
+            # 追更调度：runtime.start() 内部读 tesee_scheduler_enabled 开关
+            if tesee_runtime is not None:
+                try:
+                    tesee_runtime.start()
+                    logger.info("Tesee 追更调度已启动")
+                except Exception:
+                    logger.exception("Tesee 追更调度启动失败")
+            # MP 调度（下载完成监控 / 字幕每日补全）：开关在 MP 设置页
+            if mp_runtime is not None and start_watcher:
+                try:
+                    mp_runtime.start()
+                    logger.info("MP 调度已启动")
+                except Exception:
+                    logger.exception("MP 调度启动失败")
+            app.state.background_started = True
+
+        async def _delayed_background() -> None:
+            # Web 监听先就绪，后台调度延迟启动，避免启动期 CPU 争抢
+            # 拖慢首个页面响应（低 CPU 容器下尤为明显）。
+            if delay > 0:
+                logger.info("后台调度将在 %s 秒后启动（Web 先就绪）", delay)
+                await asyncio.sleep(delay)
+            _start_background()
+
+        delayed_task = asyncio.create_task(_delayed_background())
+        # 播放反代监听立即启动（不延迟）：播放路径可用性优先
+        if redia_runtime is not None and start_proxies:
+            try:
+                await redia_runtime.start()
+                logger.info("播放反代监听已启动")
+            except Exception:
+                logger.exception("播放反代启动失败")
+        yield
+        if not delayed_task.done():
+            delayed_task.cancel()
+            try:
+                await delayed_task
+            except asyncio.CancelledError:
+                pass
+        discover_task = getattr(app.state, "discover_refresh_task", None)
+        if discover_task is not None and not discover_task.done():
+            discover_task.cancel()
+            try:
+                await discover_task
+            except asyncio.CancelledError:
+                pass
+        if redia_runtime is not None:
+            try:
+                await redia_runtime.stop()
+            except Exception:
+                logger.exception("播放反代停止失败")
+        if app.state.background_started:
+            if tesee_runtime is not None:
+                try:
+                    tesee_runtime.stop()
+                except Exception:
+                    logger.exception("Tesee 追更调度停止失败")
+            if mp_runtime is not None:
+                try:
+                    mp_runtime.stop()
+                except Exception:
+                    logger.exception("MP 调度停止失败")
+        sync_stop.set()
+        rapid_stop.set()
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    app = FastAPI(title="Tesee", lifespan=lifespan)
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates.env.filters["ts"] = _fmt_ts
+
+    app.state.db = db
+    app.state.settings = settings
+    app.state.cipher = cipher
+    app.state.data_dir = data_path
+    app.state.session_secret = session_secret
+    app.state.templates = templates
+    app.state.watcher_enabled = start_watcher
+    app.state.last_poll = {"ts": "", "summary": "尚未运行", "ok": True}
+    app.state.last_scan = None
+    app.state.rapid_import_result = None
+    app.state.tesee = tesee_runtime
+    app.state.redia = redia_runtime
+    app.state.mp = mp_runtime
+    app.state.proxies_enabled = bool(start_proxies)
+    app.state.started_monotonic = time.monotonic()
+    app.state.started_at = datetime.now().astimezone()
+    app.state.discover_refresh_task = None
+    app.state.background_started = False
+    app.state.startup_delay = _startup_delay(startup_delay)
+
+    app.add_middleware(AuthMiddleware)
+
+    # 友好错误页：/api/ 仍回 JSON，页面路径回 error.html（不回显堆栈）。
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    def _wants_json(request: Request) -> bool:
+        return request.url.path.startswith("/api/") or \
+            "application/json" in request.headers.get("accept", "")
+
+    def _error_page(request: Request, status_code: int):
+        try:
+            return templates.TemplateResponse(
+                request, "error.html",
+                {"status_code": status_code, "error_message": ""},
+                status_code=status_code)
+        except Exception:
+            return PlainTextResponse(
+                "服务器内部错误" if status_code >= 500 else "请求未能完成",
+                status_code=status_code)
+
+    async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
+        if _wants_json(request):
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                headers=getattr(exc, "headers", None))
+        resp = _error_page(request, exc.status_code)
+        if getattr(exc, "headers", None):
+            resp.headers.update(exc.headers)
+        return resp
+
+    async def _unhandled_exception_handler(request: Request, exc: Exception):
+        logger.exception("未处理异常 %s %s", request.method, request.url.path)
+        if _wants_json(request):
+            return JSONResponse({"detail": "服务器内部错误"}, status_code=500)
+        return _error_page(request, 500)
+
+    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
+    app.add_exception_handler(Exception, _unhandled_exception_handler)
+    # 统一缓存头（HTML no-cache / API JSON private,no-cache；已有头不覆盖）。
+    app.add_middleware(CacheHeadersMiddleware)
+    # gzip 压缩（HTML/JSON/静态资源；登录页同样受益）。
+    # 最后添加即最外层，压缩全部响应；小于 500 字节不压缩。
+    app.add_middleware(GZipMiddleware, minimum_size=500)
+    app.include_router(router)
+    # 设置中心：/settings 分组页与各分组保存（旧 /settings 路由已迁出主 router）
+    try:
+        from .settings_center import router as _settings_center_router
+
+        app.include_router(_settings_center_router)
+    except Exception:
+        logger.exception("设置中心路由加载失败")
+    tesee_web = _load_tesee_web()
+    if tesee_web is not None:
+        app.include_router(tesee_web.router)
+        app.include_router(tesee_web.oauth_router)
+    # 播放（/playback）+ 账号中心（/accounts）+ 全局状态（/api/status）
+    try:
+        from .accounts import router as _accounts_router
+        from .redia.web import router as _redia_router
+        from .status import router as _status_router
+        from .system_status import router as _system_status_router
+
+        app.include_router(_redia_router)
+        app.include_router(_accounts_router)
+        app.include_router(_status_router)
+        app.include_router(_system_status_router)
+    except Exception:
+        logger.exception("播放/账号/状态路由加载失败")
+    # MP（发现/字幕/下载/缺集/助手，/mp/*）
+    try:
+        from .mp import models as _mp_models
+        from .mp.web import router as _mp_router
+
+        _mp_models.ensure_tables(db)
+        app.include_router(_mp_router)
+    except Exception:
+        logger.exception("MP 路由加载失败")
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    app.mount("/static", _CachedStaticFiles(directory=str(STATIC_DIR)), name="static")
+    return app
+
+
+app = create_app(os.environ.get("MYMEDIA_DATA_DIR", "./data"))

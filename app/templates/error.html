@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a101e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tesee">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icon.svg">
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<title>{{ status_code or 500 }} · Tesee</title>
+<link rel="stylesheet" href="/static/app.css?v=20261208-8">
+<style>
+  .error-code { text-align: center; font-size: 72px; line-height: 1.05; font-weight: 800; letter-spacing: 2px; margin: 6px 0 2px; background: linear-gradient(90deg, #22d3ee, #2563eb); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .error-title { text-align: center; font-size: 19px; font-weight: 700; margin: 8px 0 8px; color: #e7eef7; }
+  .error-message { text-align: center; color: #8fa3bf; font-size: 14px; margin: 0 0 6px; overflow-wrap: anywhere; }
+  .error-detail { text-align: center; color: #64748f; font-size: 12px; margin: 0 0 22px; overflow-wrap: anywhere; }
+  .error-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .error-actions .btn { min-height: 48px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; }
+  .error-actions .btn-ghost { color: #8fa3bf; border-color: rgba(255,255,255,.25); }
+  .error-actions .btn-ghost:hover { color: #fff; border-color: #5285ea; }
+  @media (max-width: 860px) {
+    .error-code { font-size: 60px; }
+    .error-actions .btn { min-height: 52px; font-size: 16px; }
+  }
+</style>
+</head>
+<body class="auth-body">
+<div class="auth-card">
+  <div class="auth-badge"><img src="/static/icon.svg" alt=""><span class="auth-word">Te<span class="grad">see</span></span></div>
+  <div class="error-code" aria-hidden="true">{{ status_code or 500 }}</div>
+  {% if status_code == 404 %}
+  <h1 class="error-title">页面不存在</h1>
+  <p class="error-message">你访问的页面不存在或已被移动。</p>
+  {% elif status_code == 403 %}
+  <h1 class="error-title">无权访问</h1>
+  <p class="error-message">当前账号没有访问这个页面的权限。</p>
+  {% elif status_code == 401 %}
+  <h1 class="error-title">登录已失效</h1>
+  <p class="error-message">请重新登录后继续使用。</p>
+  {% elif status_code and status_code >= 500 %}
+  <h1 class="error-title">服务器出错了</h1>
+  <p class="error-message">服务暂时遇到了问题，你的数据不受影响。稍后重试，或回到仪表盘看看状态。</p>
+  {% else %}
+  <h1 class="error-title">请求未能完成</h1>
+  <p class="error-message">这个请求没有成功，请检查后重试。</p>
+  {% endif %}
+  {% if error_message %}<p class="error-detail">{{ error_message }}</p>{% else %}<p class="error-detail">错误码 {{ status_code or 500 }}</p>{% endif %}
+  <div class="error-actions">
+    <a class="btn btn-primary btn-block" href="/">回到仪表盘</a>
+    <a class="btn btn-ghost btn-block" href="/login">前往登录</a>
+    <button class="btn btn-ghost btn-block" type="button" onclick="if (window.history.length > 1) { window.history.back(); } else { window.location.href = '/'; }">返回上一页</button>
+  </div>
+</div>
+</body>
+</html>

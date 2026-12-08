@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a101e">
+<title>离线 · Tesee</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(180deg, #0a101e 0%, #0d1526 100%); color: #e7eef7;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif; }
+  .card { text-align: center; padding: 36px 28px; max-width: min(420px, 92vw);
+    background: #161d2c; border: 1px solid #243044; border-radius: 16px; }
+  .word { font-size: 26px; font-weight: 700; margin-bottom: 10px; }
+  .grad { background: linear-gradient(90deg, #22d3ee, #2563eb); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  p { color: #8fa3bf; font-size: 14px; line-height: 1.6; }
+  button { margin-top: 14px; padding: 11px 22px; min-height: 44px; border: none; border-radius: 8px;
+    background: #5285ea; color: #fff; font-size: 15px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="word">Te<span class="grad">see</span></div>
+  <p>当前处于离线状态，无法连接服务器。<br>请检查网络或 NAS 连接后重试。</p>
+  <button type="button" onclick="window.location.reload()">重新连接</button>
+</div>
+</body>
+</html>

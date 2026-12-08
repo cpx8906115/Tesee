@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}同步运行 #{{ run.id }} · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">同步运行 #{{ run.id }}</h1>
+  <a class="btn" href="/sync/{{ task.id }}/runs">返回运行记录</a>
+</div>
+
+{% if run.error %}
+<div class="flash flash-err">{{ run.error }}</div>
+{% endif %}
+
+<div class="card">
+  <dl class="kv">
+    <dt>任务名</dt><dd>{{ task.name }}</dd>
+    <dt>状态</dt><dd><span class="badge badge-{{ run.badge }}">{{ run.status_label }}</span></dd>
+    <dt>模式</dt><dd>{% if run.dry_run %}<span class="badge badge-warn">演练</span>{% else %}<span class="badge badge-muted">实跑</span>{% endif %}</dd>
+    <dt>开始</dt><dd>{{ run.started_fmt }}</dd>
+    <dt>结束</dt><dd>{{ run.finished_fmt }}</dd>
+    <dt>耗时</dt><dd>{{ run.duration }}</dd>
+  </dl>
+</div>
+
+<div class="cards">
+  <div class="card stat">
+    <div class="stat-num">{{ stats.scanned_files }}</div>
+    <div class="stat-label">扫描文件</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num">{{ stats.strm_reused }}</div>
+    <div class="stat-label">沿用现有 STRM</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num">{{ stats.strm_created }}</div>
+    <div class="stat-label">新建 STRM</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num">{{ stats.strm_updated }}</div>
+    <div class="stat-label">更新 STRM</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num">{{ stats.strm_skipped }}</div>
+    <div class="stat-label">跳过 STRM</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num">{{ stats.orphans_removed }}</div>
+    <div class="stat-label">清理孤儿</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num">{{ stats.metadata_copied }}</div>
+    <div class="stat-label">复制元数据</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-num{% if stats.errors %} err-text{% endif %}">{{ stats.errors }}</div>
+    <div class="stat-label">错误</div>
+  </div>
+</div>
+
+{% if error_items %}
+<div class="card">
+  <h2>错误明细（前 50 条，共 {{ errors_total }} 条）</h2>
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>路径</th><th>错误</th></tr></thead>
+      <tbody>
+        {% for item in error_items %}
+        <tr>
+          <td class="ellipsis" title="{{ item.path }}" data-label="路径">{{ item.path }}</td>
+          <td class="err-text" data-label="错误">{{ item.error }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+<div class="btn-row">
+  <a class="btn" href="/sync/{{ task.id }}/runs">返回运行记录</a>
+  <a class="btn" href="/sync">返回同步任务</a>
+</div>
+{% endblock %}

@@ -1,0 +1,64 @@
+# ---- 运行数据与本地目录（切勿提交）----
+data/
+/media/
+/cloud/
+
+# ---- 环境变量与密钥 ----
+.env
+.env.*
+!.env.example
+secret.key
+**/secret.key
+*.key
+*.pem
+*.p12
+*.pfx
+
+# ---- 数据库文件 ----
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.venv/
+venv/
+ENV/
+env/
+
+# ---- 构建产物 ----
+build/
+dist/
+*.egg-info/
+.eggs/
+*.whl
+
+# ---- 日志与临时文件 ----
+*.log
+logs/
+*.tmp
+*.bak
+*.orig
+.cache/
+
+# ---- IDE 与操作系统 ----
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

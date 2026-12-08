@@ -1,0 +1,10 @@
+{# 列表骨架占位：首屏（JS 就绪前）显示，app.js 数据就绪后给宿主加 .is-ready 隐藏本块并显示真实内容。
+   无 JS 时由 html.js 类门控，内容直接可见、骨架不显示。 #}
+<div class="skeleton-block" data-skeleton="list" aria-hidden="true">
+  <span class="sr-only">加载中…</span>
+  <div class="skeleton-row"></div>
+  <div class="skeleton-row"></div>
+  <div class="skeleton-row"></div>
+  <div class="skeleton-row"></div>
+  <div class="skeleton-row"></div>
+</div>

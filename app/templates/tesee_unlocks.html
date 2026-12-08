@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}解锁记录 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">解锁记录</h1>
+  <span class="muted">{% if total is not none %}共 {{ total }} 条 · {% endif %}第 {{ page }} / {{ total_pages }} 页</span>
+  <form method="post" action="/tesee/jobs/subs/run" class="js-scan"><button class="btn btn-primary" type="submit">立即轮询订阅</button></form>
+</div>
+{% include "tesee_nav.html" %}
+
+<div class="card" data-skeleton-host aria-busy="true">
+  {% include "_skeleton_list.html" %}
+  <div data-skeleton-content>
+  {% if unlocks %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>时间</th><th>来源</th><th>标题</th><th>网盘</th><th>集数</th><th>分辨率</th><th>大小</th><th>积分</th><th>状态</th></tr></thead>
+      <tbody>
+        {% for u in unlocks %}
+        <tr>
+          <td class="nowrap" data-label="时间">{{ u.ts|ts }}</td>
+          <td data-label="来源">{{ u.source }}</td>
+          <td class="ellipsis" title="{{ u.title or u.slug }}" data-label="标题">{{ u.title or u.slug }}</td>
+          <td data-label="网盘">{{ u.pan_label }}</td>
+          <td data-label="集数">{{ u.episode_range or "—" }}</td>
+          <td data-label="分辨率">{{ u.res or "—" }}</td>
+          <td data-label="大小">{{ u.size_text or "—" }}</td>
+          <td class="nowrap" data-label="积分">{{ u.points_text }}</td>
+          <td data-label="状态"><span class="badge badge-{{ u.badge }}">{{ u.status }}</span>{% if u.error %}<div class="muted small">{{ u.error }}</div>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无解锁记录。订阅轮询匹配到资源并解锁后，这里会显示积分变化。</p>
+  {% endif %}
+  {% set pager_base = "/tesee/unlocks" %}{% set pager_query = "" %}
+  {% include "_pager.html" %}
+  <p class="hint">解锁受<a href="/settings#subs">追更设置</a>门控：自动解锁关闭、每日/单轮上限为 0 时暂停解锁（只通知）。</p>
+  </div>
+</div>
+{% endblock %}

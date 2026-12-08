@@ -1,0 +1,647 @@
+"""榜单发现：TMDB 热门/高分榜单 + 豆瓣热门，标注在库/已订阅，一键建订阅。
+
+TMDB 复用现有设置 ``tmdb_api_key``；豆瓣走公开 JSON 接口
+（movie.douban.com/j/search_subjects），失败时降级只显示 TMDB 并标注。
+豆瓣条目无 tmdb_id，一键订阅时先按标题在 TMDB 搜索解析，解析不到则
+按标题建订阅（订阅引擎本身支持无 tmdb_id 的标题订阅）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+
+from ..http_pool import get_shared_client
+from . import models
+from .common import poster_url, sget_bool, sget_secret
+from .subs_service import subscribed_tmdb_keys
+
+logger = logging.getLogger("mymedia.mp.discover")
+
+DISCOVER_CACHE_TTL_SEC = 30 * 60
+DISCOVER_ERROR_RETRY_SEC = 60
+DISCOVER_REQUEST_TIMEOUT_SEC = 8.0
+DISCOVER_TOTAL_TIMEOUT_SEC = 15.0
+DISCOVER_ENRICH_TIMEOUT_SEC = 3.0
+
+BOARDS = ("trending_day", "trending_week", "top_rated")
+BOARD_LABELS = {
+    "trending_day": "今日热门",
+    "trending_week": "本周热门",
+    "top_rated": "高分榜",
+}
+TMDB_BASE = "https://api.themoviedb.org/3"
+DOUBAN_URL = "https://movie.douban.com/j/search_subjects"
+DOUBAN_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    ),
+    "Referer": "https://movie.douban.com/",
+}
+
+
+class DiscoverError(Exception):
+    """榜单拉取失败（消息不含凭据）。"""
+
+
+@dataclass
+class DiscoverItem:
+    source: str  # tmdb / douban
+    media_type: str  # movie / tv
+    title: str
+    tmdb_id: str = ""
+    douban_id: str = ""
+    year: str = ""
+    poster_path: str = ""
+    poster_url: str = ""
+    vote_average: float | None = None
+    overview: str = ""
+    in_library: bool = False
+    subscribed: bool = False
+    sub_id: int | None = None
+    raw: dict = field(default_factory=dict, repr=False)
+
+    def to_dict(self) -> dict:
+        return {
+            "source": self.source,
+            "media_type": self.media_type,
+            "media_label": "剧集" if self.media_type == "tv" else "电影",
+            "title": self.title,
+            "tmdb_id": self.tmdb_id,
+            "douban_id": self.douban_id,
+            "year": self.year,
+            "poster_path": self.poster_path,
+            "poster_url": self.poster_url,
+            "vote_average": self.vote_average,
+            "overview": self.overview,
+            "in_library": self.in_library,
+            "subscribed": self.subscribed,
+            "sub_id": self.sub_id,
+        }
+
+
+def _year_of(value: Any) -> str:
+    match = re.match(r"(\d{4})", str(value or ""))
+    return match.group(1) if match else ""
+
+
+def parse_tmdb_results(payload: dict, media_type: str) -> list[DiscoverItem]:
+    """解析 TMDB 榜单/搜索响应为 DiscoverItem 列表（纯函数）。"""
+    items: list[DiscoverItem] = []
+    for raw in (payload or {}).get("results") or []:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or raw.get("name") or "").strip()
+        tmdb_id = str(raw.get("id") or "")
+        if not title or not tmdb_id:
+            continue
+        poster = str(raw.get("poster_path") or "")
+        vote = raw.get("vote_average")
+        items.append(
+            DiscoverItem(
+                source="tmdb",
+                media_type=media_type,
+                title=title,
+                tmdb_id=tmdb_id,
+                year=_year_of(raw.get("release_date") or raw.get("first_air_date")),
+                poster_path=poster,
+                poster_url=poster_url(poster),
+                vote_average=float(vote) if vote not in (None, "") else None,
+                overview=str(raw.get("overview") or "")[:300],
+                raw=raw,
+            )
+        )
+    return items
+
+
+def parse_douban_subjects(payload: dict, media_type: str) -> list[DiscoverItem]:
+    """解析豆瓣 search_subjects 响应（纯函数）。"""
+    items: list[DiscoverItem] = []
+    for raw in (payload or {}).get("subjects") or []:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or "").strip()
+        if not title:
+            continue
+        rate = raw.get("rate")
+        cover = str(raw.get("cover") or "")
+        items.append(
+            DiscoverItem(
+                source="douban",
+                media_type=media_type,
+                title=title,
+                douban_id=str(raw.get("id") or ""),
+                poster_path=cover,
+                poster_url=cover,
+                vote_average=float(rate) if rate not in (None, "") else None,
+                overview=str(raw.get("url") or ""),
+                raw=raw,
+            )
+        )
+    return items
+
+
+class TMDBDiscoverClient:
+    """TMDB 榜单客户端（trending / top_rated / search / details）。"""
+
+    def __init__(
+        self,
+        api_key: str,
+        client: httpx.AsyncClient | None = None,
+        base_url: str = TMDB_BASE,
+    ) -> None:
+        self.api_key = (api_key or "").strip()
+        self._client = client
+        self.base_url = (base_url or TMDB_BASE).rstrip("/")
+
+    @classmethod
+    def from_settings(cls, settings: Any, client: httpx.AsyncClient | None = None) -> "TMDBDiscoverClient":
+        return cls(sget_secret(settings, "tmdb_api_key"), client=client)
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.api_key.startswith("eyJ") or self.api_key.count(".") >= 2:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _params(self, extra: dict | None = None) -> dict:
+        params: dict[str, Any] = {"language": "zh-CN"}
+        if self.api_key and not (self.api_key.startswith("eyJ") or self.api_key.count(".") >= 2):
+            params["api_key"] = self.api_key
+        if extra:
+            params.update(extra)
+        return params
+
+    async def _get(self, path: str, params: dict | None = None) -> dict:
+        if not self.api_key:
+            raise DiscoverError("TMDB API Key 尚未配置")
+        url = f"{self.base_url}{path}"
+        try:
+            client = self._client or get_shared_client(
+                "tmdb-discover", timeout=DISCOVER_REQUEST_TIMEOUT_SEC
+            )
+            resp = await client.get(url, params=self._params(params), headers=self._headers())
+        except httpx.HTTPError:
+            raise DiscoverError("TMDB 网络请求失败") from None
+        if resp.status_code == 401:
+            raise DiscoverError("TMDB API Key 无效")
+        if resp.status_code >= 400:
+            raise DiscoverError(f"TMDB 接口错误（HTTP {resp.status_code}）")
+        try:
+            data = resp.json()
+        except ValueError:
+            raise DiscoverError("TMDB 返回了非 JSON 响应") from None
+        return data if isinstance(data, dict) else {}
+
+    async def board(self, media_type: str, board: str) -> list[DiscoverItem]:
+        media_type = media_type if media_type in ("movie", "tv") else "movie"
+        if board == "trending_day":
+            path = f"/trending/{media_type}/day"
+        elif board == "trending_week":
+            path = f"/trending/{media_type}/week"
+        elif board == "top_rated":
+            path = f"/{media_type}/top_rated"
+        else:
+            raise DiscoverError(f"未知榜单 {board}")
+        return parse_tmdb_results(await self._get(path, {"page": 1}), media_type)
+
+    async def search(self, title: str, media_type: str) -> list[DiscoverItem]:
+        media_type = media_type if media_type in ("movie", "tv") else "movie"
+        data = await self._get(
+            f"/search/{media_type}",
+            {"query": title, "page": 1, "include_adult": "false"},
+        )
+        return parse_tmdb_results(data, media_type)
+
+    async def season_episode_counts(self, tmdb_id: str, media_type: str = "tv") -> dict[int, int]:
+        """剧集每季集数（缺集扫描的预期集数）；失败返回 {}。"""
+        if media_type != "tv" or not str(tmdb_id or "").strip():
+            return {}
+        try:
+            data = await self._get(f"/tv/{tmdb_id}")
+        except DiscoverError:
+            return {}
+        counts: dict[int, int] = {}
+        for season in data.get("seasons") or []:
+            if not isinstance(season, dict):
+                continue
+            number = int(season.get("season_number") or 0)
+            count = int(season.get("episode_count") or 0)
+            if number > 0 and count > 0:
+                counts[number] = count
+        return counts
+
+
+class DoubanClient:
+    """豆瓣热门（公开 JSON 接口）。失败抛 DiscoverError，由调用方降级。"""
+
+    def __init__(self, client: httpx.AsyncClient | None = None, url: str = DOUBAN_URL) -> None:
+        self._client = client
+        self.url = url
+
+    async def hot(self, media_type: str, limit: int = 20) -> list[DiscoverItem]:
+        media_type = media_type if media_type in ("movie", "tv") else "movie"
+        params = {
+            "type": media_type,
+            "tag": "热门",
+            "sort": "recommend",
+            "page_limit": int(limit),
+            "page_start": 0,
+        }
+        try:
+            client = self._client or get_shared_client(
+                "douban-discover",
+                timeout=DISCOVER_REQUEST_TIMEOUT_SEC,
+                follow_redirects=True,
+            )
+            resp = await client.get(self.url, params=params, headers=DOUBAN_HEADERS)
+        except httpx.HTTPError:
+            raise DiscoverError("豆瓣接口网络请求失败") from None
+        if resp.status_code >= 400:
+            raise DiscoverError(f"豆瓣接口错误（HTTP {resp.status_code}）")
+        try:
+            data = resp.json()
+        except ValueError:
+            raise DiscoverError("豆瓣接口返回了非 JSON 响应") from None
+        items = parse_douban_subjects(data if isinstance(data, dict) else {}, media_type)
+        if not items:
+            raise DiscoverError("豆瓣榜单为空")
+        return items
+
+
+async def enrich_items(
+    db: Any,
+    items: list[DiscoverItem],
+    emby: Any | None = None,
+) -> list[DiscoverItem]:
+    """标注是否已在库（Emby 按 tmdb_id 匹配）与是否已订阅（tesee_subs）。"""
+    subs = subscribed_tmdb_keys(db)
+    library: dict[tuple[str, str], dict] = {}
+    if emby is not None:
+        try:
+            library = await emby.tmdb_index()
+        except Exception:
+            library = {}
+    # 豆瓣条目无 tmdb_id：按归一化标题兜底匹配已订阅/已在库
+    from ..tesee import models as tesee_models
+    from .common import normalize_title
+
+    subs_by_title: dict[str, int] = {}
+    for sub in tesee_models.list_subs(db):
+        subs_by_title.setdefault(normalize_title(sub.title), sub.id)
+    library_by_title: dict[str, dict] = {}
+    for (_mt, _tid), entry in library.items():
+        library_by_title.setdefault(normalize_title(str(entry.get("Name") or "")), entry)
+    for item in items:
+        if item.tmdb_id:
+            key = (item.media_type, str(item.tmdb_id))
+            item.in_library = key in library
+            item.sub_id = subs.get(key)
+            item.subscribed = item.sub_id is not None
+        else:
+            norm = normalize_title(item.title)
+            item.in_library = norm in library_by_title
+            item.sub_id = subs_by_title.get(norm)
+            item.subscribed = item.sub_id is not None
+    return items
+
+
+async def resolve_douban_item(
+    tmdb: Any | None, title: str, media_type: str
+) -> DiscoverItem | None:
+    """豆瓣条目按标题在 TMDB 解析出 tmdb_id（取首个结果）；失败返回 None。"""
+    if tmdb is None or not str(title or "").strip():
+        return None
+    try:
+        results = await tmdb.search(str(title).strip(), media_type)
+    except Exception:
+        return None
+    return results[0] if results else None
+
+
+# ---------------------------------------------------------------------------
+# 缓存与后台刷新
+# ---------------------------------------------------------------------------
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_time(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def normalize_discover_params(
+    media_type: Any = "movie", board: Any = "trending_week", source: Any = "tmdb"
+) -> tuple[str, str, str]:
+    media = str(media_type or "movie").lower()
+    if media not in ("movie", "tv"):
+        media = "movie"
+    board_name = str(board or "trending_week").lower()
+    if board_name not in BOARDS:
+        board_name = "trending_week"
+    source_name = str(source or "tmdb").lower()
+    if source_name not in ("tmdb", "douban"):
+        source_name = "tmdb"
+    return media, board_name, source_name
+
+
+def cache_board_for(source: str, board: str) -> str:
+    """豆瓣只有一个热门榜，缓存键统一使用 hot。"""
+    return "hot" if source == "douban" else board
+
+
+def discover_cache_view(
+    db: Any,
+    source: str,
+    media_type: str,
+    board: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """读取缓存并计算新鲜度；无缓存时返回 empty 视图。"""
+    media_type, board, source = normalize_discover_params(media_type, board, source)
+    cache_board = cache_board_for(source, board)
+    row = models.get_discover_cache(db, source, media_type, cache_board)
+    current = now or _utc_now()
+    if not row:
+        return {
+            "source": source,
+            "media_type": media_type,
+            "board": board,
+            "cache_board": cache_board,
+            "items": [],
+            "status": "empty",
+            "error": "",
+            "fetched_at": "",
+            "attempted_at": "",
+            "expires_at": "",
+            "fresh": False,
+            "stale": False,
+            "retry_due": True,
+            "age_sec": None,
+        }
+    fetched = _parse_time(row.get("fetched_at"))
+    expires = _parse_time(row.get("expires_at"))
+    age = (current - fetched).total_seconds() if fetched else None
+    fresh = bool(
+        row.get("status") == "ok"
+        and fetched
+        and age is not None
+        and age < DISCOVER_CACHE_TTL_SEC
+    )
+    retry_due = True
+    if expires:
+        retry_due = current >= expires
+    elif fresh:
+        retry_due = False
+    return {
+        "source": source,
+        "media_type": media_type,
+        "board": board,
+        "cache_board": cache_board,
+        "items": list(row.get("items") or []),
+        "status": str(row.get("status") or "empty"),
+        "error": str(row.get("error") or ""),
+        "fetched_at": str(row.get("fetched_at") or ""),
+        "attempted_at": str(row.get("attempted_at") or ""),
+        "expires_at": str(row.get("expires_at") or ""),
+        "fresh": fresh,
+        "stale": bool(row.get("items") and not fresh),
+        "retry_due": retry_due,
+        "age_sec": age,
+    }
+
+
+def _item_from_dict(raw: dict[str, Any]) -> DiscoverItem:
+    return DiscoverItem(
+        source=str(raw.get("source") or "tmdb"),
+        media_type=str(raw.get("media_type") or "movie"),
+        title=str(raw.get("title") or ""),
+        tmdb_id=str(raw.get("tmdb_id") or ""),
+        douban_id=str(raw.get("douban_id") or ""),
+        year=str(raw.get("year") or ""),
+        poster_path=str(raw.get("poster_path") or ""),
+        poster_url=str(raw.get("poster_url") or ""),
+        vote_average=raw.get("vote_average"),
+        overview=str(raw.get("overview") or ""),
+        in_library=bool(raw.get("in_library")),
+        subscribed=bool(raw.get("subscribed")),
+        sub_id=raw.get("sub_id"),
+    )
+
+
+async def enrich_cached_items(
+    db: Any,
+    cached_items: list[dict[str, Any]],
+    emby: Any | None = None,
+    *,
+    timeout: float = DISCOVER_ENRICH_TIMEOUT_SEC,
+) -> list[dict[str, Any]]:
+    """对缓存条目做本地标注；Emby 慢时超时回落未标注数据。"""
+    items = [_item_from_dict(item) for item in cached_items if isinstance(item, dict)]
+    if not items:
+        return []
+    try:
+        enriched = await asyncio.wait_for(enrich_items(db, items, emby=emby), timeout=timeout)
+    except Exception:
+        enriched = items
+    return [item.to_dict() for item in enriched]
+
+
+def discover_refresh_targets(settings: Any) -> list[tuple[str, str, str]]:
+    targets: list[tuple[str, str, str]] = []
+    for media_type in ("movie", "tv"):
+        for board in BOARDS:
+            targets.append(("tmdb", media_type, board))
+    if sget_bool(settings, "mp_discover_douban_enabled", True):
+        for media_type in ("movie", "tv"):
+            targets.append(("douban", media_type, "hot"))
+    return targets
+
+
+async def _fetch_one(
+    source: str,
+    media_type: str,
+    board: str,
+    *,
+    tmdb: Any,
+    douban: Any,
+) -> list[DiscoverItem]:
+    if source == "douban":
+        return await douban.hot(media_type)
+    return await tmdb.board(media_type, board)
+
+
+async def refresh_discover_cache(
+    db: Any,
+    settings: Any,
+    *,
+    tmdb: Any,
+    douban: Any,
+    targets: list[tuple[str, str, str]] | None = None,
+    request_timeout: float = DISCOVER_REQUEST_TIMEOUT_SEC,
+    total_timeout: float = DISCOVER_TOTAL_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """并发刷新榜单缓存；单请求与总耗时均有硬上限，失败保留旧数据。"""
+    selected = targets or discover_refresh_targets(settings)
+    tmdb_configured = bool(sget_secret(settings, "tmdb_api_key")) or bool(
+        getattr(tmdb, "api_key", "")
+    ) or not isinstance(tmdb, TMDBDiscoverClient)
+    tasks: dict[asyncio.Task, tuple[str, str, str]] = {}
+    results: dict[str, dict[str, Any]] = {}
+
+    async def run_one(source: str, media_type: str, board: str) -> list[DiscoverItem]:
+        return await asyncio.wait_for(
+            _fetch_one(source, media_type, board, tmdb=tmdb, douban=douban),
+            timeout=request_timeout,
+        )
+
+    for source, media_type, board in selected:
+        key = models.discover_cache_key(source, media_type, board)
+        if source == "tmdb" and not tmdb_configured:
+            now = _utc_now()
+            models.save_discover_cache(
+                db,
+                source=source,
+                media_type=media_type,
+                board=board,
+                status="error",
+                error="TMDB API Key 尚未配置",
+                attempted_at=_iso(now),
+                expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
+            )
+            results[key] = {"status": "error", "error": "TMDB API Key 尚未配置", "count": 0}
+            continue
+        task = asyncio.create_task(run_one(source, media_type, board))
+        tasks[task] = (source, media_type, board)
+
+    if tasks:
+        done, pending = await asyncio.wait(tasks.keys(), timeout=total_timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task, (source, media_type, board) in tasks.items():
+            key = models.discover_cache_key(source, media_type, board)
+            now = _utc_now()
+            if task in pending:
+                error = "榜单请求超时，暂时不可用"
+                models.save_discover_cache(
+                    db,
+                    source=source,
+                    media_type=media_type,
+                    board=board,
+                    status="error",
+                    error=error,
+                    attempted_at=_iso(now),
+                    expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
+                )
+                results[key] = {"status": "error", "error": error, "count": 0}
+                continue
+            try:
+                found = task.result()
+            except asyncio.TimeoutError:
+                error = "榜单请求超时，暂时不可用"
+                models.save_discover_cache(
+                    db,
+                    source=source,
+                    media_type=media_type,
+                    board=board,
+                    status="error",
+                    error=error,
+                    attempted_at=_iso(now),
+                    expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
+                )
+                results[key] = {"status": "error", "error": error, "count": 0}
+            except Exception as exc:
+                error = str(exc)[:300] or "榜单暂时不可用"
+                models.save_discover_cache(
+                    db,
+                    source=source,
+                    media_type=media_type,
+                    board=board,
+                    status="error",
+                    error=error,
+                    attempted_at=_iso(now),
+                    expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
+                )
+                results[key] = {"status": "error", "error": error, "count": 0}
+            else:
+                payload = [item.to_dict() for item in found]
+                models.save_discover_cache(
+                    db,
+                    source=source,
+                    media_type=media_type,
+                    board=board,
+                    items=payload,
+                    status="ok",
+                    error="",
+                    fetched_at=_iso(now),
+                    attempted_at=_iso(now),
+                    expires_at=_iso(now + timedelta(seconds=DISCOVER_CACHE_TTL_SEC)),
+                )
+                results[key] = {"status": "ok", "error": "", "count": len(payload)}
+    ok_count = sum(1 for item in results.values() if item.get("status") == "ok")
+    return {
+        "ok": ok_count > 0,
+        "refreshed": ok_count,
+        "failed": len(results) - ok_count,
+        "results": results,
+        "finished_at": _iso(_utc_now()),
+    }
+
+
+def schedule_discover_refresh(request: Any, *, force: bool = False) -> bool:
+    """把刷新放入后台任务；同一应用只保留一个刷新任务。"""
+    state = request.app.state
+    existing = getattr(state, "discover_refresh_task", None)
+    if existing is not None and not existing.done():
+        return False
+    if not force:
+        # 调用方已按缓存新鲜度判断；这里只负责去重。
+        pass
+
+    async def runner() -> None:
+        try:
+            from .web import _douban, _settings, _tmdb
+
+            await refresh_discover_cache(
+                state.db,
+                _settings(request),
+                tmdb=_tmdb(request),
+                douban=_douban(request),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("发现榜单后台刷新失败")
+
+    task = asyncio.create_task(runner())
+    state.discover_refresh_task = task
+    return True
+
+
+def discover_refreshing(request: Any) -> bool:
+    task = getattr(request.app.state, "discover_refresh_task", None)
+    return bool(task is not None and not task.done())
