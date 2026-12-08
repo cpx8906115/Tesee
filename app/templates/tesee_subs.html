@@ -14,31 +14,37 @@
     <form method="post" action="/tesee/jobs/checkin/run" class="js-scan"><button class="btn btn-sm" type="submit">立即签到</button></form>
   </div>
   {% if subs %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead><tr><th></th><th>标题</th><th>类型</th><th>年份</th><th>规则</th><th>网盘</th><th>集数</th><th>状态</th><th>上次检查</th><th>操作</th></tr></thead>
-      <tbody>
-        {% for s in subs %}
-        <tr>
-          <td data-label="海报">{% if s.poster_url %}<img class="poster" src="{{ s.poster_url }}" alt="{{ s.title }} 海报" loading="lazy" decoding="async" width="40" height="60">{% endif %}</td>
-          <td data-label="标题"><a href="/tesee/subs/{{ s.id }}"><strong>{{ s.title }}</strong></a>{% if s.state_reason %}<div class="muted small">{{ s.state_reason }}</div>{% endif %}</td>
-          <td class="nowrap" data-label="类型">{{ s.media_label }}</td>
-          <td class="nowrap" data-label="年份">{{ s.year or "—" }}</td>
-          <td data-label="规则">{{ s.rule_name }}</td>
-          <td class="nowrap" data-label="网盘">{{ s.pan_label }}</td>
-          <td class="nowrap" data-label="集数">已入库 {{ s.owned_eps_count }}{% if s.missing_count %} · 缺 {{ s.missing_count }}{% endif %}{% if s.completed_bool %} · {{ s.completed_label }}{% endif %}</td>
-          <td data-label="状态"><span class="badge badge-{{ s.state_badge }}">{{ s.state_label }}</span>{% if not s.enabled_bool %} <span class="badge badge-muted">已停用</span>{% endif %}</td>
-          <td class="nowrap" data-label="上次检查">{{ s.last_check|ts }}</td>
-          <td class="actions" data-label="操作">
-            <form method="post" action="/tesee/subs/{{ s.id }}/run" class="js-scan"><button class="btn btn-sm" type="submit">立即检查</button></form>
-            <form method="post" action="/tesee/subs/{{ s.id }}/toggle"><button class="btn btn-sm btn-ghost" type="submit">{{ "停用" if s.enabled_bool else "启用" }}</button></form>
-            <a class="btn btn-sm" href="/tesee/subs/{{ s.id }}">详情</a>
-            <form method="post" action="/tesee/subs/{{ s.id }}/delete" data-confirm="确定删除订阅「{{ s.title }}」吗？"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="record-list">
+    {% for s in subs %}
+    <article class="record-card">
+      <div class="record-head">
+        {% if s.poster_url %}<img class="sub-poster" src="{{ s.poster_url }}" alt="{{ s.title }} 海报" loading="lazy" decoding="async" width="48" height="72">{% endif %}
+        <div class="record-main">
+          <div class="task-card-head">
+            <span class="record-title"><a href="/tesee/subs/{{ s.id }}">{{ s.title }}</a></span>
+            <span class="task-pills">
+              <span class="pill pill-{{ s.state_badge }}">{{ s.state_label }}</span>
+              {% if not s.enabled_bool %}<span class="pill pill-muted">已停用</span>{% endif %}
+            </span>
+          </div>
+          <div class="record-meta">
+            <span class="meta-item">{{ s.media_label }}{% if s.year %} · {{ s.year }}{% endif %}</span>
+            <span class="meta-item">{{ s.owned_text }}</span>
+            <span class="meta-item">{{ s.pan_label }}</span>
+            {% if s.rule_name and s.rule_name != "—" %}<span class="meta-item">规则：{{ s.rule_name }}</span>{% endif %}
+            <span class="meta-item">上次检查：{{ s.last_check|ts }}</span>
+          </div>
+          {% if s.state_reason %}<div class="record-sub">{{ s.state_reason }}</div>{% endif %}
+        </div>
+      </div>
+      <div class="record-actions">
+        <form method="post" action="/tesee/subs/{{ s.id }}/run" class="js-scan"><button class="btn btn-sm btn-primary" type="submit">立即检查</button></form>
+        <a class="btn btn-sm" href="/tesee/subs/{{ s.id }}">详情</a>
+        <form method="post" action="/tesee/subs/{{ s.id }}/toggle"><button class="btn btn-sm btn-ghost" type="submit">{{ "停用" if s.enabled_bool else "启用" }}</button></form>
+        <form method="post" action="/tesee/subs/{{ s.id }}/delete" class="record-delete" data-confirm="确定删除订阅「{{ s.title }}」吗？"><button class="btn btn-sm btn-danger-ghost" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">还没有订阅。点右上角「添加订阅」，用 TMDB 搜索添加电影或剧集。</p>

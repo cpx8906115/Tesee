@@ -50,12 +50,24 @@ _MAX_PARTS = 10000
 
 
 class P115Error(Exception):
-    """115 接口失败；``errno`` 为服务端错误码（未知时 None）。"""
+    """115 接口失败；``errno`` 为服务端错误码（未知时 None）。
 
-    def __init__(self, message: str = "", errno=None) -> None:
+    ``transient`` 表示网络抖动等可稍后重试的瞬时失败（二维码轮询据此
+    继续等待而非终止）；``http_status`` 记录非 200 响应的状态码。
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        errno=None,
+        transient: bool = False,
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.errno = errno
+        self.transient = bool(transient)
+        self.http_status = http_status
 
 
 _shared_sync_client: httpx.Client | None = None
@@ -277,18 +289,31 @@ class P115Client:
 
     # -- 登录与目录 ---------------------------------------------------------
     def check_login(self) -> dict:
-        """检查登录态；errno 99 视为登录过期（``ok=False``，不抛异常）。"""
+        """检查登录态（``ok=False`` 不抛异常）。
+
+        判定：errno 99 → 登录过期；data 带 user_id/userid → 登录有效
+        （wechatmini 槽位 cookie 在 check/sso 返回 state=0 但带 user_id，
+        实测 webapi 正常，不能只看 state）；state 真值亦有效；皆无 → 未登录。
+        """
         payload = self._request_json(
             "GET",
             "https://passportapi.115.com/app/1.0/web/1.0/check/sso",
             headers=self._headers(),
         )
         errno = _errno_of(payload)
-        ok = bool(payload.get("state")) and errno != 99
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         userid_value = (
-            data.get("userid") or data.get("user_id") or payload.get("userid") or ""
+            data.get("userid") or data.get("user_id")
+            or payload.get("userid") or payload.get("user_id") or ""
         )
+        if errno == 99:
+            ok = False
+        elif userid_value:
+            ok = True
+        elif payload.get("state"):
+            ok = True
+        else:
+            ok = False
         if not userid_value and ok:
             try:
                 userid_value = str(self.userid)
@@ -532,7 +557,7 @@ class P115Client:
         return landed
 
     def transfer_share(self, share_code: str, receive_code: str = "",
-                       target_dir: str = "Tesee") -> dict:
+                       target_dir: str = "MyHaven") -> dict:
         """分享转存：snap 枚举 -> 幂等核对 -> receive -> 列目录验证。
 
         返回 ``{ok, status, detail, target_dir, landed_names}``。
@@ -986,29 +1011,71 @@ class P115Client:
 
 
 # -- 二维码登录 -------------------------------------------------------------
-def _qr_json(method, url, transport=None, data=None, params=None) -> dict:
+_QR_RETRY_BACKOFFS = (1, 2)
+_QR_TRANSPORT_KEYWORDS = (
+    "timeout", "timed out", "connect", "ssl", "handshake", "eof",
+    "reset", "broken pipe", "network", "dns", "name resolution",
+    "temporarily unavailable",
+)
+
+
+def _is_qr_transport_failure(exc: BaseException) -> bool:
+    """判断是否为传输层瞬时失败（超时/连接/TLS 握手卡死等）。"""
+    if isinstance(exc, (httpx.TransportError, TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    message = str(exc).lower()
+    return any(key in name or key in message for key in _QR_TRANSPORT_KEYWORDS)
+
+
+def _qr_json(method, url, transport=None, data=None, params=None,
+             timeout=15, sleeper=time.sleep) -> dict:
+    """二维码接口请求：传输层失败自动重试（共 3 次，间隔 1s/2s）。
+
+    NAS 出口到 115 WAF 的 TLS 握手会间歇性卡死，重试前关闭共享
+    httpx 客户端丢弃坏连接（下次请求自动重建）。HTTP 非 200 与
+    业务错误（state=false）不重试，立即抛出。
+    """
     caller = transport or httpx_transport
-    try:
-        status, _headers, body = caller(
-            method, url, {"User-Agent": BROWSER_UA}, data=data, params=params, timeout=30
-        )
-    except Exception as exc:
-        raise P115Error(f"115 二维码请求失败：{exc}") from exc
-    if int(status) != 200:
-        raise P115Error(f"115 二维码请求失败：HTTP {status}")
-    try:
-        payload = json.loads((body or b"").decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise P115Error("115 二维码响应不是有效 JSON") from exc
-    if not isinstance(payload, dict):
-        raise P115Error("115 二维码响应 JSON 不是对象")
-    return payload
+    last_exc: Exception | None = None
+    for attempt in range(len(_QR_RETRY_BACKOFFS) + 1):
+        if attempt:
+            close_shared_sync_client()
+            sleeper(_QR_RETRY_BACKOFFS[attempt - 1])
+        try:
+            status, _headers, body = caller(
+                method, url, {"User-Agent": BROWSER_UA},
+                data=data, params=params, timeout=timeout,
+            )
+        except Exception as exc:
+            if not _is_qr_transport_failure(exc):
+                raise P115Error("115 二维码请求失败") from exc
+            last_exc = exc
+            continue
+        status = int(status)
+        if status != 200:
+            raise P115Error(
+                f"115 二维码请求失败：HTTP {status}",
+                transient=status == 429 or status >= 500,
+                http_status=status,
+            )
+        try:
+            payload = json.loads((body or b"").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise P115Error("115 二维码响应不是有效 JSON") from exc
+        if not isinstance(payload, dict):
+            raise P115Error("115 二维码响应 JSON 不是对象")
+        return payload
+    raise P115Error(
+        "115 二维码网络连接不稳定，请稍后重试", transient=True
+    ) from last_exc
 
 
-def qr_token(transport=None) -> dict:
+def qr_token(transport=None, sleeper=time.sleep) -> dict:
     """取二维码登录 token，返回 data（``uid``/``sign``/``time``/``qrcode``）。"""
     payload = _qr_json(
-        "GET", "https://qrcodeapi.115.com/api/1.0/web/1.0/token/", transport=transport
+        "GET", "https://qrcodeapi.115.com/api/1.0/web/1.0/token/",
+        transport=transport, timeout=20, sleeper=sleeper,
     )
     if payload.get("state") is False:
         raise P115Error(_msg_of(payload) or "115 取二维码失败", errno=_errno_of(payload))
@@ -1018,13 +1085,15 @@ def qr_token(transport=None) -> dict:
     return data
 
 
-def qr_status(uid, time_, sign, transport=None) -> dict:
+def qr_status(uid, time_, sign, transport=None, sleeper=time.sleep) -> dict:
     """查二维码状态，返回 data（含 ``status``：0 等待/1 已扫/2 确认/负数终止）。"""
     payload = _qr_json(
         "GET",
         "https://qrcodeapi.115.com/get/status/",
         transport=transport,
         params={"uid": uid, "time": time_, "sign": sign},
+        timeout=10,
+        sleeper=sleeper,
     )
     data = payload.get("data")
     if isinstance(data, dict):
@@ -1032,13 +1101,15 @@ def qr_status(uid, time_, sign, transport=None) -> dict:
     raise P115Error(_msg_of(payload) or "115 查二维码状态失败", errno=_errno_of(payload))
 
 
-def qr_login(uid, transport=None) -> str:
+def qr_login(uid, transport=None, sleeper=time.sleep) -> str:
     """二维码确认后换 cookie，返回 ``UID=...; CID=...; SEID=...; KID=...``。"""
     payload = _qr_json(
         "POST",
         "https://passportapi.115.com/app/1.0/wechatmini/1.0/login/qrcode/",
         transport=transport,
         data={"app": "wechatmini", "account": uid},
+        timeout=20,
+        sleeper=sleeper,
     )
     if payload.get("state") is False:
         raise P115Error(_msg_of(payload) or "115 二维码登录失败", errno=_errno_of(payload))

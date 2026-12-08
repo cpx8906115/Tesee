@@ -10,6 +10,101 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 ## [Unreleased] / 未发布
 
+### Fixed / 修复
+
+- Movie subscriptions no longer stay stuck on a stale transfer failure:
+  completion now combines successful transfers with an Emby movie lookup
+  by TMDB id (backfilling `emby_item_id`), owned counts merge Emby and
+  transfer inference, and `state_reason` is recomputed from the latest
+  facts every refresh for both movies and series, so an old `failed`
+  disappears once a transfer succeeds. Completed movies no longer unlock
+  duplicate copies.
+  电影订阅不再粘滞旧转存失败：完成判定综合成功转存与 Emby 按 TMDB
+  查电影（回填 emby_item_id），已入库合并 Emby 实查与转存推算，
+  state_reason 每轮按最新事实重算（电影与剧集一致），成功后旧失败
+  即清除；已入库电影不再重复解锁副本。
+
+### Changed / 变更
+
+- All follow-up (追更) subpages — subscriptions, subscription detail
+  (candidates, ledger, unlocks, transfers), unlock records, transfers
+  and retry queue, rules, check-ins and radar — now use compact record
+  cards: title with status pills on one line (poster left of the title
+  on subscription cards), 2–3 compact meta lines with empty values
+  omitted, actions on one bottom row with delete de-emphasized. Unlock
+  records show Chinese status labels and intuitive points changes
+  (e.g. `337 → 337（0 积分）`, `-5`).
+  追更全部子页（订阅、订阅详情含候选/台账/解锁/转存、解锁记录、
+  转存与重试队列、规则、签到、雷达）改用紧凑记录卡：标题与状态
+  小徽标同行（订阅卡海报在标题左侧）、元信息 2–3 行紧凑排列且空值
+  不占行、操作按钮底部一行且删除弱化；解锁记录状态显示中文，
+  积分变化直观呈现（如「337 → 337（0 积分）」「-5」）。
+
+### Fixed / 修复
+
+- 115 login status no longer falsely reports "expired" for wechatmini-slot
+  cookies: `check/sso` returns `state=0` with a `user_id` for those
+  sessions, so login validity is now judged by errno 99 (expired) and
+  the presence of `user_id`/`userid`, not `state` alone.
+  115 登录状态不再对 wechatmini 槽位 cookie 误报「已过期」：该槽位在
+  check/sso 返回 state=0 但带 user_id，现按 errno 99 与 user_id 判定登录有效性。
+
+### Changed / 变更
+
+- Task list pages (STRM sync, archive, rapid transfer, cleanup) now use
+  compact task cards instead of the generic table-to-card layout: task name
+  with small status pills (enabled/dry-run/real), a single-line truncated
+  path row, a compact meta line (schedule, last run — "未运行" instead of a
+  lone placeholder dash), and an action row with the primary action first
+  and delete de-emphasized as a small ghost button. Status pills are now a
+  shared `.pill` style, and badges inside mobile table cells no longer
+  stretch to full-width bars.
+  任务列表页（STRM 同步、归档、秒传、清理）改用紧凑任务卡：卡头任务名
+  加状态小徽标（启用/演练/真实）、路径单行截断、元信息紧凑一行（定时、
+  上次运行，未运行不再显示孤立占位「—」）、操作行主按钮在前、删除弱化
+  为小号幽灵按钮；徽标抽为通用 `.pill` 样式，移动端表格内徽标也不再
+  被拉成整行色条。
+
+### Fixed / 修复
+
+- 115 QR login no longer fails on WAF TLS handshake stalls: QR token/status/
+  login requests retry transport-layer failures up to 3 attempts (1s/2s
+  backoff), discarding the pooled httpx connection before each retry; HTTP
+  and business errors are not retried. Status polling treats transient
+  failures as "keep waiting" (preserving the scanned state) and only errors
+  after 5 consecutive failures, prompting a QR refresh; QR start errors are
+  sanitized into friendly messages instead of raw exceptions.
+  115 二维码登录不再因 WAF 的 TLS 握手卡死而失败：二维码取码/查状态/
+  换登录态请求对传输层失败自动重试（共 3 次，间隔 1s/2s），重试前丢弃
+  连接池中的坏连接；HTTP 与业务错误不重试。状态轮询把瞬时失败视为继续
+  等待（保留已扫码状态），连续失败 5 次才报错并提示刷新二维码；生成
+  二维码失败时只展示友好文案，不再回显原始异常。
+- Subscription anti-pollution hardening: TMDB season episode count is now
+  stored (and backfilled on poll) as a hard cap — `candidate_max_ep` can no
+  longer exceed it, so resources from a different show bleeding in through
+  keyword search cannot fabricate phantom missing episodes. Candidates whose
+  TMDB id mismatches the subscription, or whose title does not credibly match
+  the subscription title, are recorded as skipped with the reason and take no
+  part in missing-episode accounting. Completion now requires the TMDB status
+  Ended/Canceled (or a complete-set candidate); polluted stored values are
+  clamped and recomputed automatically on the next refresh.
+  订阅追更防污染：TMDB 季集数落库并在轮询时回填，作为集数上限的硬钳制，
+  关键词串扰的异名资源再也抬不出幻影缺集；TMDB id 与订阅不一致或标题
+  明显不匹配的候选落库标记跳过并记录原因，不参与缺集口径；完结判定需
+  TMDB 状态 Ended/Canceled（或完结候选）；存量被污染的集数上限在下一次
+  刷新时自动钳制重算。
+- Transfer dead loop on dead share links: when a transfer ends in a terminal
+  status (`invalid_link` / `needs_manual`), the candidate is now marked
+  `invalid` (terminal, with the reason recorded) and its unlock log is marked
+  with the same status, so later polling rounds no longer re-transfer the
+  dead link or re-notify. Ordinary failures still keep the candidate
+  `unlocked` for idempotent retry. Transfer-failure Telegram notices are
+  deduplicated per link + pan + status via the transfer ledger.
+  死链转存死循环修复：转存以终态（`invalid_link`/`needs_manual`）失败时，
+  候选置 `invalid` 终态并记录原因、解锁记录同步标记，后续轮询不再重复
+  转存死链接或重复通知；普通失败仍保持 `unlocked` 幂等重试。转存失败
+  TG 通知按链接+网盘+状态经转存台账去重，同一死链接只通知一次。
+
 ### Changed / 变更
 
 - Discover rankings now use a responsive poster-card grid (2 columns on

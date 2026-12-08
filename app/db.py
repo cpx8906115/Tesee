@@ -1,6 +1,6 @@
 """SQLite 存储层：settings / tasks / history / file_states。
 
-设计：
+设计（沿用 MyHaven 的模式）：
 - WAL 模式、外键开启、行以 dict 返回。
 - 复用单条长连接并用一把锁串行化，保证调度循环 + Web 请求多线程下安全；
   连接调优：cache_size=-8000（8MB 页缓存）、synchronous=NORMAL、
@@ -203,7 +203,7 @@ CREATE TABLE IF NOT EXISTS clean_runs (
     message             TEXT
 );
 
--- 播放反代相关表（字段与旧版播放服务原表逐列对齐，便于迁移脚本逐行搬运）
+-- 播放反代相关表（字段与旧版播放模块表结构对齐，便于迁移脚本逐行搬运）
 CREATE TABLE IF NOT EXISTS redia_servers (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT,
@@ -308,6 +308,7 @@ CREATE TABLE IF NOT EXISTS tesee_subs (
     completed    INTEGER NOT NULL DEFAULT 0,
     completed_at TEXT NOT NULL DEFAULT '',
     total_eps    INTEGER NOT NULL DEFAULT 0,
+    tmdb_status  TEXT NOT NULL DEFAULT '',
     season       INTEGER NOT NULL DEFAULT 1,
     emby_item_id TEXT NOT NULL DEFAULT ''
 );
@@ -363,6 +364,7 @@ CREATE TABLE IF NOT EXISTS tesee_candidates (
     slug          TEXT NOT NULL DEFAULT '',
     resource_id   TEXT NOT NULL DEFAULT '',
     ticket        TEXT NOT NULL DEFAULT '',
+    tmdb_id       TEXT NOT NULL DEFAULT '',
     title         TEXT NOT NULL DEFAULT '',
     episode_range TEXT NOT NULL DEFAULT '',
     episodes_json TEXT NOT NULL DEFAULT '[]',
@@ -449,7 +451,7 @@ CREATE INDEX IF NOT EXISTS idx_clean_tasks_enabled ON clean_tasks(enabled);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_task ON clean_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_status ON clean_runs(status);
 
--- 媒体发现与下载联动（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
+-- 媒体发现与下载联动功能（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
 CREATE TABLE IF NOT EXISTS mp_library_scan (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scanned_at TEXT NOT NULL DEFAULT '',
@@ -1178,8 +1180,12 @@ class Database:
                 "completed": "INTEGER NOT NULL DEFAULT 0",
                 "completed_at": "TEXT NOT NULL DEFAULT ''",
                 "total_eps": "INTEGER NOT NULL DEFAULT 0",
+                "tmdb_status": "TEXT NOT NULL DEFAULT ''",
                 "season": "INTEGER NOT NULL DEFAULT 1",
                 "emby_item_id": "TEXT NOT NULL DEFAULT ''",
+            },
+            "tesee_candidates": {
+                "tmdb_id": "TEXT NOT NULL DEFAULT ''",
             },
             "tesee_sub_rules": {
                 "ep_min": "INTEGER NOT NULL DEFAULT 0",

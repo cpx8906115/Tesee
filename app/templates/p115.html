@@ -55,14 +55,18 @@
   var box = document.getElementById("qr-box");
   var statusEl = document.getElementById("qr-status");
   var timer = null;
+  var polling = false;
 
   function stopPolling() {
-    if (timer) { clearInterval(timer); timer = null; }
+    polling = false;
+    if (timer) { clearTimeout(timer); timer = null; }
   }
 
   function poll(token) {
     stopPolling();
-    timer = setInterval(function () {
+    polling = true;
+    (function tick() {
+      if (!polling) return;
       fetch("/p115/qr/status?token=" + encodeURIComponent(token))
         .then(function (r) { return r.json(); })
         .then(function (data) {
@@ -70,6 +74,7 @@
             stopPolling();
             statusEl.textContent = "登录成功，正在刷新…";
             window.location.reload();
+            return;
           } else if (data.status === "scanned") {
             statusEl.textContent = data.msg || "已扫码，请在 115 客户端确认登录";
           } else if (data.status === "expired") {
@@ -77,14 +82,28 @@
             statusEl.textContent = data.msg || "二维码已过期，请重新点击「扫码登录」";
             startBtn.disabled = false;
             startBtn.textContent = "重新扫码登录";
+            return;
           } else if (data.status === "error") {
-            statusEl.textContent = data.msg || "检测登录状态出错，继续重试中…";
+            if (data.terminal) {
+              stopPolling();
+              statusEl.textContent = data.msg || "网络连接不稳定，请刷新二维码后重试";
+              startBtn.disabled = false;
+              startBtn.textContent = "重新生成二维码";
+              return;
+            }
+            statusEl.textContent = data.msg || "网络抖动，继续等待扫码…";
+          } else if (data.transient) {
+            statusEl.textContent = data.msg || "网络抖动，继续等待扫码…";
           } else {
             statusEl.textContent = data.msg || "等待扫码…";
           }
+          if (polling) timer = setTimeout(tick, 2000);
         })
-        .catch(function () { /* 网络抖动时下一轮继续 */ });
-    }, 2000);
+        .catch(function () {
+          statusEl.textContent = "网络抖动，继续等待扫码…";
+          if (polling) timer = setTimeout(tick, 2000);
+        });
+    })();
   }
 
   startBtn.addEventListener("click", function () {

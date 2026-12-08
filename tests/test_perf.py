@@ -11,7 +11,7 @@ from starlette.testclient import TestClient
 
 from app.main import create_app, hash_password, password_needs_rehash, verify_password
 
-PASSWORD = "test-password-123"
+PASSWORD = "password123"
 
 
 def _make_app(tmp_path, **kwargs):
@@ -240,7 +240,7 @@ async def test_docker_inspect_cache():
 def test_static_immutable_cache_and_gzip(tmp_path):
     app = _make_app(tmp_path)
     with TestClient(app, raise_server_exceptions=False) as client:
-        resp = client.get("/static/app.css?v=20261208-9",
+        resp = client.get("/static/app.css?v=20261209-1",
                           headers={"Accept-Encoding": "gzip"})
         assert resp.status_code == 200
         cache_control = resp.headers.get("cache-control", "")
@@ -259,12 +259,9 @@ def test_static_immutable_cache_and_gzip(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_startup_delay_defers_background(tmp_path):
-    # 用足够长的延迟窗口避免全量测试负载下时序抖动；启动后轮询等待。
-    app = create_app(tmp_path / "data", start_watcher=False, startup_delay=2.0)
+    app = create_app(tmp_path / "data", start_watcher=False, startup_delay=0.3)
     with TestClient(app, raise_server_exceptions=False) as client:
         assert client.get("/healthz").status_code == 200
         assert app.state.background_started is False
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline and not app.state.background_started:
-            time.sleep(0.1)
+        time.sleep(0.6)
         assert app.state.background_started is True

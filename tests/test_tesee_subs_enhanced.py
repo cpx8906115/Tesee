@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.main import create_app  # noqa: E402
 from app.tesee import models  # noqa: E402
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +103,7 @@ def _cand(**overrides):
     from app.tesee.clients.common import ResourceCandidate
 
     base = dict(
-        source="jying", slug="a", title="示例动画 全42集 1080P 中字",
+        source="jying", slug="a", title="沧元图 全42集 1080P 中字",
         media_type="tv", episode_range="全42集", res="1080p",
         size_bytes=int(40e9), size_text="40G", pan_type="guangya",
         points=5, needs_unlock=True,
@@ -144,6 +144,8 @@ def test_compute_missing_and_completion():
     result = evaluate_completion(full, 42, pending_new_count=0)
     assert result["completed"] is True and result["finished"] is False  # 追平连载
     result = evaluate_completion(full, 42, total_eps=42, pending_new_count=0)
+    assert result["completed"] is True and result["finished"] is False  # 总集数已知但未完结=追平
+    result = evaluate_completion(full, 42, total_eps=42, series_ended=True, pending_new_count=0)
     assert result["completed"] is True and result["finished"] is True
     result = evaluate_completion(full, 42, seen_complete_candidate=True, pending_new_count=0)
     assert result["finished"] is True
@@ -152,9 +154,9 @@ def test_compute_missing_and_completion():
 def test_candidate_scoring_prefers_better():
     from app.tesee.engine.tracking import score_candidate, sort_by_score
 
-    good = _cand(slug="good", res="2160p", title="示例动画 第42集 2160P 中字",
+    good = _cand(slug="good", res="2160p", title="沧元图 第42集 2160P 中字",
                  episode_range="第42集", size_bytes=int(3e9), points=9)
-    bad = _cand(slug="bad", res="720p", title="示例动画 第42集 720P 生肉",
+    bad = _cand(slug="bad", res="720p", title="沧元图 第42集 720P 生肉",
                 episode_range="第42集", size_bytes=int(300e6), points=1)
     good_score, breakdown = score_candidate(good, source="hdhaven")
     bad_score, _ = score_candidate(bad, source="jying")
@@ -199,16 +201,16 @@ def test_rule_explanation_new_conditions():
     exp = explain_rule_match(_cand(points=50), rule(max_points=10), sub)
     assert "积分超上限" in exp["text"]
     exp = explain_rule_match(
-        _cand(points=50, episode_range="第1-5集", title="示例动画 第1-5集"),
+        _cand(points=50, episode_range="第1-5集", title="沧元图 第1-5集"),
         rule(max_points_per_ep=5), sub)
     assert "单集积分超上限" in exp["text"]
     # 字幕要求
     exp = explain_rule_match(
-        _cand(title="示例动画 全42集 1080P 生肉"), rule(subtitle_req="zh"), sub)
+        _cand(title="沧元图 全42集 1080P 生肉"), rule(subtitle_req="zh"), sub)
     assert "字幕不满足" in exp["text"]
     # 集数范围
     exp = explain_rule_match(
-        _cand(episode_range="第50集", title="示例动画 第50集"),
+        _cand(episode_range="第50集", title="沧元图 第50集"),
         rule(ep_min=1, ep_max=42), sub)
     assert "集数不在范围" in exp["text"]
     # 非缺集
@@ -232,7 +234,7 @@ def test_daily_briefing_build_and_collect():
     text = build_daily_briefing({
         "day": "2026-12-08", "new_candidates": 3, "pending_candidates": 2,
         "unlocked": 1, "points_spent": 5, "transferred": 1, "eps_filled": 2,
-        "missing_total": 4, "missing_subs": [{"title": "示例动画", "missing": 4}],
+        "missing_total": 4, "missing_subs": [{"title": "沧元图", "missing": 4}],
         "completed_subs": ["长安的荔枝"], "points": 312,
     })
     assert "新候选 3 条" in text and "已解锁 1 条" in text and "花费 5 积分" in text
@@ -242,11 +244,11 @@ def test_daily_briefing_build_and_collect():
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv")
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv")
             models.update_sub(db, sub_id, missing_eps_json='["S01E41","S01E42"]',
                               owned_eps_count=40)
             models.upsert_candidate(db, sub_id, source="jying", slug="a",
-                                    title="示例动画 第41集", status="pending")
+                                    title="沧元图 第41集", status="pending")
             uid = models.add_unlock_log(db, source="jying", sub_id=sub_id, slug="a",
                                         points_before=317, points_after=312,
                                         episode_range="第41集", status="ok")
@@ -257,7 +259,7 @@ def test_daily_briefing_build_and_collect():
             assert stats["unlocked"] == 1 and stats["points_spent"] == 5
             assert stats["transferred"] == 1 and stats["eps_filled"] == 1
             assert stats["missing_total"] == 2
-            assert "示例动画" in build_daily_briefing(stats)
+            assert "沧元图" in build_daily_briefing(stats)
 
     asyncio.run(_run())
 
@@ -266,12 +268,12 @@ def test_emby_parse_functions():
     from app.tesee.clients.emby import find_series_by_tmdb, parse_episode_items, parse_series_items
 
     series = parse_series_items({"Items": [{
-        "Id": "emby-1", "Name": "示例动画", "ProductionYear": 2023,
-        "ProviderIds": {"Tmdb": "123456"}, "ImageTags": {"Primary": "tag1"},
-        "Overview": "示例简介",
+        "Id": "emby-1", "Name": "沧元图", "ProductionYear": 2023,
+        "ProviderIds": {"Tmdb": "229192"}, "ImageTags": {"Primary": "tag1"},
+        "Overview": "少年孟川",
     }, {"Id": "", "Name": "无ID"}]})
-    assert len(series) == 1 and series[0]["tmdb_id"] == "123456" and series[0]["year"] == "2023"
-    assert find_series_by_tmdb(series, 123456)["emby_id"] == "emby-1"
+    assert len(series) == 1 and series[0]["tmdb_id"] == "229192" and series[0]["year"] == "2023"
+    assert find_series_by_tmdb(series, 229192)["emby_id"] == "emby-1"
     pairs = parse_episode_items({"Items": [
         {"ParentIndexNumber": 1, "IndexNumber": 1},
         {"ParentIndexNumber": 1, "IndexNumber": 2},
@@ -351,13 +353,13 @@ def test_engine_picks_best_candidate_per_episode():
             rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
                                          pans="guangya", auto_unlock=True,
                                          auto_transfer=True)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv",
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
                                        rule_id=rule_id, pan_pref="guangya")
             notes = []
             jying = FakeJying([
-                _cand(slug="bad", res="720p", title="示例动画 第42集 720P 生肉",
+                _cand(slug="bad", res="720p", title="沧元图 第42集 720P 生肉",
                       episode_range="第42集", size_bytes=int(300e6), points=1),
-                _cand(slug="good", res="2160p", title="示例动画 第42集 2160P 中字",
+                _cand(slug="good", res="2160p", title="沧元图 第42集 2160P 中字",
                       episode_range="第42集", size_bytes=int(3e9), points=9),
             ])
             guangya = FakeGuangya()
@@ -380,13 +382,13 @@ def test_engine_gate_closed_collects_candidates_and_summary():
             rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
                                          pans="guangya", auto_unlock=True,
                                          auto_transfer=True)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv",
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
                                        rule_id=rule_id, pan_pref="guangya")
             notes = []
             settings = FakeSettings({"auto_unlock": "0", "unlock_daily_max": "0"})
             jying = FakeJying([
-                _cand(slug="a", episode_range="第41集", title="示例动画 第41集 1080P 中字"),
-                _cand(slug="b", episode_range="第42集", title="示例动画 第42集 1080P 中字"),
+                _cand(slug="a", episode_range="第41集", title="沧元图 第41集 1080P 中字"),
+                _cand(slug="b", episode_range="第42集", title="沧元图 第42集 1080P 中字"),
             ])
             engine = _engine(db, settings, jying, FakeGuangya(), notes)
             summary = await engine.run_once()
@@ -419,7 +421,7 @@ def test_engine_new_candidate_summary_switch_off():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             rule_id = models.create_rule(db, name="剧集规则", media_type="tv", pans="guangya")
-            models.create_sub(db, title="示例动画", media_type="tv", rule_id=rule_id)
+            models.create_sub(db, title="沧元图", media_type="tv", rule_id=rule_id)
             notes = []
             settings = FakeSettings({"auto_unlock": "0", "unlock_daily_max": "0",
                                      "tg_notify_new_candidate": "0"})
@@ -437,7 +439,7 @@ def test_engine_completion_marks_done_and_notifies():
             rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
                                          pans="guangya", auto_unlock=True,
                                          auto_transfer=True)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv",
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
                                        rule_id=rule_id, pan_pref="guangya")
             notes = []
             engine = _engine(db, FakeSettings(), FakeJying([_cand()]), FakeGuangya(), notes)
@@ -459,7 +461,7 @@ def test_transfer_retry_queue_idempotent_unlock():
             rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
                                          pans="guangya", auto_unlock=True,
                                          auto_transfer=True)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv",
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
                                        rule_id=rule_id, pan_pref="guangya")
             notes = []
             jying = FakeJying([_cand()])
@@ -493,7 +495,7 @@ def test_engine_tracking_from_emby():
             return True
 
         async def find_series(self, tmdb_id="", title=""):
-            return {"emby_id": "emby-1", "title": "示例动画", "tmdb_id": "123456"}
+            return {"emby_id": "emby-1", "title": "沧元图", "tmdb_id": "229192"}
 
         async def series_episodes(self, emby_id):
             return {(1, e) for e in range(1, 41)}
@@ -501,8 +503,8 @@ def test_engine_tracking_from_emby():
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv",
-                                       tmdb_id="123456")
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
+                                       tmdb_id="229192")
             notes = []
             engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes,
                              extra_clients={"emby": FakeEmby()})
@@ -553,7 +555,7 @@ def test_unlocked_candidate_retry_bypasses_gate_without_reunlock():
             rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
                                          pans="guangya", auto_unlock=True,
                                          auto_transfer=True)
-            sub_id = models.create_sub(db, title="示例动画", media_type="tv",
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
                                        rule_id=rule_id, pan_pref="guangya")
             notes = []
             jying = FakeJying([_cand()])
@@ -574,11 +576,116 @@ def test_unlocked_candidate_retry_bypasses_gate_without_reunlock():
     asyncio.run(_run())
 
 
+class FakeGuangyaDeadLink:
+    """转存恒抛 invalid（分享已失效）——复现死链接转存死循环场景。"""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def transfer_share(self, link, target_dir=""):
+        from app.tesee.errors import ClientError
+
+        self.calls += 1
+        raise ClientError("分享已失效", kind="invalid")
+
+
+def test_invalid_link_transfer_marks_candidate_terminal():
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
+                                         pans="guangya", auto_unlock=True,
+                                         auto_transfer=True)
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
+                                       rule_id=rule_id, pan_pref="guangya")
+            notes = []
+            jying = FakeJying([_cand()])
+            guangya = FakeGuangyaDeadLink()
+            engine = _engine(db, FakeSettings(), jying, guangya, notes)
+            await engine.run_once()
+            cand = models.list_candidates(db, sub_id)[0]
+            assert cand.status == "invalid", cand
+            assert "转存终态" in cand.rule_explanation and "invalid_link" in cand.rule_explanation
+            assert jying.unlocks == 1 and guangya.calls == 1
+            unlock = models.get_unlock_log(db, cand.unlock_id)
+            assert unlock is not None and unlock.status == "invalid_link", unlock
+            failures = [n for n in notes if "转存失败" in n]
+            assert len(failures) == 1, notes
+            # 下一轮轮询：终态候选不再转存、不再解锁、不再刷通知
+            await engine.run_once()
+            assert guangya.calls == 1, "死链接不应被重复转存"
+            assert jying.unlocks == 1, "不应重复解锁"
+            assert len([n for n in notes if "转存失败" in n]) == 1, notes
+            assert models.get_candidate(db, cand.id).status == "invalid"
+            # 手动解锁也被拒（防凭失效记录重走解锁花积分）
+            result = await engine.manual_unlock_candidate(cand.id)
+            assert result["ok"] is False and result["action"] == "invalid", result
+            assert jying.unlocks == 1 and guangya.calls == 1
+
+    asyncio.run(_run())
+
+
+def test_plain_transfer_failure_keeps_unlocked_and_retries():
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            rule_id = models.create_rule(db, name="剧集规则", media_type="tv",
+                                         pans="guangya", auto_unlock=True,
+                                         auto_transfer=True)
+            sub_id = models.create_sub(db, title="沧元图", media_type="tv",
+                                       rule_id=rule_id, pan_pref="guangya")
+            notes = []
+            jying = FakeJying([_cand()])
+            guangya = FakeGuangya(fail_times=1)  # 首次网络失败（failed，非终态）
+            engine = _engine(db, FakeSettings(), jying, guangya, notes)
+            await engine.run_once()
+            cand = models.list_candidates(db, sub_id)[0]
+            assert cand.status == "unlocked", cand
+            unlock = models.get_unlock_log(db, cand.unlock_id)
+            assert unlock is not None and unlock.status == "ok", unlock
+            # 下一轮自动重试成功（凭既有解锁，不重复扣分）
+            await engine.run_once()
+            assert guangya.calls == 2
+            assert jying.unlocks == 1
+            assert models.get_candidate(db, cand.id).status == "transferred"
+
+    asyncio.run(_run())
+
+
+def test_transfer_failure_notify_dedup_per_link_and_status():
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            notes = []
+            guangya = FakeGuangyaDeadLink()
+            from app.tesee.engine.transfer import TransferEngine
+
+            engine = TransferEngine(db, FakeSettings(), {"guangya": guangya},
+                                    notify=notes.append)
+            link = "https://www.guangyapan.com/s/gDeadLink1"
+            unlock1 = models.add_unlock_log(db, source="jying", title="沧元图",
+                                            link=link, status="ok")
+            first = await engine.transfer_link(link, unlock_id=unlock1)
+            assert first.ok is False and first.status == "invalid_link"
+            second = await engine.transfer_link(link, unlock_id=unlock1)
+            assert second.ok is False and second.status == "invalid_link"
+            failures = [n for n in notes if "转存失败" in n]
+            assert len(failures) == 1, notes  # 同一死链接只通知一次
+            # 换一条链接（新情况）仍通知
+            link2 = "https://www.guangyapan.com/s/gDeadLink2"
+            unlock2 = models.add_unlock_log(db, source="jying", title="沧元图",
+                                            link=link2, status="ok")
+            await engine.transfer_link(link2, unlock_id=unlock2)
+            assert len([n for n in notes if "转存失败" in n]) == 2, notes
+
+    asyncio.run(_run())
+
+
 def test_send_daily_briefing_respects_switch():
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
-            models.create_sub(db, title="示例动画", media_type="tv")
+            models.create_sub(db, title="沧元图", media_type="tv")
             notes = []
             engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes)
             result = await engine.send_daily_briefing()
@@ -600,9 +707,9 @@ def test_send_daily_briefing_respects_switch():
 class FakeTMDB:
     async def search(self, query, media_type=""):
         return [{
-            "tmdb_id": "123456", "id": 123456, "title": "示例动画", "year": "2023",
+            "tmdb_id": "229192", "id": 229192, "title": "沧元图", "year": "2023",
             "media_type": "tv", "poster_path": "/poster.jpg",
-            "overview": "示例简介的故事", "vote_average": 8.5,
+            "overview": "少年孟川的故事", "vote_average": 8.5,
         }]
 
     async def details(self, tmdb_id, media_type):
@@ -614,8 +721,8 @@ class FakeEmbyWeb:
         return True
 
     async def list_series(self, limit=200):
-        return [{"emby_id": "emby-1", "title": "示例动画", "year": "2023",
-                 "tmdb_id": "123456", "media_type": "tv", "overview": "示例简介"}]
+        return [{"emby_id": "emby-1", "title": "沧元图", "year": "2023",
+                 "tmdb_id": "229192", "media_type": "tv", "overview": "少年孟川"}]
 
     async def series_episodes(self, emby_id):
         return {(1, 1), (1, 2), (1, 3)}
@@ -674,21 +781,21 @@ def test_web_tmdb_pick_fills_form_and_creates(app, client):
     do_setup(client)
     app.state.settings.set_secret("tmdb_api_key", "fake-key")
     _wire_runtime(app, FakeJying(), FakeGuangya(), [])
-    page = client.get("/tesee/subs/new", params={"q": "示例动画", "media_type": "tv"})
+    page = client.get("/tesee/subs/new", params={"q": "沧元图", "media_type": "tv"})
     assert page.status_code == 200
-    assert "示例动画" in page.text and "2023" in page.text
+    assert "沧元图" in page.text and "2023" in page.text
     assert "poster.jpg" in page.text  # 海报
     assert "data-fill-tmdb" in page.text  # 选定自动填表单
     assert 'id="manual-tmdb-id"' in page.text  # 高级手填入口保留
     # 按选片结果提交：tmdb_id/media_type/标题/年份/海报自动填充落库
     resp = client.post("/tesee/subs", data={
-        "title": "示例动画", "media_type": "tv", "tmdb_id": "123456",
+        "title": "沧元图", "media_type": "tv", "tmdb_id": "229192",
         "year": "2023", "poster_path": "/poster.jpg", "pan_pref": "guangya",
     }, follow_redirects=False)
     assert resp.status_code == 303, resp.text
     sub = models.list_subs(app.state.db)[0]
     assert (sub.tmdb_id, sub.media_type, sub.year, sub.poster_path) == \
-        ("123456", "tv", "2023", "/poster.jpg")
+        ("229192", "tv", "2023", "/poster.jpg")
 
 
 def test_web_emby_one_click_subscribe(app, client):
@@ -697,17 +804,17 @@ def test_web_emby_one_click_subscribe(app, client):
     _wire_runtime(app, FakeJying(), FakeGuangya(), [])
     page = client.get("/tesee/subs/new", params={"emby": "1"})
     assert page.status_code == 200
-    assert "示例动画" in page.text and "已入库 3 集" in page.text
+    assert "沧元图" in page.text and "已入库 3 集" in page.text
     resp = client.post("/tesee/subs/from-emby", data={"emby_id": "emby-1"},
                        follow_redirects=False)
     assert resp.status_code == 303, resp.text
     sub = models.list_subs(app.state.db)[0]
     assert sub.emby_item_id == "emby-1"
-    assert sub.tmdb_id == "123456"
+    assert sub.tmdb_id == "229192"
     assert sub.owned_eps_count == 3  # 自动带已入库集数
     assert sub.candidate_max_ep == 3
     detail = client.get(f"/tesee/subs/{sub.id}")
-    assert "已入库集数" in detail.text and "3 集" in detail.text
+    assert "已入库 3" in detail.text
 
 
 def test_web_settings_new_switches_persist(app, client):
@@ -758,8 +865,8 @@ def test_smoke_full_flow(app, client):
     settings.set_secret("tmdb_api_key", "fake-key")
     notes: list[str] = []
     jying = FakeJying([
-        _cand(slug="full", title="示例动画 全42集 1080P 中字", episode_range="全42集"),
-        _cand(slug="ep42", title="示例动画 第42集 720P", episode_range="第42集",
+        _cand(slug="full", title="沧元图 全42集 1080P 中字", episode_range="全42集"),
+        _cand(slug="ep42", title="沧元图 第42集 720P", episode_range="第42集",
               res="720p", size_bytes=int(300e6), points=2),
     ])
     guangya = FakeGuangya()
@@ -767,12 +874,12 @@ def test_smoke_full_flow(app, client):
     db = app.state.db
 
     # 1) mock TMDB 选片建订阅
-    page = client.get("/tesee/subs/new", params={"q": "示例动画", "media_type": "tv"})
-    assert "123456" in page.text
+    page = client.get("/tesee/subs/new", params={"q": "沧元图", "media_type": "tv"})
+    assert "229192" in page.text
     rule_id = models.create_rule(db, name="剧集规则", media_type="tv", pans="guangya",
                                  auto_unlock=True, auto_transfer=True)
     resp = client.post("/tesee/subs", data={
-        "title": "示例动画", "media_type": "tv", "tmdb_id": "123456", "year": "2023",
+        "title": "沧元图", "media_type": "tv", "tmdb_id": "229192", "year": "2023",
         "poster_path": "/poster.jpg", "rule_id": str(rule_id), "pan_pref": "guangya",
     }, follow_redirects=False)
     assert resp.status_code == 303, resp.text

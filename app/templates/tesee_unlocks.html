@@ -12,25 +12,25 @@
   {% include "_skeleton_list.html" %}
   <div data-skeleton-content>
   {% if unlocks %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead><tr><th>时间</th><th>来源</th><th>标题</th><th>网盘</th><th>集数</th><th>分辨率</th><th>大小</th><th>积分</th><th>状态</th></tr></thead>
-      <tbody>
-        {% for u in unlocks %}
-        <tr>
-          <td class="nowrap" data-label="时间">{{ u.ts|ts }}</td>
-          <td data-label="来源">{{ u.source }}</td>
-          <td class="ellipsis" title="{{ u.title or u.slug }}" data-label="标题">{{ u.title or u.slug }}</td>
-          <td data-label="网盘">{{ u.pan_label }}</td>
-          <td data-label="集数">{{ u.episode_range or "—" }}</td>
-          <td data-label="分辨率">{{ u.res or "—" }}</td>
-          <td data-label="大小">{{ u.size_text or "—" }}</td>
-          <td class="nowrap" data-label="积分">{{ u.points_text }}</td>
-          <td data-label="状态"><span class="badge badge-{{ u.badge }}">{{ u.status }}</span>{% if u.error %}<div class="muted small">{{ u.error }}</div>{% endif %}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="record-list">
+    {% for u in unlocks %}
+    <article class="record-card">
+      <div class="task-card-head">
+        <span class="record-title" title="{{ u.title or u.slug }}">{{ u.title or u.slug }}</span>
+        <span class="task-pills"><span class="pill pill-{{ u.badge }}">{{ u.status_label }}</span></span>
+      </div>
+      <div class="record-meta">
+        <span class="meta-item">{{ u.ts|ts }}</span>
+        <span class="meta-item">{{ u.source_label }}</span>
+        <span class="meta-item">{{ u.pan_label }}</span>
+        {% if u.episode_range %}<span class="meta-item">{{ u.episode_range }}</span>{% endif %}
+        {% if u.res %}<span class="meta-item">{{ u.res }}</span>{% endif %}
+        {% if u.size_text %}<span class="meta-item">{{ u.size_text }}</span>{% endif %}
+        <span class="meta-item">积分 {{ u.points_text }}</span>
+      </div>
+      {% if u.error %}<div class="record-sub">{{ u.error }}</div>{% endif %}
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">暂无解锁记录。订阅轮询匹配到资源并解锁后，这里会显示积分变化。</p>

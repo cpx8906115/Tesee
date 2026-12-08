@@ -58,7 +58,7 @@
   </div>
   <div class="btn-row">
     <button class="btn btn-primary" type="submit">{{ "保存规则" if r else "创建规则" }}</button>
-    {% if r %}<button class="btn btn-danger" type="submit" form="rule-delete-{{ r.id }}">删除</button>{% endif %}
+    {% if r %}<button class="btn btn-danger-ghost" type="submit" form="rule-delete-{{ r.id }}">删除</button>{% endif %}
   </div>
 </form>
 {% if r %}<form id="rule-delete-{{ r.id }}" method="post" action="/tesee/rules/{{ r.id }}/delete" data-confirm="确定删除规则「{{ r.name }}」吗？"></form>{% endif %}
@@ -72,7 +72,7 @@
 {% for r in rules %}
 <div class="card">
   <details {% if loop.first %}open{% endif %}>
-    <summary><strong>{{ r.name }}</strong> {% if r.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">停用</span>{% endif %} <span class="muted">{{ r.media_type }} · {{ r.pans or "guangya" }}{% if r.resolution %} · {{ r.resolution }}{% endif %}</span></summary>
+    <summary><strong>{{ r.name }}</strong> {% if r.enabled %}<span class="pill pill-ok">启用</span>{% else %}<span class="pill pill-muted">停用</span>{% endif %}{% if r.auto_unlock %}<span class="pill pill-info">自动解锁</span>{% endif %}{% if r.free_only %}<span class="pill pill-warn">仅免费</span>{% endif %} <span class="muted">{{ {"tv": "剧集", "movie": "电影"}.get(r.media_type, "全部") }}{% if r.resolution %} · {{ r.resolution }}{% endif %}{% if r.max_points %} · 上限 {{ r.max_points }} 分{% endif %}</span></summary>
     {{ rule_form(r) }}
   </details>
 </div>

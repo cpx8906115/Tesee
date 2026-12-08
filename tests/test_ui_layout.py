@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261208-9"
+STATIC_VERSION = "20261209-1"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -29,8 +29,8 @@ def _client(tmp_path):
     client = TestClient(app, raise_server_exceptions=False)
     client.__enter__()
     resp = client.post("/setup", data={"username": "admin",
-                                       "password": "test-password-123",
-                                       "confirm": "test-password-123"},
+                                       "password": "password123",
+                                       "confirm": "password123"},
                        follow_redirects=False)
     assert resp.status_code == 303, resp.text
     return app, client
@@ -387,24 +387,66 @@ def test_all_template_table_cells_have_data_labels():
                     assert match.group(1) == expected, (
                         f"{path.name}: data-label={match.group(1)!r} != {expected!r}")
                     checked += 1
-    assert checked >= 180, checked  # 发现页改海报网格后表格 td 总数下降
+    # 发现页已改为海报卡片网格，不再贡献 6 个表格单元格；
+    # 同步/归档/秒传/清理四个任务列表页已改为紧凑任务卡，不再贡献 30 个表格单元格；
+    # 追更全部子页（订阅/详情/解锁/转存/签到/雷达）已改为紧凑记录卡，不再贡献 72 个表格单元格。
+    assert checked >= 85, checked
+    discover = (templates / "mp_discover.html").read_text(encoding="utf-8")
+    assert "<table" not in discover and "data-discover-grid" in discover
 
 
 def test_mobile_tasks_page_card_structure(tmp_path):
-    """移动端 UA 请求归档任务页：卡片标签齐全、长路径完整输出、操作区存在。"""
+    """归档任务页：紧凑任务卡结构（卡头+pill、路径行、操作行），不再用表格转卡片。"""
     app, client = _client(tmp_path)
-    long_path = "/media/guangya/来自：分享/很长的目录名/Season 1/示例动画.S01E107.2160p.WEB-DL.H.265.mkv"
+    long_path = "/CloudNAS/光鸭云盘/来自：分享/很长的目录名/Season 1/沧元图.S01E107.2160p.WEB-DL.H.265.mkv"
     app.state.db.create_task(name="GY", watch_dir=long_path,
-                             target_root="/media/guangya/media",
+                             target_root="/CloudNAS/光鸭云盘/media",
                              enabled=1, dry_run=1)
     mobile_ua = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"}
     html = client.get("/tasks", headers=mobile_ua).text
-    for label in ("名称", "监控目录", "目标根目录", "启用", "Dry-run", "AI", "操作"):
-        assert f'data-label="{label}"' in html, label
-    assert long_path in html  # 路径完整输出，不靠 title 截断
-    assert 'class="actions" data-label="操作"' in html
+    assert 'class="task-card"' in html and 'class="task-card-head"' in html
+    assert 'class="pill pill-ok">启用' in html
+    assert 'class="pill pill-warn">演练' in html
+    assert 'class="task-path"' in html and long_path in html  # 路径在 title 与文本中完整保留
+    assert 'class="task-actions"' in html and "立即扫描" in html
+    assert "btn-danger-ghost" in html  # 删除弱化为小号幽灵按钮
+    assert 'class="table"' not in html and "badge-ok" not in html
     assert "app.css?v=" + STATIC_VERSION in html
+
+
+def test_sync_tasks_page_compact_card(tmp_path):
+    """STRM 同步任务页：紧凑卡、pill 徽标、未运行无孤立「—」占位、删除弱化。"""
+    app, client = _client(tmp_path)
+    app.state.db.create_sync_task(name="115open", media_dir="/CloudNAS/115open/媒体",
+                                  strm_dir="/media/115open", enabled=1, dry_run=1)
+    html = client.get("/sync").text
+    assert 'class="task-list"' in html and 'class="task-card"' in html
+    assert 'class="pill pill-ok">启用' in html
+    assert 'class="pill pill-warn">演练' in html
+    assert "定时：手动" in html
+    assert "上次运行：未运行" in html
+    assert "上次运行：—" not in html and '<div class="nowrap">—</div>' not in html  # 任务卡内无孤立占位行
+    assert "立即同步" in html and "运行记录" in html
+    assert 'class="task-delete"' in html and "btn-danger-ghost" in html
+    assert 'class="table"' not in html
+
+
+def test_task_card_css_pill_rules():
+    """紧凑任务卡 CSS：pill 通用类双主题变量、路径单行截断、操作触控 ≥44px。"""
+    css = (ROOT / "app" / "static" / "app.css").read_text(encoding="utf-8")
+    for cls in (".pill {", ".pill-ok", ".pill-warn", ".pill-info", ".pill-muted", ".pill-err"):
+        assert cls in css, cls
+    assert ".task-card {" in css and ".task-path {" in css
+    assert "text-overflow: ellipsis" in css[css.index(".task-path {"):]
+    assert ".task-actions .btn { min-height: 44px" in css
+    assert ".task-actions .task-delete { margin-left: auto; }" in css
+    # 移动端表格内徽标不再被 flex 拉满整行
+    mobile = css[css.index("@media (max-width: 860px)"):]
+    assert ".table td .badge, .table td .pill { align-self: flex-start; }" in mobile
+    # 双主题均定义 pill 用到的变量
+    for var in ("--ok-bg", "--warn-bg", "--info-bg", "--muted-bg", "--err-bg"):
+        assert css.count(var + ":") >= 2, var
 
 
 def test_mobile_table_js_label_fallback(tmp_path):

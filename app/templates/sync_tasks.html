@@ -12,41 +12,31 @@
 
 <div class="card">
   {% if tasks %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead>
-        <tr><th>名称</th><th>媒体目录 → STRM 目录</th><th>启用</th><th>演练</th><th>定时</th><th>上次运行</th><th>操作</th></tr>
-      </thead>
-      <tbody>
-        {% for t in tasks %}
-        <tr>
-          <td data-label="名称"><strong>{{ t.name }}</strong></td>
-          <td data-label="媒体目录 → STRM 目录">
-            <div class="ellipsis" title="{{ t.media_dir }}">{{ t.media_dir }}</div>
-            <div class="ellipsis muted" title="{{ t.strm_dir }}">→ {{ t.strm_dir }}</div>
-          </td>
-          <td data-label="启用">{% if t.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}</td>
-          <td data-label="演练">{% if t.dry_run %}<span class="badge badge-warn">演练</span>{% else %}<span class="badge badge-muted">关闭</span>{% endif %}</td>
-          <td class="nowrap" data-label="定时">{% if t.interval_minutes > 0 %}每 {{ t.interval_minutes }} 分钟{% else %}手动{% endif %}</td>
-          <td data-label="上次运行">
-            {% if t.running %}
-            <span class="badge badge-warn">同步中</span>
-            {% elif t.last_status_label %}
-            <span class="badge badge-{{ t.badge }}">{{ t.last_status_label }}</span>
-            {% endif %}
-            <div class="nowrap">{{ t.last_run_at_fmt }}</div>
-            {% if t.last_stats_summary %}<div class="small muted">{{ t.last_stats_summary }}</div>{% endif %}
-          </td>
-          <td class="actions" data-label="操作">
-            <form method="post" action="/sync/{{ t.id }}/run"><button class="btn btn-sm" type="submit" {% if t.running %}disabled{% endif %}>立即同步</button></form>
-            <a class="btn btn-sm" href="/sync/{{ t.id }}/runs">运行记录</a>
-            <a class="btn btn-sm" href="/sync/{{ t.id }}/edit">编辑</a>
-            <form method="post" action="/sync/{{ t.id }}/delete" data-confirm="确定删除同步任务「{{ t.name }}」吗？运行记录会一并删除。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="task-list">
+    {% for t in tasks %}
+    <article class="task-card">
+      <div class="task-card-head">
+        <span class="task-name">{{ t.name }}</span>
+        <span class="task-pills">
+          {% if t.enabled %}<span class="pill pill-ok">启用</span>{% else %}<span class="pill pill-muted">已停用</span>{% endif %}
+          {% if t.dry_run %}<span class="pill pill-warn">演练</span>{% else %}<span class="pill pill-info">真实</span>{% endif %}
+          {% if t.running %}<span class="pill pill-warn">同步中</span>{% endif %}
+        </span>
+      </div>
+      <div class="task-path" title="{{ t.media_dir }} → {{ t.strm_dir }}"><span class="task-path-src">{{ t.media_dir }}</span> → {{ t.strm_dir }}</div>
+      <div class="task-meta">
+        <span class="task-meta-item">定时：{% if t.interval_minutes > 0 %}每 {{ t.interval_minutes }} 分钟{% else %}手动{% endif %}</span>
+        <span class="task-meta-item">上次运行：{% if t.last_run_at_fmt and t.last_run_at_fmt != "—" %}{{ t.last_run_at_fmt }}{% if t.last_status_label %} · {{ t.last_status_label }}{% endif %}{% else %}未运行{% endif %}</span>
+        {% if t.last_stats_summary %}<span class="task-meta-item">{{ t.last_stats_summary }}</span>{% endif %}
+      </div>
+      <div class="task-actions">
+        <form method="post" action="/sync/{{ t.id }}/run"><button class="btn btn-sm btn-primary" type="submit" {% if t.running %}disabled{% endif %}>立即同步</button></form>
+        <a class="btn btn-sm" href="/sync/{{ t.id }}/runs">运行记录</a>
+        <a class="btn btn-sm" href="/sync/{{ t.id }}/edit">编辑</a>
+        <form method="post" action="/sync/{{ t.id }}/delete" class="task-delete" data-confirm="确定删除同步任务「{{ t.name }}」吗？运行记录会一并删除。"><button class="btn btn-sm btn-danger-ghost" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">暂无同步任务。<a href="/sync/new">新建第一个同步任务</a>，指定媒体目录与 STRM 目录即可开始镜像生成。</p>

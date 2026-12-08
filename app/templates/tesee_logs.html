@@ -17,15 +17,17 @@
     <div class="btn-row"><button class="btn" type="submit">筛选</button><span class="muted">显示最近 200 条</span></div>
   </form>
   {% if logs %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead><tr><th>时间</th><th>级别</th><th>来源</th><th>内容</th></tr></thead>
-      <tbody>
-        {% for l in logs %}
-        <tr><td class="nowrap" data-label="时间">{{ l.ts|ts }}</td><td data-label="级别"><span class="badge badge-{{ l.badge }}">{{ l.level }}</span></td><td data-label="来源">{{ l.source or "—" }}</td><td data-label="内容">{{ l.message }}</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="log-list">
+    {% for l in logs %}
+    <article class="log-row">
+      <div class="record-meta">
+        <span class="meta-item">{{ l.ts|ts }}</span>
+        <span class="pill pill-{{ l.badge }}">{{ l.level }}</span>
+        {% if l.source %}<span class="meta-item">{{ l.source }}</span>{% endif %}
+      </div>
+      <div class="record-sub">{{ l.message }}</div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">暂无日志。</p>

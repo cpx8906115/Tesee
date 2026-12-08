@@ -8,29 +8,25 @@
 
 <div class="card">
   {% if tasks %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead>
-        <tr><th>名称</th><th>监控目录</th><th>目标根目录</th><th>启用</th><th>Dry-run</th><th>AI</th><th>操作</th></tr>
-      </thead>
-      <tbody>
-        {% for t in tasks %}
-        <tr>
-          <td data-label="名称"><strong>{{ t.name }}</strong></td>
-          <td class="ellipsis" title="{{ t.watch_dir }}" data-label="监控目录">{{ t.watch_dir }}</td>
-          <td class="ellipsis" title="{{ t.target_root }}" data-label="目标根目录">{{ t.target_root }}</td>
-          <td data-label="启用">{% if t.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}</td>
-          <td data-label="Dry-run">{% if t.dry_run %}<span class="badge badge-warn">演练</span>{% else %}<span class="badge badge-muted">关闭</span>{% endif %}</td>
-          <td data-label="AI">{% if t.use_ai %}<span class="badge badge-ok">开</span>{% else %}<span class="badge badge-muted">关</span>{% endif %}</td>
-          <td class="actions" data-label="操作">
-            <a class="btn btn-sm" href="/tasks/{{ t.id }}/edit">编辑</a>
-            <form method="post" action="/tasks/{{ t.id }}/scan" class="js-scan"><button class="btn btn-sm" type="submit">立即扫描</button></form>
-            <form method="post" action="/tasks/{{ t.id }}/delete" data-confirm="确定删除任务「{{ t.name }}」吗？历史记录会保留。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="task-list">
+    {% for t in tasks %}
+    <article class="task-card">
+      <div class="task-card-head">
+        <span class="task-name">{{ t.name }}</span>
+        <span class="task-pills">
+          {% if t.enabled %}<span class="pill pill-ok">启用</span>{% else %}<span class="pill pill-muted">已停用</span>{% endif %}
+          {% if t.dry_run %}<span class="pill pill-warn">演练</span>{% else %}<span class="pill pill-info">真实</span>{% endif %}
+          {% if t.use_ai %}<span class="pill pill-info">AI 开</span>{% else %}<span class="pill pill-muted">AI 关</span>{% endif %}
+        </span>
+      </div>
+      <div class="task-path" title="监控 {{ t.watch_dir }} → 目标 {{ t.target_root }}"><span class="task-path-src">{{ t.watch_dir }}</span> → {{ t.target_root }}</div>
+      <div class="task-actions">
+        <form method="post" action="/tasks/{{ t.id }}/scan" class="js-scan"><button class="btn btn-sm btn-primary" type="submit">立即扫描</button></form>
+        <a class="btn btn-sm" href="/tasks/{{ t.id }}/edit">编辑</a>
+        <form method="post" action="/tasks/{{ t.id }}/delete" class="task-delete" data-confirm="确定删除任务「{{ t.name }}」吗？历史记录会保留。"><button class="btn btn-sm btn-danger-ghost" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   <p class="hint">新任务默认停用且为演练（Dry-run）模式：只识别、写历史，不移动文件。确认识别无误后，在编辑页启用并关闭演练。</p>
   {% else %}

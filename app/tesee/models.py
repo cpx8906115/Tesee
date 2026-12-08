@@ -129,6 +129,7 @@ class Sub:
     completed: bool = False
     completed_at: str = ""
     total_eps: int = 0
+    tmdb_status: str = ""
     season: int = 1
     emby_item_id: str = ""
 
@@ -157,6 +158,7 @@ class Sub:
             completed=_bool(row.get("completed", 0)),
             completed_at=row.get("completed_at") or "",
             total_eps=_int(row.get("total_eps")),
+            tmdb_status=row.get("tmdb_status") or "",
             season=_int(row.get("season"), 1) or 1,
             emby_item_id=row.get("emby_item_id") or "",
         )
@@ -197,13 +199,14 @@ class SubSeen:
 
 #: 候选状态：pending 待处理 / unlocked 已解锁 / ignored 已忽略 /
 #: transferred 已转存 / skipped 未命中（规则或非缺集，解释见 rule_explanation）
-CANDIDATE_STATUSES = ("pending", "unlocked", "ignored", "transferred", "skipped")
+CANDIDATE_STATUSES = ("pending", "unlocked", "ignored", "transferred", "skipped", "invalid")
 CANDIDATE_STATUS_LABELS = {
     "pending": "待处理",
     "unlocked": "已解锁",
     "ignored": "已忽略",
     "transferred": "已转存",
     "skipped": "未命中",
+    "invalid": "链接失效",
 }
 
 
@@ -215,6 +218,7 @@ class Candidate:
     slug: str = ""
     resource_id: str = ""
     ticket: str = ""
+    tmdb_id: str = ""
     title: str = ""
     episode_range: str = ""
     episodes_json: str = "[]"
@@ -250,6 +254,7 @@ class Candidate:
             slug=row.get("slug") or "",
             resource_id=row.get("resource_id") or "",
             ticket=row.get("ticket") or "",
+            tmdb_id=row.get("tmdb_id") or "",
             title=row.get("title") or "",
             episode_range=row.get("episode_range") or "",
             episodes_json=row.get("episodes_json") or "[]",
@@ -491,6 +496,7 @@ _SUB_COLUMNS = {
     "completed",
     "completed_at",
     "total_eps",
+    "tmdb_status",
     "season",
     "emby_item_id",
 }
@@ -529,6 +535,7 @@ def create_sub(
     candidate_max_ep: int = 0,
     missing_eps_json: str = "[]",
     total_eps: int = 0,
+    tmdb_status: str = "",
     season: int = 1,
     emby_item_id: str = "",
 ) -> int:
@@ -554,6 +561,7 @@ def create_sub(
                 "candidate_max_ep": int(candidate_max_ep or 0),
                 "missing_eps_json": missing_eps_json or "[]",
                 "total_eps": int(total_eps or 0),
+                "tmdb_status": str(tmdb_status or ""),
                 "season": int(season or 1),
                 "emby_item_id": str(emby_item_id or ""),
             }
@@ -709,6 +717,7 @@ _CANDIDATE_COLUMNS = {
     "slug",
     "resource_id",
     "ticket",
+    "tmdb_id",
     "title",
     "episode_range",
     "episodes_json",
@@ -731,8 +740,8 @@ _CANDIDATE_COLUMNS = {
     "last_seen",
 }
 
-#: upsert 时保留既有状态的终态/进行态（忽略与已转存不被新一轮搜索复活）
-_CANDIDATE_STICKY_STATUSES = ("ignored", "transferred", "unlocked")
+#: upsert 时保留既有状态的终态/进行态（忽略、已转存、链接失效不被新一轮搜索复活）
+_CANDIDATE_STICKY_STATUSES = ("ignored", "transferred", "unlocked", "invalid")
 
 
 def get_candidate(db: Database, candidate_id: int) -> Candidate | None:
@@ -776,6 +785,7 @@ def upsert_candidate(
     slug: str = "",
     resource_id: str = "",
     ticket: str = "",
+    tmdb_id: str = "",
     title: str = "",
     episode_range: str = "",
     episodes_json: str = "[]",
@@ -825,6 +835,8 @@ def upsert_candidate(
             fields["resource_id"] = resource_id
         if ticket:
             fields["ticket"] = ticket
+        if tmdb_id:
+            fields["tmdb_id"] = str(tmdb_id)
         if link:
             fields["link"] = link
             fields["link_hash"] = digest
@@ -843,6 +855,7 @@ def upsert_candidate(
                 "slug": slug,
                 "resource_id": resource_id,
                 "ticket": ticket,
+                "tmdb_id": str(tmdb_id or ""),
                 "title": title,
                 "episode_range": episode_range,
                 "episodes_json": episodes_json or "[]",
@@ -952,6 +965,11 @@ def list_unlock_logs(db: Database, limit: int = 100) -> list[UnlockLog]:
 def get_unlock_log(db: Database, unlock_id: int) -> UnlockLog | None:
     row = db.query_one("SELECT * FROM tesee_unlock_log WHERE id=?", (unlock_id,))
     return UnlockLog.from_row(row) if row else None
+
+
+def update_unlock_log(db: Database, unlock_id: int, **fields: Any) -> int:
+    """更新解锁记录（转存终态时同步标记，如 invalid_link，避免凭旧 ok 记录重试死链接）。"""
+    return _update(db, "tesee_unlock_log", unlock_id, fields, {"status", "error"})
 
 
 def find_ok_unlock(

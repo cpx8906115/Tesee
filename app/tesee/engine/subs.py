@@ -18,6 +18,10 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+#: 转存终态：链接已死或需人工介入，候选置 invalid 终态、不再自动重试
+#: （needs_login 不在此列：用户重新登录后凭 unlocked 候选可恢复重试）
+TERMINAL_TRANSFER_STATUSES = ("invalid_link", "needs_manual")
+
 try:
     from ..errors import ClientError  # type: ignore
 except Exception:  # pragma: no cover
@@ -120,6 +124,8 @@ except Exception:  # pragma: no cover
 from .transfer import classify_error, normalize_pan  # noqa: E402
 from .tracking import (  # noqa: E402
     candidate_episode_pairs,
+    candidate_title_trusted,
+    clamp_candidate_max,
     evaluate_completion,
     max_episode_of,
     owned_from_episode_texts,
@@ -999,6 +1005,25 @@ class SubsEngine:
                 log.exception("unlock_log 写入失败")
         return None
 
+    def _mark_unlock_terminal(self, unlock_id: Any, status: str, msg: str):
+        """把解锁记录同步标记为转存终态，使 _find_ok_unlock 不再凭它重试死链接。"""
+        if unlock_id is None or self.db is None:
+            return
+        models = _load_models()
+        if models is not None:
+            fn = getattr(models, "update_unlock_log", None)
+            if callable(fn):
+                try:
+                    fn(self.db, int(unlock_id), status=status, error=msg[:300])
+                    return
+                except Exception:
+                    log.exception("models.update_unlock_log 失败，退回 SQL")
+        _exec(
+            self.db,
+            "UPDATE tesee_unlock_log SET status = ?, error = ? WHERE id = ?",
+            (status, msg[:300], unlock_id),
+        )
+
     def _update_sub_state(self, sub: Any, state: str | None, reason: str | None, touch_check: bool = True):
         sub_id = _g(sub, "id")
         if sub_id is None:
@@ -1096,6 +1121,73 @@ class SubsEngine:
             owned |= pairs_from_json(row.get("episodes_json") or "[]")
         return owned
 
+    def _transfer_facts(self, sub_id: Any) -> dict[str, Any]:
+        """该订阅的转存事实：是否有成功转存、最近一次转存状态。
+
+        成功 = 转存记录 ok/exists，或候选已 transferred（重试队列成功
+        也落转存记录，两者互为补充）。最近状态取转存记录最大 id 一行。
+        """
+        facts: dict[str, Any] = {"has_success": False, "latest_status": ""}
+        if self.db is None or sub_id is None:
+            return facts
+        rows = _rows(
+            self.db,
+            "SELECT t.status AS status FROM tesee_transfers t "
+            "JOIN tesee_unlock_log u ON u.id = t.unlock_id "
+            "WHERE u.sub_id = ? ORDER BY t.id DESC",
+            (sub_id,),
+        )
+        if rows:
+            facts["latest_status"] = str(rows[0].get("status") or "")
+            facts["has_success"] = any(
+                str(r.get("status") or "") in ("ok", "exists") for r in rows
+            )
+        if not facts["has_success"]:
+            cand = _rows(
+                self.db,
+                "SELECT id FROM tesee_candidates "
+                "WHERE sub_id = ? AND status = 'transferred' LIMIT 1",
+                (sub_id,),
+            )
+            facts["has_success"] = bool(cand)
+        return facts
+
+    async def _emby_movie_in_library(self, sub: Any) -> bool | None:
+        """电影是否已在 Emby 入库：True/False；未配置/查询失败返回 None。
+
+        定位到条目时回填 emby_item_id。已有 emby_item_id 时仍按 TMDB
+        复查（条目被删后 id 失效，避免假入库）。
+        """
+        client = self._client("emby")
+        if client is None or not callable(getattr(client, "find_movie", None)):
+            return None
+        configured = getattr(client, "configured", None)
+        try:
+            if callable(configured) and not configured():
+                return None
+        except Exception:
+            return None
+        try:
+            found = await _await_maybe(
+                client.find_movie(
+                    tmdb_id=str(_g(sub, "tmdb_id", default="") or ""),
+                    title=str(_g(sub, "title", default="") or ""),
+                )
+            )
+        except Exception as exc:
+            self._log("warning", f"Emby 电影入库查询失败 《{_g(sub, 'title', default='')}》：{exc}")
+            return None
+        if not found:
+            return False
+        emby_id = str(_g(found, "emby_id", "Id", "id", default="") or "")
+        if emby_id and emby_id != str(_g(sub, "emby_item_id", default="") or ""):
+            self._update_sub_fields(sub, {"emby_item_id": emby_id})
+            try:
+                sub.emby_item_id = emby_id
+            except Exception:
+                pass
+        return True
+
     async def _emby_owned(self, sub: Any) -> set | None:
         """Emby 已入库集数；未配置/查询失败返回 None（回落推算）。"""
         client = self._client("emby")
@@ -1127,6 +1219,63 @@ class SubsEngine:
         except Exception as exc:
             self._log("warning", f"Emby 已入库查询失败 《{_g(sub, 'title', default='')}》：{exc}")
             return None
+
+    async def _backfill_tmdb_total(self, sub: Any) -> None:
+        """TMDB 总集数/状态回填：total_eps 为 0 或剧未完结时补查（失败不阻塞）。
+
+        季集数取订阅所属季的 episode_count（无该季时单季剧用
+        number_of_episodes）；连载剧每轮刷新以便完结/集数增长及时生效。
+        """
+        if str(_g(sub, "media_type", default="") or "").lower() != "tv":
+            return
+        tmdb_id = str(_g(sub, "tmdb_id", default="") or "").strip()
+        if not tmdb_id:
+            return
+        status = str(_g(sub, "tmdb_status", default="") or "")
+        try:
+            total = int(_g(sub, "total_eps", default=0) or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if total > 0 and status in ("Ended", "Canceled"):
+            return
+        client = self._client("tmdb")
+        if client is None or not callable(getattr(client, "details", None)):
+            return
+        try:
+            detail = await _await_maybe(client.details(tmdb_id, "tv"))
+        except Exception as exc:
+            self._log("warning", f"TMDB 总集数回填失败 《{_g(sub, 'title', default='')}》：{exc}")
+            return
+        if not isinstance(detail, dict):
+            return
+        season = self._sub_season(sub)
+        new_total = 0
+        seasons = detail.get("seasons") or []
+        for row in seasons:
+            if isinstance(row, dict) and int(row.get("season_number") or 0) == season:
+                new_total = int(row.get("episode_count") or 0)
+                break
+        if not new_total and len([s for s in seasons if isinstance(s, dict) and int(s.get("season_number") or 0) > 0]) <= 1:
+            new_total = int(detail.get("number_of_episodes") or 0)
+        new_status = str(detail.get("status") or "")
+        fields: dict[str, Any] = {}
+        if new_total > 0 and new_total != total:
+            fields["total_eps"] = new_total
+        if new_status and new_status != status:
+            fields["tmdb_status"] = new_status
+        if not fields:
+            return
+        self._update_sub_fields(sub, fields)
+        for key, value in fields.items():
+            try:
+                setattr(sub, key, value)
+            except Exception:
+                pass
+        self._log(
+            "info",
+            f"《{_g(sub, 'title', default='')}》TMDB 回填：总集数 {fields.get('total_eps', total)}"
+            f"（状态 {fields.get('tmdb_status', status) or '未知'}）",
+        )
 
     def _update_sub_fields(self, sub: Any, fields: dict[str, Any]):
         sub_id = _g(sub, "id")
@@ -1180,9 +1329,10 @@ class SubsEngine:
         """
         season = self._sub_season(sub)
         media_type = str(_g(sub, "media_type", default="") or "").lower()
-        owned = await self._emby_owned(sub)
-        if owned is None:
-            owned = self._inferred_owned(sub)
+        # 已入库综合判定：Emby 实查 ∪ 成功转存推算。转存成功后 Emby
+        # 尚未扫入时推算补位；Emby 未配置时纯推算（与旧口径一致）。
+        emby_owned = await self._emby_owned(sub)
+        owned = set(emby_owned or set()) | self._inferred_owned(sub)
         if extra_owned:
             owned |= set(extra_owned)
         prev_candidate_max = 0
@@ -1190,23 +1340,72 @@ class SubsEngine:
             prev_candidate_max = int(_g(sub, "candidate_max_ep", default=0) or 0)
         except (TypeError, ValueError):
             prev_candidate_max = 0
-        cand_max = max(prev_candidate_max, int(candidate_max_ep or 0), max_episode_of(owned, season))
         total_eps = 0
         try:
             total_eps = int(_g(sub, "total_eps", default=0) or 0)
         except (TypeError, ValueError):
             total_eps = 0
+        cand_max = max(prev_candidate_max, int(candidate_max_ep or 0), max_episode_of(owned, season))
+        if total_eps > 0 and cand_max > total_eps:
+            # 存量自愈：候选最新集数被异名资源污染超过 TMDB 总集数时钳制，
+            # 缺集/完成状态随本次刷新重算（幻影缺集随之消失）
+            self._log(
+                "warning",
+                f"《{_g(sub, 'title', default='')}》candidate_max_ep={cand_max} 超过 "
+                f"TMDB 总集数 {total_eps}，已钳制并重算缺集",
+            )
+            cand_max = clamp_candidate_max(cand_max, total_eps)
+        tmdb_status = str(_g(sub, "tmdb_status", default="") or "")
+        # 旧数据 total_eps 仅在 Ended 时写入：状态为空且总集数已知按已完结
+        series_ended = tmdb_status in ("Ended", "Canceled") or (total_eps > 0 and not tmdb_status)
         if media_type == "movie":
-            tracking = {
-                "owned": owned, "missing": set(), "candidate_max_ep": cand_max,
-                "completed": False, "finished": False, "target_eps": 0, "reason": "",
-            }
-            self._update_sub_fields(sub, {
-                "owned_eps_count": len(owned),
+            # 电影完成判定综合两路事实：Emby 按 TMDB 查到条目（回填
+            # emby_item_id），或已有成功转存。state_reason 每轮按最新
+            # 事实重算，旧失败在成功后不再展示。
+            facts = self._transfer_facts(_g(sub, "id"))
+            in_library = await self._emby_movie_in_library(sub)
+            completed = bool(in_library) or bool(facts["has_success"])
+            if in_library:
+                reason = "已入库"
+            elif facts["has_success"]:
+                reason = "已转存，等待 Emby 入库"
+            elif facts["latest_status"]:
+                reason = f"转存失败（{facts['latest_status']}）"
+            else:
+                reason = "等待资源"
+            was_completed = _truthy(_g(sub, "completed"))
+            fields = {
+                "owned_eps_count": 1 if completed else 0,
                 "owned_eps_json": pairs_to_json(owned),
                 "candidate_max_ep": cand_max,
                 "missing_eps_json": "[]",
-            })
+                "completed": completed,
+                "state_reason": reason,
+            }
+            if completed:
+                fields["state"] = "done"
+                if not was_completed:
+                    fields["completed_at"] = _now_iso()
+            else:
+                if was_completed:
+                    fields["completed_at"] = ""
+                if str(_g(sub, "state", default="") or "") != "paused":
+                    fields["state"] = "following"
+            self._update_sub_fields(sub, fields)
+            for key, value in fields.items():
+                try:
+                    setattr(sub, key, value)
+                except Exception:
+                    pass
+            tracking = {
+                "owned": owned, "missing": set(), "candidate_max_ep": cand_max,
+                "completed": completed, "finished": completed,
+                "target_eps": 0, "reason": reason,
+            }
+            if notify_completion and completed and not was_completed:
+                await self._notify(
+                    f"🎉 《{_g(sub, 'title', default='')}》已入库：{reason}。"
+                )
             return tracking
         # 先算缺集再数待处理候选（完成判定需要 pending 数）
         from .tracking import compute_missing
@@ -1215,6 +1414,7 @@ class SubsEngine:
         pending = self._pending_candidate_count(_g(sub, "id"), missing)
         result = evaluate_completion(
             owned, cand_max, season=season, total_eps=total_eps,
+            series_ended=series_ended,
             seen_complete_candidate=seen_complete_candidate,
             pending_new_count=pending,
         )
@@ -1229,17 +1429,37 @@ class SubsEngine:
         }
         if result["completed"] and not was_completed:
             fields["completed_at"] = _now_iso()
+        elif not result["completed"] and was_completed:
+            fields["completed_at"] = ""
+        # state_reason 每轮按最新事实重算，不粘滞旧失败/旧检查错误：
+        # 完结/追平 > 缺集进度（附最近转存失败）> 最近转存失败 > 等待资源。
+        facts = self._transfer_facts(_g(sub, "id"))
+        latest = str(facts["latest_status"] or "")
+        latest_failed = bool(latest) and latest not in ("ok", "exists")
         if result["finished"]:
             fields["state"] = "done"
+            fields["state_reason"] = result["reason"]
+        elif was_done and result["missing"]:
+            # 曾完结但重算后又有缺集（口径修正/新集上线）：状态回落追更中
+            fields["state"] = "following"
             fields["state_reason"] = result["reason"]
         elif result["completed"]:
             fields["state_reason"] = result["reason"]
         elif result["missing"]:
             highest = max_episode_of(owned, season)
-            fields["state_reason"] = (
+            reason = (
                 f"已追至第{highest}集，还缺{len(result['missing'])}集" if highest
                 else f"还缺{len(result['missing'])}集"
             )
+            if latest_failed:
+                reason += f" · 最近转存失败（{latest}）"
+            fields["state_reason"] = reason
+        elif latest_failed:
+            fields["state_reason"] = f"转存失败（{latest}）"
+        elif owned:
+            fields["state_reason"] = f"已追至第{max_episode_of(owned, season)}集"
+        else:
+            fields["state_reason"] = "等待资源"
         self._update_sub_fields(sub, fields)
         # 同步内存对象（后续逻辑读最新跟踪）
         for key, value in fields.items():
@@ -1293,6 +1513,7 @@ class SubsEngine:
                     slug=str(_g(candidate, "slug", "id", default="") or ""),
                     resource_id=str(_g(candidate, "resource_id", default="") or ""),
                     ticket=str(_g(candidate, "ticket", default="") or ""),
+                    tmdb_id=str(_g(candidate, "tmdb_id", default="") or ""),
                     title=str(_g(candidate, "title", default="") or ""),
                     episode_range=str(_g(candidate, "episode_range", default="") or "")
                     or (f"第{min(p[1] for p in pairs)}-{max(p[1] for p in pairs)}集" if pairs else ""),
@@ -1349,6 +1570,7 @@ class SubsEngine:
             slug=str(_g(row, "slug", default="") or ""),
             resource_id=str(_g(row, "resource_id", default="") or ""),
             ticket=str(_g(row, "ticket", default="") or ""),
+            tmdb_id=str(_g(row, "tmdb_id", default="") or ""),
             title=str(_g(row, "title", default="") or ""),
             media_type="tv",
             episode_range=str(_g(row, "episode_range", default="") or ""),
@@ -1669,11 +1891,29 @@ class SubsEngine:
         else:
             status = str(_g(transfer_result, "status", default="error") or "error")
             msg = str(_g(transfer_result, "message", "detail", "error", default="转存失败") or "转存失败")
-            # 解锁已成功而转存失败：候选保持 unlocked，重试凭 unlock_log 幂等
-            if unlock_id:
-                self._set_candidate_status(cand_row, "unlocked", unlock_id=unlock_id)
-            self._update_sub_state(sub, None, f"转存失败（{status}）")
-            outcome.update(action="transfer_failed", reason=f"{status}: {msg}")
+            if status in TERMINAL_TRANSFER_STATUSES:
+                # 终态（链接失效/需人工介入）：候选置 invalid 终态、解锁记录同步
+                # 标记，后续轮询不再凭旧 ok 解锁记录重试死链接（防转存死循环）
+                prev_explain = str(_g(cand_row, "rule_explanation", default="") or "")
+                terminal_note = f"转存终态（{status}）：{msg[:200]}"
+                self._set_candidate_status(
+                    cand_row, "invalid",
+                    rule_explanation=(f"{prev_explain}；{terminal_note}" if prev_explain else terminal_note),
+                )
+                if unlock_id:
+                    self._mark_unlock_terminal(unlock_id, status, msg)
+                self._update_sub_state(sub, None, f"转存失败（{status}），链接已失效待新资源")
+                outcome.update(
+                    action="transfer_failed", terminal=True,
+                    reason=f"{status}: {msg}（已置终态，不再重试）",
+                )
+            else:
+                # 普通失败：解锁已成功而转存失败，候选保持 unlocked，
+                # 重试凭 unlock_log 幂等（不重复解锁扣分）
+                if unlock_id:
+                    self._set_candidate_status(cand_row, "unlocked", unlock_id=unlock_id)
+                self._update_sub_state(sub, None, f"转存失败（{status}）")
+                outcome.update(action="transfer_failed", reason=f"{status}: {msg}")
         return outcome
 
     async def process_candidate(
@@ -1687,6 +1927,16 @@ class SubsEngine:
         media_type = str(_g(sub, "media_type", default="") or _g(candidate, "media_type", default="") or "").lower()
         season = self._sub_season(sub)
         pairs = candidate_episode_pairs(candidate, season) if media_type == "tv" else set()
+        # 电影已入库/已转存（本轮跟踪已判定完成）：不再解锁重复副本
+        if media_type == "movie" and tracking is not None and tracking.get("completed"):
+            outcome["reason"] = "电影已入库"
+            return outcome
+        # 标题可信度：异名候选不抬升集数上限、不参与缺集口径（防污染）
+        trusted, trust_reason = candidate_title_trusted(sub, candidate)
+        try:
+            total_eps_now = int(_g(sub, "total_eps", default=0) or 0)
+        except (TypeError, ValueError):
+            total_eps_now = 0
 
         # 缺集集合：优先用本轮 tracking，否则按订阅已存跟踪现算
         missing: set | None = None
@@ -1698,17 +1948,19 @@ class SubsEngine:
                 from .tracking import compute_missing
 
                 owned_now = self._stored_owned(sub)
-                cand_max = max(
-                    int(_g(sub, "candidate_max_ep", default=0) or 0),
-                    max_episode_of(pairs, season),
-                )
+                cand_max = int(_g(sub, "candidate_max_ep", default=0) or 0)
+                if trusted:
+                    cand_max = max(cand_max, max_episode_of(pairs, season))
                 missing = compute_missing(
                     owned_now, cand_max, season=season,
-                    total_eps=int(_g(sub, "total_eps", default=0) or 0),
+                    total_eps=total_eps_now,
                 )
-            if pairs:
-                # 本候选带来的更新集数同样纳入缺集口径
-                missing |= {p for p in pairs if p not in owned_now}
+            if pairs and trusted:
+                # 本候选带来的更新集数同样纳入缺集口径（受 TMDB 总集数钳制）
+                missing |= {
+                    p for p in pairs
+                    if p not in owned_now and (total_eps_now <= 0 or p[1] <= total_eps_now)
+                }
 
         cand_row, created, explain = self._record_candidate(
             sub, rule, candidate, source, missing_pairs=missing)
@@ -1722,6 +1974,23 @@ class SubsEngine:
             return outcome
         if cand_status == "transferred":
             outcome["reason"] = "已转存"
+            return outcome
+        if cand_status == "invalid":
+            outcome["reason"] = "链接已失效（终态，不再重试）"
+            return outcome
+        if not trusted:
+            # 异名污染防护：落库留痕但不解锁/转存、不参与缺集口径
+            note = f"疑似异名资源，不参与缺集口径：{trust_reason}"
+            self._set_candidate_status(
+                cand_row, "skipped",
+                rule_explanation=f"{explain['text']}；{note}",
+                rule_matched=False,
+            )
+            outcome["explanation"] = {
+                **explain, "matched": False, "reason": note,
+                "text": f"{explain['text']}；{note}",
+            }
+            outcome["reason"] = note
             return outcome
         if not explain["matched"]:
             outcome["reason"] = explain["reason"]
@@ -1795,6 +2064,11 @@ class SubsEngine:
             return {"ok": False, "action": "ignored", "reason": "该候选已忽略"}
         if status == "transferred":
             return {"ok": False, "action": "transferred", "reason": "该候选已转存"}
+        if status == "invalid":
+            return {
+                "ok": False, "action": "invalid",
+                "reason": "该候选链接已失效（转存终态），请等待新资源，不要重复解锁",
+            }
         # 已解锁候选重试转存不花积分，不受解锁门控拦截（凭 unlock_log 幂等）
         already_unlocked = status == "unlocked" and bool(_g(cand_row, "unlock_id"))
         gate_open, gate_reason = self.unlock_gate_status()
@@ -1931,6 +2205,8 @@ class SubsEngine:
                 rule = self._get_rule(sub)
                 if rule is not None and not _truthy(_g(rule, "enabled"), default=True):
                     continue
+                # TMDB 总集数回填（防污染的硬上限来源，失败不阻塞本轮）
+                await self._backfill_tmdb_total(sub)
                 candidates: list[tuple[Any, str]] = []
                 for source_name in ("jying", "hdhaven"):
                     if self._client(source_name) is None:
@@ -1954,10 +2230,14 @@ class SubsEngine:
                 summary["candidates"] += len(candidates)
 
                 # 集数跟踪预刷新：候选最新集数 + 已入库（Emby/推算）→ 缺集
+                # 只有标题可信的候选能抬升集数上限/标记完结，防异名资源污染
                 season = self._sub_season(sub)
                 cand_max = int(_g(sub, "candidate_max_ep", default=0) or 0)
                 seen_complete = False
                 for cand, _src in candidates:
+                    trusted, _trust_reason = candidate_title_trusted(sub, cand)
+                    if not trusted:
+                        continue
                     cand_max = max(cand_max, max_episode_of(
                         candidate_episode_pairs(cand, season), season))
                     total = candidate_total_eps(cand)
@@ -2060,7 +2340,7 @@ class SubsEngine:
                                          "enabled": _truthy(item.get("enabled"), default=True)})
                 elif isinstance(item, str) and item.strip():
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(), "enabled": True})
-        # 未配置频道时不轮询任何频道（由用户在雷达页添加）。
+        # 公开版不预置默认频道：未配置时雷达不轮询任何频道
         return [c for c in channels if c.get("enabled", True)]
 
     def _radar_last_id(self, channel: str) -> int:

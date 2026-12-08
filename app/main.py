@@ -1628,6 +1628,71 @@ def _rapid_scheduler_loop(app: FastAPI, stop_event: threading.Event) -> None:
 _qr_sessions: dict[str, dict[str, Any]] = {}
 _qr_lock = threading.Lock()
 _QR_TTL_SEC = 300
+_QR_TRANSIENT_FAILURE_LIMIT = 5
+_QR_TRANSIENT_KEYWORDS = (
+    "timeout", "timed out", "connect", "ssl", "handshake", "_ssl",
+    "eof", "reset", "broken pipe", "network", "dns", "name resolution",
+    "temporarily unavailable", "网络连接不稳定",
+)
+
+
+def _qr_is_transient(exc: BaseException) -> bool:
+    """判断二维码链路异常是否为可继续轮询的瞬时失败。"""
+    if bool(getattr(exc, "transient", False)):
+        return True
+    http_status = getattr(exc, "http_status", None)
+    if http_status == 429 or (isinstance(http_status, int) and http_status >= 500):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    message = str(exc).lower()
+    return any(key in name or key in message for key in _QR_TRANSIENT_KEYWORDS)
+
+
+def _qr_friendly_error(exc: BaseException, fallback: str) -> str:
+    """把二维码链路异常转成可直接展示的文案（不回显原始异常）。"""
+    if _qr_is_transient(exc):
+        return "115 网络连接不稳定，请稍后重试"
+    if isinstance(exc, P115Error):
+        message = str(exc).strip()
+        if message and len(message) <= 100 and "_ssl" not in message.lower():
+            return message
+    return fallback
+
+
+def _qr_transient_response(token: str, stage: str = "status") -> JSONResponse:
+    """瞬时失败时继续轮询；连续失败达阈值才报错并提示刷新二维码。"""
+    with _qr_lock:
+        session = _qr_sessions.get(token)
+        if session is None:
+            return JSONResponse({"status": "expired", "msg": "二维码已过期，请重新扫码"})
+        failures = int(session.get("failures") or 0) + 1
+        session["failures"] = failures
+        last_status = str(session.get("last_status") or "waiting")
+        if failures >= _QR_TRANSIENT_FAILURE_LIMIT:
+            _qr_sessions.pop(token, None)
+    if failures >= _QR_TRANSIENT_FAILURE_LIMIT:
+        return JSONResponse({
+            "status": "error",
+            "msg": "网络连接不稳定，请刷新二维码后重试",
+            "transient": False,
+            "terminal": True,
+            "failures": failures,
+        })
+    status = "scanned" if last_status == "scanned" else "waiting"
+    if stage == "login":
+        msg = "已确认，网络抖动，正在重试登录…"
+    elif status == "scanned":
+        msg = "已扫码，网络抖动，继续等待确认…"
+    else:
+        msg = "网络抖动，继续等待扫码…"
+    return JSONResponse({
+        "status": status,
+        "msg": msg,
+        "transient": True,
+        "failures": failures,
+    })
 
 
 def _qr_svg(content: str) -> str:
@@ -1692,10 +1757,11 @@ def _p115_login_state(settings: Any, check: bool = False) -> dict[str, Any]:
     try:
         result = _row(_p115_client(settings).check_login()) or {}
     except Exception as exc:
-        sset(settings, "p115_check_ok", "0")
-        sset(settings, "p115_check_at", _utc_now_iso())
-        return {"state": "expired", "label": "已过期", "badge": "err",
-                "userid": userid, "login_at": login_at, "msg": str(exc)[:200]}
+        # 检测本身失败（网络抖动等）≠ 登录过期：保留上次检测结果，
+        # 不回写 check_ok，避免把有效登录误报为已过期。
+        prev = _p115_login_state(settings, check=False)
+        prev["msg"] = f"状态检测失败（网络抖动），已保留上次结果：{str(exc)[:120]}"
+        return prev
     if _truthy(result.get("ok")):
         new_userid = str(_alias(result, "userid", "user_id", "uid", default="") or userid)
         if new_userid:
@@ -2383,7 +2449,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not sget(settings, "web_password_hash", ""):
             return RedirectResponse("/setup", status_code=303)
         payload = _session_payload(request)
-        expected = sget(settings, "web_username", "")
+        expected = sget(settings, "web_username", "admin") or "admin"
         if payload is None or payload.get("u") != expected:
             return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
         # 服务端会话校验：sid 必须在 sessions 表中有效（30 秒缓存）。
@@ -2498,7 +2564,7 @@ def _db(request: Request) -> Any:
 
 
 def _username(request: Request) -> str:
-    return sget(_settings(request), "web_username", "")
+    return sget(_settings(request), "web_username", "admin") or "admin"
 
 
 def _has_password(request: Request) -> bool:
@@ -2620,6 +2686,7 @@ async def setup_submit(request: Request, username: str = Form(""),
                        password: str = Form(""), confirm: str = Form("")):
     if _has_password(request):
         return _redirect("/login", err="已完成首次设置，请直接登录")
+    # 公开版无默认管理员：用户名必须由用户自填
     username = (username or "").strip()
     if not username:
         return _render(request, "setup.html", status_code=400, error="请输入用户名")
@@ -3175,7 +3242,15 @@ async def p115_qr_start(request: Request):
         tok = _row(await asyncio.to_thread(p115_qr_token)) or {}
     except Exception as exc:
         logger.exception("qr_token 失败")
-        return JSONResponse({"error": f"获取扫码链接失败：{str(exc)[:200]}"}, status_code=500)
+        if _qr_is_transient(exc):
+            return JSONResponse(
+                {"error": "115 网络连接不稳定，请稍后重试", "transient": True},
+                status_code=503,
+            )
+        return JSONResponse(
+            {"error": _qr_friendly_error(exc, "获取扫码链接失败，请稍后重试")},
+            status_code=502,
+        )
     qrcode_url = str(_alias(tok, "qrcode", "qrcode_url", "url", default=""))
     if not qrcode_url or tok.get("uid") in (None, ""):
         return JSONResponse({"error": "115 未返回扫码信息，请稍后重试"}, status_code=502)
@@ -3186,7 +3261,7 @@ async def p115_qr_start(request: Request):
             _qr_sessions.pop(key, None)
         _qr_sessions[token] = {
             "uid": tok.get("uid"), "sign": tok.get("sign"), "time": tok.get("time"),
-            "expires": now + _QR_TTL_SEC,
+            "expires": now + _QR_TTL_SEC, "failures": 0, "last_status": "waiting",
         }
     return JSONResponse({"token": token, "qrcode_url": qrcode_url, "svg": _qr_svg(qrcode_url)})
 
@@ -3206,7 +3281,20 @@ async def p115_qr_status_page(request: Request):
             p115_qr_status, session["uid"], session["time"], session["sign"])) or {}
     except Exception as exc:
         logger.exception("qr_status 失败")
-        return JSONResponse({"status": "error", "msg": str(exc)[:200]})
+        if _qr_is_transient(exc):
+            return _qr_transient_response(token, stage="status")
+        with _qr_lock:
+            _qr_sessions.pop(token, None)
+        return JSONResponse({
+            "status": "error",
+            "msg": _qr_friendly_error(exc, "检测登录状态失败，请刷新二维码后重试"),
+            "transient": False,
+            "terminal": True,
+        })
+    with _qr_lock:
+        current = _qr_sessions.get(token)
+        if current is not None:
+            current["failures"] = 0
     status = _to_int(res.get("status"), 0) or 0
     msg = str(res.get("msg") or "")
     if status == 2:
@@ -3214,9 +3302,25 @@ async def p115_qr_status_page(request: Request):
             cookie = str(await asyncio.to_thread(p115_qr_login, session["uid"]) or "")
         except Exception as exc:
             logger.exception("qr_login 失败")
-            return JSONResponse({"status": "error", "msg": f"换取登录态失败：{str(exc)[:200]}"})
+            if _qr_is_transient(exc):
+                return _qr_transient_response(token, stage="login")
+            with _qr_lock:
+                _qr_sessions.pop(token, None)
+            return JSONResponse({
+                "status": "error",
+                "msg": _qr_friendly_error(exc, "换取登录态失败，请重新扫码"),
+                "transient": False,
+                "terminal": True,
+            })
         if not cookie:
-            return JSONResponse({"status": "error", "msg": "115 未返回登录态，请重新扫码"})
+            with _qr_lock:
+                _qr_sessions.pop(token, None)
+            return JSONResponse({
+                "status": "error",
+                "msg": "115 未返回登录态，请重新扫码",
+                "transient": False,
+                "terminal": True,
+            })
         settings = _settings(request)
         sset_secret(settings, "p115_cookie", cookie)
         sset(settings, "p115_login_at", _now_str())
@@ -3237,7 +3341,15 @@ async def p115_qr_status_page(request: Request):
             _qr_sessions.pop(token, None)
         return JSONResponse({"status": "expired", "msg": msg or "二维码已失效，请重新扫码"})
     if status == 1:
+        with _qr_lock:
+            current = _qr_sessions.get(token)
+            if current is not None:
+                current["last_status"] = "scanned"
         return JSONResponse({"status": "scanned", "msg": msg or "已扫码，请在 115 客户端确认"})
+    with _qr_lock:
+        current = _qr_sessions.get(token)
+        if current is not None:
+            current["last_status"] = "waiting"
     return JSONResponse({"status": "waiting", "msg": msg or "等待扫码"})
 
 

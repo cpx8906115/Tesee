@@ -10,19 +10,29 @@
 <div class="card">
   <h2>今日</h2>
   {% if today_rows %}
-  <ul class="plain-list">
+  <div class="record-list">
     {% for c in today_rows %}
-    <li>{{ c.site }}：{% if c.ok %}<span class="badge badge-ok">成功</span>{% else %}<span class="badge badge-err">失败</span>{% endif %} <span class="muted">{{ c.message or "" }}{% if c.points %} · +{{ c.points }} 分{% endif %}{% if c.total %} · 总积分 {{ c.total }}{% endif %}</span></li>
+    <article class="record-card">
+      <div class="task-card-head">
+        <span class="record-title">{{ c.site }}</span>
+        <span class="task-pills">{% if c.ok %}<span class="pill pill-ok">成功</span>{% else %}<span class="pill pill-err">失败</span>{% endif %}</span>
+      </div>
+      <div class="record-meta">
+        {% if c.points %}<span class="meta-item">+{{ c.points }} 分</span>{% endif %}
+        {% if c.total %}<span class="meta-item">总积分 {{ c.total }}</span>{% endif %}
+        {% if c.message %}<span class="meta-item wrap">{{ c.message }}</span>{% endif %}
+      </div>
+    </article>
     {% endfor %}
-  </ul>
+  </div>
   {% else %}
   <p class="muted">今日尚未签到（每日 {{ checkin_time }} 自动签到，也可点右上角手动触发）。</p>
   {% endif %}
-  <dl class="kv">
-    <dt>自动签到</dt><dd>{% if checkin_enabled %}<span class="badge badge-ok">已开启</span>{% else %}<span class="badge badge-muted">已关闭</span>{% endif %} 每日 {{ checkin_time }}（在<a href="/settings#subs">追更设置</a>调整）</dd>
+  <dl class="detail-meta">
+    <div><dt>自动签到</dt><dd>{% if checkin_enabled %}<span class="pill pill-ok">已开启</span>{% else %}<span class="pill pill-muted">已关闭</span>{% endif %} 每日 {{ checkin_time }}（在<a href="/settings#subs">追更设置</a>调整）</dd></div>
     {% if task %}
-    <dt>上次运行</dt><dd>{{ task.last_run|ts }}{% if task.message %} · {{ task.message }}{% endif %}</dd>
-    <dt>下次运行</dt><dd>{{ task.next_run|ts }}</dd>
+    <div><dt>上次运行</dt><dd>{{ task.last_run|ts }}{% if task.message %} · {{ task.message }}{% endif %}</dd></div>
+    <div><dt>下次运行</dt><dd>{{ task.next_run|ts }}</dd></div>
     {% endif %}
   </dl>
 </div>
@@ -30,21 +40,21 @@
 <div class="card">
   <h2>历史</h2>
   {% if checkins %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead><tr><th>日期</th><th>站点</th><th>结果</th><th>积分</th><th>说明</th></tr></thead>
-      <tbody>
-        {% for c in checkins %}
-        <tr>
-          <td class="nowrap" data-label="日期">{{ c.day or (c.ts|ts) }}</td>
-          <td data-label="站点">{{ c.site }}</td>
-          <td data-label="结果">{% if c.ok %}<span class="badge badge-ok">成功</span>{% else %}<span class="badge badge-err">失败</span>{% endif %}</td>
-          <td class="nowrap" data-label="积分">{% if c.points %}+{{ c.points }}{% endif %}{% if c.total %}（总 {{ c.total }}）{% endif %}</td>
-          <td class="muted" data-label="说明">{{ c.message or "" }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="record-list">
+    {% for c in checkins %}
+    <article class="record-card">
+      <div class="task-card-head">
+        <span class="record-title">{{ c.site }}</span>
+        <span class="task-pills">{% if c.ok %}<span class="pill pill-ok">成功</span>{% else %}<span class="pill pill-err">失败</span>{% endif %}</span>
+      </div>
+      <div class="record-meta">
+        <span class="meta-item">{{ c.day or (c.ts|ts) }}</span>
+        {% if c.points %}<span class="meta-item">+{{ c.points }} 分</span>{% endif %}
+        {% if c.total %}<span class="meta-item">总 {{ c.total }}</span>{% endif %}
+        {% if c.message %}<span class="meta-item wrap">{{ c.message }}</span>{% endif %}
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">暂无签到记录。</p>

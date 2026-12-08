@@ -30,8 +30,8 @@ def _client(tmp_path):
     client = TestClient(app, raise_server_exceptions=False)
     client.__enter__()
     resp = client.post("/setup", data={"username": "admin",
-                                       "password": "test-password-123",
-                                       "confirm": "test-password-123"},
+                                       "password": "password123",
+                                       "confirm": "password123"},
                        follow_redirects=False)
     assert resp.status_code == 303, resp.text
     return app, client
@@ -113,11 +113,11 @@ def test_unlocks_pagination_page2(tmp_path):
             "INSERT INTO tesee_unlock_log (ts, title, status) VALUES (?, ?, 'ok')",
             (_iso(1), f"解锁片{i:03d}"))
     page1 = client.get("/tesee/unlocks").text
-    assert page1.count('data-label="标题"') == 50
+    assert page1.count('record-card') == 50
     assert "解锁片060" in page1 and "解锁片010" not in page1
     assert "共 60 条" in page1 and "第 1 / 2 页" in page1
     page2 = client.get("/tesee/unlocks?page=2").text
-    assert page2.count('data-label="标题"') == 10
+    assert page2.count('record-card') == 10
     assert "解锁片010" in page2 and "解锁片001" in page2
     assert "第 2 / 2 页" in page2
     assert 'href="/tesee/unlocks?page=1"' in page2
@@ -355,8 +355,8 @@ def test_service_worker_route_and_registration(tmp_path):
     js = _js()
     assert 'navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION' in js
     assert '{ scope: "/" }' in js
-    assert 'var SW_VERSION = "20261208-9"' in js  # 占位常量与静态版本同源
-    assert 'const SW_VERSION = "20261208-9"' in sw
+    assert 'var SW_VERSION = "20261209-1"' in js  # 占位常量与静态版本同源
+    assert 'const SW_VERSION = "20261209-1"' in sw
 
 
 def test_offline_page_and_manifest(tmp_path):
@@ -371,5 +371,6 @@ def test_offline_page_and_manifest(tmp_path):
     assert manifest["theme_color"] and manifest["background_color"]
     assert manifest["lang"] == "zh-CN" and manifest["id"] == "/"
     sizes = {icon["sizes"] for icon in manifest["icons"]}
-    assert "any" in sizes or ("512x512" in sizes and "180x180" in sizes)
+    assert sizes == {"any"}  # 公开版使用 SVG 图标（快照推送仅支持文本文件）
+    assert all(icon["src"].endswith(".svg") for icon in manifest["icons"])
     assert any("maskable" in icon.get("purpose", "") for icon in manifest["icons"])

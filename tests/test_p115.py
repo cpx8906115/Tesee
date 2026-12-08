@@ -8,6 +8,7 @@ import struct
 import zlib
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 import app.clients.p115 as p115_module
@@ -39,8 +40,7 @@ from app.p115cipher import (
 from app.p115code import make_code, make_link, parse_codes
 from app.p115hash import hash_file, sha1_range
 
-# UID 保持「数字_A1_时间戳」合成格式（userid 解析依赖该形态），其余字段为 test-* 假值
-COOKIE = "UID=10001_A1_1700000000; CID=test-cid-000; SEID=test-seid-000; KID=test-kid-000"
+COOKIE = "UID=10001_A1_1700000000; CID=cidval; SEID=seidval; KID=kidval"
 USERKEY = "UK-test-123"
 SHA1_HELLO = hashlib.sha1(b"hello world").hexdigest().upper()
 
@@ -236,14 +236,14 @@ def test_sig_and_token_independent():
 def test_build_initupload_body_fields():
     t = 1700000000
     k_ec, data_b64 = build_initupload_body(
-        filename="示例动画.mkv", fileid=SHA1_HELLO.lower(), filesize=12345,
+        filename="沧元图.mkv", fileid=SHA1_HELLO.lower(), filesize=12345,
         pid=123, userid=10001, userkey=USERKEY, t=t,
     )
     assert k_ec == make_k_ec(t)
     fields = _decrypt_form_data(data_b64)
     assert fields["fileid"] == SHA1_HELLO
     assert fields["target"] == "U_1_123"
-    assert fields["filename"] == "示例动画.mkv"
+    assert fields["filename"] == "沧元图.mkv"
     assert fields["filesize"] == "12345"
     assert fields["userid"] == "10001"
     assert fields["t"] == str(t)
@@ -256,7 +256,7 @@ def test_build_initupload_body_fields():
     assert fields["token"] == make_token(SHA1_HELLO, 12345, "", "", 10001, t)
 
     _k2, data2 = build_initupload_body(
-        filename="剧集/示例动画.mkv", fileid=SHA1_HELLO, filesize=1,
+        filename="剧集/沧元图.mkv", fileid=SHA1_HELLO, filesize=1,
         pid="0", userid=10001, userkey=USERKEY, sign_key="SK", sign_val="SV", t=t,
     )
     fields2 = _decrypt_form_data(data2)
@@ -308,12 +308,12 @@ def test_decrypt_response_roundtrip():
 # -- 秒传码 ---------------------------------------------------------------------
 def test_code_roundtrip_chinese():
     sha1, preid = "A" * 40, "B" * 40
-    code = make_code("示例动画 S01E107.mkv", 12345, sha1.lower(), preid.lower())
-    assert code == f"示例动画 S01E107.mkv|12345|{sha1}|{preid}"
+    code = make_code("沧元图 S01E107.mkv", 12345, sha1.lower(), preid.lower())
+    assert code == f"沧元图 S01E107.mkv|12345|{sha1}|{preid}"
     ok, errors = parse_codes(code)
     assert errors == []
-    assert ok == [{"name": "示例动画 S01E107.mkv", "size": 12345, "sha1": sha1, "preid": preid}]
-    ok2, _ = parse_codes(make_link("示例动画 S01E107.mkv", 12345, sha1, preid))
+    assert ok == [{"name": "沧元图 S01E107.mkv", "size": 12345, "sha1": sha1, "preid": preid}]
+    ok2, _ = parse_codes(make_link("沧元图 S01E107.mkv", 12345, sha1, preid))
     assert ok2 == ok
 
 
@@ -378,6 +378,37 @@ def test_check_login_ok_and_expired():
     assert result["ok"] is False
     assert result["errno"] == 99
     assert result["msg"] == "登录过期"
+
+
+def test_check_login_wechatmini_state_zero_with_user_id():
+    """wechatmini 槽位实测形状：state=0 + check_ssd + data.user_id → 登录有效。"""
+    client, _t, _c = _make_client(
+        lambda call: _json_response({
+            "state": 0, "check_ssd": True,
+            "data": {"user_id": 10115135, "user_name": "tester"},
+        })
+    )
+    result = client.check_login()
+    assert result["ok"] is True
+    assert result["userid"] == "10115135"
+
+
+def test_check_login_empty_data_not_logged_in():
+    client, _t, _c = _make_client(
+        lambda call: _json_response({"state": 0, "data": {}})
+    )
+    result = client.check_login()
+    assert result["ok"] is False
+    assert result["userid"] == ""
+
+
+def test_check_login_errno99_beats_user_id():
+    client, _t, _c = _make_client(
+        lambda call: _json_response({
+            "state": 0, "errno": 99, "data": {"user_id": 10115135},
+        })
+    )
+    assert client.check_login()["ok"] is False
 
 
 def test_list_dir_normalize_and_error():
@@ -824,3 +855,66 @@ def test_qr_login_failure_raises():
     with pytest.raises(P115Error) as excinfo:
         qr_login("UID-9", transport=transport)
     assert excinfo.value.errno == 99
+
+
+def test_qr_token_retries_transport_failures(monkeypatch):
+    attempts = {"n": 0}
+    sleeps = []
+    closes = {"n": 0}
+
+    def handler(call):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise httpx.ConnectTimeout("handshake timed out")
+        return _json_response(
+            {"state": True, "data": {"uid": "UID-9", "sign": "SIGN", "time": 1700000000, "qrcode": "https://115.com/scan"}}
+        )
+
+    monkeypatch.setattr(
+        p115_module, "close_shared_sync_client",
+        lambda: closes.__setitem__("n", closes["n"] + 1),
+    )
+    transport = MockTransport(handler)
+    token = qr_token(transport=transport, sleeper=sleeps.append)
+    assert token["uid"] == "UID-9"
+    assert len(transport.calls) == 3
+    assert sleeps == [1, 2]
+    assert closes["n"] == 2
+
+
+def test_qr_business_error_not_retried():
+    sleeps = []
+    transport = MockTransport(
+        lambda call: _json_response({"state": False, "errno": 99, "msg": "过期"})
+    )
+    with pytest.raises(P115Error) as excinfo:
+        qr_token(transport=transport, sleeper=sleeps.append)
+    assert excinfo.value.errno == 99
+    assert len(transport.calls) == 1
+    assert sleeps == []
+
+
+def test_qr_http_error_not_retried():
+    sleeps = []
+    transport = MockTransport(lambda call: (503, {}, b"busy"))
+    with pytest.raises(P115Error) as excinfo:
+        qr_token(transport=transport, sleeper=sleeps.append)
+    assert excinfo.value.http_status == 503
+    assert excinfo.value.transient is True
+    assert len(transport.calls) == 1
+    assert sleeps == []
+
+
+def test_qr_transport_failure_exhausted_is_transient():
+    sleeps = []
+
+    def handler(call):
+        raise httpx.ConnectError("handshake timed out")
+
+    transport = MockTransport(handler)
+    with pytest.raises(P115Error) as excinfo:
+        qr_token(transport=transport, sleeper=sleeps.append)
+    assert excinfo.value.transient is True
+    assert "handshake" not in str(excinfo.value)
+    assert len(transport.calls) == 3
+    assert sleeps == [1, 2]

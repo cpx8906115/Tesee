@@ -445,6 +445,35 @@ class TransferEngine:
             out.append(dict(row) if not isinstance(row, dict) else row)
         return out
 
+    def _failure_already_notified(self, share_url: str, pan: str, status: str) -> bool:
+        """同链接同网盘同失败状态是否已通知过（防死链接每轮重复发 TG）。
+
+        以 tesee_transfers 台账为准（重启后仍生效）：已有同
+        (share_url, pan, status) 记录即视为已通知；无 DB 时退回内存集合。
+        状态不同（如先 failed 后 invalid_link）视为新情况，仍会通知。
+        """
+        if not share_url or not status:
+            return False
+        if self.db is not None:
+            try:
+                row = self.db.query_one(
+                    "SELECT id FROM tesee_transfers WHERE share_url = ? AND pan = ? "
+                    "AND status = ? ORDER BY id DESC",
+                    (share_url, pan, status),
+                )
+                return row is not None
+            except Exception:
+                log.exception("转存失败通知去重查询失败")
+                return False
+        seen = getattr(self, "_notified_failures", None)
+        if seen is None:
+            seen = self._notified_failures = set()
+        key = (share_url, pan, status)
+        if key in seen:
+            return True
+        seen.add(key)
+        return False
+
     def _find_ok_transfer(self, share_url: str, pan: str) -> dict | None:
         if self.db is None or not share_url:
             return None
@@ -671,8 +700,10 @@ class TransferEngine:
         label = PAN_LABELS.get(pan, pan)
         if client is None:
             msg = f"未配置{label}客户端"
+            already = self._failure_already_notified(url, pan, "failed")
             self._record_transfer(pan, url, dest_dir, "failed", msg, source, unlock_id)
-            await self._notify(f"❌ 转存失败（未配置）：{msg}。{title}".strip())
+            if not already:
+                await self._notify(f"❌ 转存失败（未配置）：{msg}。{title}".strip())
             return _make_result(False, "failed", msg, pan=pan, detail=msg, target_dir=dest_dir)
 
         ok, status, msg = await self._attempt_transfer(pan, link, dest_dir, is_offline_link)
@@ -680,8 +711,11 @@ class TransferEngine:
             self._record_transfer(pan, url, dest_dir, status, "", msg, unlock_id)
             await self._notify(f"✅ 已转存到{label}：{title or url[:60]}".strip())
             return _make_result(True, status, msg, pan=pan, detail=msg, target_dir=dest_dir)
+        # 同一链接同一失败状态只通知一次（死链接不再每轮刷屏）
+        already = self._failure_already_notified(url, pan, status)
         self._record_transfer(pan, url, dest_dir, status, msg, source, unlock_id)
-        await self._notify(f"❌ 转存失败（{STATUS_TEXT.get(status, status)}）：{title or url[:60]} {msg}".strip())
+        if not already:
+            await self._notify(f"❌ 转存失败（{STATUS_TEXT.get(status, status)}）：{title or url[:60]} {msg}".strip())
         return _make_result(False, status, msg, pan=pan, detail=msg, target_dir=dest_dir)
 
     async def _attempt_transfer(
@@ -796,11 +830,16 @@ class TransferEngine:
             await self._notify(f"✅ 转存重试成功（第 {new_count} 次）：{url[:60]}")
             return _make_result(True, new_status, msg, pan=pan, detail=msg, target_dir=dest_dir)
         next_retry_at = self._next_retry_at(new_status, new_count, now=now)
+        # 已以同一状态耗尽过重试的行（手动 force 反复重试）不再重复通知
+        already_exhausted = (
+            str(row.get("status") or "") == new_status
+            and not str(row.get("next_retry_at") or "")
+        )
         self._update_transfer_row(
             transfer_id, status=new_status, error=msg, detail="retry",
             retry_count=new_count, next_retry_at=next_retry_at, ts=_utc_now_iso(now),
         )
-        if not next_retry_at:
+        if not next_retry_at and not already_exhausted:
             await self._notify(
                 f"❌ 转存重试仍失败（{STATUS_TEXT.get(new_status, new_status)}）：{url[:60]} {msg}"
             )

@@ -6,13 +6,14 @@
 ``["S01E05", ...]`` 字符串列表，详情页直接展示 SxxExx 清单。
 
 完成判定口径：
-- 目标集数 = 已知总集数 ``total_eps``（>0 时），否则候选最新集数
-  ``candidate_max_ep``（本季追更上限）；
+- 目标集数：TMDB 总集数 ``total_eps``（>0 时）为硬上限，候选最新集数
+  ``candidate_max_ep`` 不得超过它（防异名资源污染出幻影缺集）；
+  两者都已知时目标 = min(候选最新, 总集数)，避免把连载剧未播集算进缺集；
 - ``completed``（完成标记）：已入库集数覆盖目标集数以内全部集，
   且没有待处理新候选覆盖缺集（即已追平且无新候选待处理）；
-- ``finished``（已完结）：completed 且（总集数已知，或见过完结候选），
-  引擎据此把订阅状态置为 done 并发 TG 完成通知；仅追平连载剧
-  completed=True 但 finished=False，状态仍为追更中。
+- ``finished``（已完结）：completed 且（TMDB 状态 Ended/Canceled，
+  或见过完结候选），引擎据此把订阅状态置为 done 并发 TG 完成通知；
+  仅追平连载剧 completed=True 但 finished=False，状态仍为追更中。
 """
 
 from __future__ import annotations
@@ -135,8 +136,120 @@ def max_episode_of(pairs: Iterable[EpisodePair], season: int | None = None) -> i
 
 
 # ----------------------------------------------------------------------
+# 候选标题可信度（防异名资源污染缺集口径）
+# ----------------------------------------------------------------------
+_TITLE_NOISE_RE = re.compile(
+    r"(19|20)\d{2}|s\d{1,2}e\d{1,4}|ep?\d{1,4}|第\s*\d+\s*[季集话期]"
+    r"|更新至|全\s*\d+\s*[集话]|完结|全集|2160p|1080p|720p|480p|4k|uhd"
+    r"|web-?dl|bluray|h\.?26[45]|x26[45]|hevc|aac|dts|中字|国语|双语"
+    r"|简中|繁中|内封|内嵌|字幕|高清|超清|蓝光",
+    re.IGNORECASE,
+)
+_TITLE_PUNCT_RE = re.compile(r"[\s\-_·・:：,，.。!！?？'\"“”‘’()（）\[\]【】{}<>《》/\\|]+")
+
+
+def normalize_title(text: Any) -> str:
+    """标题归一化：小写、去集数/年份/画质等噪声词与标点，留可比对主体。"""
+    s = str(text or "").lower()
+    s = _TITLE_NOISE_RE.sub(" ", s)
+    s = _TITLE_PUNCT_RE.sub("", s)
+    return s.strip()
+
+
+def _bigrams(s: str) -> set[str]:
+    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else ({s} if s else set())
+
+
+def title_similarity(a: Any, b: Any) -> float:
+    """归一化标题相似度 0~1：包含关系记 1，否则字符二元组 Jaccard。"""
+    na, nb = normalize_title(a), normalize_title(b)
+    if not na or not nb:
+        return 0.0
+    if na in nb or nb in na:
+        return 1.0
+    ba, bb = _bigrams(na), _bigrams(nb)
+    if not ba or not bb:
+        return 0.0
+    return len(ba & bb) / len(ba | bb)
+
+
+def _candidate_title_texts(candidate: Any) -> list[str]:
+    texts = [
+        str(_g(candidate, "title", default="") or ""),
+        str(_g(candidate, "raw_text", default="") or ""),
+    ]
+    raw = _g(candidate, "raw")
+    if isinstance(raw, dict):
+        texts += [str(raw.get(k) or "") for k in ("title", "name", "text", "description")]
+    return [t for t in texts if t.strip()]
+
+
+def candidate_title_trusted(sub: Any, candidate: Any) -> tuple[bool, str]:
+    """候选是否可信地属于该订阅（决定能否抬升 candidate_max_ep/参与缺集）。
+
+    可信信号（任一命中即放行，宁可放行真资源）：
+    - 候选 TMDB id 与订阅一致（不一致则硬判异名）；
+    - 归一化标题包含关系或二元组相似度 ≥0.4；
+    - 相似度 ≥0.25 且年份一致（别名/英文名资源的宽松通道）。
+    订阅无标题时无法判定，放行。
+    """
+    sub_title = str(_g(sub, "title", default="") or "").strip()
+    if not sub_title:
+        return True, "订阅无标题，无法判定异名，放行"
+    sub_tmdb = str(_g(sub, "tmdb_id", default="") or "").strip()
+    cand_tmdb = str(_g(candidate, "tmdb_id", default="") or "").strip()
+    if not cand_tmdb:
+        raw = _g(candidate, "raw")
+        if isinstance(raw, dict):
+            cand_tmdb = str(raw.get("tmdb_id") or "").strip()
+    if sub_tmdb and cand_tmdb:
+        if cand_tmdb == sub_tmdb:
+            return True, "TMDB id 一致"
+        return False, f"TMDB id 不一致（候选 {cand_tmdb} ≠ 订阅 {sub_tmdb}），疑似异名资源"
+    best = 0.0
+    for text in _candidate_title_texts(candidate):
+        best = max(best, title_similarity(sub_title, text))
+    if best >= 0.4:
+        return True, f"标题相似度 {best:.2f}"
+    sub_year = str(_g(sub, "year", default="") or "").strip()[:4]
+    cand_year = str(_g(candidate, "year", default="") or "").strip()[:4]
+    if not cand_year:
+        m = re.search(r"(19|20)\d{2}", " ".join(_candidate_title_texts(candidate)))
+        cand_year = m.group(0) if m else ""
+    if best >= 0.25 and sub_year and cand_year and sub_year == cand_year:
+        return True, f"标题相似度 {best:.2f} 且年份一致（{sub_year}）"
+    return False, f"标题与订阅「{sub_title}」不匹配（相似度 {best:.2f}），疑似异名资源"
+
+
+# ----------------------------------------------------------------------
 # 缺集与完成判定
 # ----------------------------------------------------------------------
+def clamp_candidate_max(candidate_max_ep: int, total_eps: int = 0) -> int:
+    """候选最新集数钳制：TMDB 总集数已知时不得超过它（防污染幻影缺集）。"""
+    cand = max(int(candidate_max_ep or 0), 0)
+    total = int(total_eps or 0)
+    if total > 0:
+        return min(cand, total)
+    return cand
+
+
+def episode_target(candidate_max_ep: int, total_eps: int = 0) -> int:
+    """缺集/完成判定的目标集数上限。
+
+    - 总集数未知：候选最新集数；
+    - 总集数已知且尚无候选：总集数（新订阅缺集=全集）；
+    - 两者都已知：min(候选最新, 总集数)——连载剧未播集不算缺集，
+      污染候选抬高的集数被总集数钳住。
+    """
+    total = int(total_eps or 0)
+    cand = max(int(candidate_max_ep or 0), 0)
+    if total <= 0:
+        return cand
+    if cand <= 0:
+        return total
+    return min(cand, total)
+
+
 def compute_missing(
     owned: set[EpisodePair],
     candidate_max_ep: int,
@@ -144,12 +257,12 @@ def compute_missing(
     season: int = 1,
     total_eps: int = 0,
 ) -> set[EpisodePair]:
-    """缺集 = 目标集数（总集数优先，否则候选最新集数）以内未入库的集。
+    """缺集 = 目标集数以内未入库的集，只在 [1..目标] 内计算。
 
     目标为 0（尚无候选也无总集数）时无缺集。只计算订阅所属季；
-    已入库的其他季集数不影响本季缺集。
+    已入库超出目标的集数不产生负缺集，其他季集数不影响本季缺集。
     """
-    target = int(total_eps or 0) or int(candidate_max_ep or 0)
+    target = episode_target(candidate_max_ep, total_eps)
     if target <= 0:
         return set()
     season = int(season or 1)
@@ -162,18 +275,22 @@ def evaluate_completion(
     *,
     season: int = 1,
     total_eps: int = 0,
+    series_ended: bool = False,
     seen_complete_candidate: bool = False,
     pending_new_count: int = 0,
 ) -> dict[str, Any]:
-    """完成判定：候选集数=已入库且无新候选待处理 → completed。
+    """完成判定：已入库覆盖目标集数且无新候选待处理 → completed。
 
     返回 {completed, finished, missing, target_eps, reason}。
     ``pending_new_count`` 为仍待处理且覆盖缺集的候选数（>0 时不算完成）。
+    ``finished`` 需 TMDB 状态 Ended/Canceled（series_ended）或见过完结
+    候选；仅总集数已知但仍在连载时只算追平，不算完结。
     """
     season = int(season or 1)
-    target = int(total_eps or 0) or int(candidate_max_ep or 0)
+    target = episode_target(candidate_max_ep, total_eps)
     missing = compute_missing(owned, candidate_max_ep, season=season, total_eps=total_eps)
     owned_in_season = {e for s, e in owned if s == season}
+    owned_count = min(len(owned_in_season), target) if target > 0 else len(owned_in_season)
     if target <= 0:
         return {
             "completed": False, "finished": False, "missing": missing,
@@ -183,15 +300,15 @@ def evaluate_completion(
         return {
             "completed": False, "finished": False, "missing": missing,
             "target_eps": target,
-            "reason": f"还缺 {len(missing)} 集（已入库 {len(owned_in_season)}/{target}）",
+            "reason": f"还缺 {len(missing)} 集（已入库 {owned_count}/{target}）",
         }
     if pending_new_count > 0:
         return {
             "completed": False, "finished": False, "missing": missing,
             "target_eps": target,
-            "reason": f"已入库 {len(owned_in_season)} 集，仍有 {pending_new_count} 条新候选待处理",
+            "reason": f"已入库 {owned_count} 集，仍有 {pending_new_count} 条新候选待处理",
         }
-    finished = bool(int(total_eps or 0) > 0 or seen_complete_candidate)
+    finished = bool(series_ended or seen_complete_candidate)
     return {
         "completed": True,
         "finished": finished,

@@ -184,7 +184,7 @@ def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
     from ..status import ui_status_context
 
     base: dict[str, Any] = {
-        "username": _sget(_settings(request), "web_username", ""),
+        "username": _sget(_settings(request), "web_username", "admin") or "admin",
         "current_path": request.url.path,
         "msg": request.query_params.get("msg", ""),
         "err": request.query_params.get("err", ""),
@@ -428,6 +428,16 @@ def _enrich_sub(sub: Any, rules_by_id: dict[int, Any] | None = None) -> dict[str
     d["owned_labels"] = pairs_to_labels(owned_pairs) if owned_pairs else []
     d["completed_bool"] = _truthy(d.get("completed"))
     d["completed_label"] = "已完结" if state == "done" else ("已追平" if d["completed_bool"] else "未完成")
+    d["is_movie"] = str(d.get("media_type")) == "movie"
+    if d["is_movie"]:
+        d["owned_text"] = "已入库" if d["completed_bool"] else "未入库"
+    else:
+        owned_text = f"已入库 {d.get('owned_eps_count') or 0}"
+        if d["missing_count"]:
+            owned_text += f" · 缺 {d['missing_count']}"
+        if d["completed_bool"]:
+            owned_text += f" · {d['completed_label']}"
+        d["owned_text"] = owned_text
     return d
 
 
@@ -601,7 +611,24 @@ async def subs_from_emby(
     season = max((s for s, _e in pairs), default=1)
     season_pairs = {(s, e) for s, e in pairs if s == season}
     candidate_max = max_episode_of(season_pairs, season)
-    missing = compute_missing(season_pairs, candidate_max, season=season)
+    # TMDB 总集数/状态（防污染硬上限；失败不阻塞创建，轮询会回填）
+    total_eps = 0
+    tmdb_status = ""
+    if tmdb_id:
+        tmdb_client = _client(request, "tmdb")
+        if tmdb_client is not None and callable(getattr(tmdb_client, "details", None)):
+            try:
+                detail = await _call(request, tmdb_client.details(tmdb_id, "tv"), timeout=10.0)
+                if isinstance(detail, dict):
+                    tmdb_status = str(detail.get("status") or "")
+                    for row in detail.get("seasons") or []:
+                        if isinstance(row, dict) and _to_int(row.get("season_number"), 0) == season:
+                            total_eps = _to_int(row.get("episode_count"), 0) or 0
+                            break
+            except Exception:
+                total_eps = 0
+                tmdb_status = ""
+    missing = compute_missing(season_pairs, candidate_max, season=season, total_eps=total_eps)
     pan_pref = PAN_ALIASES.get((pan_pref or "guangya").lower(), "guangya")
     try:
         sub_id = models.create_sub(
@@ -610,6 +637,7 @@ async def subs_from_emby(
             enabled=True, rule_id=_to_int(rule_id), pan_pref=pan_pref,
             owned_eps_count=len(season_pairs), owned_eps_json=pairs_to_json(pairs),
             candidate_max_ep=candidate_max, missing_eps_json=pairs_to_json(missing),
+            total_eps=total_eps, tmdb_status=tmdb_status,
             season=season, emby_item_id=emby_id,
             state_reason=f"已入库 {len(season_pairs)} 集" + (f"，还缺 {len(missing)} 集" if missing else ""),
         )
@@ -661,24 +689,34 @@ async def subs_create(
         for s in models.list_subs(db):
             if str(s.tmdb_id) == tmdb_id and s.media_type == media_type:
                 return _redirect(f"/tesee/subs/{s.id}", err=f"订阅「{s.title}」已存在")
-    # TMDB 详情补总集数（仅已完结剧集，避免连载剧把未来集算进目标）
+    # TMDB 详情补总集数与状态：总集数是防异名污染的硬上限，
+    # 连载剧的未播集由缺集口径（min(候选最新, 总集数)）排除，不会误算
     total_eps = 0
+    tmdb_status = ""
     if tmdb_id and media_type == "tv":
         tmdb_client = _client(request, "tmdb")
         if tmdb_client is not None and callable(getattr(tmdb_client, "details", None)):
             try:
                 detail = await _call(request, tmdb_client.details(tmdb_id, "tv"), timeout=10.0)
-                if isinstance(detail, dict) and str(detail.get("status") or "") in ("Ended", "Canceled"):
-                    total_eps = _to_int(detail.get("number_of_episodes"), 0) or 0
+                if isinstance(detail, dict):
+                    tmdb_status = str(detail.get("status") or "")
+                    seasons = [s for s in (detail.get("seasons") or []) if isinstance(s, dict)]
+                    season_one = next(
+                        (s for s in seasons if _to_int(s.get("season_number"), 0) == 1), None)
+                    if season_one is not None:
+                        total_eps = _to_int(season_one.get("episode_count"), 0) or 0
+                    if not total_eps and len([s for s in seasons if _to_int(s.get("season_number"), 0) > 0]) <= 1:
+                        total_eps = _to_int(detail.get("number_of_episodes"), 0) or 0
             except Exception:
                 total_eps = 0
+                tmdb_status = ""
     try:
         sub_id = models.create_sub(
             db, title=title, media_type=media_type, tmdb_id=tmdb_id,
             year=str(year or "").strip()[:4], poster_path=(poster_path or "").strip(),
             enabled=True, rule_id=_to_int(rule_id), pan_pref=pan_pref,
             wait_upgrade=_truthy(wait_upgrade), target_res=(target_res or "").strip(),
-            total_eps=total_eps,
+            total_eps=total_eps, tmdb_status=tmdb_status,
         )
     except Exception:
         logger.exception("订阅创建失败")
@@ -742,13 +780,13 @@ async def sub_detail_page(request: Request, sub_id: int):
         return _redirect("/tesee/subs", err="订阅不存在")
     rules_by_id = _rules_by_id(request)
     seen = [s.to_dict() for s in models.list_seen(db, sub_id, limit=100)]
+    for x in seen:
+        x["source_label"] = SOURCE_LABELS.get(str(x.get("source") or ""), str(x.get("source") or "—"))
     unlocks = [u.to_dict() for u in models.list_unlock_logs(db, limit=300) if u.sub_id == sub_id]
     unlock_ids = {u["id"] for u in unlocks}
     transfers = [_enrich_transfer(t.to_dict()) for t in models.list_transfers(db, limit=300)
                  if t.unlock_id in unlock_ids]
-    for u in unlocks:
-        u["pan_label"] = PAN_LABELS.get(str(u.get("pan_type") or ""), str(u.get("pan_type") or "—"))
-        u["badge"] = "ok" if str(u.get("status") or "") == "ok" else "err"
+    unlocks = [_enrich_unlock(u) for u in unlocks]
     rule = rules_by_id.get(sub.rule_id) if sub.rule_id else None
     candidates = [_enrich_candidate(sub, c, rule) for c in models.list_candidates(db, sub_id)]
     return _render(
@@ -958,15 +996,7 @@ async def unlocks_page(request: Request):
     else:  # 旧 DB 对象无分页方法：拉取后切片兜底
         raw = models.list_unlock_logs(
             db, limit=UNLOCKS_PER_PAGE + offset)[offset:]
-    rows = []
-    for u in raw:
-        d = u.to_dict()
-        d["pan_label"] = PAN_LABELS.get(str(d.get("pan_type") or ""), str(d.get("pan_type") or "—"))
-        d["badge"] = "ok" if str(d.get("status") or "") == "ok" else "err"
-        d["points_text"] = (f"{d['points_before']} → {d['points_after']}"
-                            if d.get("points_before") is not None and d.get("points_after") is not None
-                            else "—")
-        rows.append(d)
+    rows = [_enrich_unlock(u.to_dict()) for u in raw]
     if total is None:
         total_pages = page + 1 if len(rows) == UNLOCKS_PER_PAGE else page
         total = (page - 1) * UNLOCKS_PER_PAGE + len(rows)
@@ -975,6 +1005,42 @@ async def unlocks_page(request: Request):
                    total_pages=total_pages, total=total,
                    per_page=UNLOCKS_PER_PAGE, page_numbers=page_numbers,
                    has_prev=page > 1, has_next=page < total_pages)
+
+
+UNLOCK_STATUS = {
+    "ok": ("成功", "ok"), "success": ("成功", "ok"), "done": ("成功", "ok"),
+    "failed": ("失败", "err"), "error": ("失败", "err"),
+    "invalid_link": ("链接失效", "err"), "needs_manual": ("需手动处理", "warn"),
+    "needs_login": ("需重新登录", "err"), "pending": ("等待中", "warn"),
+}
+
+
+def _enrich_unlock(d: dict[str, Any]) -> dict[str, Any]:
+    """解锁记录展示：状态中文标签 + 直观积分变化（337 → 337（0 积分）/ -5）。"""
+    d = dict(d)
+    status = str(d.get("status") or "").lower()
+    label, badge = UNLOCK_STATUS.get(status, (status or "—", "muted"))
+    d["status_label"] = label
+    d["badge"] = badge
+    d["pan_label"] = PAN_LABELS.get(str(d.get("pan_type") or ""), str(d.get("pan_type") or "—"))
+    d["source_label"] = SOURCE_LABELS.get(str(d.get("source") or ""), str(d.get("source") or "—"))
+    before, after = d.get("points_before"), d.get("points_after")
+    if before is not None and after is not None:
+        try:
+            delta = int(after) - int(before)
+        except (TypeError, ValueError):
+            delta = None
+        if delta is None:
+            d["points_text"] = f"{before} → {after}"
+        elif delta == 0:
+            d["points_text"] = f"{before} → {after}（0 积分）"
+        elif delta < 0:
+            d["points_text"] = f"{before} → {after}（{delta}）"
+        else:
+            d["points_text"] = f"{before} → {after}（+{delta}）"
+    else:
+        d["points_text"] = "—"
+    return d
 
 
 def _enrich_transfer(t: dict[str, Any]) -> dict[str, Any]:
@@ -1123,7 +1189,7 @@ def _clean_channel_name(raw: str) -> str:
 
 
 def _parse_channels(settings: Any) -> list[dict[str, Any]]:
-    """与引擎 SubsEngine._radar_channels 相同的解析口径（空表示未配置频道）。"""
+    """与引擎 SubsEngine._radar_channels 相同的解析口径（含空时默认频道）。"""
     raw = _sget(settings, "radar_channels", "")
     channels: list[dict[str, Any]] = []
     if raw.strip():
@@ -1142,6 +1208,7 @@ def _parse_channels(settings: Any) -> list[dict[str, Any]]:
                 elif isinstance(item, str) and item.strip():
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(),
                                      "enabled": True})
+    # 公开版不预置默认频道
     return channels
 
 
@@ -1607,10 +1674,10 @@ def _settings_view(request: Request) -> dict[str, Any]:
         "tesee_scheduler_enabled": _sget_bool(settings, "tesee_scheduler_enabled", True),
         "guangya_target_dir": _sget(settings, "guangya_target_dir", "来自：分享"),
         "guangya_offline_dir": _sget(settings, "guangya_offline_dir", "来自：离线"),
-        "p115_target_dir": _sget(settings, "p115_target_dir", "Tesee"),
-        "p115_offline_dir": _sget(settings, "p115_offline_dir", "Tesee/离线"),
-        "p123_target_dir": _sget(settings, "p123_target_dir", "Tesee"),
-        "p123_offline_dir": _sget(settings, "p123_offline_dir", "Tesee/离线"),
+        "p115_target_dir": _sget(settings, "p115_target_dir", "MyHaven"),
+        "p115_offline_dir": _sget(settings, "p115_offline_dir", "MyHaven/离线"),
+        "p123_target_dir": _sget(settings, "p123_target_dir", "MyHaven"),
+        "p123_offline_dir": _sget(settings, "p123_offline_dir", "MyHaven/离线"),
         "transfer_delay_sec": _sget_int(settings, "transfer_delay_sec", 0),
         "p115_offline_daily_max": _sget_int(settings, "p115_offline_daily_max", 10),
         "transfer_retry_max": _sget_int(settings, "transfer_retry_max", 3),

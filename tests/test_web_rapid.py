@@ -1,4 +1,4 @@
-"""Tesee Web 秒传层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
+"""MyMedia Web 秒传层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
 
 全 mock：p115 的 qr_* 与 rapid 引擎 run_* 经 monkeypatch 注入假实现，
 不连真实 115；db 层用真实临时 DB（db 秒传 CRUD 未就位时 main 使用兜底，
@@ -22,7 +22,7 @@ from app.main import create_app  # noqa: E402
 if not hasattr(main, "create_rapid_task"):
     pytest.skip("db 秒传 CRUD 与 Web 兜底均未就绪", allow_module_level=True)
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 @pytest.fixture()
@@ -216,6 +216,97 @@ def test_p115_qr_status_expired_token(client, fake_115):
     do_setup(client)
     resp = client.get("/p115/qr/status", params={"token": "no-such-token"})
     assert resp.json()["status"] == "expired"
+
+
+def _start_p115_qr(client, monkeypatch):
+    monkeypatch.setattr(
+        main, "p115_qr_token",
+        lambda transport=None: {"uid": "u1", "sign": "s1", "time": 1700000000,
+                                "qrcode": "https://115.com/qr/u1"},
+    )
+    start = client.post("/p115/qr/start")
+    assert start.status_code == 200, start.text
+    return start.json()["token"]
+
+
+def test_p115_qr_status_transient_failure_keeps_waiting(app, client, fake_115, monkeypatch):
+    do_setup(client)
+    token = _start_p115_qr(client, monkeypatch)
+    calls = {"n": 0}
+
+    def flaky_status(uid, time_, sign, transport=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise main.P115Error("115 二维码网络连接不稳定，请稍后重试", transient=True)
+        if calls["n"] == 2:
+            return {"status": 0, "msg": ""}
+        return {"status": 2, "msg": ""}
+
+    monkeypatch.setattr(main, "p115_qr_status", flaky_status)
+    monkeypatch.setattr(main, "p115_qr_login", lambda uid, transport=None: "UID=10001;CID=x")
+
+    transient = client.get("/p115/qr/status", params={"token": token}).json()
+    assert transient["status"] == "waiting"
+    assert transient["transient"] is True
+    assert "网络抖动" in transient["msg"]
+
+    waiting = client.get("/p115/qr/status", params={"token": token}).json()
+    assert waiting["status"] == "waiting"
+    assert waiting.get("transient") is not True
+
+    done = client.get("/p115/qr/status", params={"token": token}).json()
+    assert done["status"] == "done"
+    assert app.state.settings.get_secret("p115_cookie") == "UID=10001;CID=x"
+
+
+def test_p115_qr_status_transient_threshold_errors(client, fake_115, monkeypatch):
+    do_setup(client)
+    token = _start_p115_qr(client, monkeypatch)
+
+    def always_timeout(uid, time_, sign, transport=None):
+        raise main.P115Error("115 二维码网络连接不稳定，请稍后重试", transient=True)
+
+    monkeypatch.setattr(main, "p115_qr_status", always_timeout)
+    for _ in range(main._QR_TRANSIENT_FAILURE_LIMIT - 1):
+        payload = client.get("/p115/qr/status", params={"token": token}).json()
+        assert payload["status"] == "waiting"
+        assert payload["transient"] is True
+
+    payload = client.get("/p115/qr/status", params={"token": token}).json()
+    assert payload["status"] == "error"
+    assert payload["terminal"] is True
+    assert "刷新二维码" in payload["msg"]
+
+    payload = client.get("/p115/qr/status", params={"token": token}).json()
+    assert payload["status"] == "expired"
+
+
+def test_p115_qr_start_transient_error_is_friendly(client, fake_115, monkeypatch):
+    do_setup(client)
+
+    def broken_token(transport=None):
+        raise main.P115Error("_ssl.c:994 handshake timed out", transient=True)
+
+    monkeypatch.setattr(main, "p115_qr_token", broken_token)
+    resp = client.post("/p115/qr/start")
+    assert resp.status_code == 503
+    payload = resp.json()
+    assert payload["error"] == "115 网络连接不稳定，请稍后重试"
+    assert payload["transient"] is True
+    assert "_ssl" not in resp.text
+
+
+def test_p115_qr_start_unexpected_error_is_sanitized(client, fake_115, monkeypatch):
+    do_setup(client)
+
+    def broken_token(transport=None):
+        raise RuntimeError("internal detail xyz")
+
+    monkeypatch.setattr(main, "p115_qr_token", broken_token)
+    resp = client.post("/p115/qr/start")
+    assert resp.status_code == 502
+    assert resp.json()["error"] == "获取扫码链接失败，请稍后重试"
+    assert "internal detail" not in resp.text
 
 
 def test_p115_dirs_requires_login_and_lists_only_dirs(app, client, fake_115):

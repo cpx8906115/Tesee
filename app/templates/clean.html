@@ -22,41 +22,34 @@
 
 <div class="card">
   {% if tasks %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead>
-        <tr><th>名称</th><th>根目录</th><th>清回收站</th><th>清空目录</th><th>启用</th><th>每日时间</th><th>上限</th><th>上次运行</th><th>操作</th></tr>
-      </thead>
-      <tbody>
-        {% for t in tasks %}
-        <tr>
-          <td data-label="名称"><strong>{{ t.name }}</strong></td>
-          <td class="ellipsis" title="{{ t.root_path }}" data-label="根目录">{{ t.root_path }}</td>
-          <td data-label="清回收站">{% if t.clean_recycle %}<span class="badge badge-ok">开</span>{% else %}<span class="badge badge-muted">关</span>{% endif %}</td>
-          <td data-label="清空目录">{% if t.clear_dirs %}<span class="badge badge-warn">开</span>{% else %}<span class="badge badge-muted">关</span>{% endif %}</td>
-          <td data-label="启用">{% if t.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">已停用</span>{% endif %}</td>
-          <td class="nowrap" data-label="每日时间">{{ t.daily_time or "手动" }}</td>
-          <td class="nowrap" data-label="上限">{% if t.max_items > 0 %}{{ t.max_items }}{% else %}不限{% endif %}</td>
-          <td data-label="上次运行">
-            {% if t.running %}
-            <span class="badge badge-warn">运行中</span>
-            {% elif t.last_status_label %}
-            <span class="badge badge-{{ t.badge }}">{{ t.last_status_label }}</span>
-            {% endif %}
-            <div class="nowrap">{{ t.last_run_at_fmt }}</div>
-            {% if t.last_stats_summary %}<div class="small muted">{{ t.last_stats_summary }}</div>{% endif %}
-          </td>
-          <td class="actions" data-label="操作">
-            <form method="post" action="/clean/{{ t.id }}/run?dry=1"><button class="btn btn-sm" type="submit" {% if t.running %}disabled{% endif %}>预演</button></form>
-            <form method="post" action="/clean/{{ t.id }}/run?dry=0" data-confirm="确定执行清理「{{ t.name }}」吗？将真正删除回收站/目录内容（上限 {% if t.max_items > 0 %}{{ t.max_items }} 项{% else %}不限{% endif %}），删除后无法恢复。建议先预演确认范围。"><button class="btn btn-sm btn-danger" type="submit" {% if t.running %}disabled{% endif %}>执行</button></form>
-            <a class="btn btn-sm" href="/clean/{{ t.id }}/history">历史</a>
-            <a class="btn btn-sm" href="/clean/{{ t.id }}/edit">编辑</a>
-            <form method="post" action="/clean/{{ t.id }}/delete" data-confirm="确定删除清理任务「{{ t.name }}」吗？运行记录会一并删除。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="task-list">
+    {% for t in tasks %}
+    <article class="task-card">
+      <div class="task-card-head">
+        <span class="task-name">{{ t.name }}</span>
+        <span class="task-pills">
+          {% if t.enabled %}<span class="pill pill-ok">启用</span>{% else %}<span class="pill pill-muted">已停用</span>{% endif %}
+          {% if t.clean_recycle %}<span class="pill pill-info">清回收站</span>{% endif %}
+          {% if t.clear_dirs %}<span class="pill pill-warn">清空目录</span>{% endif %}
+          {% if t.running %}<span class="pill pill-warn">运行中</span>{% endif %}
+        </span>
+      </div>
+      <div class="task-path" title="{{ t.root_path }}"><span class="task-path-src">{{ t.root_path }}</span></div>
+      <div class="task-meta">
+        <span class="task-meta-item">每日时间：{{ t.daily_time or "手动" }}</span>
+        <span class="task-meta-item">上限：{% if t.max_items > 0 %}{{ t.max_items }}{% else %}不限{% endif %}</span>
+        <span class="task-meta-item">上次运行：{% if t.last_run_at_fmt and t.last_run_at_fmt != "—" %}{{ t.last_run_at_fmt }}{% if t.last_status_label %} · {{ t.last_status_label }}{% endif %}{% else %}未运行{% endif %}</span>
+        {% if t.last_stats_summary %}<span class="task-meta-item">{{ t.last_stats_summary }}</span>{% endif %}
+      </div>
+      <div class="task-actions">
+        <form method="post" action="/clean/{{ t.id }}/run?dry=1"><button class="btn btn-sm btn-primary" type="submit" {% if t.running %}disabled{% endif %}>预演</button></form>
+        <a class="btn btn-sm" href="/clean/{{ t.id }}/history">历史</a>
+        <a class="btn btn-sm" href="/clean/{{ t.id }}/edit">编辑</a>
+        <form method="post" action="/clean/{{ t.id }}/run?dry=0" data-confirm="确定执行清理「{{ t.name }}」吗？将真正删除回收站/目录内容（上限 {% if t.max_items > 0 %}{{ t.max_items }} 项{% else %}不限{% endif %}），删除后无法恢复。建议先预演确认范围。"><button class="btn btn-sm btn-danger" type="submit" {% if t.running %}disabled{% endif %}>执行</button></form>
+        <form method="post" action="/clean/{{ t.id }}/delete" class="task-delete" data-confirm="确定删除清理任务「{{ t.name }}」吗？运行记录会一并删除。"><button class="btn btn-sm btn-danger-ghost" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   <p class="muted">暂无清理任务。<a href="/clean/new">新建第一个清理任务</a>，指定 115 根目录与清理范围即可。</p>

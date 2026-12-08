@@ -10,10 +10,10 @@
 <meta name="apple-mobile-web-app-title" content="Tesee">
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icon.svg">
-<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<link rel="icon" type="image/png" href="/static/icon.svg">
 <title>首次设置 · Tesee</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}document.documentElement.classList.add("js");}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261208-9">
+<link rel="stylesheet" href="/static/app.css?v=20261209-1">
 </head>
 <body class="auth-body">
 <div class="auth-card">
@@ -22,7 +22,7 @@
   <p class="muted auth-note">设置管理员账号密码后即可进入控制台。密码以 argon2 哈希保存，不会明文落盘。</p>
   {% if error %}<div class="flash flash-err" data-flash data-flash-type="error" data-flash-message="{{ error }}" role="alert">{{ error }}</div>{% endif %}
   <form method="post" action="/setup" class="form">
-    <label for="setup-username">用户名<input id="setup-username" name="username" value="admin" autocomplete="username" required></label>
+    <label for="setup-username">用户名<input id="setup-username" name="username" value="" placeholder="自拟管理员用户名" autocomplete="username" required></label>
     <label for="setup-password">密码（至少 8 位）<input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="8" autofocus></label>
     <label for="setup-confirm">确认密码<input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" required minlength="8"></label>
     <button class="btn btn-primary btn-block" type="submit">完成设置并进入</button>
@@ -30,6 +30,6 @@
   <p class="auth-version" data-app-version="1.0.0">Tesee v1.0.0</p>
 </div>
 <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
-<script src="/static/app.js?v=20261208-9"></script>
+<script src="/static/app.js?v=20261209-1"></script>
 </body>
 </html>

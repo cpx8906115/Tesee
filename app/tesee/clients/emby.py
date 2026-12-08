@@ -63,8 +63,8 @@ def _as_int(value: Any, default: int = 0) -> int:
 # ----------------------------------------------------------------------
 # 纯解析函数
 # ----------------------------------------------------------------------
-def parse_series_items(payload: Any) -> list[dict[str, Any]]:
-    """Emby /Items（Series）响应 → [{emby_id,title,year,tmdb_id,poster_tag}]。"""
+def parse_series_items(payload: Any, media_type: str = "tv") -> list[dict[str, Any]]:
+    """Emby /Items 响应 → [{emby_id,title,year,tmdb_id,poster_tag}]。"""
     items = payload.get("Items") if isinstance(payload, dict) else payload
     out: list[dict[str, Any]] = []
     for item in items or []:
@@ -88,7 +88,7 @@ def parse_series_items(payload: Any) -> list[dict[str, Any]]:
             "title": title,
             "year": str(year) if year else "",
             "tmdb_id": tmdb_id,
-            "media_type": "tv",
+            "media_type": media_type,
             "poster_tag": str(tags.get("Primary") or "") if isinstance(tags, dict) else "",
             "overview": str(item.get("Overview") or "")[:300],
         })
@@ -208,6 +208,30 @@ class EmbyClient:
         wanted = str(title or "").strip()
         if wanted:
             for item in series:
+                if str(item.get("title") or "") == wanted:
+                    return item
+        return None
+
+    async def list_movies(self, limit: int = 500) -> list[dict[str, Any]]:
+        """列媒体库电影（带 TMDB ProviderId 与年份），供电影订阅入库判定。"""
+        body = await self._get("/emby/Items", {
+            "IncludeItemTypes": "Movie",
+            "Recursive": "true",
+            "Fields": "ProviderIds,ProductionYear,Overview",
+            "SortBy": "SortName",
+            "Limit": int(limit),
+        })
+        return parse_series_items(body, media_type="movie")
+
+    async def find_movie(self, tmdb_id: Any = "", title: str = "") -> dict[str, Any] | None:
+        """按 TMDB id（优先）或标题在媒体库中定位电影。"""
+        movies = await self.list_movies()
+        found = find_series_by_tmdb(movies, tmdb_id)
+        if found:
+            return found
+        wanted = str(title or "").strip()
+        if wanted:
+            for item in movies:
                 if str(item.get("title") or "") == wanted:
                     return item
         return None

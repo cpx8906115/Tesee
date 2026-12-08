@@ -17,7 +17,7 @@ from app.main import create_app
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 TEMPLATES = ROOT / "app" / "templates"
-STATIC_VERSION = "20261208-9"
+STATIC_VERSION = "20261209-1"
 
 
 def _client(tmp_path):
@@ -25,8 +25,8 @@ def _client(tmp_path):
     client = TestClient(app, raise_server_exceptions=False)
     client.__enter__()
     resp = client.post("/setup", data={"username": "admin",
-                                       "password": "test-password-123",
-                                       "confirm": "test-password-123"},
+                                       "password": "password123",
+                                       "confirm": "password123"},
                        follow_redirects=False)
     assert resp.status_code == 303, resp.text
     return app, client
