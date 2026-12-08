@@ -19,7 +19,7 @@
 </div>
 {% endmacro %}
 
-<section class="card settings-section" id="pan-accounts" data-search="网盘账号 115 光鸭 123 HDHaven 栖影 聚影 登录 扫码 短信 pan drive">
+<section class="card settings-section" id="pan-accounts" data-search="网盘账号 115 光鸭 123 资源站 聚影 登录 扫码 短信 pan drive">
   <h2>网盘账号</h2>
   <p class="muted">三个网盘与两个资源站的登录统一在此完成，登录态全站共用同一份（秒传、转存、播放直链不重复登录）。凭据加密保存，页面不会回显已保存的值。</p>
 
@@ -98,11 +98,11 @@
     </div>
   </form>
 
-  <h3 data-search="HDHaven（栖影）">HDHaven（栖影） <span class="badge badge-{{ hdhaven.badge }}">{{ hdhaven.label }}</span></h3>
+  <h3 data-search="积分资源站 OPENAPI">积分资源站（OPENAPI） <span class="badge badge-{{ hdhaven.badge }}">{{ hdhaven.label }}</span></h3>
   <p class="pan-status"><span class="muted">{{ hdhaven.message }}{% if hdhaven.bound_user %} · 已绑定账号：{{ hdhaven.bound_user }}{% endif %}{% if hdhaven.points is not none %} · 积分 {{ hdhaven.points }}{% endif %}</span>
   <button class="btn btn-sm" type="button" data-test-service="hdhaven">测试连接</button>
   <span class="muted small" data-test-result="hdhaven"></span></p>
-  <p class="hint">走站点 OPENAPI（OAuth 绑定，无需网页登录）。先在 HDHaven 个人页「OPENAPI」为 Tesee 注册应用，把 App ID / App Key 填到下方并保存，再点「绑定 HDHaven」授权；也可以直接粘贴已签发的访问令牌。回调地址为本站 /oauth/hdhaven/callback。</p>
+  <p class="hint">走站点 OPENAPI（OAuth 绑定，无需网页登录）。先在资源站个人页「OPENAPI」为 Tesee 注册应用，把 App ID / App Key 填到下方并保存，再点「绑定资源站」授权；也可以直接粘贴已签发的访问令牌。回调地址为本站 /oauth/hdhaven/callback。</p>
   <form method="post" action="/settings/pan/hdhaven/save" class="form">
     <div class="form-grid">
       <label data-search="hdhaven_app_id App ID">App ID<input name="hdhaven_app_id" value="{{ hdhaven_app_id }}"></label>
@@ -113,7 +113,7 @@
     </div>
     <div class="btn-row">
       <button class="btn" type="submit">保存应用设置</button>
-      <a class="btn btn-primary" href="/oauth/hdhaven/start">绑定 HDHaven</a>
+      <a class="btn btn-primary" href="/oauth/hdhaven/start">绑定资源站</a>
     </div>
   </form>
 

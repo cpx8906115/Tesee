@@ -90,7 +90,7 @@ class FakeP123:
         return "fake-token"
 
 
-class FakeHDHaven:
+class FakeResourceSite:
     def __init__(self):
         self.oauth_starts = []
         self.oauth_completes = []
@@ -145,7 +145,7 @@ class FakeRuntime:
     def __init__(self):
         self._loop = None
         self.clients = {
-            "hdhaven": FakeHDHaven(),
+            "hdhaven": FakeResourceSite(),
             "jying": FakeJying(),
             "guangya": FakeGuangya(),
             "p115": SimpleNamespace(),
@@ -418,7 +418,7 @@ def test_accounts_page_reachable_and_links_p115(client, fake):
     do_setup(client)
     resp = client.get("/tesee/accounts")
     assert resp.status_code == 200
-    for text in ("光鸭", "115", "123", "HDHaven", "聚影"):
+    for text in ("光鸭", "115", "123", "积分资源站", "聚影"):
         assert text in resp.text
     assert 'href="/p115"' in resp.text
 
@@ -481,7 +481,7 @@ def test_p123_password_login_and_qr(app, client, fake):
     assert poll.json()["status"] == "scanned"
 
 
-def test_hdhaven_oauth_start_and_callback(client, fake):
+def test_resource_site_oauth_start_and_callback(client, fake):
     do_setup(client)
     start = client.get("/oauth/hdhaven/start", follow_redirects=False)
     assert start.status_code == 303
@@ -601,8 +601,8 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
     assert resp.status_code == 200
     assert "追更订阅" in resp.text
     assert "今日解锁" in resp.text
-    assert "HDHaven 积分余额" in resp.text
-    assert "312" in resp.text  # 假 HDHaven profile 积分
+    assert "资源站积分余额" in resp.text
+    assert "312" in resp.text  # 假资源站 profile 积分
     assert "待转存" in resp.text
     assert "Tesee" in resp.text
     assert "MyMedia" not in resp.text
@@ -610,9 +610,9 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
 
 def test_dashboard_points_dash_when_unavailable(client, fake):
     do_setup(client)
-    # 未绑定 HDHaven：积分显示 —
+    # 未绑定资源站：积分显示 —
     fake.clients["hdhaven"] = SimpleNamespace(
         status=lambda: _status(ok=False, configured=False, message="未绑定"))
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "HDHaven 积分余额" in resp.text
+    assert "资源站积分余额" in resp.text

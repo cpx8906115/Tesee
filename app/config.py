@@ -128,7 +128,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "log_level": "INFO",
     "log_retention_days": "30",
     # ---- 播放反代 ----
-    # 直链缓存（秒）；与 Redia 的 url_cache_expire=1800 对应
+    # 直链缓存（秒）
     "url_cache_expire": "1800",
     # 直链 UA 策略：client=用播放客户端 UA 取直链；fixed=用固定 UA。
     # 115 直链通常绑定取链 UA，默认 client 最稳妥（见播放设计说明）
@@ -149,7 +149,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "guangya_device_id": "",
     "guangya_smid": "",
     "guangya_phone": "",
-    # ---- MoviePilot 同类功能（app/mp）----
+    # ---- 媒体发现与下载联动（app/mp）----
     # 发现：豆瓣热门榜单开关（失败降级只显示 TMDB）
     "mp_discover_douban_enabled": "1",
     # 字幕补全：OpenSubtitles 已实现（API Key 必填，下载需账号令牌故另有

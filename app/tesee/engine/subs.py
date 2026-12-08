@@ -134,7 +134,7 @@ from .tracking import (  # noqa: E402
 )
 
 PAN_LABELS = {"guangya": "光鸭", "p115": "115", "p123": "123"}
-SOURCE_LABELS = {"hdhaven": "栖影", "jying": "聚影", "radar": "雷达"}
+SOURCE_LABELS = {"hdhaven": "资源站", "jying": "聚影", "radar": "雷达"}
 
 
 # ---------------------------------------------------------------------------

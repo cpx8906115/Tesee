@@ -348,7 +348,7 @@ def _rapid_status(db: Any, accounts: dict[str, dict[str, Any]]) -> dict[str, Any
 
 
 def _points_known(db: Any) -> dict[str, Any]:
-    """栖影（HDHaven）积分最近已知值：签到总积分与解锁后余额取较新者。"""
+    """资源站积分最近已知值：签到总积分与解锁后余额取较新者。"""
     candidates: list[tuple[datetime, int, str, str]] = []
     try:
         row = db.query_one(

@@ -2,7 +2,7 @@
 
 分组（锚点）：
 - #security     账户与安全（管理员用户名 / 改密码）
-- #pan-accounts 网盘账号（115 扫码、光鸭短信/扫码、123、HDHaven 栖影、聚影）
+- #pan-accounts 网盘账号（115 扫码、光鸭短信/扫码、123、积分资源站、聚影）
 - #media        媒体服务（TMDB / Emby / AI / OpenSubtitles / 字幕与发现）
 - #downloader   下载器（qBittorrent）
 - #notify       通知（Telegram 机器人 + 分事件开关）
@@ -16,7 +16,7 @@
 - 门控语义不变：auto_unlock=0 或 unlock_daily_max / unlock_max_per_run 为 0 即暂停；
 - 网盘登录动作复用既有端点：115 扫码走 /p115/qr/*，光鸭/123 扫码与短信走
   /tesee/accounts/{pan}/qr/* 与 /sms/*，测试连接走 /tesee/accounts/{svc}/test，
-  HDHaven 绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
+  资源站绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
 - 旧 POST /settings 与 POST /settings/password 保留兼容（旧表单/旧测试），
   语义与原主应用实现一致，保存后跳回对应分组锚点。
 """
@@ -354,7 +354,7 @@ def _subs_view(settings: Any) -> dict[str, Any]:
 
 
 def _hdhaven_view(request: Request, settings: Any) -> dict[str, Any]:
-    """HDHaven 只读状态（不发网络请求；探活走「测试连接」）。"""
+    """积分资源站只读状态（不发网络请求；探活走「测试连接」）。"""
     has_token = is_set(settings, "hdhaven_access_token") or is_set(settings, "hdhaven_token")
     has_app = bool(sget(settings, "hdhaven_app_id", "").strip())
     bound_user = sget(settings, "hdhaven_bound_user", "")
@@ -366,11 +366,11 @@ def _hdhaven_view(request: Request, settings: Any) -> dict[str, Any]:
     except Exception:
         points = None
     if has_token:
-        label, badge, message = "已绑定", "ok", "HDHaven 访问令牌已保存"
+        label, badge, message = "已绑定", "ok", "资源站访问令牌已保存"
     elif has_app:
-        label, badge, message = "待授权", "warn", "应用已填写，点「绑定 HDHaven」完成授权"
+        label, badge, message = "待授权", "warn", "应用已填写，点「绑定资源站」完成授权"
     else:
-        label, badge, message = "未配置", "muted", "尚未填写 HDHaven 应用"
+        label, badge, message = "未配置", "muted", "尚未填写资源站应用"
     return {"ok": has_token, "configured": has_token or has_app, "label": label,
             "badge": badge, "message": message, "bound_user": bound_user, "points": points}
 
@@ -453,9 +453,9 @@ def compute_completeness(settings: Any, pan: dict[str, Any] | None = None) -> di
         "归档 AI 识别与助手需要 AI 接口")
     add("opensubtitles", "OpenSubtitles API Key", "media", False,
         is_set(settings, "opensubtitles_api_key"), "字幕补全需要 OpenSubtitles 凭据")
-    add("hdhaven", "栖影 HDHaven 绑定", "pan-accounts", False,
+    add("hdhaven", "积分资源站绑定", "pan-accounts", False,
         is_set(settings, "hdhaven_access_token") or is_set(settings, "hdhaven_token"),
-        "订阅解锁与签到依赖 HDHaven 授权")
+        "订阅解锁与签到依赖资源站授权")
     add("jying", "聚影登录", "pan-accounts", False, is_set(settings, "jying_token"),
         "聚影资源解锁与签到需要登录 Token")
     tg_done = is_set(settings, "tg_bot_token") and bool(sget(settings, "tg_chat_id", "").strip())
@@ -1436,7 +1436,7 @@ async def settings_hdhaven_save(request: Request, hdhaven_app_id: str = Form("")
         sset_secret(settings, "hdhaven_app_key", hdhaven_app_key.strip())
     if hdhaven_access_token.strip():
         sset_secret(settings, "hdhaven_access_token", hdhaven_access_token.strip())
-    return _redirect_anchor("pan-accounts", msg="HDHaven 应用设置已保存")
+    return _redirect_anchor("pan-accounts", msg="资源站应用设置已保存")
 
 
 @router.post("/settings/pan/jying/save")

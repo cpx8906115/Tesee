@@ -152,7 +152,7 @@ def test_topbar_badges_render_values(tmp_path):
     _seed_status_data(app)
     html = client.get("/").text
     assert 'class="topbar"' in html
-    # 栖影积分（签到总积分 312）
+    # 资源站积分（签到总积分 312）
     assert 'data-status-bind="tesee.points.value"' in html
     assert re.search(r'tesee\.points\.value"[^>]*>312<', html)
     # 今日播放 2 · 命中率 50%
@@ -387,7 +387,7 @@ def test_all_template_table_cells_have_data_labels():
                     assert match.group(1) == expected, (
                         f"{path.name}: data-label={match.group(1)!r} != {expected!r}")
                     checked += 1
-    assert checked >= 190, checked
+    assert checked >= 180, checked  # 发现页改海报网格后表格 td 总数下降
 
 
 def test_mobile_tasks_page_card_structure(tmp_path):

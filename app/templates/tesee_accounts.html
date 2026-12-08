@@ -98,10 +98,10 @@
 </div>
 
 <div class="card">
-  <h2>HDHaven（栖影）</h2>
+  <h2>积分资源站（OPENAPI）</h2>
   {{ status_line("hdhaven") }}
   {% if hdhaven_bound_user %}<p class="muted">已绑定账号：{{ hdhaven_bound_user }}</p>{% endif %}
-  <p class="hint">走站点 OPENAPI（OAuth 绑定，无需网页登录）。先在 HDHaven 个人页「OPENAPI」为 Tesee 注册应用，把 App ID / App Key 填到下方并保存，再点「绑定 HDHaven」授权；也可以直接粘贴已签发的访问令牌。回调地址为本站 /oauth/hdhaven/callback。</p>
+  <p class="hint">走站点 OPENAPI（OAuth 绑定，无需网页登录）。先在资源站个人页「OPENAPI」为 Tesee 注册应用，把 App ID / App Key 填到下方并保存，再点「绑定资源站」授权；也可以直接粘贴已签发的访问令牌。回调地址为本站 /oauth/hdhaven/callback。</p>
   <form method="post" action="/tesee/accounts/hdhaven/save" class="form">
     <div class="form-grid">
       <label>App ID<input name="hdhaven_app_id" value="{{ hdhaven_app_id }}"></label>
@@ -112,7 +112,7 @@
     </div>
     <div class="btn-row">
       <button class="btn" type="submit">保存应用设置</button>
-      <a class="btn btn-primary" href="/oauth/hdhaven/start">绑定 HDHaven</a>
+      <a class="btn btn-primary" href="/oauth/hdhaven/start">绑定资源站</a>
     </div>
   </form>
 </div>

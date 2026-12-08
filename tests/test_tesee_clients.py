@@ -676,7 +676,7 @@ def test_p123_set_token_strips_bearer():
 
 
 # ----------------------------------------------------------------------
-# TMDB / HDHaven
+# TMDB / 资源站
 # ----------------------------------------------------------------------
 def tmdb_handler(state: dict):
     def handler(request: httpx.Request) -> httpx.Response:
@@ -738,7 +738,7 @@ def test_tmdb_missing_key():
     run(scenario())
 
 
-def test_hdhaven_search_unlock_checkin():
+def test_resource_site_search_unlock_checkin():
     seen = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -793,7 +793,7 @@ def test_hdhaven_search_unlock_checkin():
     run(scenario())
 
 
-def test_hdhaven_oauth_pkce_flow():
+def test_resource_site_oauth_pkce_flow():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/openapi/oauth/token":
             body = json.loads(request.content)
@@ -825,7 +825,7 @@ def test_hdhaven_oauth_pkce_flow():
     run(scenario())
 
 
-def test_hdhaven_error_states():
+def test_resource_site_error_states():
     def blocked(request: httpx.Request) -> httpx.Response:
         return json_resp({"message": "blocked", "code": "ACTION_BLOCKED"}, 403)
 

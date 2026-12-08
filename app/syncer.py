@@ -1,6 +1,6 @@
 """STRM 同步引擎：递归扫描媒体目录 → 镜像生成/更新 .strm → 复制元数据 → 清理孤儿。
 
-语义（对齐 Symedia 同步任务，直接沿用 Symedia 已生成的 STRM 树）：
+语义（沿用既有同步任务的口径，直接接管已生成的 STRM 树）：
 - 对 strm_exts 文件在 strm_dir 生成镜像相对路径的 .strm，内容为源文件绝对路径；
   兼容判定以内容为准：已有 STRM 内容指向同一源文件（字符串一致，或不同写法但
   解析到同一真实路径）即视为已同步，跳过且绝不重写（保持 mtime 不变），
@@ -10,7 +10,7 @@
 - exclude_words 命中的文件跳过（不生成 STRM、不复制元数据）。
 - remove_orphans 时清理孤儿 STRM：判定以「STRM 内容指向的源文件是否存在」为准，
   不凭文件名对应关系推断——内容指向仍存在的文件（哪怕文件名与源不镜像、
-  或源在 media_dir 之外）一律保留，避免误删 Symedia 管理的 STRM；
+  或源在 media_dir 之外）一律保留，避免误删其它工具管理的 STRM；
   内容指向已消失的源才删除（只删 .strm，绝不删其他文件），并清理因此变空的目录。
   内容不可读或为 URL 等无法核实本地存在性的 STRM 保守保留并记错误。
 - dry_run 只统计不落盘（不写 STRM、不复制、不删除、不建目录）。
@@ -548,7 +548,7 @@ def _execute_run(task: dict, db: Database, run_id: int, dry_run: bool) -> dict:
                 if existing is not None and _content_matches_source(
                     existing, source, dest, media_root, strm_root
                 ):
-                    # 沿用现有 STRM（如 Symedia 生成的存量）：跳过且不重写，mtime 不变
+                    # 沿用现有 STRM（如既有工具生成的存量）：跳过且不重写，mtime 不变
                     stats["strm_skipped"] += 1
                     stats["strm_reused"] += 1
                     handled_strm_rels.add(strm_rel.as_posix())

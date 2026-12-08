@@ -1,6 +1,6 @@
-"""下载器联动服务：与 MoviePilot 共存口径 + 下载完成自动归档。
+"""下载器联动服务：与其它下载管理工具共存口径 + 下载完成自动归档。
 
-共存口径（与 MoviePilot 共用同一 qB 实例时）：
+共存口径（与其它下载管理工具共用同一 qB 实例时）：
 - 列表默认只读展示全部任务；
 - Tesee 只管理自己添加的任务（添加时打分类 ``tesee``）；
 - 暂停/继续/删除等写操作仅限 tesee 分类任务，且须页面二次确认
@@ -48,7 +48,7 @@ async def guarded_write(qb: Any, torrent_hash: str, action: str, *, confirm: boo
     if torrent is None:
         raise QBError("任务不存在")
     if torrent.get("category") != TESEE_CATEGORY:
-        raise NotTeseeTask("该任务不属于 Tesee 分类（可能由 MoviePilot 管理），已拒绝操作")
+        raise NotTeseeTask("该任务不属于 Tesee 分类（可能由其它工具管理），已拒绝操作")
     if not confirm:
         raise ConfirmationRequired("写操作需要二次确认")
     if action == "pause":

@@ -26,13 +26,13 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 - **Unified media console (round 1)**: archiving (watch → recognize → rename +
   STRM → Emby refresh + Telegram push), STRM sync, 115 rapid transfer,
-  subscription tracking (HDHaven/Juying polling, unlock-and-transfer audit,
+  subscription tracking (resource-site/Juying polling, unlock-and-transfer audit,
   channel radar, daily check-ins), and an Emby playback reverse proxy with
   cloud-drive direct-link redirects, merged into a single application with a
   sidebar, live status bar, and a dashboard with one system card, business
   metrics, and a merged activity timeline.
   **统一媒体控制台（第一轮）**：归档（监控 → 识别 → 改名并生成 STRM → Emby 刷新
-  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（栖影/聚影轮询、解锁转存
+  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（资源站/聚影轮询、解锁转存
   审计、频道雷达、每日签到）与 Emby 播放反代（网盘直链 302）合并为单一应用，
   带侧边栏、实时状态栏，以及系统单卡 + 业务指标 + 合并活动时间线的仪表盘。
 - **Performance & settings round (round 2)**: status API ETag/304 caching,

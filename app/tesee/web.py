@@ -2,7 +2,7 @@
 
 融入主应用：复用主应用的登录守卫（AuthMiddleware）、会话与
 Jinja2 模板环境；运行时句柄取 ``app.state.tesee``（TeseeRuntime），
-数据访问走 ``app.tesee.models``。HDHaven OAuth 回调注册在根路径
+数据访问走 ``app.tesee.models``。资源站 OAuth 回调注册在根路径
 ``/oauth/hdhaven/callback``（见 oauth_router），与站点应用注册的
 回调地址保持一致。
 
@@ -53,7 +53,7 @@ JOB_LABELS = {"subs": "订阅轮询", "radar": "雷达扫描", "checkin": "签�
               "briefing": "每日简报", "retry": "转存重试"}
 JOB_PAGES = {"subs": "/tesee/subs", "radar": "/tesee/radar", "checkin": "/tesee/checkins",
              "briefing": "/tesee/settings", "retry": "/tesee/transfers"}
-SOURCE_LABELS = {"hdhaven": "栖影", "jying": "聚影", "radar": "雷达"}
+SOURCE_LABELS = {"hdhaven": "资源站", "jying": "聚影", "radar": "雷达"}
 CANDIDATE_BADGES = {"pending": "warn", "unlocked": "warn", "ignored": "muted",
                     "transferred": "ok", "skipped": "muted"}
 CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
@@ -1511,7 +1511,7 @@ async def hdhaven_save(request: Request, hdhaven_app_id: str = Form(""),
         _sset_secret(settings, "hdhaven_app_key", hdhaven_app_key.strip())
     if hdhaven_access_token.strip():
         _sset_secret(settings, "hdhaven_access_token", hdhaven_access_token.strip())
-    return _redirect("/tesee/accounts", msg="HDHaven 应用设置已保存")
+    return _redirect("/tesee/accounts", msg="资源站应用设置已保存")
 
 
 @router.post("/accounts/jying/save")
@@ -1540,14 +1540,14 @@ async def jying_login(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# HDHaven OAuth（根路径回调）
+# 资源站 OAuth（根路径回调）
 # ---------------------------------------------------------------------------
 
 @oauth_router.get("/oauth/hdhaven/start")
 async def hdhaven_oauth_start(request: Request):
     client = _client(request, "hdhaven")
     if client is None or not callable(getattr(client, "start_oauth", None)):
-        return _redirect("/tesee/accounts", err="HDHaven 客户端不可用")
+        return _redirect("/tesee/accounts", err="资源站客户端不可用")
     redirect_uri = str(request.base_url).rstrip("/") + "/oauth/hdhaven/callback"
     try:
         url = client.start_oauth(redirect_uri)
@@ -1562,20 +1562,20 @@ async def hdhaven_oauth_start(request: Request):
 async def hdhaven_oauth_callback(request: Request, code: str = "", state: str = "",
                                  error: str = ""):
     if error:
-        return _redirect("/tesee/accounts", err=f"HDHaven 授权被拒绝：{error[:120]}")
+        return _redirect("/tesee/accounts", err=f"资源站授权被拒绝：{error[:120]}")
     client = _client(request, "hdhaven")
     if client is None or not callable(getattr(client, "complete_oauth", None)):
-        return _redirect("/tesee/accounts", err="HDHaven 客户端不可用")
+        return _redirect("/tesee/accounts", err="资源站客户端不可用")
     redirect_uri = str(request.base_url).rstrip("/") + "/oauth/hdhaven/callback"
     try:
         prof = await _call(request, client.complete_oauth(code, state, redirect_uri), timeout=30.0)
     except Exception as exc:
-        return _redirect("/tesee/accounts", err=f"HDHaven 绑定失败：{str(exc)[:200]}")
-    _log_event(request, "INFO", "HDHaven 已绑定")
+        return _redirect("/tesee/accounts", err=f"资源站绑定失败：{str(exc)[:200]}")
+    _log_event(request, "INFO", "资源站已绑定")
     name = ""
     if isinstance(prof, dict):
         name = str(prof.get("nickname") or prof.get("id") or "")
-    return _redirect("/tesee/accounts", msg=f"HDHaven 绑定成功{('（' + name + '）') if name else ''}")
+    return _redirect("/tesee/accounts", msg=f"资源站绑定成功{('（' + name + '）') if name else ''}")
 
 
 # ---------------------------------------------------------------------------

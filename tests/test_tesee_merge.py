@@ -57,8 +57,8 @@ def env(tmp_path):
 # ----------------------------------------------------------------------
 # 解锁门控语义
 # ----------------------------------------------------------------------
-class FakeHDHaven:
-    """命中一条需解锁候选的假 HDHaven 客户端（积分 100，解锁扣 5）。"""
+class FakeResourceSite:
+    """命中一条需解锁候选的假资源站客户端（积分 100，解锁扣 5）。"""
 
     def __init__(self):
         self.unlocks = 0
@@ -95,7 +95,7 @@ class FakeGuangya:
 
 
 def _gating_run(db, settings, **gates):
-    """建一条订阅并跑一轮 SubsEngine（假 HDHaven 命中候选）。"""
+    """建一条订阅并跑一轮 SubsEngine（假资源站命中候选）。"""
     for key, value in gates.items():
         settings.set(key, value)
     rule_id = models.create_rule(
@@ -106,7 +106,7 @@ def _gating_run(db, settings, **gates):
         db, title="醉梦", media_type="tv", tmdb_id="279923",
         rule_id=rule_id, pan_pref="guangya",
     )
-    hdhaven, guangya = FakeHDHaven(), FakeGuangya()
+    hdhaven, guangya = FakeResourceSite(), FakeGuangya()
     notes: list[str] = []
     transfer = TransferEngine(db, settings, clients={"guangya": guangya}, notify=notes.append)
     engine = SubsEngine(

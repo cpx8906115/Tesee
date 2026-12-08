@@ -75,7 +75,7 @@
       </button>
     </div>
     <div class="drawer-status" aria-label="状态概览">
-      <div class="drawer-status-row"><span>栖影积分</span><strong data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</strong></div>
+      <div class="drawer-status-row"><span>资源站积分</span><strong data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</strong></div>
       <div class="drawer-status-row"><span>今日播放</span><strong><span data-status-bind="playback.today_total">{{ (st.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-status-bind="playback.hit_rate_display">{{ (st.get("playback") or {}).get("hit_rate_display") or "—" }}</span></strong></div>
       <div class="drawer-status-row"><span>待处理</span><strong data-status-bind="pending.total">{{ (st.get("pending") or {}).get("total", 0) }}</strong></div>
       <div class="drawer-status-drives">
@@ -158,7 +158,7 @@
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
       </button>
       <div class="topbar-badges">
-        <a class="tb-badge tb-points" href="/tesee/checkins" title="栖影积分余额（最近已知值）"><span class="tb-label">栖影积分</span><span class="tb-value" data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</span></a>
+        <a class="tb-badge tb-points" href="/tesee/checkins" title="资源站积分余额（最近已知值）"><span class="tb-label">资源站积分</span><span class="tb-value" data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</span></a>
         <a class="tb-badge tb-play" href="/playback/records" title="今日播放与直链命中率"><span class="tb-label">今日播放</span><span class="tb-value" data-status-bind="playback.today_total">{{ (st.get("playback") or {}).get("today_total", 0) }}</span><span class="tb-label">命中率</span><span class="tb-value" data-status-bind="playback.hit_rate_display">{{ (st.get("playback") or {}).get("hit_rate_display") or "—" }}</span></a>
         <a class="tb-badge tb-pending{% if (st.get("pending") or {}).get("total", 0) %} is-alert{% endif %}" href="/" data-pending-badge title="待处理计数（归档失败/待转存/播放失败/需上传）"><span class="tb-label">待处理</span><span class="tb-value" data-status-bind="pending.total">{{ (st.get("pending") or {}).get("total", 0) }}</span></a>
         <div class="tb-drives" role="group" aria-label="网盘登录状态">

@@ -82,7 +82,7 @@ async def test_qb_login_failure():
 async def test_guarded_write_category_and_confirm():
     qb = FakeQB(torrents=[
         make_torrent("h-tesee", category="tesee"),
-        make_torrent("h-mp", category="moviepilot"),
+        make_torrent("h-mp", category="other-tool"),
     ])
     with pytest.raises(NotTeseeTask):
         await guarded_write(qb, "h-mp", "pause", confirm=True)

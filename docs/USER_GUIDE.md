@@ -194,8 +194,8 @@ password recovery by email; see Section 7.6 if you are locked out.
 - **Guangya:** SMS-code login or QR login. Shared by transfer and
   playback.
 - **123:** QR, SMS, or password login. Used by subscription transfer.
-- **HDHaven / Juying:** resource-source accounts for subscriptions.
-  HDHaven uses an application key plus account authorisation; Juying
+- **Points resource site / Juying:** resource-source accounts for subscriptions.
+  The points resource site is accessed via its OPENAPI (application key plus account authorisation); Juying
   uses account login.
 
 Each entry shows its login state and offers **Test connection**. A green

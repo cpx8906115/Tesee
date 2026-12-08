@@ -598,18 +598,18 @@ def test_checkin_engine_end_to_end():
         async def checkin(self):
             return {"points": 5, "message": "签到成功", "total": 105}
 
-    class FakeHDHaven:
+    class FakeResourceSite:
         async def checkin(self):
             from app.tesee.errors import ClientError
 
-            raise ClientError("HDHaven 接口待映射", kind="not_implemented")
+            raise ClientError("资源站接口待映射", kind="not_implemented")
 
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             notes = []
             engine = CheckinEngine(
-                db, _E2ESettings(), {"jying": FakeJying(), "hdhaven": FakeHDHaven()},
+                db, _E2ESettings(), {"jying": FakeJying(), "hdhaven": FakeResourceSite()},
                 notify=notes.append,
             )
             summary = await engine.run_once()
@@ -617,7 +617,7 @@ def test_checkin_engine_end_to_end():
             assert summary["hdhaven"]["message"] == "待接口映射"
             rows = models.list_checkins(db)
             assert len(rows) == 2
-            # 第二轮：聚影已签到跳过，HDHaven 待映射不重复记
+            # 第二轮：聚影已签到跳过，资源站待映射不重复记
             summary2 = await engine.run_once()
             assert summary2["jying"]["skipped"] is True
             assert len(models.list_checkins(db)) == 2

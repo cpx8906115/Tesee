@@ -1,6 +1,6 @@
 """字幕补全：缺字幕扫描、字幕源匹配下载、落盘与每日自动补全。
 
-字幕源取舍（详见 DESIGN「MoviePilot 同类功能」一节）：
+字幕源取舍（详见 DESIGN「Discovery, subtitles, downloads, assistant」一节）：
 - 已实现 OpenSubtitles：官方 REST API，按 tmdb_id + 季集精确检索，
   搜索只需用户自备 Api-Key；下载端点需要账号令牌，可在设置页另填
   OpenSubtitles 用户名/密码（加密存储），未填时下载失败会明确记录原因。

@@ -178,7 +178,7 @@ All configuration lives on one page, `/settings`, organised into eight groups. A
 | # | Group | Anchor | What you configure |
 |---|---|---|---|
 | 1 | Account & security | `/settings#security` | Administrator username and password change; login rate limiting (5 failures from one IP locks it for 10 minutes); server-side session list with sign-out (changing the password invalidates other sessions). First-time password setup happens at `/setup`. |
-| 2 | Cloud drive accounts | `/settings#pan-accounts` | 115 (QR login), Guangya (SMS or QR login), and 123 (QR, SMS, or password login) sessions; resource-source accounts (HDHaven, Juying) with a “test connection” action for each. |
+| 2 | Cloud drive accounts | `/settings#pan-accounts` | 115 (QR login), Guangya (SMS or QR login), and 123 (QR, SMS, or password login) sessions; resource-source accounts (a points-based resource site accessed via OPENAPI, and Juying) with a “test connection” action for each. |
 | 3 | Media services | `/settings#media` | TMDB API key (required for recognition and discovery); optional AI gateway (base URL, model, API key) using an OpenAI-compatible chat API; Emby server URL and API key. |
 | 4 | Downloader | `/settings#downloader` | qBittorrent connection (URL, username, password); whether completed `tesee`-category downloads are archived automatically; subtitle completion (OpenSubtitles API key and optional account credentials, preferred languages, daily-run switch and caps). |
 | 5 | Notifications | `/settings#notify` | Telegram bot token and chat ID (for example `123456789`), optional allowlist of Telegram user IDs for bot commands, per-event notification switches (archive, unlock, transfer, new candidate, subtitle, download, library scan, playback), a test-send button, and the daily briefing time. |
@@ -206,7 +206,7 @@ Bind drives under **Settings → Cloud drive accounts** (`/settings#pan-accounts
 | Guangya | SMS code or QR code | For SMS: enter your mobile number, request a code, then enter the code to finish. QR login is also offered. The same session serves transfer and direct-link playback. |
 | 123 | QR code, SMS code, or account password | Use whichever method the page offers for your account. The session serves subscription transfer. |
 
-Resource sources used by subscriptions are bound in the same group: HDHaven (application key plus account authorisation) and Juying (account login). Use **Test connection** after binding to confirm each account works before enabling any automation.
+Resource sources used by subscriptions are bound in the same group: a points-based resource site (OPENAPI integration; application key plus account authorisation) and Juying (account login). Use **Test connection** after binding to confirm each account works before enabling any automation.
 
 Practical advice:
 
@@ -323,7 +323,7 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 
 ## 13. Acknowledgements, disclaimer, and license
 
-Tesee is an independent personal project. It is **not affiliated with, endorsed by, or derived from** Symedia, Redia, HavenCloud, or MoviePilot, and it does not reuse their code or assets. Those names are mentioned only to describe the kind of workflow Tesee is built for and to help users who are familiar with similar tools. Emby, TMDB, qBittorrent, Telegram, 115, Guangya, 123, HDHaven, Juying, and OpenSubtitles are trademarks or services of their respective owners.
+Tesee is an independent personal project. It is **not affiliated with, endorsed by, or derived from** any third-party media tool, and it does not reuse third-party code or assets. Emby, TMDB, qBittorrent, Telegram, 115, Guangya, 123, Juying, and OpenSubtitles are trademarks or services of their respective owners; any other platform Tesee connects to through its public API is likewise the property of its owner.
 
 Tesee is provided for **personal learning and private, lawful use only**. You are responsible for complying with the terms of service of every platform you connect to it, and with the laws that apply to you. The software is provided “as is”, without warranty of any kind; the authors are not liable for data loss, account restrictions, point spending, or other consequences arising from its use. Unlocking, transferring, and downloading features act on your accounts at your direction — review the gating defaults in [Section 8](#8-subscription-gating-and-points-safety) before enabling automation.
 

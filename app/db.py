@@ -449,7 +449,7 @@ CREATE INDEX IF NOT EXISTS idx_clean_tasks_enabled ON clean_tasks(enabled);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_task ON clean_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_status ON clean_runs(status);
 
--- MoviePilot 同类功能（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
+-- 媒体发现与下载联动（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
 CREATE TABLE IF NOT EXISTS mp_library_scan (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scanned_at TEXT NOT NULL DEFAULT '',

@@ -60,7 +60,7 @@ def test_discover_to_subscribe(app, client):
     assert first.status_code == 200
     page = _wait_discover(client, "media_type=movie&board=trending_week")
     assert page.status_code == 200
-    assert "已在库" in page.text and "已订阅" in page.text and "新片" in page.text
+    assert "已入库" in page.text and "已订阅" in page.text and "新片" in page.text
 
     resp = client.post("/mp/discover/subscribe", data={
         "title": "新片", "media_type": "movie", "tmdb_id": "300",
@@ -174,7 +174,7 @@ def test_subtitles_scan_and_fill(app, client, tmp_path):
 def test_downloads_add_and_guarded_actions(app, client):
     qb = FakeQB(torrents=[
         make_torrent("h-tesee", name="Tesee任务", category="tesee", progress=0.5),
-        make_torrent("h-mp", name="MP任务", category="moviepilot", progress=0.5),
+        make_torrent("h-mp", name="MP任务", category="other-tool", progress=0.5),
     ])
     app.state.mp_qb = qb
     page = client.get("/mp/downloads")
