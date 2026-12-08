@@ -28,7 +28,7 @@ logger = logging.getLogger("mymedia.system_status")
 
 router = APIRouter()
 
-APP_VERSION = "2026.12.08"
+from app import __version__ as APP_VERSION
 DEFAULT_PROC_ROOT = "/proc"
 # 宿主机数据目录在容器内的只读挂载点（系统情况面板读存储用量与提取进度）；
 # 可用环境变量 TESEE_HOST_DATA_DIR 覆盖（与 compose 挂载目标保持一致）。
@@ -67,10 +67,12 @@ _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 
 SYSTEM_STATUS_CACHE_TTL = 15.0
 DOCKER_CACHE_TTL = 30.0
+STATS_CACHE_TTL = 15.0
 
 _system_clock: Callable[[], float] = time.monotonic
 _system_store: dict[Any, tuple[float, dict[str, Any]]] = {}
 _docker_store: dict[Any, tuple[float, dict[str, Any]]] = {}
+_stats_store: dict[Any, tuple[float, dict[str, Any]]] = {}
 _store_lock = threading.Lock()
 # 按事件循环分开存放防击穿锁，避免跨 loop 复用已绑定的 Lock。
 _system_async_locks: dict[int, asyncio.Lock] = {}
@@ -87,6 +89,7 @@ def clear_system_status_cache() -> None:
     with _store_lock:
         _system_store.clear()
         _docker_store.clear()
+        _stats_store.clear()
 
 
 def _cache_get(store: dict[Any, tuple[float, dict[str, Any]]],
@@ -216,7 +219,7 @@ def _cpu_cores(cpu_count: int | None = None) -> int:
     try:
         return max(1, len(os.sched_getaffinity(0)))
     except Exception:
-        return max(1, int(os.cpu_count() or 1))
+        return max(1, int(os.cpu_count() or 6))
 
 
 def build_host_status(
@@ -319,9 +322,12 @@ def _storage_one(path: str | Path, *, statvfs_func: Any = os.statvfs) -> dict[st
 def build_storage_status(
     host_data_dir: str | Path = DEFAULT_HOST_DATA_DIR,
     *,
+    hostvol1: str | Path | None = None,
     system_path: str | Path = "/hostroot",
     statvfs_func: Any = os.statvfs,
 ) -> dict[str, Any]:
+    if hostvol1 is not None:
+        host_data_dir = hostvol1
     data_disk = _storage_one(host_data_dir, statvfs_func=statvfs_func)
     # 宿主机系统盘须经 /hostroot 只读挂载读取；未挂载时标记不可用，
     # 避免把容器 overlay 误报为系统盘。
@@ -333,6 +339,7 @@ def build_storage_status(
         "available": bool(data_disk["available"] or system["available"]),
         "level": _worst_level([data_disk["level"], system["level"]]),
         "data": data_disk,
+        "vol1": data_disk,
         "system": system,
     }
 
@@ -364,7 +371,11 @@ def _extract_task_view(raw: Any) -> dict[str, Any]:
 
 def build_extraction_status(
     host_data_dir: str | Path = DEFAULT_HOST_DATA_DIR,
+    *,
+    hostvol1: str | Path | None = None,
 ) -> dict[str, Any]:
+    if hostvol1 is not None:
+        host_data_dir = hostvol1
     # 提取进度文件由外部提取守护进程写入；可用
     # TESEE_EXTRACTION_PROGRESS_FILE 指定完整路径。
     progress_file = os.environ.get("TESEE_EXTRACTION_PROGRESS_FILE", "").strip()
@@ -485,6 +496,7 @@ def _container_view(summary: dict[str, Any], inspect: dict[str, Any] | None, cor
         status_label = "未知"
         level = "warn"
     return {
+        "id": str(summary.get("Id") or inspect.get("Id") or ""),
         "name": name,
         "state": state,
         "health": health,
@@ -493,6 +505,17 @@ def _container_view(summary: dict[str, Any], inspect: dict[str, Any] | None, cor
         "cpu_limit_cores": round(cpu_cores, 3) if cpu_cores is not None else None,
         "cpu_limit_display": f"{cpu_cores:.2f} 核" if cpu_cores is not None else "未限制",
         "cpu_limit_pct": round(cpu_cores / cores * 100, 2) if cpu_cores is not None and cores else None,
+        # 实时资源（stats 合并时填充；无 stats 时 stats_available=False，UI 隐藏）
+        "stats_available": False,
+        "cpu_pct": None,
+        "cpu_pct_display": "—",
+        "mem_used_bytes": None,
+        "mem_limit_bytes": None,
+        "mem_used_display": "—",
+        "mem_limit_display": "—",
+        "mem_pct": None,
+        "mem_pct_display": "—",
+        "mem_alert": False,
     }
 
 
@@ -500,7 +523,7 @@ async def fetch_containers_status(
     *,
     socket_path: str | Path = DEFAULT_DOCKER_SOCKET,
     client: httpx.AsyncClient | None = None,
-    cores: int | None = None,
+    cores: int = 6,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Docker 容器状态（30 秒 TTL 缓存：inspect 逐容器请求较贵）。
@@ -528,24 +551,12 @@ async def _fetch_containers_status_uncached(
     *,
     socket_path: str | Path = DEFAULT_DOCKER_SOCKET,
     client: httpx.AsyncClient | None = None,
-    cores: int | None = None,
+    cores: int = 6,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    cores = _cpu_cores(cores)
     try:
         if client is None:
-            if not Path(socket_path).exists():
-                raise FileNotFoundError("docker.sock 不存在")
-            # UDS 共享客户端（按 socket 路径分开）：30 秒缓存未命中时
-            # 复用同一连接池，不再逐次新建/关闭；请求级 timeout 覆盖默认值。
-            from .http_pool import get_shared_client
-
-            transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
-            client = get_shared_client(
-                f"docker-uds:{socket_path}",
-                transport=transport, base_url="http://docker", timeout=timeout,
-                trust_env=False,
-            )
+            client = _docker_client_for(socket_path, timeout)
         resp = await asyncio.wait_for(client.get("/containers/json", params={"all": "1"}), timeout=timeout)
         resp.raise_for_status()
         summaries = resp.json()
@@ -580,7 +591,7 @@ async def _fetch_containers_status_uncached(
         total_pct = total_cores / cores * 100 if cores else None
         levels = [item["level"] for item in items]
         constraint_pct = cpu_limit_constraint_pct()
-        if (constraint_pct is not None and total_pct is not None
+        if (total_pct is not None and constraint_pct is not None
                 and total_pct > constraint_pct):
             levels.append("warn")
         return {
@@ -620,6 +631,151 @@ async def _fetch_containers_status_uncached(
         pass
 
 
+def _docker_client_for(socket_path: str | Path, timeout: float) -> httpx.AsyncClient:
+    """Docker UDS 共享客户端（按 socket 路径分开，连接池跨请求复用）。"""
+    if not Path(socket_path).exists():
+        raise FileNotFoundError("docker.sock 不存在")
+    from .http_pool import get_shared_client
+
+    transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
+    return get_shared_client(
+        f"docker-uds:{socket_path}",
+        transport=transport, base_url="http://docker", timeout=timeout,
+        trust_env=False,
+    )
+
+
+def parse_docker_stats(payload: Any) -> dict[str, Any] | None:
+    """解析 Docker stats（stream=false 单帧）→ CPU%/内存占用。
+
+    CPU% = (cpu_delta / system_delta) * online_cpus * 100（Docker CLI 口径）；
+    内存已用 = usage - cache（cgroup v1 stats.cache / v2 inactive_file）。
+    字段缺失或增量为 0 时对应值为 None/0，不抛异常。
+    """
+    if not isinstance(payload, dict):
+        return None
+    cpu_stats = payload.get("cpu_stats") if isinstance(payload.get("cpu_stats"), dict) else {}
+    precpu = payload.get("precpu_stats") if isinstance(payload.get("precpu_stats"), dict) else {}
+    mem_stats = payload.get("memory_stats") if isinstance(payload.get("memory_stats"), dict) else {}
+    if not cpu_stats and not mem_stats:
+        return None
+
+    def _num(value: Any) -> float:
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    cpu_pct: float | None = None
+    cpu_usage = cpu_stats.get("cpu_usage") if isinstance(cpu_stats.get("cpu_usage"), dict) else {}
+    pre_usage = precpu.get("cpu_usage") if isinstance(precpu.get("cpu_usage"), dict) else {}
+    cpu_delta = _num(cpu_usage.get("total_usage")) - _num(pre_usage.get("total_usage"))
+    system_delta = _num(cpu_stats.get("system_cpu_usage")) - _num(precpu.get("system_cpu_usage"))
+    online = cpu_stats.get("online_cpus")
+    if not online:
+        percpu = cpu_usage.get("percpu_usage")
+        online = len(percpu) if isinstance(percpu, list) and percpu else 1
+    if cpu_delta > 0 and system_delta > 0:
+        cpu_pct = cpu_delta / system_delta * float(online) * 100.0
+    elif cpu_stats:
+        cpu_pct = 0.0
+
+    mem_used: int | None = None
+    mem_limit: int | None = None
+    mem_pct: float | None = None
+    if mem_stats:
+        usage = _num(mem_stats.get("usage"))
+        stats_detail = mem_stats.get("stats") if isinstance(mem_stats.get("stats"), dict) else {}
+        cache = _num(stats_detail.get("cache") or stats_detail.get("inactive_file"))
+        mem_used = int(max(0.0, usage - cache))
+        limit_value = _num(mem_stats.get("limit"))
+        mem_limit = int(limit_value) if limit_value > 0 else None
+        if mem_limit:
+            mem_pct = mem_used / mem_limit * 100.0
+    return {
+        "cpu_pct": round(cpu_pct, 1) if cpu_pct is not None else None,
+        "mem_used_bytes": mem_used,
+        "mem_limit_bytes": mem_limit,
+        "mem_pct": round(mem_pct, 1) if mem_pct is not None else None,
+    }
+
+
+async def fetch_container_stats(
+    container_ids: list[str],
+    *,
+    socket_path: str | Path = DEFAULT_DOCKER_SOCKET,
+    client: httpx.AsyncClient | None = None,
+    timeout: float = 10.0,
+) -> dict[str, dict[str, Any]]:
+    """逐容器取 stats（15 秒缓存）。无 docker.sock/请求失败时返回 {}（降级隐藏）。"""
+    ids = [str(cid) for cid in container_ids if cid]
+    if not ids:
+        return {}
+    key = (str(socket_path), client, tuple(sorted(ids)))
+    cached = _cache_get(_stats_store, key)
+    if cached is not None:
+        return cached
+    try:
+        if client is None:
+            client = _docker_client_for(socket_path, timeout)
+
+        async def stats_one(cid: str) -> tuple[str, dict[str, Any] | None]:
+            try:
+                resp = await asyncio.wait_for(
+                    client.get(f"/containers/{cid}/stats", params={"stream": "false"}),
+                    timeout=timeout)
+                resp.raise_for_status()
+                return cid, parse_docker_stats(resp.json())
+            except Exception:
+                return cid, None
+
+        results = await asyncio.wait_for(
+            asyncio.gather(*(stats_one(cid) for cid in ids)), timeout=timeout + 2)
+        stats_map = {cid: stats for cid, stats in results if stats is not None}
+    except Exception:
+        return {}
+    _cache_put(_stats_store, key, stats_map, STATS_CACHE_TTL)
+    return stats_map
+
+
+def _merge_container_stats(containers: dict[str, Any],
+                           stats_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """把 stats 合并进容器分区：内存 >90% 标异常（level 至少 warn + mem_alert）。"""
+    if not containers.get("available"):
+        return containers
+    for item in containers.get("items") or []:
+        stats = stats_map.get(str(item.get("id") or ""))
+        if not stats:
+            continue
+        item["stats_available"] = True
+        item["cpu_pct"] = stats.get("cpu_pct")
+        item["cpu_pct_display"] = (
+            f"{stats['cpu_pct']:.1f}%" if stats.get("cpu_pct") is not None else "—")
+        item["mem_used_bytes"] = stats.get("mem_used_bytes")
+        item["mem_limit_bytes"] = stats.get("mem_limit_bytes")
+        item["mem_used_display"] = format_bytes(stats.get("mem_used_bytes"))
+        item["mem_limit_display"] = format_bytes(stats.get("mem_limit_bytes"))
+        item["mem_pct"] = stats.get("mem_pct")
+        item["mem_pct_display"] = (
+            f"{stats['mem_pct']:.1f}%" if stats.get("mem_pct") is not None else "—")
+        if stats.get("mem_pct") is not None and float(stats["mem_pct"]) > 90.0:
+            item["mem_alert"] = True
+            if LEVEL_ORDER.get(str(item.get("level") or "ok"), 0) < LEVEL_ORDER["warn"]:
+                item["level"] = "warn"
+    containers["abnormal_count"] = sum(
+        1 for item in containers.get("items") or []
+        if item.get("level") in ("warn", "error"))
+    levels = [str(item.get("level") or "ok") for item in containers.get("items") or []]
+    total_pct = containers.get("cpu_limit_pct")
+    constraint_pct = cpu_limit_constraint_pct()
+    if (total_pct is not None and constraint_pct is not None
+            and float(total_pct) > constraint_pct):
+        levels.append("warn")
+    containers["level"] = _worst_level(levels) if levels else "ok"
+    containers["stats_available"] = bool(stats_map)
+    return containers
+
+
 def build_app_status(
     db: Any,
     settings: Any = None,
@@ -656,10 +812,15 @@ def build_app_status(
         playback = {"total": 0, "hit_rate": None, "hit_rate_display": "—", "failures": 0}
     scheduler_label = "运行中" if scheduler_running else ("已启用待启动" if scheduler_enabled else "已关闭")
     level = "running" if scheduler_running or watcher_enabled else "ok"
+    try:
+        last_backup_at = str(settings.get("last_backup_at", "") or "")
+    except Exception:
+        last_backup_at = ""
     return {
         "available": True,
         "level": level,
         "version": APP_VERSION,
+        "last_backup_at": last_backup_at,
         "started_at": started.astimezone(timezone.utc).isoformat(timespec="seconds"),
         "uptime_seconds": int(uptime),
         "uptime_display": format_duration(uptime),
@@ -685,6 +846,7 @@ async def build_system_status(
     *,
     proc_root: str | Path = DEFAULT_PROC_ROOT,
     host_data_dir: str | Path = DEFAULT_HOST_DATA_DIR,
+    hostvol1: str | Path | None = None,
     docker_socket: str | Path = DEFAULT_DOCKER_SOCKET,
     metrics_url: str | None = DEFAULT_METRICS_URL,
     docker_client: httpx.AsyncClient | None = None,
@@ -696,9 +858,12 @@ async def build_system_status(
     watcher_enabled: bool = False,
     proxies_enabled: bool = True,
     statvfs_func: Any = os.statvfs,
+    perf_metrics: Any = None,
 ) -> dict[str, Any]:
     # 同步文件 IO（/proc 读取、statvfs、progress.json）与同步 DB 查询
     # 放线程池执行，不阻塞事件循环；Docker/指标抓取本就是异步 httpx。
+    if hostvol1 is not None:
+        host_data_dir = hostvol1
     host, storage, extraction = await asyncio.gather(
         asyncio.to_thread(build_host_status, proc_root, cpu_count=cpu_count),
         asyncio.to_thread(build_storage_status, host_data_dir,
@@ -711,6 +876,15 @@ async def build_system_status(
         ),
         fetch_tunnel_status(metrics_url, client=metrics_client),
     )
+    # 容器实时资源：stats 单独 15 秒缓存合并（无 docker.sock 时降级隐藏）
+    if containers.get("available"):
+        running_ids = [
+            str(item.get("id") or "") for item in containers.get("items") or []
+            if item.get("state") == "running" and item.get("id")
+        ]
+        stats_map = await fetch_container_stats(
+            running_ids, socket_path=docker_socket, client=docker_client)
+        containers = _merge_container_stats(containers, stats_map)
     app_status = await asyncio.to_thread(
         build_app_status,
         db,
@@ -725,6 +899,18 @@ async def build_system_status(
         host["level"], storage["level"], containers["level"],
         extraction["level"], tunnel["level"], app_status["level"],
     ])
+    # 性能观测：近 1 小时慢请求数（落表）+ 请求数/平均耗时（内存计数器）
+    from .perf import slow_count_1h
+
+    perf_section: dict[str, Any] = {
+        "slow_1h": slow_count_1h(db), "requests_1h": 0, "avg_ms": None}
+    if perf_metrics is not None:
+        try:
+            metrics_summary = perf_metrics.summary()
+            perf_section["requests_1h"] = int(metrics_summary.get("requests_1h") or 0)
+            perf_section["avg_ms"] = metrics_summary.get("avg_ms")
+        except Exception:
+            pass
     return {
         "ok": True,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -735,13 +921,18 @@ async def build_system_status(
         "extraction": extraction,
         "tunnel": tunnel,
         "app": app_status,
+        "perf": perf_section,
+        "slow_1h": perf_section["slow_1h"],
+        "last_backup_at": app_status.get("last_backup_at") or "",
     }
 
 
 async def system_status_from_request(request: Request) -> dict[str, Any]:
     state = request.app.state
     proc_root = getattr(state, "system_status_proc_root", DEFAULT_PROC_ROOT)
-    host_data_dir = getattr(state, "system_status_host_data_dir", DEFAULT_HOST_DATA_DIR)
+    host_data_dir = getattr(
+        state, "system_status_host_data_dir",
+        getattr(state, "system_status_hostvol1", DEFAULT_HOST_DATA_DIR))
     docker_socket = getattr(state, "system_status_docker_socket", DEFAULT_DOCKER_SOCKET)
     metrics_url = getattr(state, "system_status_metrics_url", DEFAULT_METRICS_URL)
     docker_client = getattr(state, "system_status_docker_client", None)
@@ -773,6 +964,7 @@ async def system_status_from_request(request: Request) -> dict[str, Any]:
                 tesee_runtime=getattr(state, "tesee", None),
                 watcher_enabled=bool(getattr(state, "watcher_enabled", False)),
                 proxies_enabled=bool(getattr(state, "proxies_enabled", True)),
+                perf_metrics=getattr(state, "perf_metrics", None),
             )
             _cache_put(_system_store, key, payload, SYSTEM_STATUS_CACHE_TTL)
     return payload
@@ -794,5 +986,8 @@ async def api_system_status(request: Request):
             "extraction": {"available": False, "level": "warn"},
             "tunnel": {"available": False, "level": "warn"},
             "app": {"available": False, "level": "warn"},
+            "perf": {"slow_1h": 0, "requests_1h": 0, "avg_ms": None},
+            "slow_1h": 0,
+            "last_backup_at": "",
         }
     return etag_json_response(request, payload)

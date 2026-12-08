@@ -7,7 +7,7 @@
 - 白名单外工具（任意命令/文件执行类等）一律拒绝，LLM 也无法绕过：
   工具分发只认本模块注册表，不做动态导入/反射调用。
 
-对话走现有 AI 配置（ai_base_url/ai_model/ai_api_key，
+对话走现有 AI 配置（ai_base_url/ai_model/ai_api_key，千问 qwen4-max，
 OpenAI 兼容 tool calling）。AI 未配置或调用失败时回落关键词路由，
 保证离线可用且行为可测。对话历史落库 mp_chat_history。
 """
@@ -330,8 +330,11 @@ async def llm_chat(
         if client is not None:
             resp = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
         else:
-            async with httpx.AsyncClient(timeout=60.0) as own:
-                resp = await own.post(f"{base_url}/chat/completions", json=payload, headers=headers)
+            from ..http_pool import get_shared_client
+
+            own = get_shared_client("mp-assistant", timeout=60.0)
+            resp = await own.post(f"{base_url}/chat/completions", json=payload,
+                                  headers=headers, timeout=60.0)
         if resp.status_code != 200:
             return None
         data = resp.json()

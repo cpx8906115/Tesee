@@ -8,11 +8,11 @@
 .settings-anchor-bar{position:sticky;top:0;z-index:20;display:flex;gap:8px;overflow-x:auto;padding:10px 2px;margin:0 0 14px;background:var(--bg,transparent);scrollbar-width:none}
 .settings-anchor-bar::-webkit-scrollbar{display:none}
 .settings-anchor-bar a{flex:0 0 auto;padding:7px 14px;border:1px solid var(--border);border-radius:999px;font-size:13px;font-weight:600;color:var(--muted);text-decoration:none;background:var(--card)}
-.settings-anchor-bar a:hover,.settings-anchor-bar a:focus{color:#fff;text-decoration:none}
+.settings-anchor-bar a:hover,.settings-anchor-bar a:focus{color:var(--text);text-decoration:none}
 .settings-section{scroll-margin-top:76px}
 .settings-section>h2{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .pan-status{margin:0 0 10px}
-.qr-svg-wrap{display:inline-block;background:#fff;padding:10px;border-radius:10px;line-height:0;margin-top:10px}
+.qr-svg-wrap{display:inline-block;background:var(--qr-bg);padding:10px;border-radius:10px;line-height:0;margin-top:10px}
 @media (max-width:860px){.settings-section{scroll-margin-top:64px}.settings-anchor-bar{top:0}}
 </style>
 
@@ -67,7 +67,7 @@
 {% include "settings_subs.html" %}
 {% include "settings_system.html" %}
 
-<script src="/static/settings.js?v=20261208-8"></script>
+<script src="/static/settings.js?v=20261208-9"></script>
 <script>
 (function () {
   "use strict";

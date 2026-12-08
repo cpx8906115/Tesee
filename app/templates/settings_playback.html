@@ -18,6 +18,7 @@
       <label data-search="drive_min_interval_sec 网盘请求最小间隔（秒，下限 0.3）">网盘请求最小间隔（秒，下限 0.3）<input name="drive_min_interval_sec" value="{{ drive_min_interval_sec }}"></label>
     </div>
     <label class="check" data-search="tg_notify_fail_302 直链失败时发送 TG 通知（机器人与 Chat ID 在 通知 分组配置）"><input type="checkbox" name="tg_notify_fail_302" value="1" {% if tg_notify_fail_302 %}checked{% endif %}> 直链失败时发送 TG 通知（机器人与 Chat ID 在<a href="#notify">通知</a>分组配置）</label>
+    <label class="check" data-search="prefetch_next_episode 播放预热 下一集 预取直链"><input type="checkbox" name="prefetch_next_episode" value="1" {% if prefetch_next_episode %}checked{% endif %}> 播放预热：播放成功后后台预取同剧下一集直链（切集更快，失败静默）</label>
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存播放设置</button>
     </div>

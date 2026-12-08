@@ -6,7 +6,7 @@
 - 光鸭优先复用 Tesee 运行时的 GuangyaClient 实例（同一令牌、同一刷新锁），
   无 Tesee 运行时时自建客户端（仍读同一令牌键）；
 - 全新安装（redia_servers 为空）种入默认 Emby 条目：
-  后端 http://127.0.0.1:8096、监听 8131、115/光鸭两条默认映射示例。
+  后端 http://127.0.0.1:8096、监听 8131、115/光鸭两条默认映射。
 """
 
 from __future__ import annotations
@@ -107,6 +107,10 @@ class RediaRuntime:
     async def stop(self) -> None:
         await self.manager.stop_all()
         await self.guangya.aclose()
+        try:
+            self.p115.close()
+        except Exception:
+            pass
 
     def listener_statuses(self) -> list[dict[str, Any]]:
         """各条目监听状态（状态接口/播放页共用）。"""

@@ -1,4 +1,4 @@
-// Tesee 前端交互：删除确认、防重复提交、侧边栏折叠/移动抽屉、状态轮询
+// Tesee 前端交互：删除确认、防重复提交、侧边栏折叠/移动抽屉、主题切换、全局搜索、快捷键、状态轮询
 (function () {
   "use strict";
 
@@ -247,7 +247,7 @@
   window.setTimeout(markSystemSkeletonReady, 4000); // 系统数据迟迟未到也放行服务端渲染内容
 
   // ---------- PWA：service worker 注册（版本与静态版本号同源，协调者 bump 时同步 SW_VERSION） ----------
-  var SW_VERSION = "20261208-8"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
+  var SW_VERSION = "20261208-9"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION, { scope: "/" })
@@ -296,6 +296,389 @@
   document.querySelectorAll(".sidebar .nav a").forEach(function (link) {
     link.addEventListener("click", function () { setDrawer(false); });
   });
+
+  // ---------- 主题切换：深色（默认）/ 浅色，localStorage + cookie 兜底防闪烁 ----------
+  var THEME_KEY = "tesee-theme";
+  var THEME_META_COLORS = { dark: "#0a101e", light: "#f4f6fb" };
+  function readThemeCookie() {
+    var match = document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);
+    return match ? match[1] : null;
+  }
+  function storedTheme() {
+    var value = null;
+    try { value = localStorage.getItem(THEME_KEY); } catch (e) { value = null; }
+    if (value !== "light" && value !== "dark") value = readThemeCookie();
+    if (value !== "light" && value !== "dark") {
+      value = document.documentElement.dataset.theme;
+    }
+    return value === "light" ? "light" : "dark";
+  }
+  function applyTheme(theme, persist) {
+    var next = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", THEME_META_COLORS[next]);
+    var toggle = document.getElementById("theme-toggle");
+    if (toggle) {
+      var isLight = next === "light";
+      toggle.setAttribute("aria-pressed", isLight ? "true" : "false");
+      toggle.setAttribute("aria-label", isLight ? "切换到深色主题" : "切换到浅色主题");
+    }
+    if (persist) {
+      try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* 隐私模式忽略，cookie 兜底 */ }
+      document.cookie = THEME_KEY + "=" + next + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    }
+    return next;
+  }
+  function toggleTheme() {
+    return applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light", true);
+  }
+  window.teseeTheme = {
+    get: function () { return document.documentElement.dataset.theme === "light" ? "light" : "dark"; },
+    set: function (theme) { return applyTheme(theme, true); },
+    toggle: toggleTheme
+  };
+  applyTheme(storedTheme(), false);
+  // 服务端偏好同步：切换时上报，登录后拉取（跨设备一致）
+  function syncThemeToServer(theme) {
+    try {
+      fetch("/api/prefs/theme", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: theme })
+      }).catch(function () { /* 离线/未登录时忽略，本地偏好仍生效 */ });
+    } catch (e) { /* ignore */ }
+  }
+  var origSet = window.teseeTheme.set;
+  window.teseeTheme.set = function (theme) {
+    var applied = origSet(theme);
+    syncThemeToServer(window.teseeTheme.get());
+    return applied;
+  };
+  window.teseeTheme.toggle = function () {
+    toggleTheme();
+    syncThemeToServer(window.teseeTheme.get());
+  };
+  fetch("/api/prefs/theme", { credentials: "same-origin" })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (d && (d.theme === "light" || d.theme === "dark") && d.theme !== window.teseeTheme.get()) {
+        applyTheme(d.theme, true);
+      }
+    })
+    .catch(function () { /* 未登录或离线：用本地偏好 */ });
+  var themeToggleBtn = document.getElementById("theme-toggle");
+  if (themeToggleBtn) themeToggleBtn.addEventListener("click", window.teseeTheme.toggle);
+  window.addEventListener("storage", function (e) {
+    if (e.key === THEME_KEY && (e.newValue === "light" || e.newValue === "dark")) {
+      applyTheme(e.newValue, false); // 多标签页同步，不重复写 cookie
+    }
+  });
+
+  // ---------- 全局搜索：防抖 250ms 调 GET /api/search?q=，分组下拉 + 键盘导航 ----------
+  var SEARCH_DEBOUNCE_MS = 250;
+  var SEARCH_GROUP_LABELS = {
+    subs: "订阅", subscriptions: "订阅", subscription: "订阅",
+    archive: "归档", archives: "归档", history: "归档",
+    tasks: "任务", task: "任务",
+    settings: "设置", setting: "设置",
+    playback: "播放", play: "播放", records: "播放",
+    results: "结果", result: "结果"
+  };
+  var searchRoot = document.getElementById("global-search");
+  var searchInput = document.getElementById("global-search-input");
+  var searchResults = document.getElementById("global-search-results");
+  var searchToggleBtn = document.getElementById("search-toggle");
+  var searchTimer = null;
+  var searchSeq = 0;
+  var searchAbort = null;
+  var searchItems = []; // 扁平化后的可选项（与 DOM 顺序一致）
+  var searchActiveIndex = -1;
+  var searchLastQuery = "";
+
+  function normalizeSearchItem(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    var url = raw.url || raw.href || raw.link || "";
+    if (!url) return null;
+    return {
+      title: String(raw.title || raw.name || raw.label || "未命名"),
+      subtitle: String(raw.subtitle || raw.detail || raw.description || raw.meta || ""),
+      url: String(url)
+    };
+  }
+  function normalizeSearchPayload(payload) {
+    var groups = [];
+    function pushGroup(key, label, items) {
+      var normalized = [];
+      (items || []).forEach(function (raw) {
+        var item = normalizeSearchItem(raw);
+        if (item) normalized.push(item);
+      });
+      if (normalized.length) {
+        groups.push({
+          group: key || "results",
+          label: label || SEARCH_GROUP_LABELS[key] || key || "结果",
+          items: normalized
+        });
+      }
+    }
+    if (Array.isArray(payload)) {
+      pushGroup("results", "结果", payload);
+    } else if (payload && Array.isArray(payload.groups)) {
+      payload.groups.forEach(function (g) {
+        if (!g || typeof g !== "object") return;
+        pushGroup(g.group || g.key || "results", g.label || g.title, g.items || g.results || []);
+      });
+    } else if (payload && (Array.isArray(payload.results) || Array.isArray(payload.items))) {
+      var flat = payload.results || payload.items;
+      var byGroup = {};
+      var order = [];
+      flat.forEach(function (raw) {
+        var key = (raw && (raw.group || raw.category)) || "results";
+        if (!byGroup[key]) { byGroup[key] = { label: raw && raw.group_label, items: [] }; order.push(key); }
+        byGroup[key].items.push(raw);
+      });
+      order.forEach(function (key) { pushGroup(key, byGroup[key].label, byGroup[key].items); });
+    }
+    return groups;
+  }
+  function setSearchOpen(open) {
+    if (!searchResults || !searchInput) return;
+    searchResults.hidden = !open;
+    searchInput.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!open) {
+      searchInput.removeAttribute("aria-activedescendant");
+      searchActiveIndex = -1;
+    }
+  }
+  function closeSearch() {
+    setSearchOpen(false);
+    if (searchRoot) searchRoot.classList.remove("is-open");
+    if (searchToggleBtn) searchToggleBtn.setAttribute("aria-expanded", "false");
+  }
+  function renderSearchMessage(text, className) {
+    searchItems = [];
+    searchActiveIndex = -1;
+    searchResults.textContent = "";
+    var div = document.createElement("div");
+    div.className = className;
+    div.textContent = text;
+    searchResults.appendChild(div);
+    setSearchOpen(true);
+  }
+  function setSearchActive(index) {
+    if (!searchItems.length) return;
+    searchActiveIndex = (index + searchItems.length) % searchItems.length;
+    searchItems.forEach(function (item, i) {
+      var active = i === searchActiveIndex;
+      item.el.classList.toggle("is-active", active);
+      item.el.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) {
+        searchInput.setAttribute("aria-activedescendant", item.el.id);
+        item.el.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+  function renderSearchGroups(groups, query) {
+    searchItems = [];
+    searchActiveIndex = -1;
+    searchResults.textContent = "";
+    if (!groups.length) {
+      renderSearchMessage("没有找到与「" + query + "」相关的结果。", "search-empty");
+      return;
+    }
+    groups.forEach(function (group) {
+      var label = document.createElement("div");
+      label.className = "search-group-label";
+      label.textContent = group.label;
+      searchResults.appendChild(label);
+      group.items.forEach(function (item) {
+        var link = document.createElement("a");
+        link.className = "search-item";
+        link.href = item.url;
+        link.id = "search-option-" + searchItems.length;
+        link.setAttribute("role", "option");
+        link.setAttribute("aria-selected", "false");
+        var title = document.createElement("span");
+        title.className = "search-item-title";
+        title.textContent = item.title;
+        link.appendChild(title);
+        if (item.subtitle) {
+          var subtitle = document.createElement("span");
+          subtitle.className = "search-item-subtitle";
+          subtitle.textContent = item.subtitle;
+          link.appendChild(subtitle);
+        }
+        var entry = { el: link, url: item.url };
+        link.addEventListener("mouseenter", function () {
+          setSearchActive(searchItems.indexOf(entry));
+        });
+        searchItems.push(entry);
+        searchResults.appendChild(link);
+      });
+    });
+    setSearchOpen(true);
+  }
+  function runSearch(query) {
+    var seq = ++searchSeq;
+    if (searchAbort && typeof searchAbort.abort === "function") searchAbort.abort();
+    searchAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    renderSearchMessage("搜索中…", "search-loading");
+    var options = { headers: { "Accept": "application/json" }, credentials: "same-origin" };
+    if (searchAbort) options.signal = searchAbort.signal;
+    fetch("/api/search?q=" + encodeURIComponent(query), options)
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("search_http_" + resp.status);
+        return resp.json();
+      })
+      .then(function (payload) {
+        if (seq !== searchSeq) return; // 已有更新的查询，丢弃旧结果
+        renderSearchGroups(normalizeSearchPayload(payload), query);
+      })
+      .catch(function (err) {
+        if (seq !== searchSeq || (err && err.name === "AbortError")) return;
+        renderSearchMessage("搜索暂时不可用，请稍后重试。", "search-error");
+      });
+  }
+  function openMobileSearch() {
+    if (!searchRoot) return;
+    searchRoot.classList.add("is-open");
+    if (searchToggleBtn) searchToggleBtn.setAttribute("aria-expanded", "true");
+  }
+  function focusSearch() {
+    if (!searchInput) return;
+    openMobileSearch();
+    searchInput.focus();
+    searchInput.select();
+    if (searchLastQuery && searchResults.childNodes.length) setSearchOpen(true);
+  }
+  if (searchInput && searchResults) {
+    searchInput.addEventListener("input", function () {
+      var query = searchInput.value.trim();
+      searchLastQuery = query;
+      if (searchTimer) window.clearTimeout(searchTimer);
+      if (!query) {
+        searchSeq += 1;
+        setSearchOpen(false);
+        return;
+      }
+      searchTimer = window.setTimeout(function () { runSearch(query); }, SEARCH_DEBOUNCE_MS);
+    });
+    searchInput.addEventListener("focus", function () {
+      if (searchLastQuery && searchResults.childNodes.length) setSearchOpen(true);
+    });
+    searchInput.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (searchResults.hidden && searchLastQuery) setSearchOpen(true);
+        setSearchActive(searchActiveIndex + 1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSearchActive(searchActiveIndex - 1);
+      } else if (e.key === "Enter") {
+        var target = searchItems[searchActiveIndex] || searchItems[0];
+        if (target) {
+          e.preventDefault();
+          window.location.href = target.url;
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeSearch();
+        searchInput.blur();
+      }
+    });
+    document.addEventListener("click", function (e) {
+      if (searchRoot && !searchRoot.contains(e.target)) closeSearch();
+    });
+  }
+  if (searchToggleBtn) {
+    searchToggleBtn.addEventListener("click", function () {
+      if (searchRoot && searchRoot.classList.contains("is-open")) {
+        closeSearch();
+      } else {
+        focusSearch();
+      }
+    });
+  }
+  window.teseeSearch = {
+    focus: focusSearch,
+    close: closeSearch,
+    normalize: normalizeSearchPayload
+  };
+
+  // ---------- 键盘快捷键：g+d/s/p 跳转、/ 聚焦搜索、? 说明浮层 ----------
+  var SHORTCUT_ROUTES = { d: "/", s: "/settings", p: "/playback/records" };
+  var SHORTCUT_G_WINDOW_MS = 1200;
+  var pendingGAt = 0;
+  var shortcutsOverlay = document.getElementById("shortcuts-overlay");
+  var shortcutsOpenBtn = document.getElementById("shortcuts-open");
+  var shortcutsCloseBtn = document.getElementById("shortcuts-close");
+  var shortcutsReturnFocus = null;
+  function isEditableTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    var tag = (target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    return !!(target.closest && target.closest('[contenteditable="true"]'));
+  }
+  function openShortcuts() {
+    if (!shortcutsOverlay) return;
+    shortcutsReturnFocus = document.activeElement;
+    shortcutsOverlay.hidden = false;
+    if (shortcutsCloseBtn) shortcutsCloseBtn.focus();
+  }
+  function closeShortcuts() {
+    if (!shortcutsOverlay || shortcutsOverlay.hidden) return;
+    shortcutsOverlay.hidden = true;
+    if (shortcutsReturnFocus && typeof shortcutsReturnFocus.focus === "function") {
+      shortcutsReturnFocus.focus();
+    }
+  }
+  function toggleShortcuts() {
+    if (!shortcutsOverlay) return;
+    if (shortcutsOverlay.hidden) openShortcuts(); else closeShortcuts();
+  }
+  if (shortcutsOpenBtn) shortcutsOpenBtn.addEventListener("click", openShortcuts);
+  if (shortcutsCloseBtn) shortcutsCloseBtn.addEventListener("click", closeShortcuts);
+  if (shortcutsOverlay) {
+    shortcutsOverlay.addEventListener("click", function (e) {
+      if (e.target === shortcutsOverlay) closeShortcuts();
+    });
+  }
+  document.addEventListener("keydown", function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "Escape") {
+      closeShortcuts();
+      closeSearch();
+      pendingGAt = 0;
+      return;
+    }
+    // 输入框/文本域/下拉/可编辑区内不触发快捷键（含 / 与 ?，保证正常输入）
+    if (isEditableTarget(e.target)) return;
+    if (e.key === "/") {
+      e.preventDefault();
+      pendingGAt = 0;
+      focusSearch();
+      return;
+    }
+    if (e.key === "?" || (e.shiftKey && e.key === "/")) {
+      e.preventDefault();
+      pendingGAt = 0;
+      toggleShortcuts();
+      return;
+    }
+    if (shortcutsOverlay && !shortcutsOverlay.hidden) return;
+    var key = String(e.key || "").toLowerCase();
+    var now = Date.now();
+    if (pendingGAt && now - pendingGAt <= SHORTCUT_G_WINDOW_MS && SHORTCUT_ROUTES[key]) {
+      e.preventDefault();
+      pendingGAt = 0;
+      window.location.href = SHORTCUT_ROUTES[key];
+      return;
+    }
+    pendingGAt = key === "g" ? now : 0;
+  });
+  window.teseeShortcuts = { open: openShortcuts, close: closeShortcuts, toggle: toggleShortcuts };
 
   // ---------- 状态轮询：/api/status 每 30 秒，失败保留旧值 ----------
   var LEVEL_LABELS = { ok: "正常", running: "运行中", warn: "需注意", error: "异常" };
@@ -393,7 +776,12 @@
       name.textContent = item.name || "—";
       var meta = document.createElement("span");
       meta.className = "sys-meta";
-      meta.textContent = (item.status_label || "—") + (withCpu ? " · " + (item.cpu_limit_display || "—") : "");
+      var metaText = (item.status_label || "—") + (withCpu ? " · 上限 " + (item.cpu_limit_display || "—") : "");
+      if (item.stats_available) {
+        metaText += " · CPU " + (item.cpu_pct_display || "—") + " · 内存 " + (item.mem_pct_display || "—");
+        if (item.mem_alert) metaText += "（内存告警）";
+      }
+      meta.textContent = metaText;
       li.appendChild(dot); li.appendChild(name); li.appendChild(meta);
       return li;
     }

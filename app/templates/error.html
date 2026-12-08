@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0a101e">
+<meta name="color-scheme" content="dark light">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tesee">
@@ -11,16 +12,17 @@
 <link rel="apple-touch-icon" href="/static/icon.svg">
 <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
 <title>{{ status_code or 500 }} · Tesee</title>
-<link rel="stylesheet" href="/static/app.css?v=20261208-8">
+<script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}}catch(e){document.documentElement.dataset.theme="dark";}</script>
+<link rel="stylesheet" href="/static/app.css?v=20261208-9">
 <style>
-  .error-code { text-align: center; font-size: 72px; line-height: 1.05; font-weight: 800; letter-spacing: 2px; margin: 6px 0 2px; background: linear-gradient(90deg, #22d3ee, #2563eb); -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .error-title { text-align: center; font-size: 19px; font-weight: 700; margin: 8px 0 8px; color: #e7eef7; }
-  .error-message { text-align: center; color: #8fa3bf; font-size: 14px; margin: 0 0 6px; overflow-wrap: anywhere; }
-  .error-detail { text-align: center; color: #64748f; font-size: 12px; margin: 0 0 22px; overflow-wrap: anywhere; }
+  .error-code { text-align: center; font-size: 72px; line-height: 1.05; font-weight: 800; letter-spacing: 2px; margin: 6px 0 2px; background: linear-gradient(90deg, var(--accent-2), var(--accent-strong)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .error-title { text-align: center; font-size: 19px; font-weight: 700; margin: 8px 0 8px; color: var(--text); }
+  .error-message { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 6px; overflow-wrap: anywhere; }
+  .error-detail { text-align: center; color: var(--placeholder); font-size: 12px; margin: 0 0 22px; overflow-wrap: anywhere; }
   .error-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
   .error-actions .btn { min-height: 48px; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; }
-  .error-actions .btn-ghost { color: #8fa3bf; border-color: rgba(255,255,255,.25); }
-  .error-actions .btn-ghost:hover { color: #fff; border-color: #5285ea; }
+  .error-actions .btn-ghost { color: var(--muted); border-color: var(--sidebar-ghost-border); }
+  .error-actions .btn-ghost:hover { color: var(--text); border-color: var(--accent); }
   @media (max-width: 860px) {
     .error-code { font-size: 60px; }
     .error-actions .btn { min-height: 52px; font-size: 16px; }
@@ -53,6 +55,7 @@
     <a class="btn btn-ghost btn-block" href="/login">前往登录</a>
     <button class="btn btn-ghost btn-block" type="button" onclick="if (window.history.length > 1) { window.history.back(); } else { window.location.href = '/'; }">返回上一页</button>
   </div>
+  <p class="auth-version" data-app-version="1.0.0">Tesee v1.0.0</p>
 </div>
 </body>
 </html>

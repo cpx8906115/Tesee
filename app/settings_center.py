@@ -33,7 +33,6 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from itsdangerous import URLSafeTimedSerializer
 
 from .accounts import drive_account_statuses
 from .config import DEFAULT_SETTINGS, audit_source_var, is_sensitive_key
@@ -232,13 +231,43 @@ def _redirect_anchor(anchor: str, msg: str | None = None, err: str | None = None
     return RedirectResponse(url, status_code=303)
 
 
+def _current_session_id(request: Request) -> str:
+    from .security import parse_session_payload
+
+    payload = parse_session_payload(
+        request.app.state.session_secret, request.cookies.get(SESSION_COOKIE))
+    return payload.get("sid", "") if payload else ""
+
+
+def _session_store(request: Request) -> Any:
+    return getattr(request.app.state, "session_store", None)
+
+
 def _set_session(request: Request, response: RedirectResponse, username: str) -> RedirectResponse:
-    serializer = URLSafeTimedSerializer(request.app.state.session_secret, salt=SESSION_SALT)
+    """续期当前会话：sid 有效则保留（改名同步会话行），否则新建会话。"""
+    from .security import client_ip, make_session_cookie, ua_summary
+
+    session_id = _current_session_id(request)
+    store = _session_store(request)
+    if store is not None:
+        if session_id and store.validate(session_id) is not None:
+            store.rename(session_id, username)
+        else:
+            session_id = store.create(
+                username, ip=client_ip(request), ua=ua_summary(request))
     response.set_cookie(
-        SESSION_COOKIE, serializer.dumps({"u": username}),
+        SESSION_COOKIE,
+        make_session_cookie(request.app.state.session_secret, username, session_id),
         max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax", path="/",
     )
     return response
+
+
+def _kick_other_sessions(request: Request) -> int:
+    store = _session_store(request)
+    if store is None:
+        return 0
+    return store.delete_others(_current_session_id(request))
 
 
 def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
@@ -473,7 +502,8 @@ REDACTED = "__REDACTED__"
 SNAPSHOT_FORMAT = "tesee-settings-snapshot"
 _PBKDF2_EXPORT_ITER = 260_000
 
-_EXPORT_EXCLUDED = {"session_secret", "web_password_hash", "mp_subtitle_last_auto_date"}
+_EXPORT_EXCLUDED = {"session_secret", "web_password_hash", "mp_subtitle_last_auto_date",
+                    "last_backup_at"}
 _EXPORT_EXTRA_KEYS = {
     "scheduler_autostart", "subs_interval_sec", "radar_interval_sec",
     "unlock_per_run_max", "checkin_time", "guangya_phone",
@@ -513,7 +543,7 @@ _ENUM_VALUES: dict[str, tuple[str, ...]] = {
 _BOOL_KEYS = frozenset({
     "auto_unlock", "checkin_enabled", "tesee_scheduler_enabled", "scheduler_autostart",
     "tg_notify_enabled", "subtitle_auto_enabled", "mp_discover_douban_enabled",
-    "qb_archive_enabled",
+    "qb_archive_enabled", "prefetch_next_episode",
 } | set(TG_EVENT_KEYS.values()))
 _TIME_KEYS = {"daily_briefing_time", "checkin_time"}
 
@@ -800,6 +830,29 @@ async def settings_center_page(request: Request):
             if _snap else None)
     except Exception:
         settings_audit, latest_snapshot = [], None
+    # 会话列表（账户安全）/ 性能小面板 / 备份区（系统）
+    current_session_id = _current_session_id(request)
+    sessions_view: list[dict[str, Any]] = []
+    store = _session_store(request)
+    if store is not None:
+        for row in store.list_sessions():
+            sessions_view.append({
+                **row,
+                "is_current": str(row.get("id") or "") == current_session_id,
+            })
+    try:
+        from .perf import perf_summary
+
+        perf_view = perf_summary(
+            _db(request), getattr(request.app.state, "perf_metrics", None))
+    except Exception:
+        perf_view = {"requests_1h": 0, "avg_ms": None, "slow_1h": 0, "slow_top10": []}
+    try:
+        from .backup import list_backups
+
+        backups_view = list_backups(request.app.state.data_dir)
+    except Exception:
+        backups_view = []
     return _render(
         request, "settings.html",
         completeness=compute_completeness(settings, pan),
@@ -807,6 +860,8 @@ async def settings_center_page(request: Request):
         latest_snapshot=latest_snapshot,
         # 账户与安全
         current_username=_username(request),
+        sessions=sessions_view,
+        current_session_id=current_session_id,
         # 网盘账号
         pan=pan,
         hdhaven=_hdhaven_view(request, settings),
@@ -861,6 +916,7 @@ async def settings_center_page(request: Request):
         ua_fixed=sget(settings, "ua_fixed", ""),
         url_cache_expire=sget(settings, "url_cache_expire", "1800"),
         drive_min_interval_sec=sget(settings, "drive_min_interval_sec", "0.35"),
+        prefetch_next_episode=sget_bool(settings, "prefetch_next_episode", True),
         redia_ready=redia_runtime is not None,
         # 订阅
         s=_subs_view(settings),
@@ -871,6 +927,10 @@ async def settings_center_page(request: Request):
         log_level=sget(settings, "log_level", "INFO") or "INFO",
         log_levels=LOG_LEVELS,
         log_retention_days=sget_int(settings, "log_retention_days", 30),
+        perf=perf_view,
+        backup_password_set=is_set(settings, "backup_password"),
+        last_backup_at=sget(settings, "last_backup_at", ""),
+        backups=backups_view,
     )
 
 
@@ -879,7 +939,7 @@ async def settings_center_page(request: Request):
 # ---------------------------------------------------------------------------
 
 async def _change_password(settings: Any, current_password: str, new_password: str,
-                     confirm_password: str) -> tuple[bool, str]:
+                     confirm_password: str, request: Request | None = None) -> tuple[bool, str]:
     stored = sget(settings, "web_password_hash", "")
     # argon2 验证/哈希走线程池，避免低 CPU 容器上阻塞事件循环。
     if not await asyncio.to_thread(verify_password, current_password or "", stored):
@@ -889,6 +949,8 @@ async def _change_password(settings: Any, current_password: str, new_password: s
     if new_password != confirm_password:
         return False, "两次输入的新密码不一致"
     sset(settings, "web_password_hash", await asyncio.to_thread(hash_password, new_password))
+    if request is not None:
+        _kick_other_sessions(request)  # 改密码后删除其他会话
     return True, "密码已修改"
 
 
@@ -912,8 +974,17 @@ async def settings_security_save(request: Request, new_username: str = Form(""),
         if new_password != confirm_password:
             return _redirect_anchor("security", err="两次输入的新密码不一致")
         sset(settings, "web_password_hash", await asyncio.to_thread(hash_password, new_password))
-        return _set_session(request, _redirect_anchor("security", msg="账户已更新，密码已修改"), username)
+        _kick_other_sessions(request)  # 改密码后删除其他会话
+        return _set_session(request, _redirect_anchor("security", msg="账户已更新，密码已修改，其他会话已下线"), username)
     return _set_session(request, _redirect_anchor("security", msg="账户已更新"), username)
+
+
+@router.post("/settings/security/sessions/kick-others")
+async def settings_sessions_kick_others(request: Request):
+    """踢下线其他会话：删除除当前会话外的全部会话行。"""
+    removed = _kick_other_sessions(request)
+    return _redirect_anchor(
+        "security", msg=f"已踢下线其他会话（{removed} 个）" if removed else "没有其他会话")
 
 
 @router.post("/settings/password")
@@ -921,7 +992,7 @@ async def settings_password_compat(request: Request, current_password: str = For
                                    new_password: str = Form(""),
                                    confirm_password: str = Form("")):
     """兼容旧「修改密码」端点（语义与原主应用一致）。"""
-    ok, msg = await _change_password(_settings(request), current_password, new_password, confirm_password)
+    ok, msg = await _change_password(_settings(request), current_password, new_password, confirm_password, request=request)
     if not ok:
         return _redirect_anchor("security", err=msg)
     return _set_session(request, _redirect_anchor("security", msg=msg), _username(request))
@@ -964,7 +1035,7 @@ async def settings_legacy_submit(request: Request, tmdb_api_key: str = Form(""),
     if max_v is not None:
         sset(settings, "max_files_per_run", str(max_v))
     if new_password:
-        ok, msg = await _change_password(settings, current_password, new_password, confirm_password)
+        ok, msg = await _change_password(settings, current_password, new_password, confirm_password, request=request)
         if not ok:
             return _redirect_anchor("security", err=f"设置已保存，但密码修改失败：{msg}")
         return _set_session(
@@ -1087,7 +1158,8 @@ async def settings_notify_tg_test(request: Request):
 async def settings_playback_save(request: Request, url_cache_expire: str = Form("1800"),
                                  ua_strategy: str = Form("client"), ua_fixed: str = Form(""),
                                  drive_min_interval_sec: str = Form("0.35"),
-                                 tg_notify_fail_302: str | None = Form(None)):
+                                 tg_notify_fail_302: str | None = Form(None),
+                                 prefetch_next_episode: str | None = Form(None)):
     settings = _settings(request)
     try:
         expire = max(0, int(float(url_cache_expire or 1800)))
@@ -1102,6 +1174,7 @@ async def settings_playback_save(request: Request, url_cache_expire: str = Form(
     sset(settings, "ua_fixed", (ua_fixed or "").strip())
     sset(settings, "drive_min_interval_sec", str(max(0.3, interval)))
     sset(settings, "tg_notify_fail_302", "1" if tg_notify_fail_302 else "0")
+    sset(settings, "prefetch_next_episode", "1" if prefetch_next_episode else "0")
     runtime = getattr(request.app.state, "redia", None)
     if runtime is not None:
         try:
@@ -1227,6 +1300,12 @@ async def settings_system_save(request: Request):
     sset(settings, "max_files_per_run", str(max_v))
     sset(settings, "log_retention_days", str(retention))
     sset(settings, "log_level", level)
+    # 备份口令：填了才更新（加密落库）；勾选清除则置空（自动备份变明文）
+    backup_password = str(form.get("backup_password") or "")
+    if str(form.get("backup_password_clear") or ""):
+        sset_secret(settings, "backup_password", "")
+    elif backup_password:
+        sset_secret(settings, "backup_password", backup_password)
     scheduler_on = "1" if form.get("tesee_scheduler_enabled") else "0"
     sset(settings, "tesee_scheduler_enabled", scheduler_on)
     sset(settings, "scheduler_autostart", scheduler_on)
@@ -1237,6 +1316,79 @@ async def settings_system_save(request: Request):
     except Exception:
         pass
     return _redirect_anchor("system", msg="系统设置已保存（调度总开关重启后生效）")
+
+
+# ---------------------------------------------------------------------------
+# 整站备份（.tesee-backup：DB 快照 + 设置导出 + manifest，口令整包加密）
+# ---------------------------------------------------------------------------
+
+@router.post("/settings/system/backup/export")
+async def settings_backup_export(request: Request, password: str = Form("")):
+    """导出备份包下载。口令留空时用已保存的 backup_password（未保存则明文）。"""
+    from datetime import datetime, timezone
+
+    from .backup import build_backup_package
+
+    settings = _settings(request)
+    effective = password or sget_secret(settings, "backup_password")
+    package = await asyncio.to_thread(
+        build_backup_package,
+        _db(request).path, build_export(settings), effective or None)
+    sset(settings, "last_backup_at",
+         datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return Response(
+        content=package,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition":
+                 f'attachment; filename="tesee-backup-{stamp}.tesee-backup"'},
+    )
+
+
+@router.post("/settings/system/backup/run")
+async def settings_backup_run(request: Request):
+    """立即备份到服务器 data/backups/（与每日 03:30 自动备份同口径，保留 7 份）。"""
+    from .backup import BackupError, run_auto_backup
+
+    settings = _settings(request)
+    try:
+        result = await asyncio.to_thread(
+            run_auto_backup,
+            _db(request).path, request.app.state.data_dir, settings,
+            settings_export=build_export(settings))
+    except BackupError as exc:
+        return _redirect_anchor("system", err=f"备份失败：{exc}")
+    except Exception:
+        logger.exception("立即备份失败")
+        return _redirect_anchor("system", err="备份失败，请查看日志")
+    kind = "加密" if result.get("encrypted") else "明文"
+    return _redirect_anchor("system", msg=f"备份完成（{kind}）：{result.get('path', '')}")
+
+
+@router.post("/settings/system/backup/restore")
+async def settings_backup_restore(request: Request, file: UploadFile = File(...),
+                                  password: str = Form("")):
+    """恢复备份：解密校验 → 当前 DB 快照留底 → 替换 DB → 提示重启。"""
+    from .backup import BackupError, restore_backup
+
+    data = await file.read()
+    if len(data) > 512 * 1024 * 1024:
+        return _redirect_anchor("system", err="备份文件超过 512MB 上限")
+    if not data:
+        return _redirect_anchor("system", err="请选择备份文件")
+    db = _db(request)
+    try:
+        result = await asyncio.to_thread(
+            restore_backup, data, password or None, db.path,
+            request.app.state.data_dir / "backups", db)
+    except BackupError as exc:
+        return _redirect_anchor("system", err=f"恢复失败：{exc}")
+    except Exception:
+        logger.exception("备份恢复失败")
+        return _redirect_anchor("system", err="恢复失败，请查看日志")
+    return _redirect_anchor(
+        "system",
+        msg="恢复完成，恢复前快照已留底；请重启服务使全部运行时生效")
 
 
 # ---------------------------------------------------------------------------

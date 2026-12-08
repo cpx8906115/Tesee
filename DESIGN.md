@@ -377,3 +377,65 @@ the tests.
   update.
 - The playback proxy accelerates STRM items on supported drives; other
   items play through Emby exactly as they would without Tesee.
+
+## 12. Round 3: observability, security, backup, themes, and CI
+
+Round 3 (v1.0.0) added production-hardening features without changing the
+core pipelines:
+
+- **Connection pooling**: the playback proxy's upstream requests go
+  through the shared HTTP pool (`app/http_pool.py`, streaming via
+  `aiter_bytes`); the synchronous 115 client reuses one session and is
+  normalised onto `to_thread`; AI, notifications, subtitles, and the
+  assistant share the same pool.
+- **Slow-request observability** (`app/perf.py`): an ASGI middleware
+  times every request; requests slower than 2 s are recorded in the
+  `slow_requests` table (query strings are never stored).
+  `GET /api/perf-summary` reports the last hour's request count, average
+  latency, and slowest paths; the dashboard system card shows the
+  slow-request count, and Settings → System carries a performance panel.
+- **Live container resources**: Docker stats are merged into the system
+  card (15-second cache) with per-container CPU/memory percentages;
+  memory above 90 % counts as abnormal. Without a Docker socket the
+  section degrades away silently.
+- **Playback prefetch**: after a successful play, the next episode's
+  direct link is prefetched into the link cache in the background
+  (`prefetch_next_episode`, on by default); playback records mark
+  `prefetch_hit` so the effect is measurable.
+- **Login rate limiting and server sessions** (`app/security.py`): five
+  failed logins from one IP lock it for 10 minutes (persisted in
+  `login_attempts`, audited; the client IP prefers
+  `CF-Connecting-IP`, then `X-Forwarded-For`). Sessions are stored in
+  the `sessions` table with a 30-second validation cache; the security
+  settings list sessions and can revoke them, and changing the password
+  invalidates other sessions. Cookies issued before this change carry
+  no session id and require one fresh login.
+- **Security headers**: page responses send `X-Content-Type-Options:
+  nosniff`, `Referrer-Policy`, `X-Frame-Options`, and a tightened CSP
+  (`script-src` still allows inline scripts for the existing inline
+  snippets; everything else is locked down). The playback proxy listener
+  is a separate app and is unaffected.
+- **Backup and restore** (`app/backup.py`): a `.tesee-backup` package
+  bundles a consistent SQLite snapshot, a redacted settings export, and
+  a manifest; with a backup passphrase set, the whole package is
+  encrypted (PBKDF2 + Fernet). Restoring snapshots the current data
+  first. An automatic backup runs daily at 03:30 and keeps the last 7
+  copies; without a passphrase the package is plaintext and the UI says
+  so. The system card shows the last backup time.
+- **Global search** (`app/search.py`): `GET /api/search` returns grouped
+  results across subscriptions, archive history, tasks, settings, and
+  playback records; the top-bar search box debounces input and supports
+  keyboard navigation.
+- **Themes and shortcuts**: dark/light themes cover the whole UI via
+  CSS variables (a test asserts no hard-coded colours remain); the
+  preference lives in `localStorage` plus a cookie read before first
+  paint, and syncs through `GET/POST /api/prefs/theme`. Shortcuts:
+  `g d` / `g s` / `g p`, `/`, and `?` for the help overlay; they never
+  fire while typing in form fields.
+- **Versioning and CI**: `__version__` is `1.0.0` (shown in the footer
+  and system card); `CHANGELOG.md` is bilingual and follows Keep a
+  Changelog with Semantic Versioning. GitHub Actions runs the full
+  pytest suite on Python 3.12 (`.github/workflows/ci.yml`, including
+  workflow-YAML validation) and, on `v*` tags, builds and publishes
+  `linux/amd64` + `linux/arm64` images to GHCR
+  (`.github/workflows/docker.yml`).

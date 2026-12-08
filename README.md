@@ -65,6 +65,10 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 - The assistant uses a hard-coded tool allowlist. Read-only tools run directly. Anything that changes state — creating a subscription, triggering a poll, starting subtitle completion — only produces a confirmation card; nothing happens until you confirm it in the page.
 - If no AI model is configured, or a model call fails, the assistant falls back to keyword routing for common requests. Conversation history is stored locally.
 
+### 2.8 Themes, global search, and keyboard shortcuts
+
+The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings Center, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
+
 ## 3. Architecture at a glance
 
 Tesee is a single Python application (FastAPI) with background schedulers running in the same process. All state lives in one SQLite database under the data directory; secrets are encrypted with a key file kept beside the database.
@@ -139,24 +143,58 @@ MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 812
 
 Open `http://127.0.0.1:8120` and follow the same first-time setup. The playback proxy listener (8131) starts with the application when a playback server is configured.
 
+## 镜像拉取 / Pull the prebuilt image (GHCR)
+
+Release images are published to the GitHub Container Registry (GHCR) for `linux/amd64` and `linux/arm64`. Pushing a `v*` tag (for example `v1.0.0`) makes GitHub Actions build and publish them automatically:
+
+```bash
+docker pull ghcr.io/cpx8906115/tesee:latest
+# or pull a specific version
+docker pull ghcr.io/cpx8906115/tesee:v1.0.0
+```
+
+With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
+
+```yaml
+services:
+  tesee:
+    image: ghcr.io/cpx8906115/tesee:latest
+    container_name: Tesee
+    restart: unless-stopped
+    ports:
+      - "8120:8120"
+      - "8131:8131"
+    volumes:
+      - ./data:/data
+      - /srv/media:/media
+```
+
+The current version is v1.0.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+
 ## 5. Configuration: the Settings Center
 
 All configuration lives on one page, `/settings`, organised into eight groups. An anchor bar at the top jumps between groups, a search box filters settings by keyword, and a completion checklist shows what is still missing. Secret fields (API keys, tokens, cookies, passwords) are stored encrypted, are shown only as “set / not set”, and are left unchanged when submitted empty. One copy of each secret is shared by every module that needs it — for example, the TMDB key, the Telegram bot, and the 115 session are configured once and reused everywhere.
 
 | # | Group | Anchor | What you configure |
 |---|---|---|---|
-| 1 | Account & security | `/settings#security` | Administrator username and password change. First-time password setup happens at `/setup`. |
+| 1 | Account & security | `/settings#security` | Administrator username and password change; login rate limiting (5 failures from one IP locks it for 10 minutes); server-side session list with sign-out (changing the password invalidates other sessions). First-time password setup happens at `/setup`. |
 | 2 | Cloud drive accounts | `/settings#pan-accounts` | 115 (QR login), Guangya (SMS or QR login), and 123 (QR, SMS, or password login) sessions; resource-source accounts (HDHaven, Juying) with a “test connection” action for each. |
 | 3 | Media services | `/settings#media` | TMDB API key (required for recognition and discovery); optional AI gateway (base URL, model, API key) using an OpenAI-compatible chat API; Emby server URL and API key. |
 | 4 | Downloader | `/settings#downloader` | qBittorrent connection (URL, username, password); whether completed `tesee`-category downloads are archived automatically; subtitle completion (OpenSubtitles API key and optional account credentials, preferred languages, daily-run switch and caps). |
 | 5 | Notifications | `/settings#notify` | Telegram bot token and chat ID (for example `123456789`), optional allowlist of Telegram user IDs for bot commands, per-event notification switches (archive, unlock, transfer, new candidate, subtitle, download, library scan, playback), a test-send button, and the daily briefing time. |
-| 6 | Playback | `/settings#playback` | Direct-link cache lifetime, user-agent strategy (`client` recommended, or `fixed` with a fixed UA string), and the minimum interval between cloud-drive requests. The playback proxy server entries themselves are managed on the Playback page (`/playback`). |
+| 6 | Playback | `/settings#playback` | Direct-link cache lifetime, user-agent strategy (`client` recommended, or `fixed` with a fixed UA string), the minimum interval between cloud-drive requests, and the playback prefetch switch (after a successful play, the next episode's direct link is prefetched in the background). The playback proxy server entries themselves are managed on the Playback page (`/playback`). |
 | 7 | Subscriptions | `/settings#subs` | Unlock gating (`auto_unlock`, per-run cap, daily cap, per-item point cap); candidate scoring weights and source priority; transfer retry limits and backoff; radar channels; check-in switch and time; polling intervals. |
-| 8 | System | `/settings#system` | Archive polling interval and maximum files per run; the master switch for subscription schedulers; log level and log retention days. |
+| 8 | System | `/settings#system` | Archive polling interval and maximum files per run; the master switch for subscription schedulers; log level and retention days; data backup (export/restore and daily automatic backups); and the performance panel (requests in the last hour, average latency, slow requests). |
 
 Older bookmarks still work: legacy settings URLs redirect (HTTP 303) to the matching group above, preserving status messages.
 
 Settings can be exported and imported from the Settings Center. Exports redact secrets by default, or encrypt them with a passphrase you choose; imports validate every item, take an automatic snapshot first, and can be rolled back. Details are in the [User Guide](docs/USER_GUIDE.md#6-settings-export-import-and-rollback).
+
+**Backup and restore** (Settings → System): export a `.tesee-backup` package in one click (a consistent database snapshot plus a redacted settings export and a manifest; set a backup passphrase to encrypt the whole package). Restoring takes an automatic snapshot of the current data first, and a daily automatic backup runs at 03:30 keeping the last 7 copies. Backups do not include `secret.key` — keep the data directory safe separately (see the backup chapter of the User Guide).
+
+**Security**: failed logins are rate-limited per IP; sessions are stored server-side and can be reviewed and revoked under Account & security; page responses carry security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, and a tightened CSP).
+
+**Performance panel** (Settings → System): requests slower than 2 seconds are recorded automatically, and the panel shows the request count, average latency, and slowest requests of the last hour; the dashboard system card mirrors the slow-request count, live container CPU/memory usage, and the time of the last backup.
 
 ## 6. Cloud drive binding
 
@@ -214,6 +252,8 @@ A status bar stays at the top of every page. It shows the current location (grou
 
 The dashboard leads with one system card (host load and memory, storage, container state where available, extraction progress where available, proxy connectivity, and Tesee's own runtime summary), followed by compact counters for archiving, sync, rapid transfer, subscriptions, and playback, and a merged timeline of recent archive, unlock, transfer, and playback activity.
 
+The right side of the status bar also carries the theme toggle (dark/light), the global search box, and the shortcuts entry point: search returns grouped results across subscriptions, archives, tasks, settings, and playback records, with `↑`/`↓` to select and `Enter` to jump; `g d` / `g s` / `g p` jump to the dashboard, Settings Center, and playback records, `/` focuses search, and `?` opens the shortcut help overlay (also linked in the footer).
+
 On narrow screens (phones), the sidebar becomes a drawer opened from the status bar, cards stack in a single column, tables remain readable, and touch targets stay comfortably large. The login and first-setup pages are intentionally plain: a centred card with the Tesee wordmark.
 
 ## 10. FAQ
@@ -269,6 +309,8 @@ Run the test suite:
 
 The tests are fully mocked: they need no network access and no real credentials, and they never contact TMDB, Emby, cloud drives, or Telegram. Please keep it that way — new tests should mock external services, and any test that needs a secret should use an obvious placeholder such as `test-token`.
 
+CI (GitHub Actions) runs the full pytest suite on Python 3.12 for every push and pull request and validates the workflow YAML syntax; pushing a `v*` tag builds `linux/amd64` and `linux/arm64` images and publishes them to GHCR (see “Pull the prebuilt image”). Versions follow Semantic Versioning; see [CHANGELOG.md](CHANGELOG.md).
+
 Useful entry points when reading the code: `app/main.py` (web layer and startup), `app/watcher.py` and `app/recognize.py` (archiving pipeline), `app/syncer.py` (STRM sync), `app/rapid.py` (115 rapid transfer), `app/tesee/` (subscriptions), `app/redia/` (playback proxy), `app/mp/` (discovery, subtitles, downloads, assistant), and `app/settings_center.py` (the eight settings groups). See [DESIGN.md](DESIGN.md) for how these fit together.
 
 ## 12. Documentation
@@ -277,6 +319,7 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 - [用户手册（简体中文）](docs/USER_GUIDE.zh-CN.md) — the same guide in Chinese.
 - [Architecture (DESIGN.md)](DESIGN.md) — module design, data flow, security model, and caching design.
 - [简体中文 README](README.zh-CN.md) — this document in Chinese.
+- [Changelog (CHANGELOG.md)](CHANGELOG.md) — release history, bilingual.
 
 ## 13. Acknowledgements, disclaimer, and license
 

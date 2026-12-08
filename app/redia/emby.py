@@ -23,7 +23,9 @@ import httpx
 
 from ..emby_item_cache import item_cache_key, shared_item_cache
 
-GET_ITEM_FIELDS = "Path,MediaSources"
+GET_ITEM_FIELDS = (
+    "Path,MediaSources,SeriesId,SeasonId,SeriesName,ParentIndexNumber,IndexNumber,Type"
+)
 
 
 class EmbyError(Exception):
@@ -89,6 +91,43 @@ class EmbyClient:
 
         key = item_cache_key(self.base, str(item_id), GET_ITEM_FIELDS)
         return await shared_item_cache.get_or_fetch(key, _fetch)
+
+    async def get_next_episode(self, item: dict) -> dict | None:
+        """同剧下一集条目（跨季按 (季, 集) 排序取后继）；无下一集返回 None。
+
+        供播放预热使用：一次 Shows/Episodes 查询拉全剧集列表（字段
+        含 Path/MediaSources），本地排序定位下一集。
+        """
+        series_id = str(item.get("SeriesId") or "")
+        if not series_id:
+            return None
+        try:
+            cur_season = int(item.get("ParentIndexNumber") or 0)
+            cur_episode = int(item.get("IndexNumber") or 0)
+        except (TypeError, ValueError):
+            return None
+        data = await self._get_json(
+            f"/emby/Shows/{series_id}/Episodes",
+            params={"Fields": GET_ITEM_FIELDS, "api_key": self.api_key},
+        )
+        episodes = data.get("Items") if isinstance(data, dict) else None
+        if not isinstance(episodes, list):
+            return None
+        ordered: list[tuple[int, int, dict]] = []
+        for ep in episodes:
+            if not isinstance(ep, dict):
+                continue
+            try:
+                season = int(ep.get("ParentIndexNumber") or 0)
+                number = int(ep.get("IndexNumber") or 0)
+            except (TypeError, ValueError):
+                continue
+            ordered.append((season, number, ep))
+        ordered.sort(key=lambda entry: (entry[0], entry[1]))
+        for season, number, ep in ordered:
+            if (season, number) > (cur_season, cur_episode):
+                return ep
+        return None
 
     async def resolve_user(self, token: str) -> str:
         """用请求携带的令牌解析用户名；失败返回空串（不阻断播放）。"""

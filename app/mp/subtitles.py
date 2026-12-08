@@ -364,11 +364,13 @@ class OpenSubtitlesProvider:
                     method, url, params=params or {}, json=json_body,
                     headers=self._headers(auth=auth),
                 )
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                return await client.request(
-                    method, url, params=params or {}, json=json_body,
-                    headers=self._headers(auth=auth),
-                )
+            from ..http_pool import get_shared_client
+
+            client = get_shared_client("mp-subtitles", timeout=20.0)
+            return await client.request(
+                method, url, params=params or {}, json=json_body,
+                headers=self._headers(auth=auth), timeout=20.0,
+            )
         except httpx.HTTPError:
             raise SubtitleError("OpenSubtitles 网络请求失败") from None
 
@@ -454,8 +456,12 @@ class OpenSubtitlesProvider:
             if self._client is not None:
                 file_resp = await self._client.get(link, headers={"User-Agent": self.user_agent})
             else:
-                async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-                    file_resp = await client.get(link, headers={"User-Agent": self.user_agent})
+                from ..http_pool import get_shared_client
+
+                client = get_shared_client(
+                    "mp-subtitles-dl", timeout=30.0, follow_redirects=True)
+                file_resp = await client.get(
+                    link, headers={"User-Agent": self.user_agent}, timeout=30.0)
         except httpx.HTTPError:
             raise SubtitleError("字幕文件下载失败") from None
         if file_resp.status_code >= 400 or not file_resp.content:

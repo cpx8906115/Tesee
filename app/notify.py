@@ -120,8 +120,10 @@ async def emby_refresh(
         if client is not None:
             resp = await client.post(url, headers=headers)
         else:
-            async with httpx.AsyncClient(timeout=15.0) as own:
-                resp = await own.post(url, headers=headers)
+            from .http_pool import get_shared_client
+
+            own = get_shared_client("notify", timeout=15.0)
+            resp = await own.post(url, headers=headers, timeout=15.0)
         return resp.status_code in (200, 204)
     except Exception:
         return False
@@ -141,8 +143,10 @@ async def tg_send(
         if client is not None:
             resp = await client.post(url, json=payload)
         else:
-            async with httpx.AsyncClient(timeout=15.0) as own:
-                resp = await own.post(url, json=payload)
+            from .http_pool import get_shared_client
+
+            own = get_shared_client("notify", timeout=15.0)
+            resp = await own.post(url, json=payload, timeout=15.0)
         if resp.status_code != 200:
             return False
         try:

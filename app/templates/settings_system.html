@@ -13,10 +13,59 @@
         </select>
       </label>
       <label data-search="log_retention_days 日志保留天数">日志保留天数<input name="log_retention_days" type="number" min="0" value="{{ log_retention_days }}"></label>
+      <label data-search="backup_password 备份口令 加密 backup">备份口令（{% if backup_password_set %}已设置，留空不改{% else %}未设置{% endif %}）<input name="backup_password" type="password" autocomplete="new-password" placeholder="设了则备份整包加密"></label>
+      <label class="check" data-search="backup_password_clear 清除备份口令"><input type="checkbox" name="backup_password_clear" value="1"> 清除备份口令（自动备份将变为明文快照）</label>
     </div>
-    <p class="hint">日志级别保存后立即应用于本进程日志；追更调度总开关在重启后生效。</p>
+    <p class="hint">日志级别保存后立即应用于本进程日志；追更调度总开关在重启后生效。{% if not backup_password_set %}未设备份口令：自动备份为明文快照（含全部数据），请妥善保管备份目录。{% endif %}</p>
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存系统设置</button>
+    </div>
+  </form>
+
+  <h3 data-search="性能 慢请求 请求数 perf slow">性能（近 1 小时）</h3>
+  <div class="form-grid" data-search="perf requests_1h avg_ms slow_1h 慢请求">
+    <p class="muted">请求数：<strong>{{ perf.requests_1h }}</strong> · 平均耗时：<strong>{% if perf.avg_ms is not none %}{{ perf.avg_ms }} ms{% else %}—{% endif %}</strong> · 慢请求（&gt;2 秒）：<strong>{{ perf.slow_1h }}</strong></p>
+  </div>
+  {% if perf.slow_top10 %}
+  <ul class="audit-list">
+    {% for row in perf.slow_top10 %}
+    <li><code>{{ row.method }} {{ row.path }}</code> <span class="muted small">{{ row.count }} 次 · 最大 {{ row.max_ms }} ms · 平均 {{ row.avg_ms }} ms</span></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">近 1 小时无慢请求。</p>
+  {% endif %}
+
+  <h3 data-search="整站备份 恢复 backup restore tesee-backup">整站备份与恢复</h3>
+  <p class="hint">备份包（.tesee-backup）含数据库快照与设置导出；每日 03:30 自动备份到服务器并保留 7 份。最近备份：{{ last_backup_at or "尚无" }}。{% if not backup_password_set %}未设备份口令时备份为明文，含全部数据，请妥善保管。{% endif %}</p>
+  <form method="post" action="/settings/system/backup/export" class="form">
+    <div class="form-grid">
+      <label data-search="备份 导出 口令 password">导出备份口令（留空用已保存口令，未保存则明文）<input name="password" type="password" autocomplete="new-password"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">导出备份包</button>
+    </div>
+  </form>
+  <form method="post" action="/settings/system/backup/run">
+    <div class="btn-row">
+      <button class="btn" type="submit">立即备份到服务器</button>
+    </div>
+  </form>
+  {% if backups %}
+  <ul class="audit-list">
+    {% for b in backups %}
+    <li><code>{{ b.name }}</code> <span class="muted small">{{ b.modified_at }} · {{ b.size }} 字节{% if b.encrypted %} · 已加密{% else %} · 明文{% endif %}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form method="post" action="/settings/system/backup/restore" enctype="multipart/form-data" class="form">
+    <div class="form-grid">
+      <label data-search="恢复 上传 备份文件 restore file">恢复备份文件<input name="file" type="file" accept=".tesee-backup" required></label>
+      <label data-search="恢复 口令 解密 password">恢复口令（加密备份时填写）<input name="password" type="password" autocomplete="off"></label>
+    </div>
+    <p class="hint">恢复前会自动快照当前数据库到 data/backups/pre-restore-*.db；恢复完成后请重启服务。</p>
+    <div class="btn-row">
+      <button class="btn" type="submit">恢复备份</button>
     </div>
   </form>
 

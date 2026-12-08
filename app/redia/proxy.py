@@ -64,13 +64,27 @@ class ProxyContext:
     http_client_factory: Callable[[], httpx.AsyncClient] | None = None
     tg_notify: Callable[[str], Awaitable[bool]] | None = None
 
-    def new_client(self) -> httpx.AsyncClient:
+    def acquire_client(self) -> tuple[httpx.AsyncClient, bool]:
+        """取上游客户端 → (client, owned)。owned=True 时用完须关闭。
+
+        生产路径走 http_pool 共享连接池（流式透传复用连接，不逐请求
+        建连）；注入 http_client_factory（测试）时按工厂新建并由调用方关闭。
+        """
         if self.http_client_factory is not None:
-            return self.http_client_factory()
-        return httpx.AsyncClient(
+            return self.http_client_factory(), True
+        from ..http_pool import get_shared_client
+
+        client = get_shared_client(
+            "redia-proxy",
             timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0),
             follow_redirects=False, trust_env=False,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10,
+                                keepalive_expiry=30.0),
         )
+        return client, False
+
+    def new_client(self) -> httpx.AsyncClient:
+        return self.acquire_client()[0]
 
 
 def _error_response(server: dict, request: Request, detail: str = "") -> Any:
@@ -127,6 +141,7 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
                 cloud_path=getattr(decision, "cloud_path", "") if decision else "",
                 duration_ms=duration_ms,
                 error=error or (getattr(decision, "error", "") if decision else ""),
+                prefetch_hit=1 if (decision and getattr(decision, "prefetch_hit", False)) else 0,
             )
         except Exception:
             logger.exception("播放记录落库失败")
@@ -139,7 +154,25 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
         except Exception:
             logger.exception("TG 通知失败")
 
-    async def _forward(request: Request) -> Any:
+    def _schedule_prefetch(item_id: str, request: Request) -> None:
+        """播放成功后后台预热下一集（失败静默，不影响当前播放）。"""
+        prefetch = getattr(ctx.resolver, "prefetch_next", None)
+        if not callable(prefetch) or not item_id:
+            return
+        ua = request.headers.get("user-agent", "")
+
+        async def _run() -> None:
+            try:
+                await prefetch(server, item_id, ua)
+            except Exception:
+                logger.debug("播放预热失败（已静默）", exc_info=True)
+
+        try:
+            asyncio.ensure_future(_run())
+        except Exception:
+            pass
+
+    async def _forward(request: Request, item_id: str = "") -> Any:
         url = f"{backend}{request.url.path}"
         if request.url.query:
             url = f"{url}?{request.url.query}"
@@ -151,14 +184,18 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
         )
         headers["X-Forwarded-Host"] = request.headers.get("host", "")
         headers["X-Forwarded-Proto"] = request.url.scheme or "http"
-        client = ctx.new_client()
+        client, owned = ctx.acquire_client()
         try:
             req = client.build_request(
                 request.method, url, headers=headers, content=request.stream())
             resp = await client.send(req, stream=True)
         except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError):
-            await client.aclose()
+            if owned:
+                await client.aclose()
             return _error_response(server, request)
+        # 代理播放成功（上游 2xx/206）：后台预热下一集
+        if item_id and 200 <= resp.status_code < 300:
+            _schedule_prefetch(item_id, request)
         response_headers = _filter_headers(resp.headers)
 
         async def _body():
@@ -167,7 +204,8 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
                     yield chunk
             finally:
                 await resp.aclose()
-                await client.aclose()
+                if owned:
+                    await client.aclose()
 
         return StreamingResponse(_body(), status_code=resp.status_code,
                                  headers=response_headers)
@@ -190,6 +228,7 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
         duration_ms = int((time.monotonic() - started) * 1000)
         if decision.action == "redirect":
             _record(item_id, decision, "redirect", request, user_name, duration_ms)
+            _schedule_prefetch(item_id, request)
             return RedirectResponse(decision.url, status_code=302,
                                     headers={"Cache-Control": "no-store"})
         if decision.action == "failed":
@@ -202,10 +241,10 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
                     f"Tesee 直链失败：{decision.item_name or item_id}"
                     f"（{decision.drive} {decision.cloud_path}）{decision.error}"))
             if fallback_proxy:
-                return await _forward(request)
+                return await _forward(request, item_id=item_id)
             return _error_response(server, request, decision.error)
         _record(item_id, decision, "proxy", request, user_name, duration_ms)
-        return await _forward(request)
+        return await _forward(request, item_id=item_id)
 
     async def ws_handler(websocket: WebSocket) -> None:
         await websocket.accept()

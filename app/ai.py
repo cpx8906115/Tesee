@@ -143,8 +143,12 @@ class AIClient:
             if self._client is not None:
                 resp = await self._client.post(url, json=payload, headers=headers)
             else:
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    resp = await client.post(url, json=payload, headers=headers)
+                # 共享连接池复用连接（低频调用也不必每次握手）
+                from .http_pool import get_shared_client
+
+                client = get_shared_client("ai-parse", timeout=30.0)
+                resp = await client.post(url, json=payload, headers=headers,
+                                         timeout=30.0)
             if resp.status_code != 200:
                 return None
             data = resp.json()

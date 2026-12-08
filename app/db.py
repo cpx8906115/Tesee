@@ -231,6 +231,7 @@ CREATE TABLE IF NOT EXISTS redia_play_records (
     cloud_path   TEXT,
     duration_ms  INTEGER,
     error        TEXT,
+    prefetch_hit INTEGER DEFAULT 0,
     created      TEXT
 );
 
@@ -614,6 +615,34 @@ CREATE TABLE IF NOT EXISTS settings_snapshots (
 CREATE INDEX IF NOT EXISTS idx_settings_audit_ts ON settings_audit(ts);
 CREATE INDEX IF NOT EXISTS idx_settings_audit_key ON settings_audit(key, ts);
 CREATE INDEX IF NOT EXISTS idx_settings_snapshots_ts ON settings_snapshots(ts);
+
+-- 后端优化：慢请求观测 / 登录限流 / 服务端会话（app.perf / app.security）
+CREATE TABLE IF NOT EXISTS slow_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    method TEXT,
+    path TEXT,
+    duration_ms REAL,
+    status_code INTEGER,
+    created TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_slow_requests_created ON slow_requests(created);
+CREATE INDEX IF NOT EXISTS idx_slow_requests_path ON slow_requests(path);
+CREATE TABLE IF NOT EXISTS login_attempts (
+    ip TEXT PRIMARY KEY,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    locked_until REAL NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    username TEXT,
+    created_at TEXT,
+    ip TEXT,
+    ua TEXT,
+    last_seen TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
 """
 
 _TASK_FIELDS = (
@@ -780,6 +809,7 @@ _REDIA_PLAY_FIELDS = (
     "cloud_path",
     "duration_ms",
     "error",
+    "prefetch_hit",
 )
 
 
@@ -1162,6 +1192,9 @@ class Database:
                 "retry_count": "INTEGER NOT NULL DEFAULT 0",
                 "next_retry_at": "TEXT NOT NULL DEFAULT ''",
             },
+            "redia_play_records": {
+                "prefetch_hit": "INTEGER DEFAULT 0",
+            },
         }
         with self.connection() as conn:
             for table, columns in additions.items():
@@ -1458,7 +1491,7 @@ class Database:
             if key not in merged:
                 continue
             value = merged[key]
-            if key in ("server_id", "duration_ms"):
+            if key in ("server_id", "duration_ms", "prefetch_hit"):
                 values[key] = None if value is None or value == "" else int(value)
             else:
                 values[key] = None if value is None else str(value)

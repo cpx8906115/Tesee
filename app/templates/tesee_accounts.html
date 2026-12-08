@@ -178,7 +178,7 @@
       startBtn.disabled = true; statusEl.textContent = "正在生成二维码…";
       postJSON("/tesee/accounts/" + pan + "/qr/start").then(function (d) {
         if (!d.ok) { statusEl.textContent = d.error || "生成二维码失败"; startBtn.disabled = false; return; }
-        svgEl.innerHTML = '<span style="display:inline-block;background:#fff;padding:10px;border-radius:10px;line-height:0">' + (d.qr_svg || "") + "</span>";
+        svgEl.innerHTML = '<span style="display:inline-block;background:var(--qr-bg);padding:10px;border-radius:10px;line-height:0">' + (d.qr_svg || "") + "</span>";
         statusEl.textContent = d.message || "等待扫码…";
         startBtn.textContent = "重新生成二维码"; startBtn.disabled = false;
         poll(d.session_id);

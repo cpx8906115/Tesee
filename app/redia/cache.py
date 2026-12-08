@@ -27,6 +27,20 @@ class DirectUrlCache:
         self.default_expire = float(default_expire)
         self._inflight: dict[str, asyncio.Task] = {}
         self._lock = asyncio.Lock()
+        # 预热标记：由播放预热写入的缓存键集合（内存态；命中消费一次后清除，
+        # 进程重启后标记丢失但缓存条目仍在，仅影响 prefetch_hit 统计）。
+        self._prefetched: set[str] = set()
+
+    def mark_prefetched(self, drive: str, cloud_path: str, ua: str) -> None:
+        self._prefetched.add(cache_key(drive, cloud_path, ua))
+
+    def consume_prefetched(self, drive: str, cloud_path: str, ua: str) -> bool:
+        """该键是否为预热写入（命中即消费标记，重复播放不再重复计数）。"""
+        key = cache_key(drive, cloud_path, ua)
+        if key in self._prefetched:
+            self._prefetched.discard(key)
+            return True
+        return False
 
     def get(self, drive: str, cloud_path: str, ua: str) -> str | None:
         row = self.db.redia_cache_get(cache_key(drive, cloud_path, ua))
@@ -79,4 +93,6 @@ class DirectUrlCache:
     ) -> str:
         direct = await fetch()
         self.set(drive, cloud_path, ua, direct)
+        # 正常取链写入后不再是「预热条目」（预热路径在取链完成后单独标记）
+        self._prefetched.discard(cache_key(drive, cloud_path, ua))
         return direct.url

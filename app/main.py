@@ -2345,23 +2345,30 @@ def _serializer(secret: str) -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(secret, salt=SESSION_SALT)
 
 
-def make_session_cookie(secret: str, username: str) -> str:
-    return _serializer(secret).dumps({"u": username})
+def make_session_cookie(secret: str, username: str, session_id: str = "") -> str:
+    """签名会话 cookie：载荷含用户名与服务端会话 id（sid）。"""
+    from .security import make_session_cookie as _make
+
+    return _make(secret, username, session_id)
 
 
 def parse_session_cookie(secret: str, value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        data = _serializer(secret).loads(value, max_age=COOKIE_MAX_AGE)
-    except (SignatureExpired, BadSignature):
-        return None
-    except Exception:
-        return None
-    if isinstance(data, dict):
-        user = data.get("u")
-        return user if isinstance(user, str) and user else None
-    return None
+    from .security import parse_session_payload
+
+    payload = parse_session_payload(secret, value)
+    return payload["u"] if payload else None
+
+
+def _session_payload(request: Request) -> dict[str, str] | None:
+    from .security import parse_session_payload
+
+    return parse_session_payload(
+        request.app.state.session_secret, request.cookies.get(SESSION_COOKIE))
+
+
+def _current_session_id(request: Request) -> str:
+    payload = _session_payload(request)
+    return payload.get("sid", "") if payload else ""
 
 
 _PUBLIC_PATHS = {"/healthz", "/login", "/setup", "/favicon.ico", "/sw.js"}
@@ -2375,11 +2382,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
         settings = request.app.state.settings
         if not sget(settings, "web_password_hash", ""):
             return RedirectResponse("/setup", status_code=303)
-        user = parse_session_cookie(request.app.state.session_secret,
-                                    request.cookies.get(SESSION_COOKIE))
+        payload = _session_payload(request)
         expected = sget(settings, "web_username", "")
-        if user != expected:
+        if payload is None or payload.get("u") != expected:
             return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
+        # 服务端会话校验：sid 必须在 sessions 表中有效（30 秒缓存）。
+        # 无 sid 的旧 cookie 视为未登录——升级后重新登录一次即可，
+        # 保证改密码/踢下线能真正失效全部旧会话。
+        session_store = getattr(request.app.state, "session_store", None)
+        if session_store is not None:
+            sid = payload.get("sid", "")
+            if not sid or session_store.validate(sid) != expected:
+                return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
         return await call_next(request)
 
 
@@ -2428,6 +2442,32 @@ class CacheHeadersMiddleware:
 # ---------------------------------------------------------------------------
 # 后台轮询
 # ---------------------------------------------------------------------------
+
+async def _backup_scheduler_loop(app: FastAPI) -> None:
+    """每日 03:30 自动备份到 data/backups/（保留 7 份；口令取 backup_password）。"""
+    from .backup import next_auto_backup_run, run_auto_backup
+
+    while True:
+        now = datetime.now().astimezone()
+        target = next_auto_backup_run(now)
+        wait = max(1.0, (target - now).total_seconds())
+        await asyncio.sleep(min(wait, 3600.0))
+        if datetime.now().astimezone() < target:
+            continue
+        try:
+            from .settings_center import build_export
+
+            export_doc = build_export(app.state.settings)
+            result = await asyncio.to_thread(
+                run_auto_backup,
+                app.state.db.path, app.state.data_dir, app.state.settings,
+                settings_export=export_doc)
+            logger.info("自动备份完成：%s", result.get("path"))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("自动备份失败")
+
 
 async def _watcher_loop(app: FastAPI) -> None:
     while True:
@@ -2491,8 +2531,17 @@ def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
 
 
 def _set_session(request: Request, response: RedirectResponse, username: str) -> RedirectResponse:
+    """新建服务端会话并下发带 sid 的签名 cookie。"""
+    from .security import client_ip, ua_summary
+
+    session_id = ""
+    session_store = getattr(request.app.state, "session_store", None)
+    if session_store is not None:
+        session_id = session_store.create(
+            username, ip=client_ip(request), ua=ua_summary(request))
     response.set_cookie(
-        SESSION_COOKIE, make_session_cookie(request.app.state.session_secret, username),
+        SESSION_COOKIE,
+        make_session_cookie(request.app.state.session_secret, username, session_id),
         max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax", path="/",
     )
     return response
@@ -2501,6 +2550,46 @@ def _set_session(request: Request, response: RedirectResponse, username: str) ->
 @router.get("/healthz")
 async def healthz() -> JSONResponse:
     return JSONResponse({"ok": True})
+
+
+@router.get("/api/perf-summary")
+async def api_perf_summary(request: Request) -> JSONResponse:
+    """近 1 小时性能汇总：请求数/平均耗时/慢请求数/慢请求 Top10（需登录）。"""
+    from .perf import perf_summary
+
+    return JSONResponse(perf_summary(
+        _db(request), getattr(request.app.state, "perf_metrics", None)))
+
+
+@router.get("/api/search")
+async def api_search(request: Request, q: str = "") -> JSONResponse:
+    """全局搜索：订阅/归档历史/任务/设置/播放记录分组结果（需登录）。"""
+    from .search import search_all
+
+    return JSONResponse(search_all(_db(request), q))
+
+
+@router.get("/api/prefs/theme")
+async def api_prefs_theme_get(request: Request) -> JSONResponse:
+    """读取服务端保存的主题偏好（需登录；跨设备同步）。"""
+    theme = sget(_settings(request), "ui_theme", "")
+    return JSONResponse({"theme": theme if theme in ("light", "dark") else ""})
+
+
+@router.post("/api/prefs/theme")
+async def api_prefs_theme_set(request: Request) -> JSONResponse:
+    """保存主题偏好到服务端并写 cookie（需登录）。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    theme = str((payload or {}).get("theme") or "")
+    if theme not in ("light", "dark"):
+        return JSONResponse({"ok": False, "error": "invalid theme"}, status_code=400)
+    sset(_settings(request), "ui_theme", theme)
+    resp = JSONResponse({"ok": True, "theme": theme})
+    resp.set_cookie("tesee-theme", theme, max_age=365 * 24 * 3600, path="/", samesite="lax")
+    return resp
 
 
 @router.get("/favicon.ico")
@@ -2559,13 +2648,37 @@ async def login_submit(request: Request, username: str = Form(""), password: str
                        next: str = Form("/")):
     if not _has_password(request):
         return _redirect("/setup")
+    from .security import client_ip
+
+    ip = client_ip(request)
+    throttle = getattr(request.app.state, "login_throttle", None)
+    if throttle is not None:
+        locked, retry_after = throttle.check(ip)
+        if locked:
+            minutes = max(1, (retry_after + 59) // 60)
+            return _render(
+                request, "login.html", status_code=429,
+                error=f"登录尝试过多，该 IP 已锁定，请 {minutes} 分钟后再试",
+                next=next)
     stored = sget(_settings(request), "web_password_hash", "")
     # argon2 验证为 CPU 重活：放线程池执行，登录期间 /healthz 等
     # 请求不被阻塞；旧参数哈希验证通过后顺带 rehash 到新档。
     verified, new_hash = await asyncio.to_thread(
         _verify_and_maybe_rehash, password, stored)
     if (username or "").strip() != _username(request) or not verified:
-        return _render(request, "login.html", status_code=401, error="用户名或密码错误", next=next)
+        error = "用户名或密码错误"
+        if throttle is not None:
+            result = throttle.record_failure(ip)
+            if result.get("locked"):
+                minutes = max(1, (int(result.get("retry_after") or 0) + 59) // 60)
+                return _render(
+                    request, "login.html", status_code=429,
+                    error=f"登录失败次数过多，该 IP 已锁定，请 {minutes} 分钟后再试",
+                    next=next)
+            error = f"用户名或密码错误（还可尝试 {int(result.get('remaining') or 0)} 次）"
+        return _render(request, "login.html", status_code=401, error=error, next=next)
+    if throttle is not None:
+        throttle.record_success(ip)
     if new_hash:
         sset(_settings(request), "web_password_hash", new_hash)
     target = next if next.startswith("/") and not next.startswith("//") else "/"
@@ -2574,6 +2687,9 @@ async def login_submit(request: Request, username: str = Form(""), password: str
 
 @router.post("/logout")
 async def logout(request: Request):
+    session_store = getattr(request.app.state, "session_store", None)
+    if session_store is not None:
+        session_store.delete(_current_session_id(request))
     resp = _redirect("/login", msg="已退出登录")
     resp.delete_cookie(SESSION_COOKIE, path="/")
     return resp
@@ -3047,14 +3163,16 @@ async def sync_run_detail_page(request: Request, task_id: int, run_id: int):
 @router.get("/p115")
 async def p115_page(request: Request):
     settings = _settings(request)
-    state = _p115_login_state(settings, check=bool(_p115_cookie(settings)))
+    # 115 同步客户端走线程池，避免阻塞事件循环
+    state = await asyncio.to_thread(
+        _p115_login_state, settings, bool(_p115_cookie(settings)))
     return _render(request, "p115.html", state=state, p115_ready=P115_READY)
 
 
 @router.post("/p115/qr/start")
 async def p115_qr_start(request: Request):
     try:
-        tok = _row(p115_qr_token()) or {}
+        tok = _row(await asyncio.to_thread(p115_qr_token)) or {}
     except Exception as exc:
         logger.exception("qr_token 失败")
         return JSONResponse({"error": f"获取扫码链接失败：{str(exc)[:200]}"}, status_code=500)
@@ -3084,7 +3202,8 @@ async def p115_qr_status_page(request: Request):
     if session is None:
         return JSONResponse({"status": "expired", "msg": "二维码已过期，请重新扫码"})
     try:
-        res = _row(p115_qr_status(session["uid"], session["time"], session["sign"])) or {}
+        res = _row(await asyncio.to_thread(
+            p115_qr_status, session["uid"], session["time"], session["sign"])) or {}
     except Exception as exc:
         logger.exception("qr_status 失败")
         return JSONResponse({"status": "error", "msg": str(exc)[:200]})
@@ -3092,7 +3211,7 @@ async def p115_qr_status_page(request: Request):
     msg = str(res.get("msg") or "")
     if status == 2:
         try:
-            cookie = str(p115_qr_login(session["uid"]) or "")
+            cookie = str(await asyncio.to_thread(p115_qr_login, session["uid"]) or "")
         except Exception as exc:
             logger.exception("qr_login 失败")
             return JSONResponse({"status": "error", "msg": f"换取登录态失败：{str(exc)[:200]}"})
@@ -3103,7 +3222,8 @@ async def p115_qr_status_page(request: Request):
         sset(settings, "p115_login_at", _now_str())
         sset(settings, "p115_check_ok", "1")
         try:
-            check = _row(_p115_client(settings).check_login()) or {}
+            check = _row(await asyncio.to_thread(
+                lambda: _p115_client(settings).check_login())) or {}
             userid = str(_alias(check, "userid", "user_id", "uid", default=""))
             if userid:
                 sset(settings, "p115_userid", userid)
@@ -3144,12 +3264,16 @@ async def p115_dirs(request: Request):
     if not _p115_cookie(settings):
         return JSONResponse({"error": "115 未登录，请先到账号页扫码登录"}, status_code=400)
     cid = request.query_params.get("cid", "0") or "0"
-    try:
+
+    def _list_dir_sync() -> Any:
         client = _p115_client(settings)
         try:
-            data = client.list_dir(cid, 0, 1000)
+            return client.list_dir(cid, 0, 1000)
         except TypeError:
-            data = client.list_dir(cid)
+            return client.list_dir(cid)
+
+    try:
+        data = await asyncio.to_thread(_list_dir_sync)
     except Exception as exc:
         logger.exception("list_dir 失败 cid=%s", cid)
         return JSONResponse({"error": f"读取 115 目录失败：{str(exc)[:200]}"}, status_code=502)
@@ -3814,6 +3938,10 @@ async def _change_password(request: Request, current_password: str, new_password
         return False, "两次输入的新密码不一致"
     hashed = await asyncio.to_thread(hash_password, new_password)
     sset(settings, "web_password_hash", hashed)
+    # 改密码后删除其他会话（当前会话保留）
+    session_store = getattr(request.app.state, "session_store", None)
+    if session_store is not None:
+        session_store.delete_others(_current_session_id(request))
     return True, "密码已修改"
 
 
@@ -4041,6 +4169,8 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                     logger.info("MP 调度已启动")
                 except Exception:
                     logger.exception("MP 调度启动失败")
+            # 每日 03:30 自动备份（data/backups/，保留 7 份）
+            app.state.backup_task = asyncio.create_task(_backup_scheduler_loop(app))
             app.state.background_started = True
 
         async def _delayed_background() -> None:
@@ -4071,6 +4201,13 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
             discover_task.cancel()
             try:
                 await discover_task
+            except asyncio.CancelledError:
+                pass
+        backup_task = getattr(app.state, "backup_task", None)
+        if backup_task is not None and not backup_task.done():
+            backup_task.cancel()
+            try:
+                await backup_task
             except asyncio.CancelledError:
                 pass
         if redia_runtime is not None:
@@ -4122,6 +4259,17 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.background_started = False
     app.state.startup_delay = _startup_delay(startup_delay)
 
+    # 性能观测 / 登录限流 / 服务端会话（表幂等创建，兼容兜底 DB）
+    from .perf import RequestMetrics, ensure_perf_tables
+    from .security import LoginThrottle, SessionStore, ensure_security_tables
+
+    ensure_perf_tables(db)
+    ensure_security_tables(db)
+    app.state.perf_metrics = RequestMetrics()
+    app.state.login_throttle = LoginThrottle(db)
+    app.state.session_store = SessionStore(db)
+    app.state.backup_task = None
+
     app.add_middleware(AuthMiddleware)
 
     # 友好错误页：/api/ 仍回 JSON，页面路径回 error.html（不回显堆栈）。
@@ -4161,6 +4309,15 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.add_exception_handler(Exception, _unhandled_exception_handler)
     # 统一缓存头（HTML no-cache / API JSON private,no-cache；已有头不覆盖）。
     app.add_middleware(CacheHeadersMiddleware)
+    # 慢请求观测（纯 ASGI 计时；超 2 秒落 slow_requests，全部请求进内存计数器）。
+    from .perf import PerfMiddleware
+
+    app.add_middleware(PerfMiddleware)
+    # 安全响应头（nosniff/Referrer-Policy/X-Frame-Options/CSP）：
+    # 位于 Auth 外层，登录重定向与错误页同样带头；播放反代为独立应用不受影响。
+    from .security import SecurityHeadersMiddleware
+
+    app.add_middleware(SecurityHeadersMiddleware)
     # gzip 压缩（HTML/JSON/静态资源；登录页同样受益）。
     # 最后添加即最外层，压缩全部响应；小于 500 字节不压缩。
     app.add_middleware(GZipMiddleware, minimum_size=500)

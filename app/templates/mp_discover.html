@@ -9,82 +9,103 @@
 <div class="card" data-skeleton-host aria-busy="true">
   <div class="skeleton-block" data-skeleton="discover" aria-hidden="true">
     <span class="sr-only">榜单加载中…</span>
-    <div class="skeleton-poster-row"><div class="skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>
-    <div class="skeleton-poster-row"><div class="skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>
-    <div class="skeleton-poster-row"><div class="skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>
+    <div class="discover-skeleton-grid">
+      {% for _ in range(4) %}<div class="discover-skeleton-card"><div class="skeleton-poster discover-skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>{% endfor %}
+    </div>
   </div>
   <div data-skeleton-content>
-  <div class="btn-row" style="margin-top:0">
+  <div class="discover-filters" role="navigation" aria-label="发现榜单筛选">
     <a class="btn btn-sm{% if media_type == 'movie' %} btn-primary{% endif %}" href="/mp/discover?media_type=movie&board={{ board }}&source={{ source }}">电影</a>
     <a class="btn btn-sm{% if media_type == 'tv' %} btn-primary{% endif %}" href="/mp/discover?media_type=tv&board={{ board }}&source={{ source }}">剧集</a>
-    <span class="muted">|</span>
+    <span class="discover-filter-divider" aria-hidden="true"></span>
     {% for b in boards %}
     <a class="btn btn-sm{% if board == b and source == 'tmdb' %} btn-primary{% endif %}" href="/mp/discover?media_type={{ media_type }}&board={{ b }}&source=tmdb">{{ board_labels[b] }}</a>
     {% endfor %}
     <a class="btn btn-sm{% if source == 'douban' %} btn-primary{% endif %}" href="/mp/discover?media_type={{ media_type }}&source=douban">豆瓣热门</a>
-    <form method="post" action="/mp/discover/refresh?media_type={{ media_type }}&board={{ board }}&source={{ requested_source }}" style="display:inline">
+    <form class="discover-refresh-form" method="post" action="/mp/discover/refresh?media_type={{ media_type }}&board={{ board }}&source={{ requested_source }}">
       <button class="btn btn-sm" type="submit">刷新榜单</button>
     </form>
   </div>
-  <p class="hint">
-    {% if discover_cache and discover_cache.fetched_at %}缓存更新于 {{ discover_cache.fetched_at }}{% if discover_cache.stale %}（已过期）{% endif %} · {% endif %}
+  <p class="hint discover-cache-meta">
+    {% if discover_cache and discover_cache.fetched_at_display %}{{ discover_cache.fetched_at_display }}{% if discover_cache.stale %}（已过期）{% endif %}{% if discover_refreshing or (discover_cache and discover_cache.fresh) %} · {% endif %}{% endif %}
     {% if discover_refreshing %}后台刷新中{% elif discover_cache and discover_cache.fresh %}缓存有效{% endif %}
   </p>
   {% if notice %}<p class="hint">{{ notice }}</p>{% endif %}
   {% if error %}<p class="hint">榜单拉取失败：{{ error }}{% if not tmdb_set %}（请先在<a href="/settings">设置页</a>填写 TMDB API Key）{% endif %}</p>{% endif %}
   {% if items %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead><tr><th></th><th>标题</th><th>评分</th><th>年份</th><th>状态</th><th>操作</th></tr></thead>
-      <tbody>
-        {% for item in items %}
-        <tr>
-          <td data-label="海报">{% if item.poster_url %}<img class="poster" src="{{ item.poster_url }}" alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="40" height="60">{% else %}<span class="poster poster-empty" aria-hidden="true"></span>{% endif %}</td>
-          <td data-label="标题"><strong>{{ item.title }}</strong>
-            {% if item.overview %}<div class="muted small">{{ item.overview[:120] }}</div>{% endif %}
-          </td>
-          <td class="nowrap" data-label="评分">{{ item.vote_average if item.vote_average is not none else "—" }}</td>
-          <td class="nowrap" data-label="年份">{{ item.year or "—" }}</td>
-          <td class="nowrap" data-label="状态">
-            {% if item.in_library %}<span class="badge badge-ok">已在库</span>{% endif %}
-            {% if item.subscribed %}<span class="badge badge-warn">已订阅</span>{% endif %}
-            {% if not item.in_library and not item.subscribed %}<span class="badge badge-muted">未入库</span>{% endif %}
-          </td>
-          <td class="actions" data-label="操作">
-            {% if item.subscribed %}
-            <a class="btn btn-sm" href="/tesee/subs/{{ item.sub_id }}">查看订阅</a>
-            {% else %}
-            <form method="post" action="/mp/discover/subscribe">
-              <input type="hidden" name="title" value="{{ item.title }}">
-              <input type="hidden" name="media_type" value="{{ item.media_type }}">
-              <input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">
-              <input type="hidden" name="year" value="{{ item.year }}">
-              <input type="hidden" name="poster_path" value="{{ item.poster_path }}">
-              <input type="hidden" name="source" value="{{ item.source }}">
-              <button class="btn btn-sm btn-primary" type="submit">一键订阅</button>
-            </form>
-            {% endif %}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="discover-grid" data-discover-grid>
+    {% for item in items %}
+    <article class="discover-card" data-discover-card>
+      <div class="discover-poster-wrap">
+        {% if item.poster_url %}<img class="poster discover-poster" src="{{ item.poster_url }}"{% if item.poster_srcset %} srcset="{{ item.poster_srcset }}" sizes="(max-width: 860px) 50vw, 20vw"{% endif %} alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="342" height="513">{% else %}<span class="poster poster-empty discover-poster discover-poster-empty" role="img" aria-label="{{ item.title }} 暂无海报">暂无海报</span>{% endif %}
+        <div class="discover-statuses" aria-label="状态">
+          {% if item.in_library %}<span class="badge badge-ok discover-status">已入库</span>{% endif %}
+          {% if item.subscribed %}<span class="badge badge-info discover-status">已订阅</span>{% endif %}
+          {% if not item.in_library and not item.subscribed %}<span class="badge badge-muted discover-status">未入库</span>{% endif %}
+        </div>
+      </div>
+      <div class="discover-card-body">
+        <button class="discover-title" type="button" data-discover-overview-toggle aria-expanded="false" aria-controls="discover-overview-{{ loop.index }}" title="{{ item.title }}"><span class="discover-title-text">{{ item.title }}</span></button>
+        <div class="discover-meta">
+          <span>{{ item.year or "年份未知" }}</span>
+          <span aria-hidden="true">·</span>
+          {% if item.has_rating %}<span class="discover-rating">★ {{ item.vote_display }}</span>{% else %}<span class="discover-rating is-empty">暂无评分</span>{% endif %}
+        </div>
+        {% if item.overview_display %}
+        <p class="discover-overview" id="discover-overview-{{ loop.index }}">{{ item.overview_display }}</p>
+        <button class="discover-overview-toggle" type="button" data-discover-overview-toggle aria-expanded="false" aria-controls="discover-overview-{{ loop.index }}">展开简介</button>
+        {% else %}
+        <p class="discover-overview discover-overview-empty" id="discover-overview-{{ loop.index }}">暂无简介</p>
+        {% endif %}
+        <div class="discover-action">
+          {% if item.subscribed %}
+          <a class="btn btn-primary btn-block" href="/tesee/subs/{{ item.sub_id }}">查看订阅</a>
+          {% else %}
+          <form method="post" action="/mp/discover/subscribe">
+            <input type="hidden" name="title" value="{{ item.title }}">
+            <input type="hidden" name="media_type" value="{{ item.media_type }}">
+            <input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">
+            <input type="hidden" name="year" value="{{ item.year }}">
+            <input type="hidden" name="poster_path" value="{{ item.poster_path }}">
+            <input type="hidden" name="source" value="{{ item.source }}">
+            <button class="btn btn-primary btn-block" type="submit">一键订阅</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% elif discover_loading %}
   <div class="discover-skeleton" data-discover-loading="1" data-skeleton="discover-loading" aria-busy="true">
     <p class="muted">榜单正在后台加载，暂时不可用时会自动显示降级提示。</p>
-    <div class="skeleton-poster-row"><div class="skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>
-    <div class="skeleton-poster-row"><div class="skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>
-    <div class="skeleton-poster-row"><div class="skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>
+    <div class="discover-skeleton-grid" aria-hidden="true">
+      {% for _ in range(4) %}<div class="discover-skeleton-card"><div class="skeleton-poster discover-skeleton-poster"></div><div class="skeleton-lines"><div class="skeleton-row"></div><div class="skeleton-row"></div></div></div>{% endfor %}
+    </div>
   </div>
   {% elif not error %}
   <p class="muted">榜单为空。</p>
   {% endif %}
-  <p class="hint">榜单来源：TMDB（今日/本週热门、高分榜）与豆瓣热门；豆瓣条目建订阅时会自动按标题在 TMDB 解析。已在库按 Emby 的 TMDB ID 匹配。</p>
+  <p class="hint">榜单来源：TMDB（今日/本週热门、高分榜）与豆瓣热门；豆瓣条目建订阅时会自动按标题在 TMDB 解析。已入库按 Emby 的 TMDB ID 匹配。</p>
   </div>
 </div>
 <script>
 (function () {
+  document.querySelectorAll("[data-discover-overview-toggle]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var card = button.closest("[data-discover-card]");
+      var overview = document.getElementById(button.getAttribute("aria-controls") || "");
+      if (!card || !overview) return;
+      var expanded = card.classList.toggle("is-overview-expanded");
+      card.querySelectorAll("[data-discover-overview-toggle]").forEach(function (toggle) {
+        toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+        if (toggle.classList.contains("discover-overview-toggle")) {
+          toggle.textContent = expanded ? "收起简介" : "展开简介";
+        }
+      });
+    });
+  });
+
   var box = document.querySelector("[data-discover-loading]");
   if (!box) return;
   var params = new URLSearchParams(window.location.search);

@@ -10,6 +10,9 @@ services:
       context: .
       dockerfile: Dockerfile
     image: tesee:latest
+    # 也可直接使用 GHCR 预构建镜像（linux/amd64、linux/arm64）：
+    # 删除上面的 build 段，把 image 改为 ghcr.io/cpx8906115/tesee:latest
+    # （或指定版本如 :v1.0.0），其余配置不变。
     container_name: tesee
     restart: unless-stopped
     ports:

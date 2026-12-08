@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from typing import Callable
 from urllib.parse import quote, urlencode
@@ -57,15 +58,40 @@ class P115Error(Exception):
         self.errno = errno
 
 
+_shared_sync_client: httpx.Client | None = None
+_shared_sync_lock = threading.Lock()
+
+
+def _get_shared_sync_client() -> httpx.Client:
+    """模块级共享同步会话（连接池复用；httpx.Client 线程安全，
+    超时按请求覆盖，不必逐请求新建/关闭客户端）。"""
+    global _shared_sync_client
+    with _shared_sync_lock:
+        if _shared_sync_client is None or _shared_sync_client.is_closed:
+            _shared_sync_client = httpx.Client(follow_redirects=True)
+        return _shared_sync_client
+
+
+def close_shared_sync_client() -> None:
+    """关闭共享同步会话（测试清理/进程退出用）。"""
+    global _shared_sync_client
+    with _shared_sync_lock:
+        if _shared_sync_client is not None:
+            try:
+                _shared_sync_client.close()
+            except Exception:
+                pass
+            _shared_sync_client = None
+
+
 def httpx_transport(method, url, headers, data=None, params=None, timeout=30):
-    """默认传输实现：httpx 同步请求，返回 ``(status, headers, body)``。"""
-    kwargs: dict = {"headers": headers or {}, "params": params}
+    """默认传输实现：httpx 同步请求（共享会话复用连接池），返回 ``(status, headers, body)``。"""
+    kwargs: dict = {"headers": headers or {}, "params": params, "timeout": timeout}
     if isinstance(data, dict):
         kwargs["data"] = data
     elif data is not None:
         kwargs["content"] = data
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        resp = client.request(method, url, **kwargs)
+    resp = _get_shared_sync_client().request(method, url, **kwargs)
     return resp.status_code, dict(resp.headers), resp.content
 
 

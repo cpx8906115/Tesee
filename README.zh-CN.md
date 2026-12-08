@@ -65,6 +65,10 @@ Tesee 面向家庭服务器、NAS 或小型 VPS。它把数据保存在本地 SQ
 - 助手使用硬编码的工具白名单。只读工具直接执行；任何改变状态的动作——建订阅、触发轮询、启动字幕补全——只生成待确认卡片，你在页面确认后才执行。
 - 未配置 AI 模型或模型调用失败时，助手回落到关键词路由处理常见请求。对话历史保存在本地。
 
+### 2.8 主题、全局搜索与快捷键
+
+顶栏提供深色/浅色主题切换（偏好保存在浏览器并以 cookie 兜底，首屏绘制前读取以避免闪烁）、全局搜索（输入后防抖请求，跨订阅/归档/任务/设置/播放分组展示，支持键盘选择跳转），以及键盘快捷键（`g d` 仪表盘、`g s` 设置中心、`g p` 播放记录、`/` 聚焦搜索、`?` 打开快捷键说明；在输入框内打字时不触发）。
+
 ## 3. 架构简述
 
 Tesee 是单个 Python 应用（FastAPI），后台调度与 Web 服务运行在同一进程。全部状态存放在数据目录下的一个 SQLite 数据库中；密钥用与数据库同目录的密钥文件加密。
@@ -139,24 +143,58 @@ MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 812
 
 打开 `http://127.0.0.1:8120`，按同样的首次设置流程操作。配置了播放服务器后，播放反代监听（8131）会随应用启动。
 
+## 镜像拉取
+
+发布版镜像推送到 GitHub Container Registry（GHCR），支持 `linux/amd64` 与 `linux/arm64`。打 `v*` 标签（如 `v1.0.0`）时由 GitHub Actions 自动构建发布：
+
+```bash
+docker pull ghcr.io/cpx8906115/tesee:latest
+# 或拉取指定版本
+docker pull ghcr.io/cpx8906115/tesee:v1.0.0
+```
+
+用 Compose 时把 `build: .` 换成镜像引用即可（其余端口、卷、环境变量不变）：
+
+```yaml
+services:
+  tesee:
+    image: ghcr.io/cpx8906115/tesee:latest
+    container_name: Tesee
+    restart: unless-stopped
+    ports:
+      - "8120:8120"
+      - "8131:8131"
+    volumes:
+      - ./data:/data
+      - /srv/media:/media
+```
+
+当前版本 v1.0.0（页脚与仪表盘系统卡均显示版本号，变更记录见 [CHANGELOG.md](CHANGELOG.md)）。
+
 ## 5. 配置说明：设置中心
 
 全部配置集中在一个页面 `/settings`，分为八个分组。顶部锚点条在分组间跳转，搜索框可按关键词过滤设置，完成度清单提示尚缺什么。密钥字段（API Key、令牌、cookie、密码）加密存储，页面只显示「已设置 / 未设置」，留空提交不修改。同一份密钥全站共用一份——例如 TMDB Key、Telegram 机器人与 115 会话只配一次，各模块复用。
 
 | # | 分组 | 锚点 | 配置内容 |
 |---|---|---|---|
-| 1 | 账户与安全 | `/settings#security` | 管理员用户名与改密码。首次设密码在 `/setup`。 |
+| 1 | 账户与安全 | `/settings#security` | 管理员用户名与改密码；登录失败限流（同 IP 失败 5 次锁定 10 分钟）；服务端会话列表与踢下线（改密后其他会话失效）。首次设密码在 `/setup`。 |
 | 2 | 网盘账号 | `/settings#pan-accounts` | 115（扫码登录）、光鸭（短信或扫码登录）、123（扫码、短信或密码登录）会话；资源来源账号（HDHaven 栖影、聚影），每个都有「测试连接」。 |
 | 3 | 媒体服务 | `/settings#media` | TMDB API Key（识别与发现必需）；可选 AI 网关（地址、模型、密钥，OpenAI 兼容聊天接口）；Emby 服务器地址与 API Key。 |
 | 4 | 下载器 | `/settings#downloader` | qBittorrent 连接（地址、用户名、密码）；`tesee` 分类下载完成后是否自动归档；字幕补全（OpenSubtitles API Key 与可选账号凭据、首选语言、每日自动运行开关与上限）。 |
 | 5 | 通知 | `/settings#notify` | Telegram Bot Token 与 Chat ID（例如 `123456789`），可选的机器人命令用户 ID 白名单，分事件通知开关（归档、解锁、转存、新候选、字幕、下载、缺集扫描、播放），测试发送按钮，以及每日简报时刻。 |
-| 6 | 播放 | `/settings#playback` | 直链缓存时长、UA 策略（`client` 推荐，或 `fixed` 并填固定 UA）、网盘请求最小间隔。反代服务器条目本身在播放页（`/playback`）管理。 |
+| 6 | 播放 | `/settings#playback` | 直链缓存时长、UA 策略（`client` 推荐，或 `fixed` 并填固定 UA）、网盘请求最小间隔、播放预热开关（播放成功后后台预取同剧下一集直链）。反代服务器条目本身在播放页（`/playback`）管理。 |
 | 7 | 订阅 | `/settings#subs` | 解锁门控（`auto_unlock`、单轮上限、每日上限、单条积分上限）；候选评分权重与来源优先级；转存重试上限与退避；雷达频道；签到开关与时刻；轮询间隔。 |
-| 8 | 系统 | `/settings#system` | 归档轮询间隔与每轮最大文件数；订阅调度总开关；日志级别与日志保留天数。 |
+| 8 | 系统 | `/settings#system` | 归档轮询间隔与每轮最大文件数；订阅调度总开关；日志级别与保留天数；数据备份（导出/恢复与每日自动备份）；性能面板（近 1 小时请求数、平均耗时与慢请求）。 |
 
 旧书签仍可用：旧设置地址会以 HTTP 303 重定向到对应分组，并保留状态提示。
 
 设置可在设置中心导出与导入。导出默认脱敏密钥，或用你自设的口令加密；导入逐项校验、导入前自动快照、可回滚。细节见[用户手册](docs/USER_GUIDE.zh-CN.md#6-设置导出导入与回滚)。
+
+**备份与恢复**（设置 → 系统）：可一键导出 `.tesee-backup` 备份包（数据库一致性快照 + 脱敏设置导出 + 清单；设置备份口令后整包加密），恢复前会自动快照当前数据；每日 03:30 自动备份并保留最近 7 份。备份不包含 `secret.key`，请另行保管数据目录（见用户手册备份章节）。
+
+**安全**：登录失败按 IP 限流锁定；会话服务端落库，可在「账户与安全」查看与踢下线；页面响应带安全头（`X-Content-Type-Options`、`Referrer-Policy`、`X-Frame-Options` 与收紧的 CSP）。
+
+**性能面板**（设置 → 系统）：慢请求（超过 2 秒）自动记录，面板展示近 1 小时请求数、平均耗时与慢请求 Top 列表；仪表盘系统卡同步显示近 1 小时慢请求数、容器实时 CPU/内存占用与最近一次备份时间。
 
 ## 6. 网盘绑定
 
@@ -214,6 +252,8 @@ Tesee 全站使用统一布局。桌面端左侧边栏按分组排列页面：�
 
 仪表盘先是一张系统卡（主机负载与内存、存储、可用时的容器状态、可用时的提取进度、反代连通性，以及 Tesee 自身运行摘要），其后是归档、同步、秒传、追更、播放的紧凑计数，最后是归档、解锁、转存与播放合并的最近活动时间线。
 
+状态栏右侧还有主题切换按钮（深色/浅色）、全局搜索框与快捷键入口：搜索跨订阅、归档、任务、设置与播放记录分组返回，`↑`/`↓` 选择、`Enter` 跳转；`g d` / `g s` / `g p` 快速跳转，`/` 聚焦搜索，`?` 打开快捷键说明浮层（页脚也有入口）。
+
 在窄屏（手机）上，侧边栏变为从状态栏唤出的抽屉，卡片单列堆叠，表格保持可读，触控目标足够大。登录与首次设置页有意保持简洁：居中卡片加 Tesee 字标。
 
 ## 10. 常见问题
@@ -269,6 +309,8 @@ MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 812
 
 测试全部使用 mock：不需要网络、不需要真实凭据，也不会连接 TMDB、Emby、网盘或 Telegram。请保持这一约定——新测试应 mock 外部服务，需要密钥的测试应使用 `test-token` 这类明显的占位符。
 
+CI（GitHub Actions）在 push/PR 时以 Python 3.12 运行全量 pytest 并校验 workflow YAML 语法；打 `v*` 标签时构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并推送 GHCR（见「镜像拉取」）。版本遵循语义化版本，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 阅读代码的推荐入口：`app/main.py`（Web 层与启动）、`app/watcher.py` 与 `app/recognize.py`（归档管线）、`app/syncer.py`（STRM 同步）、`app/rapid.py`（115 秒传）、`app/tesee/`（订阅追更）、`app/redia/`（播放反代）、`app/mp/`（发现、字幕、下载、助手）与 `app/settings_center.py`（设置中心八分组）。这些模块如何拼合见 [DESIGN.md](DESIGN.md)。
 
 ## 12. 文档
@@ -277,6 +319,7 @@ MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 812
 - [User Guide (English)](docs/USER_GUIDE.md)——同一手册的英文版。
 - [架构文档（DESIGN.md）](DESIGN.md)——模块设计、数据流、安全模型与缓存设计。
 - [English README](README.md)——本文档的英文版。
+- [更新日志（CHANGELOG.md）](CHANGELOG.md)——双语版本变更记录。
 
 ## 13. 致谢、声明与许可
 

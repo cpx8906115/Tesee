@@ -35,6 +35,7 @@ class PlayDecision:
     drive: str = ""
     cloud_path: str = ""
     cache_hit: bool = False
+    prefetch_hit: bool = False
     error: str = ""
 
 
@@ -80,6 +81,43 @@ class PlaybackResolver:
             return fixed or BROWSER_UA
         return (client_ua or "").strip() or BROWSER_UA
 
+    def _prefetch_enabled(self) -> bool:
+        try:
+            raw = str(self.settings.get("prefetch_next_episode", "1") or "1")
+        except Exception:
+            return True
+        return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+    async def prefetch_next(self, server: dict, item_id: str,
+                            client_ua: str) -> bool:
+        """播放预热：后台预取同剧下一集直链入直链缓存。失败静默返回 False。
+
+        仅对剧集条目生效（需 SeriesId 与集号）；下一集经 Emby
+        Shows/Episodes 查询定位（含跨季），取链走与正常播放相同的
+        STRM 映射与缓存路径，写入后标记为预热条目。
+        """
+        if not self._prefetch_enabled():
+            return False
+        try:
+            emby = self._emby_for(server)
+            get_next = getattr(emby, "get_next_episode", None)
+            if not callable(get_next):
+                return False
+            item = await emby.get_item(item_id)
+            next_item = await get_next(item)
+            if not isinstance(next_item, dict) or not next_item:
+                return False
+            decision = await self._resolve_item(server, next_item, "", client_ua)
+            if decision.action != "redirect" or not decision.drive \
+                    or decision.drive == "http" or decision.cache_hit:
+                return False
+            self.cache.mark_prefetched(
+                decision.drive, decision.cloud_path,
+                self._effective_ua(client_ua))
+            return True
+        except Exception:
+            return False
+
     async def resolve(self, server: dict, item_id: str, media_source_id: str,
                       client_ua: str) -> PlayDecision:
         emby = self._emby_for(server)
@@ -87,6 +125,10 @@ class PlaybackResolver:
             item = await emby.get_item(item_id)
         except EmbyError as exc:
             return PlayDecision(action="proxy", error=f"Emby 条目查询失败：{exc}")
+        return await self._resolve_item(server, item, media_source_id, client_ua)
+
+    async def _resolve_item(self, server: dict, item: dict, media_source_id: str,
+                            client_ua: str) -> PlayDecision:
         item_name = item_display_name(item)
         source = pick_media_source(item, media_source_id)
         source_path = ""
@@ -136,6 +178,9 @@ class PlaybackResolver:
             return PlayDecision(action="failed", item_name=item_name,
                                 drive=mapped.drive, cloud_path=mapped.cloud_path,
                                 error=f"直链解析异常：{type(exc).__name__}")
+        prefetch_hit = bool(
+            cache_hit and self.cache.consume_prefetched(
+                mapped.drive, mapped.cloud_path, ua))
         return PlayDecision(action="redirect", url=url, item_name=item_name,
                             drive=mapped.drive, cloud_path=mapped.cloud_path,
-                            cache_hit=cache_hit)
+                            cache_hit=cache_hit, prefetch_hit=prefetch_hit)

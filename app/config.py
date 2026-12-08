@@ -136,6 +136,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ua_fixed": "",
     # 网盘请求最小间隔（秒），播放直链串行限速（下限 0.3）
     "drive_min_interval_sec": "0.35",
+    # 播放预热：播放成功后后台预取同剧下一集直链入直链缓存（默认开）
+    "prefetch_next_episode": "1",
+    # ---- 备份（app.backup）----
+    # 备份口令（敏感，加密落库）：设了则导出/自动备份整包加密，未设为明文
+    "backup_password": "",
+    # 最近一次成功备份时刻（运行时状态，不参与设置导出）
+    "last_backup_at": "",
     # 光鸭令牌组（与追更共用同一会话；guangya_refresh_token 见上）
     "guangya_access_token": "",
     "guangya_token_expires_at": "",

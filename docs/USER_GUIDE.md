@@ -381,6 +381,18 @@ docker compose up -d
 Keep at least one backup from before each upgrade, and test a restore
 once so the procedure is proven.
 
+**Built-in backup (since v1.0.0)**: Settings → System exports a
+`.tesee-backup` package in one click (a consistent database snapshot
+plus a redacted settings export and a manifest). Set a backup
+passphrase to encrypt the whole package; without one it stays
+plaintext and the page says so. An automatic backup runs daily at
+03:30 and keeps the last 7 copies; the dashboard system card shows
+the last backup time. Restore from the same place by uploading a
+package — the current data is snapshotted automatically first. The
+package does not include the encryption key file `secret.key`: when
+moving to a new machine, still copy the data directory as in §5.5, or
+re-enter your secrets on the new machine.
+
 ### 5.3 Restoring
 
 ```bash

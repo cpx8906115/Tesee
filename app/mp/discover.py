@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -68,6 +69,30 @@ class DiscoverItem:
     sub_id: int | None = None
     raw: dict = field(default_factory=dict, repr=False)
 
+    @property
+    def poster_srcset(self) -> str:
+        path = str(self.poster_path or "")
+        if path.startswith("/"):
+            return (
+                f"https://image.tmdb.org/t/p/w342{path} 342w, "
+                f"https://image.tmdb.org/t/p/w500{path} 500w"
+            )
+        return ""
+
+    @property
+    def overview_display(self) -> str:
+        text = str(self.overview or "").strip()
+        return "" if text.startswith(("http://", "https://")) else text
+
+    @property
+    def vote_display(self) -> str:
+        """评分展示文案：0、缺失或非法值统一显示「暂无评分」。"""
+        try:
+            vote = float(self.vote_average) if self.vote_average not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            vote = 0.0
+        return f"{vote:.1f}" if vote > 0 else "暂无评分"
+
     def to_dict(self) -> dict:
         return {
             "source": self.source,
@@ -79,8 +104,12 @@ class DiscoverItem:
             "year": self.year,
             "poster_path": self.poster_path,
             "poster_url": self.poster_url,
+            "poster_srcset": self.poster_srcset,
             "vote_average": self.vote_average,
+            "vote_display": self.vote_display,
+            "has_rating": self.vote_display != "暂无评分",
             "overview": self.overview,
+            "overview_display": self.overview_display,
             "in_library": self.in_library,
             "subscribed": self.subscribed,
             "sub_id": self.sub_id,
@@ -351,6 +380,26 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed
 
 
+DISCOVER_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def format_discover_cache_time(
+    value: Any, *, now: datetime | None = None
+) -> str:
+    """把缓存 UTC 时间格式化为 Asia/Shanghai 本地友好文案。"""
+    parsed = _parse_time(value)
+    if parsed is None:
+        return ""
+    local = parsed.astimezone(DISCOVER_DISPLAY_TZ)
+    current = (now or _utc_now()).astimezone(DISCOVER_DISPLAY_TZ)
+    clock = local.strftime("%H:%M")
+    if local.date() == current.date():
+        return f"更新于 {clock}"
+    if local.year == current.year:
+        return f"更新于 {local.month}月{local.day}日 {clock}"
+    return f"更新于 {local.year}年{local.month}月{local.day}日 {clock}"
+
+
 def normalize_discover_params(
     media_type: Any = "movie", board: Any = "trending_week", source: Any = "tmdb"
 ) -> tuple[str, str, str]:
@@ -394,6 +443,7 @@ def discover_cache_view(
             "status": "empty",
             "error": "",
             "fetched_at": "",
+            "fetched_at_display": "",
             "attempted_at": "",
             "expires_at": "",
             "fresh": False,
@@ -424,6 +474,9 @@ def discover_cache_view(
         "status": str(row.get("status") or "empty"),
         "error": str(row.get("error") or ""),
         "fetched_at": str(row.get("fetched_at") or ""),
+        "fetched_at_display": format_discover_cache_time(
+            row.get("fetched_at"), now=current
+        ),
         "attempted_at": str(row.get("attempted_at") or ""),
         "expires_at": str(row.get("expires_at") or ""),
         "fresh": fresh,

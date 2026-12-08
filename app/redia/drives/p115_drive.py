@@ -104,6 +104,7 @@ class P115Drive:
         self.settings = settings
         self._transport = transport
         self._timeout = timeout
+        self._client: httpx.Client | None = None
         interval = 0.35
         try:
             interval = max(0.3, float(settings.get("drive_min_interval_sec", "0.35")))
@@ -129,16 +130,31 @@ class P115Drive:
             "Accept": "application/json, text/plain, */*",
         }
 
+    def _sync_client(self) -> httpx.Client:
+        """复用的同步会话对象（连接池跨请求复用；httpx.Client 线程安全，
+        且本驱动的请求经 SerialThrottle 串行化）。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.Client(
+                timeout=self._timeout, transport=self._transport,
+                follow_redirects=False, trust_env=False)
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
     def _request_json_sync(self, method: str, url: str, ua: str = "",
                            params: dict | None = None,
                            form: dict | None = None) -> dict:
         if not self.configured():
             raise DriveError("115 尚未配置 cookie，请在账号页填写", kind="auth")
         try:
-            with httpx.Client(timeout=self._timeout, transport=self._transport,
-                              follow_redirects=False, trust_env=False) as client:
-                resp = client.request(method, url, headers=self._headers(ua),
-                                      params=params, data=form)
+            resp = self._sync_client().request(
+                method, url, headers=self._headers(ua), params=params, data=form)
         except httpx.HTTPError as exc:
             raise DriveError("115 网络请求失败", kind="network") from exc
         if resp.status_code == 429:
