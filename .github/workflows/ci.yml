@@ -50,3 +50,4 @@ jobs:
               print(f"OK {path}")
           PY
       - name: Run full test suite
+        run: python -m pytest -q
