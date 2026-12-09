@@ -28,9 +28,13 @@
           <td class="ellipsis" title="{{ h.target_path }}" data-label="目标路径">{{ h.target_path or "—" }}</td>
           <td class="ellipsis err-text" title="{{ h.error }}" data-label="错误">{{ h.error or "—" }}</td>
           <td class="actions" data-label="操作">
+            {% if h.can_rename %}
+            <a class="btn btn-sm" href="/history/{{ h.id }}/rename">重命名</a>
+            {% endif %}
             {% if h.can_retry %}
             <form method="post" action="/history/{{ h.id }}/retry" class="js-scan"><button class="btn btn-sm" type="submit">重试</button></form>
-            {% else %}
+            {% endif %}
+            {% if not h.can_rename and not h.can_retry %}
             <span class="muted">—</span>
             {% endif %}
           </td>

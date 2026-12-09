@@ -2179,7 +2179,195 @@ def _enrich_history(h: dict[str, Any]) -> dict[str, Any]:
     h["file_name"] = str(h.get("file_name") or "")
     h["target_path"] = str(h.get("target_path") or "")
     h["error"] = str(h.get("error") or "")
+    h["can_rename"] = (
+        str(h.get("status") or "").lower() == "success" and bool(h["target_path"])
+    )
     return h
+
+
+def _history_recognition(hist: dict[str, Any]) -> dict[str, Any]:
+    raw = hist.get("recognition_json")
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _history_match_dict(hist: dict[str, Any]) -> dict[str, Any]:
+    match = _history_recognition(hist).get("match")
+    return dict(match) if isinstance(match, dict) else {}
+
+
+def _rename_defaults(hist: dict[str, Any]) -> dict[str, Any]:
+    match = _history_match_dict(hist)
+    season = _to_int(hist.get("season"), None)
+    episode = _to_int(hist.get("episode"), None)
+    media_type = str(match.get("media_type") or ("tv" if episode is not None else "movie")).lower()
+    if media_type not in ("tv", "movie"):
+        media_type = "tv" if episode is not None else "movie"
+    return {
+        "title": str(match.get("title") or hist.get("title") or ""),
+        "year": _to_int(match.get("year"), None),
+        "tmdb_id": _to_int(match.get("id") or hist.get("tmdb_id"), None),
+        "media_type": media_type,
+        "season": season,
+        "episode": episode,
+    }
+
+
+def _rename_form_values(
+    hist: dict[str, Any],
+    title: str = "",
+    year: str = "",
+    tmdb_id: str = "",
+    media_type: str = "",
+    season: str = "",
+    episode: str = "",
+) -> dict[str, Any]:
+    defaults = _rename_defaults(hist)
+    form = {
+        "title": str(title or defaults["title"] or "").strip(),
+        "year": _to_int(year, defaults["year"]),
+        "tmdb_id": _to_int(tmdb_id, defaults["tmdb_id"]),
+        "media_type": str(media_type or defaults["media_type"] or "movie").lower(),
+        "season": _to_int(season, defaults["season"]),
+        "episode": _to_int(episode, defaults["episode"]),
+    }
+    if form["media_type"] not in ("tv", "movie"):
+        form["media_type"] = defaults["media_type"]
+    if form["media_type"] == "movie":
+        form["season"] = None
+        form["episode"] = None
+    return form
+
+
+async def _build_rename_match(
+    settings: Any, hist: dict[str, Any], form: dict[str, Any]
+) -> tuple[Any, int | None, int | None, str]:
+    """由重命名表单构建 TMDBMatch；TMDB ID/类型变化时补查详情取分类字段。"""
+    from .tmdb import TMDBMatch
+
+    old = _history_match_dict(hist)
+    title = str(form.get("title") or "").strip()
+    tmdb_id = _to_int(form.get("tmdb_id"), None)
+    media_type = str(form.get("media_type") or "movie").lower()
+    year = _to_int(form.get("year"), None)
+    season = _to_int(form.get("season"), None)
+    episode = _to_int(form.get("episode"), None)
+    if not title:
+        return None, season, episode, "标题不能为空"
+    if tmdb_id is None or tmdb_id <= 0:
+        return None, season, episode, "TMDB ID 必须是正整数"
+    if media_type not in ("tv", "movie"):
+        return None, season, episode, "媒体类型只能是电视剧或电影"
+    if media_type == "tv" and (season is None or episode is None or season < 0 or episode <= 0):
+        return None, season, episode, "电视剧重命名需要填写季与集"
+    if media_type == "movie":
+        season = None
+        episode = None
+
+    same_identity = (
+        _to_int(old.get("id"), None) == tmdb_id
+        and str(old.get("media_type") or "").lower() == media_type
+    )
+    genre_ids = [int(g) for g in (old.get("genre_ids") or [])] if same_identity else []
+    origin_country = [str(c) for c in (old.get("origin_country") or [])] if same_identity else []
+    original_title = str(old.get("original_title") or "") if same_identity else ""
+    popularity = float(old.get("popularity") or 0.0) if same_identity else 0.0
+
+    api_key = sget_secret(settings, "tmdb_api_key") or sget(settings, "tmdb_api_key", "")
+    if api_key and (not same_identity or not genre_ids):
+        try:
+            client = TMDBClient(api_key)
+            fetched = await (client.get_tv(tmdb_id) if media_type == "tv" else client.get_movie(tmdb_id))
+        except Exception:
+            fetched = None
+        if fetched is not None:
+            genre_ids = list(getattr(fetched, "genre_ids", []) or genre_ids)
+            origin_country = list(getattr(fetched, "origin_country", []) or origin_country)
+            original_title = str(getattr(fetched, "original_title", "") or original_title)
+            popularity = float(getattr(fetched, "popularity", 0.0) or popularity)
+
+    match = TMDBMatch(
+        id=int(tmdb_id),
+        title=title,
+        original_title=original_title,
+        year=year,
+        media_type=media_type,
+        genre_ids=genre_ids,
+        origin_country=origin_country,
+        popularity=popularity,
+    )
+    return match, season, episode, ""
+
+
+def _rename_plan(task: dict[str, Any], hist: dict[str, Any], match: Any,
+                 season: int | None, episode: int | None) -> dict[str, Any]:
+    from .archiver import plan_rename_archived_file
+
+    return plan_rename_archived_file(task, hist, match, season, episode)
+
+
+def _rename_plan_view(plan: dict[str, Any] | None) -> dict[str, Any]:
+    plan = dict(plan or {})
+    status = str(plan.get("status") or "")
+    labels = {
+        "ready": ("可执行", "ok"),
+        "success": ("已完成", "ok"),
+        "unchanged": ("无需重命名", "muted"),
+        "skipped_conflict": ("目标冲突", "warn"),
+        "failed": ("不可执行", "err"),
+    }
+    label, badge = labels.get(status, (status or "—", "muted"))
+    plan["status_label"] = label
+    plan["badge"] = badge
+    plan["can_execute"] = status == "ready"
+    plan["warnings"] = [str(w) for w in (plan.get("warnings") or [])]
+    return plan
+
+
+def _updated_recognition_json(
+    hist: dict[str, Any], match: Any, season: int | None, episode: int | None
+) -> str:
+    payload = _history_recognition(hist)
+    payload["match"] = dataclasses.asdict(match) if dataclasses.is_dataclass(match) else _row(match)
+    payload["season"] = season
+    payload["episode"] = episode
+    note = str(payload.get("note") or "").strip()
+    payload["note"] = f"{note}；手动重命名" if note else "手动重命名"
+    payload["renamed_at"] = _now_str()
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _update_history_after_rename(
+    db: Any,
+    hist: dict[str, Any],
+    match: Any,
+    season: int | None,
+    episode: int | None,
+    result: dict[str, Any],
+) -> bool:
+    rc = _execute_rc(
+        db,
+        "UPDATE history SET title=?, tmdb_id=?, season=?, episode=?, target_path=?, "
+        "strm_path=?, recognition_json=?, error='' WHERE id=? AND status='success'",
+        (
+            str(getattr(match, "title", "") or hist.get("title") or ""),
+            int(getattr(match, "id", 0) or 0),
+            season,
+            episode,
+            str(result.get("target_path") or ""),
+            str(result.get("strm_path") or ""),
+            _updated_recognition_json(hist, match, season, episode),
+            int(hist.get("id") or 0),
+        ),
+    )
+    return rc is not None and rc != 0
 
 
 def _today_success_count(db: Any) -> int:
@@ -3865,6 +4053,173 @@ async def history_retry(request: Request, history_id: int):
         logger.exception("重试 process_task 失败")
         return _redirect("/history", err=f"重试失败：{str(exc)[:200]}")
     return _redirect("/history", msg=f"已重试「{hist.get('file_name') or history_id}」：{_summarize_results(results)}")
+
+
+def _rename_context(
+    hist: dict[str, Any],
+    task: dict[str, Any],
+    form: dict[str, Any],
+    plan: dict[str, Any] | None = None,
+    rename_error: str = "",
+    rename_notice: str = "",
+) -> dict[str, Any]:
+    enriched = _enrich_history(hist)
+    return {
+        "hist": enriched,
+        "task": task,
+        "form": form,
+        "plan": _rename_plan_view(plan),
+        "rename_error": rename_error,
+        "rename_notice": rename_notice,
+    }
+
+
+def _load_rename_pair(db: Any, history_id: int) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    hist = _get_history(db, history_id)
+    if hist is None:
+        return None, None, "历史记录不存在"
+    if str(hist.get("status") or "").lower() != "success":
+        return hist, None, "只有成功归档的记录可以重命名"
+    task_id = _to_int(hist.get("task_id"), None)
+    if task_id is None:
+        return hist, None, "该记录没有关联任务，无法重命名"
+    _raw, task = _get_task_pair(db, task_id)
+    if task is None:
+        return hist, None, "关联任务已不存在，无法重命名"
+    return hist, task, ""
+
+
+@router.get("/history/{history_id:int}/rename")
+async def history_rename_page(request: Request, history_id: int):
+    db = _db(request)
+    hist, task, err = _load_rename_pair(db, history_id)
+    if hist is None or task is None:
+        return _redirect("/history", err=err or "无法重命名")
+    form = _rename_form_values(hist)
+    match, season, episode, build_err = await _build_rename_match(_settings(request), hist, form)
+    plan = None
+    if build_err:
+        rename_error = build_err
+    else:
+        plan = _rename_plan(task, hist, match, season, episode)
+        rename_error = str(plan.get("error") or "") if plan.get("status") == "failed" else ""
+    return _render(
+        request,
+        "history_rename.html",
+        **_rename_context(hist, task, form, plan, rename_error=rename_error),
+    )
+
+
+@router.post("/history/{history_id:int}/rename")
+async def history_rename_submit(
+    request: Request,
+    history_id: int,
+    title: str = Form(""),
+    year: str = Form(""),
+    tmdb_id: str = Form(""),
+    media_type: str = Form(""),
+    season: str = Form(""),
+    episode: str = Form(""),
+    action: str = Form("preview"),
+):
+    db = _db(request)
+    settings = _settings(request)
+    hist, task, err = _load_rename_pair(db, history_id)
+    if hist is None or task is None:
+        return _redirect("/history", err=err or "无法重命名")
+
+    form = _rename_form_values(
+        hist, title=title, year=year, tmdb_id=tmdb_id,
+        media_type=media_type, season=season, episode=episode,
+    )
+    match, season_no, episode_no, build_err = await _build_rename_match(settings, hist, form)
+    if build_err:
+        return _render(
+            request,
+            "history_rename.html",
+            **_rename_context(hist, task, form, None, rename_error=build_err),
+        )
+
+    plan = _rename_plan(task, hist, match, season_no, episode_no)
+    if action != "execute":
+        return _render(
+            request,
+            "history_rename.html",
+            **_rename_context(
+                hist, task, form, plan,
+                rename_notice="预览已更新，确认新路径无误后执行重命名。",
+            ),
+        )
+
+    if plan.get("status") != "ready":
+        return _render(
+            request,
+            "history_rename.html",
+            **_rename_context(
+                hist, task, form, plan,
+                rename_error=str(plan.get("error") or "当前计划不可执行"),
+            ),
+        )
+
+    from .archiver import rename_archived_file
+
+    result = await asyncio.to_thread(
+        rename_archived_file, task, hist, match, season_no, episode_no
+    )
+    if result.get("status") != "success":
+        return _render(
+            request,
+            "history_rename.html",
+            **_rename_context(
+                hist, task, form, result,
+                rename_error=str(result.get("error") or "重命名失败"),
+            ),
+        )
+
+    if not _update_history_after_rename(db, hist, match, season_no, episode_no, result):
+        # 文件已移动但 DB 回写失败：尽量回滚文件，避免历史与磁盘不一致。
+        old_match, old_season, old_episode, _old_err = await _build_rename_match(
+            settings, hist, _rename_form_values(hist)
+        )
+        rolled_back = False
+        if old_match is not None:
+            rollback_hist = dict(hist)
+            rollback_hist["target_path"] = result.get("target_path") or ""
+            rollback_hist["strm_path"] = result.get("strm_path") or ""
+            rollback = await asyncio.to_thread(
+                rename_archived_file, task, rollback_hist, old_match, old_season, old_episode
+            )
+            rolled_back = rollback.get("status") in ("success", "unchanged")
+        detail = "已回滚文件移动" if rolled_back else f"文件已在新路径：{result.get('target_path')}"
+        return _render(
+            request,
+            "history_rename.html",
+            **_rename_context(
+                hist, task, form, result,
+                rename_error=f"重命名后历史回写失败，{detail}",
+            ),
+        )
+
+    try:
+        from .notify import emby_refresh
+
+        await emby_refresh(
+            sget(settings, "emby_url", ""),
+            sget_secret(settings, "emby_api_key") or sget(settings, "emby_api_key", ""),
+        )
+    except Exception:
+        logger.exception("重命名后刷新 Emby 失败")
+    try:
+        from .syncer import trigger_sync_for_path
+
+        trigger_sync_for_path(db, str(result.get("target_path") or ""))
+    except Exception:
+        logger.exception("重命名后触发 STRM 同步失败")
+
+    return _redirect(
+        "/history",
+        msg=f"已重命名「{match.title}」：{Path(str(result.get('target_path') or '')).name}",
+    )
 
 
 # --- 识别测试 ---

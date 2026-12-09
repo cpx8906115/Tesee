@@ -10,6 +10,23 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 ## [Unreleased] / 未发布
 
+### Added / 新增
+
+- Archive history now supports renaming successfully archived files:
+  correct the title, year, TMDB id, media type, season or episode,
+  preview the recomputed target and STRM paths, then execute the move.
+  The media file and STRM move together, STRM content is rewritten to
+  the new target, existing destinations are never overwritten, empty
+  old directories are cleaned up, history is updated, and Emby is
+  refreshed. Changing the TMDB id or media type backfills genre/origin
+  fields from TMDB detail when an API key is configured so category
+  rules keep working.
+  归档历史新增成功记录重命名：可修正标题、年份、TMDB ID、媒体类型、
+  季与集，先预览按任务规则重算的目标与 STRM 路径，再执行移动。媒体
+  文件与 STRM 一起移动，STRM 内容同步改写新目标，已有目标不覆盖，
+  旧空目录自动清理，历史记录回写并刷新 Emby；改 TMDB ID 或媒体类型
+  时，若已配置 TMDB 密钥，会补查详情的类型/地区字段以保证分类规则正确。
+
 ### Fixed / 修复
 
 - Movie subscriptions no longer stay stuck on a stale transfer failure:

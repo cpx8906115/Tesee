@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -425,6 +426,116 @@ def test_scan_creates_history_and_retry(client, tmp_path, monkeypatch):
         assert retry.status_code == 303, retry.text
         history2 = client.get("/history")
         assert "Unknown.Movie.2020.1080p.mkv" in history2.text
+
+
+def test_history_rename_preview_and_execute(app, client, tmp_path):
+    do_setup(client)
+    watch = tmp_path / "watch"
+    media = tmp_path / "media"
+    strm_root = tmp_path / "strm"
+    watch.mkdir()
+    task_id = create_task(
+        client,
+        name="重命名任务",
+        watch_dir=str(watch),
+        target_root=str(media),
+        strm_root=str(strm_root),
+        category_rules='[{"media_type":"tv","subdir":"动漫"}]',
+    )
+
+    old_target = (
+        media / "动漫" / "示例动画 (2023) {tmdb-123456}"
+        / "Season 1" / "示例动画.S01E107.mkv"
+    )
+    old_strm = (
+        strm_root / "动漫" / "示例动画 (2023) {tmdb-123456}"
+        / "Season 1" / "示例动画.S01E107.strm"
+    )
+    old_target.parent.mkdir(parents=True)
+    old_strm.parent.mkdir(parents=True)
+    old_target.write_bytes(b"fake-video")
+    old_strm.write_text(str(old_target), encoding="utf-8")
+
+    recognition = {
+        "match": {
+            "id": 123456,
+            "title": "示例动画",
+            "original_title": "Example Animation",
+            "year": 2023,
+            "media_type": "tv",
+            "genre_ids": [16],
+            "origin_country": ["CN"],
+            "popularity": 1.0,
+        },
+        "season": 1,
+        "episode": 107,
+        "note": "测试归档",
+    }
+    history_id = app.state.db.add_history(
+        task_id=task_id,
+        source_path=str(watch / "示例动画 第107集.mkv"),
+        file_name="示例动画 第107集.mkv",
+        status="success",
+        recognition_json=json.dumps(recognition, ensure_ascii=False),
+        tmdb_id=123456,
+        title="示例动画",
+        season=1,
+        episode=107,
+        target_path=str(old_target),
+        strm_path=str(old_strm),
+        used_ai=0,
+        error="",
+    )
+
+    page = client.get(f"/history/{history_id}/rename")
+    assert page.status_code == 200, page.text
+    assert "归档重命名" in page.text
+    assert "示例动画.S01E107.mkv" in page.text
+
+    form = {
+        "title": "示例动画修正",
+        "year": "2023",
+        "tmdb_id": "999001",
+        "media_type": "tv",
+        "season": "1",
+        "episode": "108",
+    }
+    preview = client.post(
+        f"/history/{history_id}/rename",
+        data={**form, "action": "preview"},
+    )
+    assert preview.status_code == 200, preview.text
+    assert "可执行" in preview.text
+    assert "示例动画修正.S01E108.mkv" in preview.text
+    assert old_target.exists()
+
+    execute = client.post(
+        f"/history/{history_id}/rename",
+        data={**form, "action": "execute"},
+        follow_redirects=False,
+    )
+    assert execute.status_code == 303, execute.text
+    assert execute.headers["location"].startswith("/history?msg=")
+
+    new_target = (
+        media / "动漫" / "示例动画修正 (2023) {tmdb-999001}"
+        / "Season 1" / "示例动画修正.S01E108.mkv"
+    )
+    new_strm = (
+        strm_root / "动漫" / "示例动画修正 (2023) {tmdb-999001}"
+        / "Season 1" / "示例动画修正.S01E108.strm"
+    )
+    assert not old_target.exists()
+    assert not old_strm.exists()
+    assert new_target.read_bytes() == b"fake-video"
+    assert new_strm.read_text(encoding="utf-8") == str(new_target)
+
+    updated = app.state.db.get_history(history_id)
+    assert updated["title"] == "示例动画修正"
+    assert updated["tmdb_id"] == 999001
+    assert updated["episode"] == 108
+    assert updated["target_path"] == str(new_target)
+    assert updated["strm_path"] == str(new_strm)
 
 
 def test_dashboard_shows_watcher_state(client):

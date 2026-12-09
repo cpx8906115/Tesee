@@ -136,27 +136,238 @@ def _truthy(value: object, default: bool = False) -> bool:
     return bool(value)
 
 
-def _delete_empty_source_dirs(source: Path, watch_dir: Path) -> None:
-    """自源文件所在目录向上删空目录；不删 watch_dir 本身、不越出 watch_dir。"""
+def _delete_empty_dirs_up_to(start_dir: Path, root: Path) -> None:
+    """自 start_dir 向上删空目录；不删 root 本身、不越出 root。"""
     try:
-        watch_resolved = watch_dir.resolve()
+        root_resolved = root.resolve()
     except OSError:
         return
-    current = source.parent
+    current = start_dir
     while True:
         try:
             current_resolved = current.resolve()
         except OSError:
             return
-        if current_resolved == watch_resolved:
+        if current_resolved == root_resolved:
             return
-        if not current_resolved.is_relative_to(watch_resolved):
+        if not current_resolved.is_relative_to(root_resolved):
             return
         try:
             current.rmdir()  # 只删空目录，非空抛 OSError
         except OSError:
             return
         current = current.parent
+
+
+def _delete_empty_source_dirs(source: Path, watch_dir: Path) -> None:
+    """自源文件所在目录向上删空目录；不删 watch_dir 本身、不越出 watch_dir。"""
+    _delete_empty_dirs_up_to(source.parent, watch_dir)
+
+
+def _strm_relpath(relpath: str) -> str:
+    """媒体相对路径 -> 同结构 .strm 相对路径。"""
+    return relpath.rsplit(".", 1)[0] + ".strm" if "." in relpath.rsplit("/", 1)[-1] else relpath + ".strm"
+
+
+def _move_file(source: Path, target: Path) -> None:
+    """移动文件；跨设备时退化为复制+删除（与 archive_file 同口径）。"""
+    try:
+        os.replace(source, target)
+    except OSError:
+        if not source.exists():
+            raise
+        shutil.move(str(source), str(target))
+
+
+def plan_rename_archived_file(
+    task: dict,
+    history: dict,
+    match: TMDBMatch,
+    season: int | None,
+    episode: int | None,
+) -> dict:
+    """预览已成功归档文件的重命名计划（只读，不动文件）。
+
+    返回 dict 含 ``status``（ready / unchanged / skipped_conflict / failed）、
+    旧/新目标与 STRM 路径、相对路径、分类目录、错误与警告。执行见
+    :func:`rename_archived_file`。重命名按任务现有命名规则重算目标路径，
+    因此修正标题/TMDB/季集后，媒体文件与 STRM 会一起迁到新位置。
+    """
+    plan = {
+        "status": "failed",
+        "old_target_path": str((history or {}).get("target_path") or ""),
+        "target_path": "",
+        "old_strm_path": str((history or {}).get("strm_path") or ""),
+        "strm_path": "",
+        "relpath": "",
+        "subdir": "",
+        "error": "",
+        "warnings": [],
+    }
+    if str((history or {}).get("status") or "").lower() != "success":
+        plan["error"] = "只有成功归档的记录可以重命名"
+        return plan
+    if match is None or not str(match.title or "").strip() or int(match.id or 0) <= 0:
+        plan["error"] = "重命名需要有效的标题与 TMDB ID"
+        return plan
+    if match.media_type not in ("tv", "movie"):
+        plan["error"] = "媒体类型只能是 tv 或 movie"
+        return plan
+    if match.media_type == "tv" and (season is None or episode is None or int(season) < 0 or int(episode) <= 0):
+        plan["error"] = "电视剧重命名需要填写季与集"
+        return plan
+
+    target_root_raw = str(task.get("target_root") or "")
+    if not target_root_raw:
+        plan["error"] = "任务未配置 target_root"
+        return plan
+    target_root = Path(target_root_raw).resolve()
+
+    old_target_raw = str((history or {}).get("target_path") or "")
+    if not old_target_raw:
+        plan["error"] = "历史记录没有目标路径"
+        return plan
+    old_target = Path(old_target_raw).resolve()
+    plan["old_target_path"] = str(old_target)
+    if not old_target.is_relative_to(target_root):
+        plan["error"] = "原目标路径不在任务 target_root 内，拒绝重命名"
+        return plan
+    if not old_target.is_file():
+        plan["error"] = "原目标文件不存在，无法重命名"
+        return plan
+
+    ext = old_target.suffix.lower()
+    subdir = category_for(match, task.get("category_rules"))
+    relpath = build_target_relpath(match, season, episode, ext, subdir)
+    new_target = (target_root / relpath).resolve()
+    if not new_target.is_relative_to(target_root):
+        plan["error"] = "新目标路径越界（不在 target_root 内）"
+        return plan
+    plan["target_path"] = str(new_target)
+    plan["relpath"] = relpath
+    plan["subdir"] = subdir
+
+    new_strm: Path | None = None
+    old_strm: Path | None = None
+    strm_root_raw = str(task.get("strm_root") or "")
+    if strm_root_raw:
+        strm_root = Path(strm_root_raw).resolve()
+        new_strm = (strm_root / _strm_relpath(relpath)).resolve()
+        if not new_strm.is_relative_to(strm_root):
+            plan["error"] = "新 STRM 路径越界（不在 strm_root 内）"
+            return plan
+        plan["strm_path"] = str(new_strm)
+
+        old_strm_raw = str((history or {}).get("strm_path") or "")
+        if old_strm_raw:
+            old_strm = Path(old_strm_raw).resolve()
+        else:
+            try:
+                old_rel = old_target.relative_to(target_root).as_posix()
+            except ValueError:
+                old_rel = ""
+            old_strm = (strm_root / _strm_relpath(old_rel)).resolve() if old_rel else None
+        if old_strm is not None:
+            plan["old_strm_path"] = str(old_strm)
+            if not old_strm.is_relative_to(strm_root):
+                plan["error"] = "原 STRM 路径不在任务 strm_root 内，拒绝重命名"
+                return plan
+            if not old_strm.is_file():
+                plan["warnings"].append("原 STRM 不存在，执行时将按新路径新建")
+    else:
+        plan["old_strm_path"] = ""
+        plan["strm_path"] = ""
+
+    if new_target != old_target and new_target.exists():
+        plan["status"] = "skipped_conflict"
+        plan["error"] = "新目标文件已存在，跳过不覆盖"
+        return plan
+    if new_strm is not None and old_strm is not None and new_strm != old_strm and new_strm.exists():
+        plan["status"] = "skipped_conflict"
+        plan["error"] = "新 STRM 文件已存在，跳过不覆盖"
+        return plan
+
+    strm_needs_rewrite = False
+    if new_strm is not None:
+        if old_strm is None or not old_strm.is_file():
+            strm_needs_rewrite = True
+        else:
+            try:
+                strm_needs_rewrite = old_strm.read_text(encoding="utf-8").strip() != str(new_target)
+            except OSError:
+                strm_needs_rewrite = True
+    if new_target == old_target and (new_strm is None or (new_strm == old_strm and not strm_needs_rewrite)):
+        plan["status"] = "unchanged"
+        plan["error"] = "新旧路径一致，无需重命名"
+        return plan
+
+    plan["status"] = "ready"
+    return plan
+
+
+def rename_archived_file(
+    task: dict,
+    history: dict,
+    match: TMDBMatch,
+    season: int | None,
+    episode: int | None,
+) -> dict:
+    """执行已成功归档文件的重命名：移动媒体文件、同步 STRM、清理空目录。
+
+    不写 history（调用方负责回写 title/tmdb_id/season/episode/target_path/
+    strm_path/recognition_json）。STRM 写入失败时回滚媒体文件移动。
+    """
+    plan = plan_rename_archived_file(task, history, match, season, episode)
+    if plan["status"] != "ready":
+        return plan
+
+    old_target = Path(plan["old_target_path"])
+    new_target = Path(plan["target_path"])
+    old_strm = Path(plan["old_strm_path"]) if plan.get("old_strm_path") else None
+    new_strm = Path(plan["strm_path"]) if plan.get("strm_path") else None
+    target_root = Path(str(task.get("target_root") or "")).resolve()
+    strm_root = Path(str(task.get("strm_root") or "")).resolve() if task.get("strm_root") else None
+
+    moved_media = False
+    created_strm = False
+    try:
+        if new_target != old_target:
+            new_target.parent.mkdir(parents=True, exist_ok=True)
+            _move_file(old_target, new_target)
+            moved_media = True
+
+        if new_strm is not None:
+            new_strm.parent.mkdir(parents=True, exist_ok=True)
+            existed_before = new_strm.exists()
+            new_strm.write_text(str(new_target), encoding="utf-8")
+            created_strm = not existed_before
+            if old_strm is not None and old_strm != new_strm and old_strm.is_file():
+                old_strm.unlink()
+
+        if moved_media:
+            _delete_empty_dirs_up_to(old_target.parent, target_root)
+        if strm_root is not None and old_strm is not None and old_strm != new_strm:
+            _delete_empty_dirs_up_to(old_strm.parent, strm_root)
+
+        plan["status"] = "success"
+        plan["error"] = ""
+        return plan
+    except Exception as exc:  # noqa: BLE001 - 重命名失败统一回滚并记 failed
+        # 回滚：STRM 失败时把媒体文件移回原位，并删掉本次新建的 STRM。
+        try:
+            if created_strm and new_strm is not None and new_strm.is_file():
+                new_strm.unlink()
+        except OSError:
+            pass
+        try:
+            if moved_media and new_target.is_file() and not old_target.exists():
+                old_target.parent.mkdir(parents=True, exist_ok=True)
+                _move_file(new_target, old_target)
+        except OSError:
+            pass
+        plan["status"] = "failed"
+        plan["error"] = str(exc)
+        return plan
 
 
 def archive_file(
@@ -198,7 +409,7 @@ def archive_file(
     strm_root_raw = str(task.get("strm_root") or "")
     if strm_root_raw:
         strm_root = Path(strm_root_raw).resolve()
-        strm_rel = relpath.rsplit(".", 1)[0] + ".strm" if "." in relpath.rsplit("/", 1)[-1] else relpath + ".strm"
+        strm_rel = _strm_relpath(relpath)
         strm_target = (strm_root / strm_rel).resolve()
         if not strm_target.is_relative_to(strm_root):
             result["error"] = "STRM 路径越界（不在 strm_root 内）"
@@ -219,13 +430,7 @@ def archive_file(
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.replace(source, target)
-        except OSError:
-            # 跨设备（EXDEV）等场景退化为复制+删除
-            if not source.exists():
-                raise
-            shutil.move(str(source), str(target))
+        _move_file(source, target)
 
         if strm_target is not None:
             strm_target.parent.mkdir(parents=True, exist_ok=True)

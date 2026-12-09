@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}归档重命名 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">归档重命名</h1>
+  <a class="btn" href="/history">返回历史</a>
+</div>
+
+{% if rename_error %}
+<div class="flash flash-err" role="alert">{{ rename_error }}</div>
+{% endif %}
+{% if rename_notice %}
+<div class="flash flash-ok" role="status">{{ rename_notice }}</div>
+{% endif %}
+
+<div class="card">
+  <h2 class="card-title">当前记录</h2>
+  <div class="form-grid">
+    <div>
+      <span class="hint">源文件</span>
+      <p class="mono">{{ hist.file_name or "—" }}</p>
+    </div>
+    <div>
+      <span class="hint">任务</span>
+      <p>{{ task.name or task.id }}</p>
+    </div>
+    <div>
+      <span class="hint">当前目标路径</span>
+      <p class="mono">{{ hist.target_path or "—" }}</p>
+    </div>
+    <div>
+      <span class="hint">当前 STRM 路径</span>
+      <p class="mono">{{ hist.strm_path or "—" }}</p>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2 class="card-title">修正识别信息</h2>
+  <p class="muted">按任务现有命名规则重算目标路径。执行时媒体文件与 STRM 会一起移动，STRM 内容同步改为新目标路径；目标已存在时不会覆盖。</p>
+  <form method="post" action="/history/{{ hist.id }}/rename" class="form">
+    <div class="form-grid">
+      <label for="rename-title">标题<input id="rename-title" name="title" value="{{ form.title }}" required></label>
+      <label for="rename-year">年份<input id="rename-year" name="year" type="number" min="1900" max="2100" value="{{ form.year or '' }}" placeholder="如 2023"></label>
+      <label for="rename-tmdb">TMDB ID<input id="rename-tmdb" name="tmdb_id" type="number" min="1" value="{{ form.tmdb_id or '' }}" required></label>
+      <label for="rename-type">媒体类型
+        <select id="rename-type" name="media_type">
+          <option value="tv" {% if form.media_type == "tv" %}selected{% endif %}>电视剧</option>
+          <option value="movie" {% if form.media_type == "movie" %}selected{% endif %}>电影</option>
+        </select>
+      </label>
+      <label for="rename-season">季<span class="hint">电影可留空</span><input id="rename-season" name="season" type="number" min="0" value="{{ form.season if form.season is not none else '' }}"></label>
+      <label for="rename-episode">集<span class="hint">电影可留空</span><input id="rename-episode" name="episode" type="number" min="1" value="{{ form.episode if form.episode is not none else '' }}"></label>
+    </div>
+
+    <h3>路径预览</h3>
+    <p><span class="badge badge-{{ plan.badge }}">{{ plan.status_label }}</span></p>
+    <div class="form-grid">
+      <div>
+        <span class="hint">新目标路径</span>
+        <p class="mono">{{ plan.target_path or "—" }}</p>
+      </div>
+      <div>
+        <span class="hint">新 STRM 路径</span>
+        <p class="mono">{{ plan.strm_path or "—" }}</p>
+      </div>
+      <div>
+        <span class="hint">分类目录</span>
+        <p>{{ plan.subdir or "—" }}</p>
+      </div>
+      <div>
+        <span class="hint">相对路径</span>
+        <p class="mono">{{ plan.relpath or "—" }}</p>
+      </div>
+    </div>
+    {% if plan.error %}
+    <p class="err-text">{{ plan.error }}</p>
+    {% endif %}
+    {% for warning in plan.warnings %}
+    <p class="muted">{{ warning }}</p>
+    {% endfor %}
+
+    <div class="btn-row">
+      <button class="btn" type="submit" name="action" value="preview">预览新路径</button>
+      <button class="btn btn-primary" type="submit" name="action" value="execute" {% if not plan.can_execute %}disabled{% endif %} onclick="return confirm('确认执行重命名？媒体文件和 STRM 将移动到新路径。')">执行重命名</button>
+      <a class="btn" href="/history">取消</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

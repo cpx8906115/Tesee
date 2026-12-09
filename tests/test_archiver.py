@@ -6,6 +6,8 @@ from app.archiver import (
     build_target_relpath,
     category_for,
     default_category_rules,
+    plan_rename_archived_file,
+    rename_archived_file,
 )
 from app.parser import parse_filename
 from app.recognize import Recognition
@@ -172,6 +174,77 @@ def test_archive_no_strm_root(tmp_path):
     result = archive_file(task, src, _rec(TV_MATCH), None)
     assert result["status"] == "success"
     assert result["strm_path"] == ""
+
+
+def _archived_history(result):
+    return {
+        "status": "success",
+        "target_path": result["target_path"],
+        "strm_path": result["strm_path"],
+    }
+
+
+def test_rename_archived_file_moves_media_and_strm(tmp_path):
+    task = _task(tmp_path)
+    src = _source(tmp_path, subdir="incoming")
+    archived = archive_file(task, src, _rec(TV_MATCH), None)
+    assert archived["status"] == "success"
+    old_target = Path(archived["target_path"])
+    old_strm = Path(archived["strm_path"])
+
+    corrected = TMDBMatch(
+        id=999001, title="示例动画修正", original_title="Example Animation",
+        year=2023, media_type="tv", genre_ids=[16], origin_country=["CN"],
+    )
+    plan = plan_rename_archived_file(task, _archived_history(archived), corrected, 1, 108)
+    assert plan["status"] == "ready"
+    assert plan["target_path"].endswith("动漫/示例动画修正 (2023) {tmdb-999001}/Season 1/示例动画修正.S01E108.mkv")
+
+    result = rename_archived_file(task, _archived_history(archived), corrected, 1, 108)
+    assert result["status"] == "success"
+    assert not old_target.exists()
+    assert not old_strm.exists()
+    new_target = Path(result["target_path"])
+    new_strm = Path(result["strm_path"])
+    assert new_target.read_bytes() == b"fake-video"
+    assert new_strm.read_text(encoding="utf-8") == str(new_target)
+
+
+def test_rename_archived_file_conflict_and_unchanged(tmp_path):
+    task = _task(tmp_path)
+    src = _source(tmp_path)
+    archived = archive_file(task, src, _rec(TV_MATCH), None)
+    history = _archived_history(archived)
+
+    unchanged = plan_rename_archived_file(task, history, TV_MATCH, 1, 107)
+    assert unchanged["status"] == "unchanged"
+
+    corrected = TMDBMatch(
+        id=999001, title="示例动画修正", year=2023,
+        media_type="tv", genre_ids=[16], origin_country=["CN"],
+    )
+    conflict = (
+        tmp_path / "media" / "动漫" / "示例动画修正 (2023) {tmdb-999001}"
+        / "Season 1" / "示例动画修正.S01E108.mkv"
+    )
+    conflict.parent.mkdir(parents=True)
+    conflict.write_bytes(b"existing")
+    result = rename_archived_file(task, history, corrected, 1, 108)
+    assert result["status"] == "skipped_conflict"
+    assert Path(archived["target_path"]).exists()
+    assert conflict.read_bytes() == b"existing"
+
+
+def test_rename_archived_file_rewrites_stale_strm(tmp_path):
+    task = _task(tmp_path)
+    src = _source(tmp_path)
+    archived = archive_file(task, src, _rec(TV_MATCH), None)
+    strm = Path(archived["strm_path"])
+    strm.write_text("/stale/path.mkv", encoding="utf-8")
+
+    result = rename_archived_file(task, _archived_history(archived), TV_MATCH, 1, 107)
+    assert result["status"] == "success"
+    assert strm.read_text(encoding="utf-8") == archived["target_path"]
 
 
 def test_archive_keep_nonempty_source_dir(tmp_path):
