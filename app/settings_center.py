@@ -68,7 +68,28 @@ TG_EVENT_LABELS = (
     ("subtitle", "字幕补全"),
     ("download", "下载归档"),
     ("library_scan", "缺集扫描"),
+    ("license", "授权状态"),
 )
+
+def _license_status_view(request: Request) -> dict[str, Any]:
+    """授权分组状态视图（授权模块未就绪时回空 dict，模板按未激活呈现）。"""
+    try:
+        from .license import get_license_manager
+
+        manager = get_license_manager(request)
+        return manager.status() if manager is not None else {}
+    except Exception:
+        return {}
+
+
+def _license_feature_labels() -> dict[str, str]:
+    try:
+        from .license import FEATURE_LABELS
+
+        return dict(FEATURE_LABELS)
+    except Exception:
+        return {}
+
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
@@ -920,6 +941,9 @@ async def settings_center_page(request: Request):
         redia_ready=redia_runtime is not None,
         # 订阅
         s=_subs_view(settings),
+        # 授权
+        license_status=_license_status_view(request),
+        feature_labels=_license_feature_labels(),
         # 系统
         tesee_scheduler_enabled=sget_bool(settings, "tesee_scheduler_enabled", True),
         poll_interval_sec=sget_int(settings, "poll_interval_sec", 60),

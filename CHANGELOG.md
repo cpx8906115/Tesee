@@ -8,9 +8,36 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased] / 未发布
+## [1.1.0] - 2026-12-09
 
 ### Added / 新增
+
+- License activation (client side): Tesee now requires a license key
+  verified online by the license server (default
+  `https://license.899215.xyz`, overridable via `TESEE_LICENSE_SERVER`).
+  Activation binds a machine fingerprint (persisted UUID plus hostname
+  and machine-id hash); the server issues an Ed25519-signed token that
+  Tesee verifies locally and re-verifies daily. Core features (archive
+  and STRM sync, subscriptions, playback proxy, 115 rapid transfer,
+  discover/downloads) are gated per feature flag in middleware,
+  schedulers and the playback proxy. If the license server is
+  unreachable, a 7-day grace period keeps everything running with a
+  banner; explicit revocation or expiry locks immediately. A signed
+  end-of-life token can be imported to unlock permanently if the
+  license service ever shuts down. Existing installs start unlicensed
+  after upgrading and activate from the new activation page or the
+  License section in Settings. License state changes can notify via
+  Telegram (new "license" event toggle).
+  新增授权激活（客户端）：Tesee 核心功能需授权 key 联网验证后使用
+  （默认授权服务器 https://license.899215.xyz，可用环境变量
+  TESEE_LICENSE_SERVER 覆盖）。激活绑定机器指纹（持久化 UUID +
+  hostname 与 machine-id 哈希），服务器签发 Ed25519 签名令牌，本地
+  验签、每日复验；归档与 STRM 同步、订阅追更、播放反代、115 秒传、
+  发现与下载联动按功能位在中间件、调度器与播放反代三层门控。
+  授权服务器连不上时有 7 天宽限期（功能照常 + 横幅提示），明确吊销
+  或过期则立即锁定；可导入终局令牌在授权服务关停时永久解锁。老用户
+  升级后默认未激活，在新增的激活页或设置中心「授权」分组完成激活。
+  授权状态变化可经 Telegram 通知（新增「授权状态」事件开关）。
 
 - Archive history now supports renaming successfully archived files:
   correct the title, year, TMDB id, media type, season or episode,

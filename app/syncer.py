@@ -766,9 +766,16 @@ def is_due(task: dict, now: datetime | None = None) -> bool:
     return current >= last + timedelta(minutes=interval)
 
 
-def scheduler_loop(db: Database, stop_event: threading.Event, tick_sec: float = 30.0) -> None:
-    """后台调度线程：周期检查 enabled 任务，到期则 start_sync。stop_event 置位即退出。"""
+def scheduler_loop(db: Database, stop_event: threading.Event, tick_sec: float = 30.0,
+                   license_manager: Any = None) -> None:
+    """后台调度线程：周期检查 enabled 任务，到期则 start_sync。stop_event 置位即退出。
+
+    授权门控：archive 功能位未开通时整轮跳过（不启动任何同步）。
+    """
     while not stop_event.is_set():
+        if license_manager is not None and not license_manager.feature_allowed("archive"):
+            stop_event.wait(tick_sec)
+            continue
         try:
             for task in list_sync_tasks(db):
                 if stop_event.is_set():

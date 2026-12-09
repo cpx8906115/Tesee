@@ -6,7 +6,7 @@
 
 Tesee is a self-hosted, single-user media automation tool for a personal media library. It brings archiving, STRM synchronisation, cloud-drive transfer, subscription tracking, and Emby playback proxying into one web application, so a typical personal workflow — *discover → obtain → archive → generate STRM → play in Emby* — can be managed from a single dashboard.
 
-Tesee is designed for a home server, NAS, or small VPS. It stores its data in a local SQLite database, encrypts secrets at rest, and runs as a single container with two HTTP listeners: an administration UI and an Emby playback proxy. It is a personal-learning project; see [Section 13](#13-acknowledgements-disclaimer-and-license) for the disclaimer.
+Tesee is designed for a home server, NAS, or small VPS. It stores its data in a local SQLite database, encrypts secrets at rest, and runs as a single container with two HTTP listeners: an administration UI and an Emby playback proxy. It is a personal-learning project; see [Section 14](#14-acknowledgements-disclaimer-and-license) for the disclaimer.
 
 > This README contains no screenshots. The interface is described in words in [Section 9](#9-user-interface-tour). For step-by-step operating detail, see the [User Guide](docs/USER_GUIDE.md).
 
@@ -129,7 +129,7 @@ Adjust the volume paths in `docker-compose.yml` to match your host before the fi
 
 1. Open `http://localhost:8120`. On first visit you are redirected to `/setup`.
 2. Choose an administrator username and a password of at least 8 characters. This creates the single local account; there is no public registration.
-3. After signing in, open **Settings** (`/settings`) and complete the configuration checklist shown at the top of the page. At minimum, set a TMDB API key under *Media services*.
+3. After signing in, activate your license first (see [Section 13](#13-licensing-from-v110)), then open **Settings** (`/settings`) and complete the configuration checklist shown at the top of the page. At minimum, set a TMDB API key under *Media services*.
 4. Bind at least one cloud drive under *Cloud drive accounts* if you plan to use rapid transfer, subscription transfer, or direct-link playback (see [Section 6](#6-cloud-drive-binding)).
 5. Create your first archive task in dry-run mode, run a manual scan, and check the preview in History before enabling real archiving.
 
@@ -150,7 +150,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.0.0
+docker pull ghcr.io/cpx8906115/tesee:v1.1.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -321,7 +321,19 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 - [简体中文 README](README.zh-CN.md) — this document in Chinese.
 - [Changelog (CHANGELOG.md)](CHANGELOG.md) — release history, bilingual.
 
-## 13. Acknowledgements, disclaimer, and license
+## 13. Licensing (from v1.1.0)
+
+From v1.1.0, Tesee's core features (archiving and STRM sync, subscription tracking, the playback proxy, 115 rapid transfer, and discover/downloads) require activation with a license key. While unlicensed, only the activation page, Settings, and read-only dashboard status are available. Versions up to v1.0.0 are unaffected; after upgrading to v1.1.0 an install starts unlicensed until activated once.
+
+**Activation flow**: on first start (or first opening after upgrade) you land on the activation page (`/license`). Enter your license key and submit. Tesee verifies the key with the license server (default `https://license.899215.xyz`; set `TESEE_LICENSE_SERVER` to use a self-hosted server) and binds this machine's fingerprint (a persisted UUID in the data directory plus host-identifier hashes; only hashes are sent). The server issues an Ed25519-signed token, which Tesee verifies locally, stores encrypted, and re-verifies online once a day with rolling renewal. License state, plan, and expiry are visible in the *License* section of the Settings Center.
+
+**Plans**: trial (14 days / 1 machine), annual (1 year / 1 machine), and perpetual (2 machines), all with every feature enabled. A key can be bound to at most its plan's number of machines at once; re-activating the same machine does not consume another seat.
+
+**No-brick commitment**: if the license server is unreachable (network or server failure), a 7-day grace period keeps everything running, with a banner showing the remaining days; the same 7-day grace applies after a key expires (features keep running with a renewal reminder). Locking happens only when the server explicitly reports revocation, or expiry beyond the grace window; data and settings are preserved and access resumes automatically once the server is reachable again or the key is renewed. If the license service ever shuts down permanently, the author will publish a signed *end-of-life token* file; importing it on the activation page unlocks any Tesee install permanently, so deployed instances never turn into bricks.
+
+**Moving machines**: unbind the old machine in *Settings → License* to release its seat, then activate with the same key on the new machine; if the old machine is no longer reachable, contact the author to release the seat server-side. License state changes (entering grace, expiry, revocation) can be sent over Telegram via the *License state* event toggle in the Settings Center.
+
+## 14. Acknowledgements, disclaimer, and license
 
 Tesee is an independent personal project. It is **not affiliated with, endorsed by, or derived from** any third-party media tool, and it does not reuse third-party code or assets. Emby, TMDB, qBittorrent, Telegram, 115, Guangya, 123, Juying, and OpenSubtitles are trademarks or services of their respective owners; any other platform Tesee connects to through its public API is likewise the property of its owner.
 

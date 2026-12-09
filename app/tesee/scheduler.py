@@ -106,12 +106,14 @@ class Scheduler:
         subs_engine: Any,
         checkin_engine: Any,
         tg_runner: Any = None,
+        license_manager: Any = None,
     ):
         self.db = db
         self.settings = settings
         self.subs_engine = subs_engine
         self.checkin_engine = checkin_engine
         self.tg_runner = tg_runner
+        self.license_manager = license_manager
         self._tasks: list[asyncio.Task] = []
         self._stop_event: asyncio.Event | None = None
         self._running = False
@@ -222,7 +224,14 @@ class Scheduler:
             return _fmt(now + timedelta(seconds=60))
         return ""
 
+    def _license_blocked(self) -> bool:
+        """授权门控：subs 功能位未开通时全部追更作业停转。"""
+        manager = self.license_manager
+        return manager is not None and not manager.feature_allowed("subs")
+
     async def _execute(self, name: str) -> Any:
+        if self._license_blocked():
+            return {"skipped": "license", "errors": []}
         if name == "tesee_subs":
             return await _await_maybe(self.subs_engine.run_once())
         if name == "radar":
@@ -381,6 +390,11 @@ class Scheduler:
     async def _tg_loop(self):
         runner = self.tg_runner
         if runner is None:
+            return
+        # 授权门控：subs 未开通时 TG 入站命令循环暂停（出站通知不受影响）
+        while self._license_blocked() and not self._stopped():
+            await self._sleep(60)
+        if self._stopped():
             return
         # tg_runner 可能是 BotRunner / TelegramClient / 带 poll_once 的对象
         if hasattr(runner, "run_forever"):

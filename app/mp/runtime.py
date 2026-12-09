@@ -22,9 +22,10 @@ log = logging.getLogger("mymedia.mp.runtime")
 
 
 class MPRuntime:
-    def __init__(self, db: Any, settings: Any) -> None:
+    def __init__(self, db: Any, settings: Any, license_manager: Any = None) -> None:
         self.db = db
         self.settings = settings
+        self.license_manager = license_manager
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_qb_run = 0.0
@@ -53,6 +54,10 @@ class MPRuntime:
     async def _cycle(self) -> None:
         import time
 
+        # 授权门控：mp 功能位未开通时整轮跳过
+        if self.license_manager is not None and not self.license_manager.feature_allowed("mp"):
+            return
+
         now = time.monotonic()
         qb_interval = max(30, sget_int(self.settings, "qb_poll_interval_sec", 60))
         if sget_bool(self.settings, "qb_archive_enabled", False) and now - self._last_qb_run >= qb_interval:
@@ -75,5 +80,5 @@ class MPRuntime:
                 log.info("字幕每日补全：%s", summary)
 
 
-def build_runtime(db: Any, settings: Any) -> MPRuntime:
-    return MPRuntime(db, settings)
+def build_runtime(db: Any, settings: Any, license_manager: Any = None) -> MPRuntime:
+    return MPRuntime(db, settings, license_manager=license_manager)

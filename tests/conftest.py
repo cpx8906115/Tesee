@@ -1,4 +1,9 @@
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 授权门控默认在测试中旁路（既有功能测试不依赖授权状态）；
+# tests/test_license.py 显式以 enforce 模式覆盖门控行为。
+os.environ.setdefault("TESEE_LICENSE_MODE", "off")

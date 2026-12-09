@@ -76,7 +76,9 @@ SITE_LABELS = {"jying": "聚影", "hdhaven": "资源站"}
 
 
 class CheckinEngine:
-    def __init__(self, db: Any, settings: Any, clients: dict | None = None, notify: Any = None):
+    def __init__(self, db: Any, settings: Any, clients: dict | None = None, notify: Any = None,
+                 license_manager: Any = None):
+        self.license_manager = license_manager
         self.db = db
         self.settings = settings
         self.clients: dict[str, Any] = {}
@@ -208,6 +210,15 @@ class CheckinEngine:
         return {"site": site, "ok": ok, "skipped": False, "message": message, "points": points, "total": total}
 
     async def run_once(self, force: bool = False) -> dict:
+        # 授权门控：subs 功能位未开通时签到停转
+        manager = self.license_manager
+        if manager is not None and not manager.feature_allowed("subs"):
+            return {
+                site: {"site": site, "ok": False, "skipped": True,
+                       "message": "授权未激活或已过期，签到已暂停",
+                       "points": None, "total": None}
+                for site in ("jying", "hdhaven")
+            }
         results: dict[str, dict] = {}
         for site in ("jying", "hdhaven"):
             try:

@@ -39,9 +39,10 @@ log = logging.getLogger("mymedia.tesee.runtime")
 class TeseeRuntime:
     """Tesee 子系统的运行时句柄（挂在 ``app.state.tesee``）。"""
 
-    def __init__(self, db: Any, settings: Any) -> None:
+    def __init__(self, db: Any, settings: Any, license_manager: Any = None) -> None:
         self.db = db
         self.settings = settings
+        self.license_manager = license_manager
         self._seed_default_rules()
         self.clients: dict[str, Any] = {
             "hdhaven": HDHavenClient(settings),
@@ -56,12 +57,17 @@ class TeseeRuntime:
         }
         tg_client = self.clients["tg"]
         notify = getattr(tg_client, "send_message", None)
-        self.transfer_engine = TransferEngine(db, settings, clients=self.clients, notify=notify)
+        self.transfer_engine = TransferEngine(
+            db, settings, clients=self.clients, notify=notify,
+            license_manager=license_manager)
         self.subs_engine = SubsEngine(
             db, settings, clients=self.clients,
             transfer_engine=self.transfer_engine, notify=notify,
+            license_manager=license_manager,
         )
-        self.checkin_engine = CheckinEngine(db, settings, clients=self.clients, notify=notify)
+        self.checkin_engine = CheckinEngine(
+            db, settings, clients=self.clients, notify=notify,
+            license_manager=license_manager)
         self.bot_runner = BotRunner(
             settings=settings, db=db, tg_client=tg_client,
             subs_engine=self.subs_engine, checkin_engine=self.checkin_engine,
@@ -69,7 +75,7 @@ class TeseeRuntime:
         )
         self.scheduler = Scheduler(
             db, settings, self.subs_engine, self.checkin_engine,
-            tg_runner=self.bot_runner,
+            tg_runner=self.bot_runner, license_manager=license_manager,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -144,5 +150,5 @@ class TeseeRuntime:
         return self.run_coro(self.scheduler.run_job_now(name), timeout=timeout)
 
 
-def build_runtime(db: Any, settings: Any) -> TeseeRuntime:
-    return TeseeRuntime(db, settings)
+def build_runtime(db: Any, settings: Any, license_manager: Any = None) -> TeseeRuntime:
+    return TeseeRuntime(db, settings, license_manager=license_manager)

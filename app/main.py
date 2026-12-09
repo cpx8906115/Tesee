@@ -1616,6 +1616,10 @@ def _start_codes_import(app: FastAPI, text: str, target_cid: str, target_path: s
 def _rapid_scheduler_loop(app: FastAPI, stop_event: threading.Event) -> None:
     """秒传调度线程：每 60 秒调 rapid.run_due；异常只打日志不崩线程。"""
     while not stop_event.is_set():
+        manager = getattr(app.state, "license_manager", None)
+        if manager is not None and not manager.feature_allowed("rapid"):
+            stop_event.wait(60)
+            continue
         try:
             rapid_run_due(app.state.db, app.state.settings)
         except Exception:
@@ -2725,6 +2729,15 @@ async def _backup_scheduler_loop(app: FastAPI) -> None:
 
 async def _watcher_loop(app: FastAPI) -> None:
     while True:
+        manager = getattr(app.state, "license_manager", None)
+        if manager is not None and not manager.feature_allowed("archive"):
+            app.state.last_poll = {
+                "ts": _now_str(),
+                "summary": f"授权{manager.status()['state_label']}，归档轮询已暂停",
+                "ok": False,
+            }
+            await asyncio.sleep(_poll_interval(app.state.settings))
+            continue
         try:
             result = await _run_once(app.state.db, app.state.settings)
             app.state.last_poll = {"ts": _now_str(), "summary": _summarize_run(result), "ok": True}
@@ -4488,7 +4501,7 @@ def _load_tesee_web() -> Any:
     return None
 
 
-def _build_tesee_runtime(db: Any, settings: Any) -> Any:
+def _build_tesee_runtime(db: Any, settings: Any, license_manager: Any = None) -> Any:
     """构建 Tesee 运行时（app.state.tesee）；失败返回 None，不阻断主应用。"""
     candidates: list[tuple[str, str | None]] = []
     if __package__:
@@ -4497,14 +4510,15 @@ def _build_tesee_runtime(db: Any, settings: Any) -> Any:
     for cand, pkg in candidates:
         try:
             mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
-            return mod.build_runtime(db, settings)
+            return mod.build_runtime(db, settings, license_manager=license_manager)
         except Exception:
             continue
     logger.exception("Tesee 运行时构建失败，追更功能不可用")
     return None
 
 
-def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None) -> Any:
+def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None,
+                         license_manager: Any = None) -> Any:
     """构建播放运行时（app.state.redia）；失败返回 None，不阻断主应用。
 
     光鸭客户端优先复用 Tesee 运行时的同一实例（同一令牌、同一刷新锁）。
@@ -4520,14 +4534,15 @@ def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None) -> A
     for cand, pkg in candidates:
         try:
             mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
-            return mod.build_runtime(db, settings, guangya_client=guangya_client)
+            return mod.build_runtime(db, settings, guangya_client=guangya_client,
+                                     license_manager=license_manager)
         except Exception:
             continue
     logger.exception("播放运行时构建失败，播放功能不可用")
     return None
 
 
-def _build_mp_runtime(db: Any, settings: Any) -> Any:
+def _build_mp_runtime(db: Any, settings: Any, license_manager: Any = None) -> Any:
     """构建 MP 运行时（app.state.mp）；失败返回 None，不阻断主应用。"""
     candidates: list[tuple[str, str | None]] = []
     if __package__:
@@ -4536,7 +4551,7 @@ def _build_mp_runtime(db: Any, settings: Any) -> Any:
     for cand, pkg in candidates:
         try:
             mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
-            return mod.build_runtime(db, settings)
+            return mod.build_runtime(db, settings, license_manager=license_manager)
         except Exception:
             continue
     logger.exception("MP 运行时构建失败，MP 后台调度不可用")
@@ -4589,9 +4604,12 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
         session_secret = secrets.token_urlsafe(32)
         sset_secret(settings, "session_secret", session_secret)
 
-    tesee_runtime = _build_tesee_runtime(db, settings)
-    redia_runtime = _build_redia_runtime(db, settings, tesee_runtime)
-    mp_runtime = _build_mp_runtime(db, settings)
+    from .license import build_license_manager
+
+    license_manager = build_license_manager(settings, data_path)
+    tesee_runtime = _build_tesee_runtime(db, settings, license_manager)
+    redia_runtime = _build_redia_runtime(db, settings, tesee_runtime, license_manager)
+    mp_runtime = _build_mp_runtime(db, settings, license_manager)
 
     delay = _startup_delay(startup_delay)
 
@@ -4614,6 +4632,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                 if SYNC_READY and sync_scheduler_loop is not None:
                     threading.Thread(
                         target=sync_scheduler_loop, args=(db, sync_stop),
+                        kwargs={"license_manager": license_manager},
                         name="sync-scheduler", daemon=True,
                     ).start()
                     logger.info("STRM 同步调度线程已启动")
@@ -4649,6 +4668,11 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
             _start_background()
 
         delayed_task = asyncio.create_task(_delayed_background())
+        # 授权复验：启动 60 秒后首验，之后每 24 小时（±30 分钟抖动）
+        from .license import license_reverify_loop
+
+        app.state.license_task = asyncio.create_task(
+            license_reverify_loop(license_manager, settings))
         # 播放反代监听立即启动（不延迟）：播放路径可用性优先
         if redia_runtime is not None and start_proxies:
             try:
@@ -4675,6 +4699,13 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
             backup_task.cancel()
             try:
                 await backup_task
+            except asyncio.CancelledError:
+                pass
+        license_task = getattr(app.state, "license_task", None)
+        if license_task is not None and not license_task.done():
+            license_task.cancel()
+            try:
+                await license_task
             except asyncio.CancelledError:
                 pass
         if redia_runtime is not None:
@@ -4719,6 +4750,11 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.tesee = tesee_runtime
     app.state.redia = redia_runtime
     app.state.mp = mp_runtime
+    app.state.license_manager = license_manager
+    app.state.license_task = None
+    from .license import license_banner
+
+    templates.env.globals["license_banner"] = license_banner
     app.state.proxies_enabled = bool(start_proxies)
     app.state.started_monotonic = time.monotonic()
     app.state.started_at = datetime.now().astimezone()
@@ -4738,6 +4774,10 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.backup_task = None
 
     app.add_middleware(AuthMiddleware)
+    # 授权门控（在 Auth 之后执行：先登录校验，再授权校验）
+    from .license import LicenseMiddleware
+
+    app.add_middleware(LicenseMiddleware)
 
     # 友好错误页：/api/ 仍回 JSON，页面路径回 error.html（不回显堆栈）。
     from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -4789,6 +4829,10 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     # 最后添加即最外层，压缩全部响应；小于 500 字节不压缩。
     app.add_middleware(GZipMiddleware, minimum_size=500)
     app.include_router(router)
+    # 授权：激活页 /license 与 /api/license/status
+    from .license import router as _license_router
+
+    app.include_router(_license_router)
     # 设置中心：/settings 分组页与各分组保存（旧 /settings 路由已迁出主 router）
     try:
         from .settings_center import router as _settings_center_router

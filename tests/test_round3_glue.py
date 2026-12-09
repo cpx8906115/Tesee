@@ -47,7 +47,7 @@ def test_theme_pref_requires_login(tmp_path):
 
 
 def test_version_aligned():
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0"
     assert APP_VERSION == __version__
 
 

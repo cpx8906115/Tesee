@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}授权激活 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>授权激活</h1>
+  <p class="muted">Tesee 核心功能需要授权 key 激活后使用。激活后本机绑定机器指纹，授权服务器每日自动复验；服务器连不上时有宽限期，不会立即停用。</p>
+</div>
+
+{% set lic = license or {} %}
+{% set state = lic.get("state", "unlicensed") %}
+<section class="card">
+  <h2>当前授权状态
+    {% if state == "active" %}<span class="badge badge-ok">已激活</span>
+    {% elif state == "grace" %}<span class="badge badge-warn">宽限期</span>
+    {% elif state == "end_of_life" %}<span class="badge badge-ok">终局解锁</span>
+    {% elif state == "expired" %}<span class="badge badge-err">已过期</span>
+    {% elif state == "revoked" %}<span class="badge badge-err">已吊销</span>
+    {% else %}<span class="badge badge-err">未激活</span>{% endif %}
+  </h2>
+  <div class="record-meta">
+    <span>套餐：{{ lic.get("plan_label", "—") }}</span>
+    <span>到期时间：{% if lic.get("expires_at") %}{{ lic.get("expires_at")|ts }}{% elif lic.get("has_token") %}永久{% else %}—{% endif %}</span>
+    {% if state == "grace" %}<span>剩余宽限：{{ lic.get("grace_days_remaining") if lic.get("grace_days_remaining") is not none else "—" }} 天</span>{% endif %}
+    <span>机器指纹：<code>{{ lic.get("machine_id_short", "—") }}</code></span>
+    <span>授权服务器：{{ lic.get("server", "—") }}</span>
+    {% if lic.get("last_error") %}<span>最近提示：{{ lic.get("last_error") }}</span>{% endif %}
+  </div>
+  {% if lic.get("features") %}
+  <p class="muted small">已开通功能：
+    {% for f in lic.get("features") %}<span class="pill pill-ok">{{ feature_labels.get(f, f) }}</span>{% endfor %}
+  </p>
+  {% endif %}
+</section>
+
+{% if state in ("unlicensed", "expired", "revoked") %}
+<section class="card">
+  <h2>输入授权 key 激活</h2>
+  <form method="post" action="/license/activate" class="form">
+    <div class="form-grid">
+      <label>授权 key
+        <input name="key" placeholder="TSEE-XXXX-XXXX-XXXX-XXXX" autocomplete="off" required>
+      </label>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">激活</button>
+    </div>
+  </form>
+  <p class="hint">key 格式为 TSEE-XXXX-XXXX-XXXX-XXXX。激活名额已满时，请先在旧设备解绑后再激活本机。</p>
+</section>
+{% else %}
+<section class="card">
+  <h2>授权管理</h2>
+  <div class="btn-row">
+    <form method="post" action="/license/verify">
+      <button class="btn" type="submit">立即复验</button>
+    </form>
+    {% if state != "end_of_life" %}
+    <form method="post" action="/license/deactivate" onsubmit="return confirm('解绑后本机将锁定核心功能，激活名额释放给其他设备。确认解绑？')">
+      <button class="btn" type="submit">解绑本机</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if state == "grace" %}
+  <p class="hint">当前处于宽限期：授权服务器暂时连不上，功能照常使用。联网恢复后会自动复验，也可以点「立即复验」手动重试。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>终局令牌</h2>
+  <p class="muted">若授权服务永久关停，官方会发布终局令牌文件。在此导入后，本机永久解锁且不再联网复验。</p>
+  <form method="post" action="/license/eol" enctype="multipart/form-data" class="form">
+    <div class="form-grid">
+      <label>粘贴终局令牌
+        <textarea name="eol_token" rows="3" placeholder="粘贴终局令牌文本"></textarea>
+      </label>
+      <label>或选择令牌文件
+        <input name="eol_file" type="file">
+      </label>
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="submit">导入终局令牌</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

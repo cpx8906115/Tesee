@@ -77,9 +77,11 @@ def seed_default_server(db: Any) -> None:
 class RediaRuntime:
     """播放子系统运行时句柄（挂在 ``app.state.redia``）。"""
 
-    def __init__(self, db: Any, settings: Any, guangya_client: Any = None) -> None:
+    def __init__(self, db: Any, settings: Any, guangya_client: Any = None,
+                 license_manager: Any = None) -> None:
         self.db = db
         self.settings = settings
+        self.license_manager = license_manager
         seed_default_server(db)
         self.p115 = P115Drive(settings)
         self.guangya = GuangyaDrive(settings, client=guangya_client)
@@ -98,7 +100,8 @@ class RediaRuntime:
                 settings.get("tg_chat_id", ""), text)
 
         self.ctx = ProxyContext(
-            db=db, settings=settings, resolver=self.resolver, tg_notify=_tg_notify)
+            db=db, settings=settings, resolver=self.resolver, tg_notify=_tg_notify,
+            license_manager=license_manager)
         self.manager = ProxyManager(self.ctx)
 
     async def start(self) -> None:
@@ -133,5 +136,7 @@ class RediaRuntime:
         return out
 
 
-def build_runtime(db: Any, settings: Any, guangya_client: Any = None) -> RediaRuntime:
-    return RediaRuntime(db, settings, guangya_client=guangya_client)
+def build_runtime(db: Any, settings: Any, guangya_client: Any = None,
+                  license_manager: Any = None) -> RediaRuntime:
+    return RediaRuntime(db, settings, guangya_client=guangya_client,
+                        license_manager=license_manager)

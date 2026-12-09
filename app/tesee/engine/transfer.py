@@ -389,7 +389,9 @@ def _parse_links(text: str, hrefs: list[str] | None = None) -> list:
 # 转存引擎
 # ---------------------------------------------------------------------------
 class TransferEngine:
-    def __init__(self, db: Any, settings: Any, clients: dict | None = None, notify: Any = None):
+    def __init__(self, db: Any, settings: Any, clients: dict | None = None, notify: Any = None,
+                 license_manager: Any = None):
+        self.license_manager = license_manager
         self.db = db
         self.settings = settings
         self.clients: dict[str, Any] = {}
@@ -399,6 +401,11 @@ class TransferEngine:
         self.notify = notify
 
     # -- 基础设施 --
+    def _license_blocked(self) -> bool:
+        """授权门控：subs 功能位未开通时转存停转。"""
+        manager = self.license_manager
+        return manager is not None and not manager.feature_allowed("subs")
+
     async def _notify(self, text: str):
         if self.notify is None:
             return
@@ -656,6 +663,8 @@ class TransferEngine:
         source: str = "manual",
         unlock_id: Any = None,
     ) -> Any:
+        if self._license_blocked():
+            raise ClientError("授权未激活或已过期，转存已锁定", kind="license")
         link = _normalize_link(link)
         url = _link_url(link)
         link_pan = _link_pan(link)
@@ -848,6 +857,8 @@ class TransferEngine:
     async def process_retry_queue(self, now: datetime | None = None) -> dict:
         """执行到期重试（调度线程调用）；返回 {checked,succeeded,failed}。"""
         summary = {"checked": 0, "succeeded": 0, "failed": 0}
+        if self._license_blocked():
+            return summary
         if self.db is None:
             return summary
         now_text = _utc_now_iso(now)

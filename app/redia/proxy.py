@@ -63,6 +63,12 @@ class ProxyContext:
     resolver: PlaybackResolver
     http_client_factory: Callable[[], httpx.AsyncClient] | None = None
     tg_notify: Callable[[str], Awaitable[bool]] | None = None
+    license_manager: Any = None
+
+    def license_allows_proxy(self) -> bool:
+        """授权门控：proxy 功能位未开通时反代整体返回 403。"""
+        manager = self.license_manager
+        return manager is None or manager.feature_allowed("proxy")
 
     def acquire_client(self) -> tuple[httpx.AsyncClient, bool]:
         """取上游客户端 → (client, owned)。owned=True 时用完须关闭。
@@ -211,6 +217,19 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
                                  headers=response_headers)
 
     async def http_handler(request: Request) -> Any:
+        if not ctx.license_allows_proxy():
+            accept = request.headers.get("accept", "")
+            if "text/html" in accept:
+                return HTMLResponse(
+                    "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+                    "<title>Tesee 未激活</title></head><body>"
+                    "<h1>Tesee 尚未激活</h1><p>播放反代需要有效授权，"
+                    "请在 Tesee 管理页完成授权激活后重试。</p></body></html>",
+                    status_code=403)
+            return JSONResponse(
+                {"error": "license_required",
+                 "message": "Tesee 尚未激活或授权已过期，播放反代已锁定"},
+                status_code=403)
         item_id = match_stream_item(request.url.path) if is_emby else None
         if item_id is None or not direct_enabled:
             return await _forward(request)
@@ -247,6 +266,9 @@ def make_proxy_app(server: dict, ctx: ProxyContext) -> Starlette:
         return await _forward(request, item_id=item_id)
 
     async def ws_handler(websocket: WebSocket) -> None:
+        if not ctx.license_allows_proxy():
+            await websocket.close(code=4403)
+            return
         await websocket.accept()
         ws_base = backend.replace("https://", "wss://").replace("http://", "ws://")
         url = f"{ws_base}{websocket.url.path}"

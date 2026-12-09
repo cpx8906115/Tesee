@@ -792,9 +792,11 @@ class SubsEngine:
         clients: dict | None = None,
         transfer_engine: Any = None,
         notify: Any = None,
+        license_manager: Any = None,
     ):
         self.db = db
         self.settings = settings
+        self.license_manager = license_manager
         self.clients: dict[str, Any] = {}
         for key, client in (clients or {}).items():
             self.clients[normalize_pan(key) or str(key)] = client
@@ -807,6 +809,11 @@ class SubsEngine:
         self._round_new_candidates: list[dict[str, Any]] = []
 
     # -- 基础设施 --
+    def _license_blocked(self) -> bool:
+        """授权门控：subs 功能位未开通时引擎入口全部停转。"""
+        manager = self.license_manager
+        return manager is not None and not manager.feature_allowed("subs")
+
     def _tg_enabled(self, event: str) -> bool:
         """TG 分事件开关（tg_notify_*，未单独设置时回落总开关，默认开）。"""
         try:
@@ -2047,6 +2054,9 @@ class SubsEngine:
 
     async def manual_unlock_candidate(self, candidate_id: Any) -> dict:
         """手动解锁单条候选（仍走门控检查与积分审计；门控关闭明确拒绝）。"""
+        if self._license_blocked():
+            return {"ok": False, "action": "license",
+                    "reason": "授权未激活或已过期，解锁已锁定，请先完成授权激活"}
         models = _load_models()
         cand_row = None
         if models is not None and self.db is not None and callable(getattr(models, "get_candidate", None)):
@@ -2177,6 +2187,10 @@ class SubsEngine:
             "unlocked": 0, "transferred": 0, "skipped": 0, "errors": [],
             "new_candidates": 0, "retries": 0,
         }
+        if self._license_blocked():
+            summary["skipped"] = "license"
+            summary["errors"] = ["授权未激活或已过期，订阅轮询已暂停"]
+            return summary
         self._run_unlocks = 0
         self._notified_keys = set()
         self._round_new_candidates = []
@@ -2507,6 +2521,10 @@ class SubsEngine:
             "channels": 0, "posts": 0, "matched": 0,
             "transferred": 0, "unmatched": 0, "errors": [],
         }
+        if self._license_blocked():
+            summary["skipped"] = "license"
+            summary["errors"] = ["授权未激活或已过期，雷达轮询已暂停"]
+            return summary
         self._run_unlocks = 0
         self._notified_keys = set()
 

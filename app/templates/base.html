@@ -172,10 +172,12 @@
       {# 服务端 flash 经 data 属性注入，app.js 统一渲染为 toast；无 JS 时保留内联条幅可读 #}
       {% if msg %}<div class="flash flash-ok" data-flash data-flash-type="success" data-flash-message="{{ msg }}" role="status">{{ msg }}</div>{% endif %}
       {% if err %}<div class="flash flash-err" data-flash data-flash-type="error" data-flash-message="{{ err }}" role="alert">{{ err }}</div>{% endif %}
+      {% set lb = license_banner(request) if license_banner is defined else none %}
+      {% if lb %}<div class="flash {% if lb.level == 'warn' %}flash-warn{% else %}flash-err{% endif %}" role="alert">{{ lb.text }} <a href="{{ lb.href }}">去处理</a></div>{% endif %}
       {% block content %}{% endblock %}
     </main>
     <footer class="site-footer">
-      <span class="app-version" data-app-version="1.0.0">Tesee v1.0.0</span>
+      <span class="app-version" data-app-version="1.1.0">Tesee v1.1.0</span>
       <span aria-hidden="true">·</span>
       <button class="footer-link" id="shortcuts-open" type="button">快捷键 <kbd>?</kbd></button>
     </footer>

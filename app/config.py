@@ -173,6 +173,17 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "qb_archive_enabled": "0",
     "qb_archive_task_id": "0",
     "qb_poll_interval_sec": "60",
+    # ---- 授权（app.license）----
+    # 授权服务器地址（空 = 环境变量 TESEE_LICENSE_SERVER 或官方默认地址）
+    "license_server": "",
+    # 授权令牌与终局令牌（敏感，加密落库；键名含 token 自动命中敏感词表）
+    "license_token": "",
+    "license_eol_token": "",
+    # 授权状态（运行时状态，不参与设置导出语义）：明确拒绝原因/上次复验
+    "license_reject_reason": "",
+    "license_last_verified_at": "",
+    "license_last_verify_result": "",
+    "license_last_error": "",
     # TG 分事件开关（tg_notify_archive/unlock/transfer/checkin/fail_302/
     # proxy_start）不在此预置：未单独设置时回落 tg_notify_enabled 总开关，
     # 见 app.notify.tg_event_enabled；设置页保存后才落库。

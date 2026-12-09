@@ -1,0 +1,62 @@
+<section class="card settings-section" id="license" data-search="授权 激活 key 令牌 宽限 解绑 终局 license activation">
+  <h2>授权</h2>
+  {% set lic = license_status or {} %}
+  {% set state = lic.get("state", "unlicensed") %}
+  <p class="muted">当前状态：
+    {% if state == "active" %}<span class="badge badge-ok">已激活</span>
+    {% elif state == "grace" %}<span class="badge badge-warn">宽限期</span>
+    {% elif state == "end_of_life" %}<span class="badge badge-ok">终局解锁</span>
+    {% elif state == "expired" %}<span class="badge badge-err">已过期</span>
+    {% elif state == "revoked" %}<span class="badge badge-err">已吊销</span>
+    {% else %}<span class="badge badge-err">未激活</span>{% endif %}
+    <span class="muted small">套餐 {{ lic.get("plan_label", "—") }}</span>
+  </p>
+  <div class="record-meta">
+    <span>到期时间：{% if lic.get("expires_at") %}{{ lic.get("expires_at")|ts }}{% elif lic.get("has_token") %}永久{% else %}—{% endif %}</span>
+    {% if state == "grace" %}<span>剩余宽限：{{ lic.get("grace_days_remaining") if lic.get("grace_days_remaining") is not none else "—" }} 天</span>{% endif %}
+    <span>机器指纹：<code>{{ lic.get("machine_id_short", "—") }}</code></span>
+    <span>授权服务器：{{ lic.get("server", "—") }}</span>
+    {% if lic.get("last_error") %}<span>最近提示：{{ lic.get("last_error") }}</span>{% endif %}
+  </div>
+  {% if lic.get("features") %}
+  <p class="muted small">已开通功能：
+    {% for f in lic.get("features") %}<span class="pill pill-ok">{{ feature_labels.get(f, f) }}</span>{% endfor %}
+  </p>
+  {% endif %}
+
+  {% if state in ("unlicensed", "expired", "revoked") %}
+  <form method="post" action="/license/activate" class="form">
+    <div class="form-grid">
+      <label data-search="license_key 授权 key 激活">授权 key<input name="key" placeholder="TSEE-XXXX-XXXX-XXXX-XXXX" autocomplete="off" required></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">激活</button>
+      <a class="btn" href="/license">打开激活页</a>
+    </div>
+  </form>
+  {% else %}
+  <div class="btn-row">
+    <form method="post" action="/license/verify">
+      <button class="btn" type="submit">立即复验</button>
+    </form>
+    {% if state != "end_of_life" %}
+    <form method="post" action="/license/deactivate" onsubmit="return confirm('解绑后本机将锁定核心功能，激活名额释放给其他设备。确认解绑？')">
+      <button class="btn" type="submit">解绑本机</button>
+    </form>
+    {% endif %}
+    <a class="btn" href="/license">授权详情</a>
+  </div>
+  {% endif %}
+
+  <h3 data-search="终局令牌 end_of_life 逃生">终局令牌</h3>
+  <p class="hint">授权服务永久关停时官方发布的解锁令牌，导入后本机永久解锁、不再联网复验。</p>
+  <form method="post" action="/license/eol" enctype="multipart/form-data" class="form">
+    <div class="form-grid">
+      <label data-search="eol_token 终局令牌文本">粘贴终局令牌<textarea name="eol_token" rows="3" placeholder="粘贴终局令牌文本"></textarea></label>
+      <label data-search="eol_file 终局令牌文件">或选择令牌文件<input name="eol_file" type="file"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="submit">导入终局令牌</button>
+    </div>
+  </form>
+</section>

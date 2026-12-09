@@ -27,6 +27,7 @@ TG_EVENT_KEYS = {
     "subtitle": "tg_notify_subtitle",
     "download": "tg_notify_download",
     "library_scan": "tg_notify_library_scan",
+    "license": "tg_notify_license",
 }
 
 _TRUE_VALUES = {"1", "true", "yes", "on", "y"}
