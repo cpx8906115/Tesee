@@ -49,5 +49,4 @@ jobs:
                   sys.exit(f"{path}: missing top-level 'jobs'")
               print(f"OK {path}")
           PY
-
       - name: Run full test suite
