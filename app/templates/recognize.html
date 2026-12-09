@@ -12,8 +12,8 @@
 <div class="card">
   <form method="post" action="/recognize" class="form">
     <div class="form-grid">
-      <label for="recognize-file-name">文件名<input id="recognize-file-name" name="file_name" value="{{ file_name }}" placeholder="如：示例动画.S01E107.2160p.WEB-DL.H.265.mkv" required></label>
-      <label for="recognize-folder-hint">文件夹名（可选）<input id="recognize-folder-hint" name="folder_hint" value="{{ folder_hint }}" placeholder="如：示例动画 {tmdb-123456}"></label>
+      <label for="recognize-file-name">文件名<input id="recognize-file-name" name="file_name" value="{{ file_name }}" placeholder="如：沧元图.S01E107.2160p.WEB-DL.H.265.mkv" required></label>
+      <label for="recognize-folder-hint">文件夹名（可选）<input id="recognize-folder-hint" name="folder_hint" value="{{ folder_hint }}" placeholder="如：沧元图 {tmdb-229192}"></label>
     </div>
     <label class="check"><input type="checkbox" name="use_ai" value="1" {% if use_ai %}checked{% endif %}>使用 AI 辅助识别（需已配置 AI）</label>
     <div class="btn-row">

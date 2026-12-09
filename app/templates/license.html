@@ -8,8 +8,10 @@
 
 {% set lic = license or {} %}
 {% set state = lic.get("state", "unlicensed") %}
-<section class="card">
-  <h2>当前授权状态
+<section class="card license-hero">
+  <div class="license-hero-head">
+    <span class="license-hero-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 4l3 3M14 7l3 3"/></svg></span>
+    <h2>当前授权状态
     {% if state == "active" %}<span class="badge badge-ok">已激活</span>
     {% elif state == "grace" %}<span class="badge badge-warn">宽限期</span>
     {% elif state == "end_of_life" %}<span class="badge badge-ok">终局解锁</span>
@@ -17,7 +19,13 @@
     {% elif state == "revoked" %}<span class="badge badge-err">已吊销</span>
     {% else %}<span class="badge badge-err">未激活</span>{% endif %}
   </h2>
-  <div class="record-meta">
+  </div>
+  <ul class="license-points" aria-label="授权说明">
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>激活绑定本机机器指纹，授权服务器每日自动复验，令牌本地验签</li>
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>服务器连不上或到期后有 7 天宽限期，功能照常使用，不会立即停用</li>
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>换机时先在本页「解绑本机」释放名额，再到新设备激活</li>
+  </ul>
+  <div class="record-meta" style="margin-top:12px">
     <span>套餐：{{ lic.get("plan_label", "—") }}</span>
     <span>到期时间：{% if lic.get("expires_at") %}{{ lic.get("expires_at")|ts }}{% elif lic.get("has_token") %}永久{% else %}—{% endif %}</span>
     {% if state == "grace" %}<span>剩余宽限：{{ lic.get("grace_days_remaining") if lic.get("grace_days_remaining") is not none else "—" }} 天</span>{% endif %}

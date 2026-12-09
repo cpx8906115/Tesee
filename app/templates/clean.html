@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}115 清理任务 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -52,7 +53,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无清理任务。<a href="/clean/new">新建第一个清理任务</a>，指定 115 根目录与清理范围即可。</p>
+  {{ empty_state("暂无清理任务", "新建第一个清理任务，指定 115 根目录与清理范围即可。", action_href="/clean/new", action_label="新建清理任务", icon="list") }}
   {% endif %}
   <p class="hint">「预演」只统计将清理的范围、不真正删除，停用任务也可预演；「执行」会真正删除，仅启用任务可执行。建议先预演、确认范围无误后再启用执行。</p>
 </div>

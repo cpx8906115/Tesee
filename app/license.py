@@ -40,7 +40,6 @@ import json
 import logging
 import os
 import random
-import socket
 import threading
 import time
 import uuid
@@ -283,23 +282,16 @@ class LicenseManager:
         return value
 
     def machine_id(self) -> str:
-        """机器指纹：持久化 UUID + hostname + /etc/machine-id（可读时）哈希混入。"""
+        """机器指纹：只用数据卷持久化 UUID 哈希。
+
+        不混入 hostname / machine-id：Docker 容器重建时 hostname（容器 ID）
+        会变，混入会让指纹漂移、已激活令牌失效（v1.1.1 实测修复）。
+        数据卷 UUID 随数据走，重建容器、换镜像都稳定；复制整个数据卷
+        到另一台机器会共用指纹，属可接受的取舍（名额按指纹计）。
+        """
         if self._machine_id:
             return self._machine_id
-        parts = [self._machine_uuid()]
-        try:
-            parts.append(socket.gethostname())
-        except Exception:
-            pass
-        for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
-            try:
-                text = Path(candidate).read_text(encoding="utf-8").strip()
-                if text:
-                    parts.append(text)
-                    break
-            except OSError:
-                continue
-        digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(self._machine_uuid().encode("utf-8")).hexdigest()
         self._machine_id = f"sha256:{digest}"
         return self._machine_id
 

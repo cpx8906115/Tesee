@@ -782,10 +782,10 @@ async def sub_detail_page(request: Request, sub_id: int):
     seen = [s.to_dict() for s in models.list_seen(db, sub_id, limit=100)]
     for x in seen:
         x["source_label"] = SOURCE_LABELS.get(str(x.get("source") or ""), str(x.get("source") or "—"))
-    unlocks = [u.to_dict() for u in models.list_unlock_logs(db, limit=300) if u.sub_id == sub_id]
+    unlocks = [u.to_dict() for u in models.list_unlock_logs(db, limit=300, sub_id=sub_id)]
     unlock_ids = {u["id"] for u in unlocks}
-    transfers = [_enrich_transfer(t.to_dict()) for t in models.list_transfers(db, limit=300)
-                 if t.unlock_id in unlock_ids]
+    transfers = [_enrich_transfer(t.to_dict())
+                 for t in models.list_transfers(db, limit=300, unlock_ids=unlock_ids)]
     unlocks = [_enrich_unlock(u) for u in unlocks]
     rule = rules_by_id.get(sub.rule_id) if sub.rule_id else None
     candidates = [_enrich_candidate(sub, c, rule) for c in models.list_candidates(db, sub_id)]
@@ -1061,9 +1061,8 @@ async def transfers_page(request: Request):
     pan = PAN_ALIASES.get((request.query_params.get("pan") or "").lower(), "")
     status = (request.query_params.get("status") or "").strip()
     rows = [_enrich_transfer(t.to_dict())
-            for t in models.list_transfers(_db(request), limit=200, status=status or None)]
-    if pan:
-        rows = [t for t in rows if str(t.get("pan") or "") == pan]
+            for t in models.list_transfers(_db(request), limit=200,
+                                           status=status or None, pan=pan or None)]
     retry_max = _sget_int(_settings(request), "transfer_retry_max", 3)
     queue = [_enrich_transfer(t.to_dict())
              for t in models.list_retry_queue(_db(request), retry_max)]

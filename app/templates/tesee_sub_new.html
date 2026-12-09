@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}添加订阅 · Tesee
 <div class="card">
   <h2>从 Emby 媒体库添加</h2>
@@ -37,7 +38,7 @@
     </div>
   </div>
   {% endfor %}
-  {% if emby_loaded and not emby_series and not emby_error %}<p class="muted">Emby 媒体库中暂无剧集。</p>{% endif %}
+  {% if emby_loaded and not emby_series and not emby_error %}{{ empty_state("Emby 媒体库中暂无剧集", "媒体库有剧集后可从这里挑选添加订阅。", icon="film", small=true) }}{% endif %}
 </div>
 <script>
 document.querySelectorAll("[data-fill-tmdb]").forEach(function (btn) {
@@ -70,7 +71,7 @@ document.querySelectorAll("[data-fill-tmdb]").forEach(function (btn) {
   <h2>搜索 TMDB</h2>
   <form method="get" action="/tesee/subs/new" class="form">
     <div class="form-grid">
-      <label>关键词<input name="q" value="{{ q }}" placeholder="如：示例动画" required></label>
+      <label>关键词<input name="q" value="{{ q }}" placeholder="如：沧元图" required></label>
       <label>类型
         <select name="media_type">
           <option value="tv" {% if media_type == "tv" %}selected{% endif %}>剧集</option>
@@ -88,7 +89,7 @@ document.querySelectorAll("[data-fill-tmdb]").forEach(function (btn) {
 
   {% for r in results %}
   <div class="result-item">
-    {% if r.poster_url %}<img class="poster-lg" src="{{ r.poster_url }}" alt="{{ r.title }} 海报" loading="lazy" decoding="async" width="110" height="165">{% endif %}
+    {% if r.poster_url %}<img class="poster-lg" src="{{ r.poster_url }}" alt="{{ r.title }} 海报" {% if loop.index <= 2 %}fetchpriority="high" loading="eager"{% else %}loading="lazy"{% endif %} decoding="async" width="110" height="165">{% endif %}
     <div class="result-main">
       <div class="result-title"><strong>{{ r.title }}</strong>{% if r.year %}（{{ r.year }}）{% endif %}</div>
       <div class="muted small">{{ r.media_label }} · TMDB {{ r.tmdb_id }}{% if r.vote_average %} · 评分 {{ r.vote_average }}{% endif %}</div>
@@ -132,7 +133,7 @@ document.querySelectorAll("[data-fill-tmdb]").forEach(function (btn) {
           <option value="movie">电影</option>
         </select>
       </label>
-      <label>TMDB ID（可选）<input id="manual-tmdb-id" name="tmdb_id" inputmode="numeric" placeholder="如 123456"></label>
+      <label>TMDB ID（可选）<input id="manual-tmdb-id" name="tmdb_id" inputmode="numeric" placeholder="如 229192"></label>
       <label>年份<input id="manual-year" name="year" inputmode="numeric" placeholder="如 2026"></label>
       <input id="manual-poster-path" type="hidden" name="poster_path" value="">
       <label>规则

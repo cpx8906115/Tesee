@@ -1341,6 +1341,9 @@ class Database:
     def get_running_sync_run(self, task_id: int) -> dict | None:
         return get_running_sync_run(self, task_id)
 
+    def latest_runs_by_task(self, table: str, task_ids: Sequence[int]) -> dict[int, dict]:
+        return latest_runs_by_task(self, table, task_ids)
+
     # -- rapid / clean CRUD（方法版，委托模块级函数） ---------------------
     def list_rapid_tasks(self) -> list[dict]:
         return list_rapid_tasks(self)
@@ -1912,6 +1915,32 @@ def list_sync_runs(db: Database, task_id: int, limit: int = 20) -> list[dict]:
         "SELECT * FROM sync_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
         (int(task_id), limit),
     )
+
+
+_RUN_TABLES = ("sync_runs", "rapid_runs", "clean_runs")
+
+
+def latest_runs_by_task(
+    db: Database, table: str, task_ids: Sequence[int]
+) -> dict[int, dict]:
+    """批量取多个任务各自最新一条运行记录（按 id 最大），返回 {task_id: row}。
+
+    一次查询替代逐任务 list_*_runs(limit=1) 的 N+1；table 仅允许
+    sync_runs / rapid_runs / clean_runs 三个运行记录表。
+    """
+    if table not in _RUN_TABLES:
+        raise ValueError(f"unsupported runs table: {table}")
+    ids = [int(t) for t in task_ids if t is not None]
+    if not ids:
+        return {}
+    placeholders = ", ".join("?" for _ in ids)
+    rows = db.query_all(
+        f"SELECT * FROM {table} WHERE id IN ("
+        f"SELECT MAX(id) FROM {table} WHERE task_id IN ({placeholders}) "
+        f"GROUP BY task_id)",
+        ids,
+    )
+    return {int(r["task_id"]): r for r in rows}
 
 
 def get_running_sync_run(db: Database, task_id: int) -> dict | None:

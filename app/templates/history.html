@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}历史 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -44,7 +45,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">暂无历史记录。任务扫描后，每次识别与归档结果都会记录在这里。</p>
+  {{ empty_state("暂无历史记录", "任务扫描后，每次识别与归档结果都会记录在这里。", action_href="/tasks", action_label="查看归档任务", icon="clock") }}
   {% endif %}
   {% set pager_base = "/history" %}{% set pager_query = "" %}
   {% include "_pager.html" %}

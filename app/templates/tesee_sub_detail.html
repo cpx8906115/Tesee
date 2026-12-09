@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}{{ sub.title }} · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -14,7 +15,7 @@
 
 <div class="card">
   <div class="detail-head">
-    {% if sub.poster_url %}<img class="poster-lg" src="{{ sub.poster_url }}" alt="{{ sub.title }} 海报" loading="lazy" decoding="async" width="110" height="165">{% endif %}
+    {% if sub.poster_url %}<img class="poster-lg" src="{{ sub.poster_url }}" alt="{{ sub.title }} 海报" fetchpriority="high" decoding="async" width="110" height="165">{% endif %}
     <dl class="detail-meta">
       <div><dt>状态</dt><dd><span class="pill pill-{{ sub.state_badge }}">{{ sub.state_label }}</span>{% if not sub.enabled_bool %} <span class="pill pill-muted">已停用</span>{% endif %}{% if sub.state_reason %} <span class="muted">{{ sub.state_reason }}</span>{% endif %}</dd></div>
       <div><dt>类型</dt><dd>{{ sub.media_label }}{% if sub.tmdb_id %} · TMDB {{ sub.tmdb_id }}{% endif %}</dd></div>
@@ -93,7 +94,7 @@
     </article>
     {% endfor %}
   </div>
-  {% else %}<p class="muted">暂无候选。轮询命中新资源后会出现在这里。</p>{% endif %}
+  {% else %}{{ empty_state("暂无候选", "轮询命中新资源后会出现在这里。", icon="film", small=true) }}{% endif %}
 </div>
 
 <div class="card">
@@ -113,7 +114,7 @@
     </article>
     {% endfor %}
   </div>
-  {% else %}<p class="muted">暂无记录。</p>{% endif %}
+  {% else %}{{ empty_state("暂无记录", "解锁与转存的台账会显示在这里。", icon="list", small=true) }}{% endif %}
 </div>
 
 <div class="card">
@@ -137,7 +138,7 @@
     </article>
     {% endfor %}
   </div>
-  {% else %}<p class="muted">暂无记录。</p>{% endif %}
+  {% else %}{{ empty_state("暂无记录", "解锁后积分变化会显示在这里。", icon="clock", small=true) }}{% endif %}
 </div>
 
 <div class="card">
@@ -158,6 +159,6 @@
     </article>
     {% endfor %}
   </div>
-  {% else %}<p class="muted">暂无记录。</p>{% endif %}
+  {% else %}{{ empty_state("暂无记录", "转存到网盘的结果会显示在这里。", icon="inbox", small=true) }}{% endif %}
 </div>
 {% endblock %}

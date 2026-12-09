@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}转存记录 · Tesee{% endblock %}
 {% block content %}
 <h1 class="page-title">转存记录</h1>
@@ -43,7 +44,7 @@
     </article>
     {% endfor %}
   </div>
-  {% else %}<p class="muted">队列为空，暂无待重试的转存。</p>{% endif %}
+  {% else %}{{ empty_state("队列为空", "暂无待重试的转存。", icon="check", small=true) }}{% endif %}
 </div>
 
 <div class="card">
@@ -96,7 +97,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无符合条件的转存记录。</p>
+  {{ empty_state("暂无转存记录", "订阅解锁并转存到网盘后，这里会显示每次转存的结果。", icon="inbox") }}
   {% endif %}
 </div>
 {% endblock %}

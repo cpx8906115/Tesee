@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}播放 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -30,6 +31,6 @@
 </div>
 {% endfor %}
 {% else %}
-<div class="card"><p class="muted">暂无反代服务器，点击右上角新建。Emby 条目会在 STRM 播放时拦截流请求并 302 跳转云盘直链。</p></div>
+<div class="card">{{ empty_state("暂无反代服务器", "Emby 条目会在 STRM 播放时拦截流请求并 302 跳转云盘直链。", action_href="/playback/servers/new", action_label="新建反代服务器", icon="play") }}</div>
 {% endif %}
 {% endblock %}

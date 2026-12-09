@@ -8,6 +8,87 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-12-09
+
+### Changed / 优化
+
+- Round 4 optimization: task list pages (archive/sync/rapid/clean,
+  dashboard) now fetch each task's latest run in one batched query
+  (`latest_runs_by_task`) instead of one query per task; the
+  dashboard's "today archived" count is a single SQL `COUNT` instead
+  of scanning 1000 history rows in memory; subscription detail and
+  transfer pages filter unlock/transfer records in SQL
+  (`sub_id` / `unlock_ids` / `pan`) instead of loading 300 rows and
+  filtering in Python. Status polling is staggered: `/api/status`
+  fires immediately and `/api/system-status` 5 seconds later on the
+  same shared 30-second timer, with an in-flight guard so slow
+  networks never stack requests. Poster images: the first row loads
+  eagerly with `fetchpriority="high"`, the rest stay lazy with
+  `decoding="async"`. CSS cleanup: merged duplicate `.poster` /
+  `.pager` / `.field-error` rules and removed unreferenced
+  `.plain-list` / `.skeleton-poster-row`.
+  第四轮优化：任务列表页（归档/同步/秒传/清理与仪表盘）改用一次
+  批量查询取全部任务最新运行记录（`latest_runs_by_task`），不再逐
+  任务查询；仪表盘「今日归档成功」改单次 SQL COUNT 聚合，不再拉
+  1000 条历史内存计数；订阅详情与转存页的解锁/转存记录改 SQL 层
+  过滤（`sub_id` / `unlock_ids` / `pan`），不再拉 300 条再内存筛。
+  状态轮询错峰：共享 30 秒定时器内 `/api/status` 立即发、
+  `/api/system-status` 延迟 5 秒发，并加在途守卫，慢网络不叠加
+  请求。海报图：首行 eager + `fetchpriority="high"`，其余保持
+  lazy + `decoding="async"`。CSS 清理：合并重复的 `.poster` /
+  `.pager` / `.field-error` 规则，删除无引用的 `.plain-list` /
+  `.skeleton-poster-row`。
+
+### Added / 美化
+
+- Round 4 polish: design tokens (`--space-*`, `--radius-*`,
+  `--shadow-*`, `--transition-*`) unify spacing, corners, shadows
+  and motion across both themes; entry cards get a soft shadow and
+  a 1px hover lift; badges gain matching borders; buttons, inputs
+  and links get unified hover/active/disabled/focus-visible states.
+  Empty lists (subscriptions, archive history, tasks, transfers,
+  unlocks, playback records and more) now share one empty-state
+  style: icon, one-line explanation and an action button where one
+  exists. Motion stays restrained: an 180ms page fade-in, a ringed
+  running-dot pulse and the existing skeleton shimmer, all disabled
+  under `prefers-reduced-motion`. The dashboard system card gains
+  per-section icons, a level-colored left bar, larger headline
+  numbers and a bigger overall badge. The login page adds a
+  gradient top bar and a feature list; the license page gains a
+  hero header with a key icon and a short "how licensing works"
+  list. Mobile: safe-area padding on sticky action bars, unified
+  card gaps, and a saturated frosted top bar.
+  第四轮美化：新增设计令牌（`--space-*`、`--radius-*`、
+  `--shadow-*`、`--transition-*`），双主题统一间距、圆角、阴影与
+  动效；条目卡片柔和阴影 + hover 微升 1px；徽标补同色边框；
+  按钮/输入框/链接补齐 hover、active、disabled、focus-visible
+  状态。订阅、归档历史、任务、转存、解锁、播放记录等空列表统一
+  空状态样式（图标 + 一句话 + 行动按钮）。动效克制：180ms 页面
+  淡入、运行状态点呼吸光圈、骨架屏 shimmer，`prefers-reduced-motion`
+  下全部关闭。仪表盘系统卡：分区小图标、状态色左边条、大数字
+  层级与更醒目的总状态徽标。登录页加渐变顶条与功能列表；授权页
+  加品牌头（钥匙图标 + 授权说明列表）。移动端：粘性操作栏底部
+  安全区、卡片间距统一、顶栏饱和毛玻璃。
+
+### Fixed / 修复
+
+- Machine fingerprint stability: the license machine fingerprint now
+  derives only from the persisted data-volume UUID. Previously it also
+  mixed in the hostname and machine-id, so recreating the Docker
+  container (new hostname) changed the fingerprint and invalidated
+  the activated token. After upgrading, an install activated under
+  the old fingerprint shows "token does not match this machine" —
+  simply re-activate with the same key; the new fingerprint is
+  stable across container recreations. If re-activation reports the
+  seat limit, release the stale activation in the license admin
+  first.
+  机器指纹稳定性：授权机器指纹改为只用数据卷持久化 UUID。此前还
+  混入 hostname 与 machine-id，Docker 容器重建（hostname 变化）
+  会让指纹漂移、已激活令牌失效。升级后，旧指纹下激活的实例会
+  提示「令牌与本机指纹不匹配」，用同一个 key 重新激活即可，新
+  指纹在容器重建后保持稳定；若重新激活提示名额已满，先在授权
+  后台释放旧的失效激活记录。
+
 ## [1.1.0] - 2026-12-09
 
 ### Added / 新增

@@ -247,7 +247,7 @@
   window.setTimeout(markSystemSkeletonReady, 4000); // 系统数据迟迟未到也放行服务端渲染内容
 
   // ---------- PWA：service worker 注册（版本与静态版本号同源，协调者 bump 时同步 SW_VERSION） ----------
-  var SW_VERSION = "20261209-1"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
+  var SW_VERSION = "20261209-2"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION, { scope: "/" })
@@ -764,7 +764,7 @@
     });
     document.querySelectorAll("[data-system-overall]").forEach(function (el) {
       el.textContent = LEVEL_LABELS[payload.level] || payload.level || "正常";
-      el.className = "badge " + (payload.level === "error" ? "badge-err" : (payload.level === "warn" ? "badge-warn" : "badge-ok"));
+      el.className = "badge badge-lg " + (payload.level === "error" ? "badge-err" : (payload.level === "warn" ? "badge-warn" : "badge-ok"));
     });
     // 容器：常显异常名单，全部明细收进可展开区
     function containerLi(item, withCpu) {
@@ -820,18 +820,36 @@
     });
   }
 
+  // 共享定时器 + 错峰：/api/status 立即发，/api/system-status 延迟 5 秒发，
+  // 避免同秒并发两个请求；上一轮未结束时不重入（慢网络下不叠加）。
+  var SYSTEM_STAGGER_MS = 5000;
+  var pollInFlight = false;
+  var systemTimer = null;
+  var systemPolledOnce = false; // 首轮系统状态立即发（撤骨架），后续轮次再错峰
+
+  function fetchJson(url) {
+    return fetch(url, { headers: { "Accept": "application/json" }, credentials: "same-origin" })
+      .then(function (resp) { return resp.ok ? resp.json() : null; })
+      .catch(function () { return null; }); // 失败保留旧值，不闪烁
+  }
+
+  function pollSystemStatus() {
+    fetchJson("/api/system-status")
+      .then(function (payload) { if (payload) applySystemStatus(payload); })
+      .then(function () { markSystemSkeletonReady(); }); // 首轮系统数据到达（或失败）后撤骨架
+  }
+
   function pollStatus() {
     if (document.hidden) return; // 后台标签页不发请求，回前台立即补一轮
-    fetch("/api/status", { headers: { "Accept": "application/json" }, credentials: "same-origin" })
-      .then(function (resp) { return resp.ok ? resp.json() : null; })
+    if (pollInFlight) return;
+    pollInFlight = true;
+    fetchJson("/api/status")
       .then(function (payload) { if (payload) applyStatus(payload); })
-      .catch(function () { /* 失败保留旧值，不闪烁 */ });
+      .then(function () { pollInFlight = false; });
     if (document.querySelector("[data-system-panel]")) {
-      fetch("/api/system-status", { headers: { "Accept": "application/json" }, credentials: "same-origin" })
-        .then(function (resp) { return resp.ok ? resp.json() : null; })
-        .then(function (payload) { if (payload) applySystemStatus(payload); })
-        .catch(function () { /* 失败保留旧值，不闪烁 */ })
-        .then(function () { markSystemSkeletonReady(); }); // 首轮系统数据到达（或失败）后撤骨架
+      if (systemTimer !== null) window.clearTimeout(systemTimer);
+      systemTimer = window.setTimeout(pollSystemStatus, systemPolledOnce ? SYSTEM_STAGGER_MS : 0);
+      systemPolledOnce = true;
     } else {
       markSystemSkeletonReady();
     }

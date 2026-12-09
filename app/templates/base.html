@@ -13,7 +13,7 @@
 <link rel="icon" type="image/png" href="/static/icon.svg">
 <title>{% block title %}Tesee{% endblock %}</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}document.documentElement.classList.add("js","skeleton-pending");if(window.localStorage&&localStorage.getItem("tesee-sidebar-collapsed")==="1"){document.documentElement.classList.add("sidebar-collapsed");}}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261209-1">
+<link rel="stylesheet" href="/static/app.css?v=20261209-2">
 </head>
 <body>
 {% set st = ui_status if ui_status is defined and ui_status else {} %}
@@ -177,7 +177,7 @@
       {% block content %}{% endblock %}
     </main>
     <footer class="site-footer">
-      <span class="app-version" data-app-version="1.1.0">Tesee v1.1.0</span>
+      <span class="app-version" data-app-version="1.1.1">Tesee v1.1.1</span>
       <span aria-hidden="true">·</span>
       <button class="footer-link" id="shortcuts-open" type="button">快捷键 <kbd>?</kbd></button>
     </footer>
@@ -204,6 +204,6 @@
   </div>
 </div>
 <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
-<script src="/static/app.js?v=20261209-1"></script>
+<script src="/static/app.js?v=20261209-2"></script>
 </body>
 </html>

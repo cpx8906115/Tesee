@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}115 秒传任务 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -49,7 +50,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无秒传任务。<a href="/rapid/new">新建第一个秒传任务</a>，指定本地源目录与 115 目标目录即可开始秒传。</p>
+  {{ empty_state("暂无秒传任务", "新建第一个秒传任务，指定本地源目录与 115 目标目录即可开始秒传。", action_href="/rapid/new", action_label="新建秒传任务", icon="bolt") }}
   {% endif %}
   <p class="hint">秒传按文件 SHA1 在 115 云端匹配：命中即瞬间转存到目标目录，未命中可按任务设置走普通上传。新任务默认停用且为预演模式，先预演确认命中率再实跑。</p>
 </div>

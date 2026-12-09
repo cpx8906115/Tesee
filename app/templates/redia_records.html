@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}播放记录 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -39,7 +40,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">暂无播放记录。经反代端口播放 STRM 后，这里会显示每次播放的直链/代理结果。</p>
+  {{ empty_state("暂无播放记录", "经反代端口播放 STRM 后，这里会显示每次播放的直链/代理结果。", icon="play") }}
   {% endif %}
   {% set pager_base = "/playback/records" %}{% set pager_query = ("result=" ~ result) if result else "" %}
   {% include "_pager.html" %}

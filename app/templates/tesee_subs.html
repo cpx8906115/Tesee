@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}订阅 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -18,7 +19,7 @@
     {% for s in subs %}
     <article class="record-card">
       <div class="record-head">
-        {% if s.poster_url %}<img class="sub-poster" src="{{ s.poster_url }}" alt="{{ s.title }} 海报" loading="lazy" decoding="async" width="48" height="72">{% endif %}
+        {% if s.poster_url %}<img class="sub-poster" src="{{ s.poster_url }}" alt="{{ s.title }} 海报" {% if loop.index <= 2 %}fetchpriority="high" loading="eager"{% else %}loading="lazy"{% endif %} decoding="async" width="48" height="72">{% endif %}
         <div class="record-main">
           <div class="task-card-head">
             <span class="record-title"><a href="/tesee/subs/{{ s.id }}">{{ s.title }}</a></span>
@@ -47,7 +48,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">还没有订阅。点右上角「添加订阅」，用 TMDB 搜索添加电影或剧集。</p>
+  {{ empty_state("还没有订阅", "用 TMDB 搜索添加电影或剧集，Tesee 会自动追更匹配新资源。", action_href="/tesee/subs/new", action_label="添加订阅", icon="film") }}
   {% endif %}
   <p class="hint">订阅轮询会按规则在资源站与雷达频道中匹配新资源；自动解锁受<a href="/settings#subs">追更设置</a>中的门控约束（关闭自动解锁或上限为 0 时只通知不花积分）。</p>
 </div>

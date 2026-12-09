@@ -1110,6 +1110,38 @@ update_clean_task = _load_db_fn(["update_clean_task"], _fallback_update_clean_ta
 delete_clean_task = _load_db_fn(["delete_clean_task"], _fallback_delete_clean_task)
 list_clean_runs = _load_db_fn(["list_clean_runs"], _fallback_list_clean_runs)
 
+
+def _fallback_latest_runs_by_task(db: Any, table: str, task_ids: Any) -> dict[int, dict[str, Any]]:
+    """兜底：逐任务取最新一条（核心层批量函数不可用时）。"""
+    lister = {"sync_runs": _list_sync_runs, "rapid_runs": _list_rapid_runs,
+              "clean_runs": _list_clean_runs}.get(table)
+    out: dict[int, dict[str, Any]] = {}
+    if lister is None:
+        return out
+    for tid in task_ids or []:
+        runs = lister(db, int(tid), limit=1)
+        if runs:
+            out[int(tid)] = runs[0]
+    return out
+
+
+latest_runs_by_task = _load_db_fn(["latest_runs_by_task"], _fallback_latest_runs_by_task)
+
+
+def _latest_runs_map(db: Any, table: str, tasks: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """一次查询取多个任务各自最新运行记录；失败时返回空表（enrich 按未运行兜底）。"""
+    ids = [int(t["id"]) for t in tasks if t.get("id") is not None]
+    if not ids:
+        return {}
+    try:
+        res = _call(latest_runs_by_task, [((db, table, ids), {})])
+    except Exception:
+        logger.exception("latest_runs_by_task(%s) 调用失败", table)
+        return {}
+    if isinstance(res, dict):
+        return {int(k): _row(v) for k, v in res.items() if _row(v)}
+    return {}
+
 RAPID_DB_READY = create_rapid_task is not _fallback_create_rapid_task
 CORE_READY["rapid_db"] = RAPID_DB_READY
 
@@ -1475,12 +1507,12 @@ _clean_running: set[int] = set()
 _rapid_run_lock = threading.Lock()
 
 
-def _enrich_rapid_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+def _apply_latest_rapid_run(task: dict[str, Any], latest_raw: dict[str, Any] | None,
+                            running_set: set[int]) -> dict[str, Any]:
     task = dict(task)
-    runs = _list_rapid_runs(db, int(task["id"]), limit=1)
-    latest = _enrich_rapid_run(runs[0]) if runs else None
+    latest = _enrich_rapid_run(latest_raw) if latest_raw else None
     with _rapid_run_lock:
-        in_thread = int(task["id"]) in _rapid_running
+        in_thread = int(task["id"]) in running_set
     task["running"] = bool(in_thread or (latest and str(latest.get("status") or "").lower() == "running"))
     if latest:
         task["last_status_label"] = latest["status_label"]
@@ -1493,26 +1525,30 @@ def _enrich_rapid_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
         task["last_stats_summary"] = ""
         task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
     return task
+
+
+def _enrich_rapid_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+    runs = _list_rapid_runs(db, int(task["id"]), limit=1)
+    return _apply_latest_rapid_run(task, runs[0] if runs else None, _rapid_running)
+
+
+def _enrich_rapid_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """批量版：一次查询取全部任务最新运行记录（替代逐任务 N+1）。"""
+    latest_map = _latest_runs_map(db, "rapid_runs", tasks)
+    return [_apply_latest_rapid_run(t, latest_map.get(int(t["id"])), _rapid_running)
+            for t in tasks]
 
 
 def _enrich_clean_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
-    task = dict(task)
     runs = _list_clean_runs(db, int(task["id"]), limit=1)
-    latest = _enrich_clean_run(runs[0]) if runs else None
-    with _rapid_run_lock:
-        in_thread = int(task["id"]) in _clean_running
-    task["running"] = bool(in_thread or (latest and str(latest.get("status") or "").lower() == "running"))
-    if latest:
-        task["last_status_label"] = latest["status_label"]
-        task["badge"] = latest["badge"]
-        task["last_stats_summary"] = latest["stats_summary"]
-        task["last_run_at_fmt"] = latest["started_fmt"]
-    else:
-        task["last_status_label"] = "未运行"
-        task["badge"] = "muted"
-        task["last_stats_summary"] = ""
-        task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
-    return task
+    return _apply_latest_rapid_run(task, runs[0] if runs else None, _clean_running)
+
+
+def _enrich_clean_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """批量版：一次查询取全部清理任务最新运行记录。"""
+    latest_map = _latest_runs_map(db, "clean_runs", tasks)
+    return [_apply_latest_rapid_run(t, latest_map.get(int(t["id"])), _clean_running)
+            for t in tasks]
 
 
 def _start_rapid_run(db: Any, settings: Any, task_id: int) -> bool:
@@ -1870,8 +1906,10 @@ def _list_history(db: Any, limit: int = 50, offset: int = 0) -> list[dict[str, A
         params = {}
     try:
         if "offset" in params:
-            res = _call(list_history, [((db, limit, offset), {}),
-                                       ((db,), {"limit": limit, "offset": offset})])
+            # 必须用关键字传参：核心签名 (db, limit, task_id, offset)，
+            # 位置传 (db, limit, offset) 会把 offset 误作 task_id 过滤掉全部行。
+            res = _call(list_history, [((db,), {"limit": limit, "offset": offset}),
+                                       ((db, limit), {"offset": offset})])
             return _rows(res)
         res = _call(list_history, [((db,), {"limit": limit + offset}),
                                    ((db, limit + offset), {}), ((db,), {})])
@@ -2042,10 +2080,10 @@ def _enrich_sync_run(run: dict[str, Any]) -> dict[str, Any]:
     return run
 
 
-def _enrich_sync_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+def _apply_latest_sync_run(task: dict[str, Any],
+                           latest_raw: dict[str, Any] | None) -> dict[str, Any]:
     task = dict(task)
-    runs = _list_sync_runs(db, int(task["id"]), limit=1)
-    latest = _enrich_sync_run(runs[0]) if runs else None
+    latest = _enrich_sync_run(latest_raw) if latest_raw else None
     task["running"] = bool(latest and str(latest.get("status") or "").lower() == "running")
     task["last_run_id"] = latest.get("id") if latest else None
     if latest:
@@ -2059,6 +2097,17 @@ def _enrich_sync_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
         task["last_stats_summary"] = ""
         task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
     return task
+
+
+def _enrich_sync_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
+    runs = _list_sync_runs(db, int(task["id"]), limit=1)
+    return _apply_latest_sync_run(task, runs[0] if runs else None)
+
+
+def _enrich_sync_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """批量版：一次查询取全部同步任务最新运行记录（替代逐任务 N+1）。"""
+    latest_map = _latest_runs_map(db, "sync_runs", tasks)
+    return [_apply_latest_sync_run(t, latest_map.get(int(t["id"]))) for t in tasks]
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -2375,11 +2424,29 @@ def _update_history_after_rename(
 
 
 def _today_success_count(db: Any) -> int:
+    """今日归档成功数：单次 COUNT 聚合（替代拉 1000 条历史内存计数）。
+
+    created 为 UTC ISO 时按本地日期归属（与 _created_date_str 一致），
+    无时区的旧值按字面日期。
+    """
     today = date.today().isoformat()
-    rows = _list_history(db, limit=1000, offset=0)
-    return sum(1 for r in rows
-               if _created_date_str(r.get("created")) == today
-               and str(r.get("status") or "").lower() in SUCCESS_STATUSES)
+    statuses = sorted(SUCCESS_STATUSES)
+    placeholders = ", ".join("?" for _ in statuses)
+    try:
+        row = db.query_one(
+            "SELECT COUNT(*) AS n FROM history "
+            "WHERE (CASE WHEN created LIKE '%+__:__' OR created LIKE '%Z' "
+            "THEN date(created, 'localtime') ELSE substr(created, 1, 10) END) = ? "
+            f"AND lower(status) IN ({placeholders})",
+            [today, *statuses],
+        )
+        return int((row or {}).get("n") or 0)
+    except Exception:
+        logger.exception("今日归档成功数查询失败，回退内存计数")
+        rows = _list_history(db, limit=1000, offset=0)
+        return sum(1 for r in rows
+                   if _created_date_str(r.get("created")) == today
+                   and str(r.get("status") or "").lower() in SUCCESS_STATUSES)
 
 
 # --- 分类规则 / 目标路径预览 ---
@@ -2968,12 +3035,11 @@ async def logout(request: Request):
 def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
     """仪表盘同步组装（多次 SQLite 查询），经 to_thread 执行。
 
-    已知 N+1（本次未大改，见性能报告）：_enrich_sync_task 对每个同步
-    任务各查一次最近运行记录；_today_success_count 拉最近 1000 条
-    历史在内存计数。任务量小（个位数）时影响有限。
+    同步任务最新运行记录与今日归档成功数均为单次批量查询
+    （latest_runs_by_task / COUNT 聚合），无逐任务 N+1。
     """
     tasks = _list_tasks(db)
-    sync_tasks = [_enrich_sync_task(db, t) for t in _list_sync_tasks(db)]
+    sync_tasks = _enrich_sync_tasks(db, _list_sync_tasks(db))
     recent = [_enrich_history(h) for h in _list_history(db, limit=10, offset=0)]
     rapid_counts_data = _rapid_counts(db)
     p115_state = _p115_dashboard_state(settings)
@@ -3292,7 +3358,7 @@ def _parse_sync_form(name: str, media_dir: str, strm_dir: str, strm_exts: str,
 @router.get("/sync")
 async def sync_tasks_page(request: Request):
     db = _db(request)
-    tasks = [_enrich_sync_task(db, t) for t in _list_sync_tasks(db)]
+    tasks = _enrich_sync_tasks(db, _list_sync_tasks(db))
     return _render(request, "sync_tasks.html", tasks=tasks, sync_ready=SYNC_READY)
 
 
@@ -3664,7 +3730,7 @@ def _parse_rapid_form(name: str, source_dir: str, target_cid: str, target_path: 
 @router.get("/rapid")
 async def rapid_tasks_page(request: Request):
     db = _db(request)
-    tasks = [_enrich_rapid_task(db, t) for t in _list_rapid_tasks(db)]
+    tasks = _enrich_rapid_tasks(db, _list_rapid_tasks(db))
     return _render(request, "rapid.html", tasks=tasks, rapid_ready=RAPID_READY,
                    p115_state=_p115_dashboard_state(_settings(request)))
 
@@ -3872,7 +3938,7 @@ def _parse_clean_form(name: str, root_cid: str, root_path: str, daily_time: str,
 @router.get("/clean")
 async def clean_tasks_page(request: Request):
     db = _db(request)
-    tasks = [_enrich_clean_task(db, t) for t in _list_clean_tasks(db)]
+    tasks = _enrich_clean_tasks(db, _list_clean_tasks(db))
     return _render(request, "clean.html", tasks=tasks, rapid_ready=RAPID_READY,
                    p115_state=_p115_dashboard_state(_settings(request)))
 

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}解锁记录 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -33,7 +34,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无解锁记录。订阅轮询匹配到资源并解锁后，这里会显示积分变化。</p>
+  {{ empty_state("暂无解锁记录", "订阅轮询匹配到资源并解锁后，这里会显示积分变化。", action_href="/tesee/subs", action_label="查看订阅", icon="clock") }}
   {% endif %}
   {% set pager_base = "/tesee/unlocks" %}{% set pager_query = "" %}
   {% include "_pager.html" %}

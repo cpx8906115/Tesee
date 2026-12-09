@@ -16,7 +16,7 @@
     <input type="hidden" name="id" value="{{ form.id }}">
     <div class="form-grid">
       <label>任务名称<input name="name" value="{{ form.name }}" placeholder="如：下载目录秒传" required></label>
-      <label>源目录<span class="hint">容器内本地路径，任务会扫描其中文件尝试秒传。</span><input name="source_dir" value="{{ form.source_dir }}" placeholder="/downloads" required></label>
+      <label>源目录<span class="hint">容器内本地路径，任务会扫描其中文件尝试秒传。</span><input name="source_dir" value="{{ form.source_dir }}" placeholder="/vol1/1000/downloads" required></label>
     </div>
     <label>115 目标目录<span class="hint">点「浏览 115 目录」逐级选择；也可直接改路径文字（cid 以选择器为准）。</span>
       <input id="target_path" name="target_path" value="{{ form.target_path }}" placeholder="/">

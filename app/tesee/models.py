@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 from ..db import Database, now_iso, today_str
 
@@ -957,8 +957,19 @@ def add_unlock_log(
     )
 
 
-def list_unlock_logs(db: Database, limit: int = 100) -> list[UnlockLog]:
-    rows = db.query_all("SELECT * FROM tesee_unlock_log ORDER BY id DESC LIMIT ?", (int(limit),))
+def list_unlock_logs(
+    db: Database, limit: int = 100, sub_id: int | None = None
+) -> list[UnlockLog]:
+    """解锁记录（id 降序）；sub_id 给定时只取该订阅的记录（SQL 过滤）。"""
+    if sub_id is not None:
+        rows = db.query_all(
+            "SELECT * FROM tesee_unlock_log WHERE sub_id=? ORDER BY id DESC LIMIT ?",
+            (int(sub_id), int(limit)),
+        )
+    else:
+        rows = db.query_all(
+            "SELECT * FROM tesee_unlock_log ORDER BY id DESC LIMIT ?", (int(limit),)
+        )
     return [UnlockLog.from_row(r) for r in rows]
 
 
@@ -1071,14 +1082,37 @@ def list_due_retries(
     return [TransferRecord.from_row(r) for r in rows]
 
 
-def list_transfers(db: Database, limit: int = 100, status: str | None = None) -> list[TransferRecord]:
+def list_transfers(
+    db: Database,
+    limit: int = 100,
+    status: str | None = None,
+    pan: str | None = None,
+    unlock_ids: Sequence[int] | None = None,
+) -> list[TransferRecord]:
+    """转存记录（id 降序）；status/pan/unlock_ids 均在 SQL 层过滤。
+
+    unlock_ids 为空序列时直接返回 []（无解锁记录即无转存）。
+    """
+    where: list[str] = []
+    params: list[Any] = []
     if status:
-        rows = db.query_all(
-            "SELECT * FROM tesee_transfers WHERE status=? ORDER BY id DESC LIMIT ?",
-            (status, int(limit)),
-        )
-    else:
-        rows = db.query_all("SELECT * FROM tesee_transfers ORDER BY id DESC LIMIT ?", (int(limit),))
+        where.append("status=?")
+        params.append(status)
+    if pan:
+        where.append("pan=?")
+        params.append(pan)
+    if unlock_ids is not None:
+        ids = [int(i) for i in unlock_ids]
+        if not ids:
+            return []
+        where.append(f"unlock_id IN ({', '.join('?' for _ in ids)})")
+        params.extend(ids)
+    sql = "SELECT * FROM tesee_transfers"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit))
+    rows = db.query_all(sql, params)
     return [TransferRecord.from_row(r) for r in rows]
 
 

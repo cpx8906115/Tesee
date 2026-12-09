@@ -8,8 +8,8 @@
     <input type="hidden" name="flags_present" value="1">
     <div class="form-grid">
       <label for="sync-name">任务名称<input id="sync-name" name="name" value="{{ form.name }}" placeholder="如：115 媒体同步" required></label>
-      <label for="sync-media-dir">媒体目录<input id="sync-media-dir" name="media_dir" value="{{ form.media_dir }}" placeholder="/media" required></label>
-      <label for="sync-strm-dir">STRM 目录<input id="sync-strm-dir" name="strm_dir" value="{{ form.strm_dir }}" placeholder="/media/strm" required></label>
+      <label for="sync-media-dir">媒体目录<input id="sync-media-dir" name="media_dir" value="{{ form.media_dir }}" placeholder="/CloudNAS/115open/媒体" required></label>
+      <label for="sync-strm-dir">STRM 目录<input id="sync-strm-dir" name="strm_dir" value="{{ form.strm_dir }}" placeholder="/media/115open" required></label>
     </div>
     <label>STRM 扩展名<span class="hint">分号分隔，如 mkv;mp4。命中的媒体文件会生成对应的 .strm。</span>
       <input id="strm_exts" name="strm_exts" value="{{ form.strm_exts }}" placeholder="mkv;mp4">

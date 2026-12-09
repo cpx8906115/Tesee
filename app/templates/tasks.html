@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}任务 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -30,7 +31,7 @@
   </div>
   <p class="hint">新任务默认停用且为演练（Dry-run）模式：只识别、写历史，不移动文件。确认识别无误后，在编辑页启用并关闭演练。</p>
   {% else %}
-  <p class="muted">暂无任务。<a href="/tasks/new">新建第一个归档任务</a>，指定监控目录与目标根目录即可开始。</p>
+  {{ empty_state("暂无归档任务", "新建第一个归档任务，指定监控目录与目标根目录即可开始。", action_href="/tasks/new", action_label="新建归档任务", icon="list") }}
   {% endif %}
 </div>
 {% endblock %}

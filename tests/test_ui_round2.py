@@ -255,14 +255,16 @@ def test_poster_images_lazy_with_reserved_space():
     for path in sorted(TEMPLATES.glob("*.html")):
         text = path.read_text(encoding="utf-8")
         for tag in re.findall(r"<img\b[^>]*>", text):
-            if "poster" in tag and 'loading="lazy"' not in tag:
+            # 首行/主图海报可 eager + fetchpriority=high，其余必须 lazy
+            if "poster" in tag and 'loading="lazy"' not in tag and 'fetchpriority="high"' not in tag:
                 offenders.append(f"{path.name}: {tag[:80]}")
             if "poster" in tag and "width=" not in tag:
                 offenders.append(f"{path.name} 缺尺寸预留: {tag[:80]}")
     assert offenders == [], offenders
     css = _css()
-    assert ".poster { aspect-ratio: 2 / 3; background: var(--muted-bg); }" in css
-    assert ".poster-lg { aspect-ratio: 2 / 3" in css
+    # aspect-ratio 已并入 .poster/.poster-lg 主定义（第四轮去重）
+    assert ".poster {" in css and "aspect-ratio: 2 / 3; background: var(--muted-bg); }" in css
+    assert ".poster-lg {" in css and css.count("aspect-ratio: 2 / 3") >= 2
     assert ".poster-empty" in css
 
 
@@ -355,8 +357,8 @@ def test_service_worker_route_and_registration(tmp_path):
     js = _js()
     assert 'navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION' in js
     assert '{ scope: "/" }' in js
-    assert 'var SW_VERSION = "20261209-1"' in js  # 占位常量与静态版本同源
-    assert 'const SW_VERSION = "20261209-1"' in sw
+    assert 'var SW_VERSION = "20261209-2"' in js  # 占位常量与静态版本同源
+    assert 'const SW_VERSION = "20261209-2"' in sw
 
 
 def test_offline_page_and_manifest(tmp_path):

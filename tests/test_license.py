@@ -570,3 +570,15 @@ def test_mode_off_bypasses(tmp_path, server, signer, clock):
     manager = make_manager(tmp_path, server, signer, clock, mode="off")
     assert manager.state() == "active"
     assert all(manager.feature_allowed(f) for f in FEATURES)
+
+
+def test_machine_id_stable_across_hostname_change(tmp_path, server, signer, clock, monkeypatch):
+    """指纹只依赖数据卷 UUID：容器重建（hostname 变化）不得改变 machine_id。"""
+    manager = make_manager(tmp_path, server, signer, clock)
+    first = manager.machine_id()
+    manager._machine_id = None
+    monkeypatch.setattr("socket.gethostname", lambda: "totally-different-host")
+    assert manager.machine_id() == first
+    # 新 manager（模拟容器重建后进程重启）读同一数据卷，指纹一致
+    manager2 = make_manager(tmp_path, server, signer, clock)
+    assert manager2.machine_id() == first

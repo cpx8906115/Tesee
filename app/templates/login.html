@@ -13,7 +13,7 @@
 <link rel="icon" type="image/png" href="/static/icon.svg">
 <title>登录 · Tesee</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}document.documentElement.classList.add("js");}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261209-1">
+<link rel="stylesheet" href="/static/app.css?v=20261209-2">
 </head>
 <body class="auth-body">
 <div class="auth-card">
@@ -26,9 +26,14 @@
     <input type="hidden" name="next" value="{{ next or '/' }}">
     <button class="btn btn-primary btn-block" type="submit">登录</button>
   </form>
-  <p class="auth-version" data-app-version="1.1.0">Tesee v1.1.0</p>
+  <ul class="auth-features" aria-label="Tesee 功能">
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>云盘归档与 STRM 同步，自动识别整理</li>
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>订阅追更：缺集跟踪、自动解锁与转存</li>
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5z"/></svg>Emby 播放反代：115 / 光鸭云盘直链播放</li>
+  </ul>
+  <p class="auth-version" data-app-version="1.1.1">Tesee v1.1.1</p>
 </div>
 <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
-<script src="/static/app.js?v=20261209-1"></script>
+<script src="/static/app.js?v=20261209-2"></script>
 </body>
 </html>

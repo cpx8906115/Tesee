@@ -1,3 +1,4 @@
+{% from "_empty_state.html" import empty_state %}
 <section class="card settings-section" id="security" data-search="账户与安全 管理员 用户名 密码 登录 security account password">
   <h2>账户与安全</h2>
   <p class="muted">当前管理员账号：<strong>{{ current_username }}</strong>。修改用户名或密码都需要先验证当前密码；保存后当前会话自动续期。</p>
@@ -30,7 +31,7 @@
     {% endfor %}
   </ul>
   {% else %}
-  <p class="muted">暂无会话记录。</p>
+  {{ empty_state("暂无会话记录", "登录会话会显示在这里，可随时吊销异常会话。", icon="list", small=true) }}
   {% endif %}
   <form method="post" action="/settings/security/sessions/kick-others">
     <div class="btn-row">

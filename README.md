@@ -150,7 +150,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.1.0
+docker pull ghcr.io/cpx8906115/tesee:v1.1.1
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -325,7 +325,7 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 
 From v1.1.0, Tesee's core features (archiving and STRM sync, subscription tracking, the playback proxy, 115 rapid transfer, and discover/downloads) require activation with a license key. While unlicensed, only the activation page, Settings, and read-only dashboard status are available. Versions up to v1.0.0 are unaffected; after upgrading to v1.1.0 an install starts unlicensed until activated once.
 
-**Activation flow**: on first start (or first opening after upgrade) you land on the activation page (`/license`). Enter your license key and submit. Tesee verifies the key with the license server (default `https://license.899215.xyz`; set `TESEE_LICENSE_SERVER` to use a self-hosted server) and binds this machine's fingerprint (a persisted UUID in the data directory plus host-identifier hashes; only hashes are sent). The server issues an Ed25519-signed token, which Tesee verifies locally, stores encrypted, and re-verifies online once a day with rolling renewal. License state, plan, and expiry are visible in the *License* section of the Settings Center.
+**Activation flow**: on first start (or first opening after upgrade) you land on the activation page (`/license`). Enter your license key and submit. Tesee verifies the key with the license server (default `https://license.899215.xyz`; set `TESEE_LICENSE_SERVER` to use a self-hosted server) and binds this machine's fingerprint (a hash of the persisted UUID in the data directory; only the hash is sent. Since v1.1.1 the fingerprint no longer mixes in the hostname, so recreating the container does not change it; installs activated under the old fingerprint simply re-activate once with the same key). The server issues an Ed25519-signed token, which Tesee verifies locally, stores encrypted, and re-verifies online once a day with rolling renewal. License state, plan, and expiry are visible in the *License* section of the Settings Center.
 
 **Plans**: trial (14 days / 1 machine), annual (1 year / 1 machine), and perpetual (2 machines), all with every feature enabled. A key can be bound to at most its plan's number of machines at once; re-activating the same machine does not consume another seat.
 

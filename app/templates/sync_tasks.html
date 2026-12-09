@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}同步任务 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -39,7 +40,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无同步任务。<a href="/sync/new">新建第一个同步任务</a>，指定媒体目录与 STRM 目录即可开始镜像生成。</p>
+  {{ empty_state("暂无同步任务", "新建第一个同步任务，指定媒体目录与 STRM 目录即可开始镜像生成。", action_href="/sync/new", action_label="新建同步任务", icon="list") }}
   {% endif %}
   <p class="hint">同步为镜像生成 STRM：按媒体目录的结构在 STRM 目录生成对应的 .strm 文件。演练模式只统计不写文件，可先演练确认扫描范围无误再实跑。与归档任务配合时，归档成功会自动触发覆盖目录的同步。</p>
 </div>

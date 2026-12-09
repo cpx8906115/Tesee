@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}发现 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -37,7 +38,7 @@
     {% for item in items %}
     <article class="discover-card" data-discover-card>
       <div class="discover-poster-wrap">
-        {% if item.poster_url %}<img class="poster discover-poster" src="{{ item.poster_url }}"{% if item.poster_srcset %} srcset="{{ item.poster_srcset }}" sizes="(max-width: 860px) 50vw, 20vw"{% endif %} alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="342" height="513">{% else %}<span class="poster poster-empty discover-poster discover-poster-empty" role="img" aria-label="{{ item.title }} 暂无海报">暂无海报</span>{% endif %}
+        {% if item.poster_url %}<img class="poster discover-poster" src="{{ item.poster_url }}"{% if item.poster_srcset %} srcset="{{ item.poster_srcset }}" sizes="(max-width: 860px) 50vw, 20vw"{% endif %} alt="{{ item.title }} 海报" {% if loop.index <= 5 %}fetchpriority="high" loading="eager"{% else %}loading="lazy"{% endif %} decoding="async" width="342" height="513">{% else %}<span class="poster poster-empty discover-poster discover-poster-empty" role="img" aria-label="{{ item.title }} 暂无海报">暂无海报</span>{% endif %}
         <div class="discover-statuses" aria-label="状态">
           {% if item.in_library %}<span class="badge badge-ok discover-status">已入库</span>{% endif %}
           {% if item.subscribed %}<span class="badge badge-info discover-status">已订阅</span>{% endif %}
@@ -84,7 +85,7 @@
     </div>
   </div>
   {% elif not error %}
-  <p class="muted">榜单为空。</p>
+  {{ empty_state("榜单为空", "榜单数据刷新后会显示在这里，可稍后重试或手动刷新。", icon="film") }}
   {% endif %}
   <p class="hint">榜单来源：TMDB（今日/本週热门、高分榜）与豆瓣热门；豆瓣条目建订阅时会自动按标题在 TMDB 解析。已入库按 Emby 的 TMDB ID 匹配。</p>
   </div>

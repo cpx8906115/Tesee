@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}清理历史 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -48,7 +49,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">暂无运行记录。点击「预演」或「执行」后，每次清理结果都会记录在这里。</p>
+  {{ empty_state("暂无运行记录", "点击「预演」或「执行」后，每次清理结果都会记录在这里。", icon="clock", small=true) }}
   {% endif %}
   <div class="btn-row">
     <a class="btn" href="/clean">返回清理任务</a>

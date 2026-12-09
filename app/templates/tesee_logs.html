@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}追更日志 · Tesee{% endblock %}
 {% block content %}
 <h1 class="page-title">追更日志</h1>
@@ -30,7 +31,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无日志。</p>
+  {{ empty_state("暂无日志", "追更轮询、解锁与转存的日志会显示在这里。", icon="list", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

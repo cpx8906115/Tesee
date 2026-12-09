@@ -8,9 +8,9 @@
     <input type="hidden" name="flags_present" value="1">
     <div class="form-grid">
       <label for="task-name">任务名称<input id="task-name" name="name" value="{{ form.name }}" placeholder="如：115 下载归档" required></label>
-      <label for="task-watch-dir">监控目录<input id="task-watch-dir" name="watch_dir" value="{{ form.watch_dir }}" placeholder="/downloads" required></label>
-      <label for="task-target-root">目标根目录<input id="task-target-root" name="target_root" value="{{ form.target_root }}" placeholder="/media" required></label>
-      <label>STRM 根目录<span class="hint">生成 .strm 文件的目录，留空则由引擎决定（通常与目标根目录一致）</span><input id="task-strm-root" name="strm_root" value="{{ form.strm_root }}" placeholder="/media"></label>
+      <label for="task-watch-dir">监控目录<input id="task-watch-dir" name="watch_dir" value="{{ form.watch_dir }}" placeholder="/vol1/1000/downloads" required></label>
+      <label for="task-target-root">目标根目录<input id="task-target-root" name="target_root" value="{{ form.target_root }}" placeholder="/vol1/1000/media" required></label>
+      <label>STRM 根目录<span class="hint">生成 .strm 文件的目录，留空则由引擎决定（通常与目标根目录一致）</span><input id="task-strm-root" name="strm_root" value="{{ form.strm_root }}" placeholder="/vol1/1000/media"></label>
     </div>
     <label>分类规则（JSON）<span class="hint">决定文件落入哪个分类目录，如电影 / 国产剧 / 欧美剧 / 国漫 / 纪录片。留空使用默认规则。</span>
       <textarea name="category_rules" rows="8" class="mono" spellcheck="false">{{ form.category_rules }}</textarea>

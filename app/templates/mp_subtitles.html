@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}字幕补全 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -45,7 +46,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">缺字幕清单为空。先点「扫描缺字幕」从 Emby 生成清单。</p>
+  {{ empty_state("缺字幕清单为空", "先点「扫描缺字幕」从 Emby 生成清单。", icon="list", small=true) }}
   {% endif %}
 </div>
 
@@ -71,7 +72,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">暂无补全记录。</p>
+  {{ empty_state("暂无补全记录", "字幕补全执行后，结果会记录在这里。", icon="clock", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

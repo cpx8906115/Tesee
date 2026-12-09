@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}雷达 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -48,7 +49,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无频道，在上方添加（如资源站官方频道）。</p>
+  {{ empty_state("暂无频道", "在上方添加频道（如资源站官方频道），雷达会扫描新资源。", icon="bolt", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

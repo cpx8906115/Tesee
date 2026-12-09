@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}规则 · Tesee{% endblock %}
 {% block content %}
 <h1 class="page-title">订阅规则</h1>
@@ -77,6 +78,6 @@
   </details>
 </div>
 {% else %}
-<p class="muted">暂无规则，先在上方创建一条（例如「剧集规则」「电影规则」）。</p>
+{{ empty_state("暂无规则", "先在上方创建一条（例如「剧集规则」「电影规则」），订阅会按规则匹配与解锁。", icon="list", small=true) }}
 {% endfor %}
 {% endblock %}

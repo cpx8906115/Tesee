@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}仪表盘 · Tesee{% endblock %}
 {% block content %}
 {% set st = ui_status if ui_status is defined and ui_status else {} %}
@@ -29,7 +30,7 @@
 <section class="card system-single" data-system-panel data-system-single-card data-skeleton-host data-skeleton-wait="system" aria-label="当前系统情况" aria-busy="true">
   <div class="system-panel-head">
     <h2>当前系统情况</h2>
-    <span class="badge badge-{{ 'err' if sys.get('level') == 'error' else ('warn' if sys.get('level') == 'warn' else 'ok') }}" data-system-overall>{{ level_labels.get(sys.get("level", "ok"), "正常") }}</span>
+    <span class="badge badge-lg badge-{{ 'err' if sys.get('level') == 'error' else ('warn' if sys.get('level') == 'warn' else 'ok') }}" data-system-overall>{{ level_labels.get(sys.get("level", "ok"), "正常") }}</span>
     <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at") or "—" }}</span></span>
   </div>
   <div class="skeleton-block" data-skeleton="dashboard-system" aria-hidden="true">
@@ -40,7 +41,7 @@
   </div>
   <div class="sys-sections" data-skeleton-content>
     <section class="sys-section level-{{ host.get('level', 'warn') }}" data-system-section="host" data-system-card-level="host.level">
-      <h3>主机</h3>
+      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg></span>主机</h3>
       {% if host.get("available") %}
       <div class="sys-row sys-row-main"><span class="sys-label">负载</span><span class="sys-value" data-system-bind="host.load.pct1_display">{{ load.get("pct1_display") or "—" }}</span></div>
       <div class="meter"><div class="meter-fill level-{{ load.get('level', 'ok') }}" data-system-width="host.load.pct1" data-system-meter-level="host.load.level" style="width: {{ load.get('pct1') or 0 }}%"></div></div>
@@ -54,7 +55,7 @@
     </section>
 
     <section class="sys-section level-{{ storage.get('level', 'warn') }}" data-system-section="storage" data-system-card-level="storage.level">
-      <h3>存储</h3>
+      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg></span>存储</h3>
       {% if data_disk.get("available") %}
       <div class="sys-row sys-row-main"><span class="sys-label">数据盘</span><span class="sys-value" data-system-bind="storage.data.pct_display">{{ data_disk.get("pct_display") or "—" }}</span></div>
       <div class="meter"><div class="meter-fill level-{{ data_disk.get('level', 'ok') }}" data-system-width="storage.data.pct" data-system-meter-level="storage.data.level" style="width: {{ data_disk.get('pct') or 0 }}%"></div></div>
@@ -70,7 +71,7 @@
     </section>
 
     <section class="sys-section level-{{ containers.get('level', 'warn') }}" data-system-section="containers" data-system-card-level="containers.level">
-      <h3>容器</h3>
+      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg></span>容器</h3>
       {% if containers.get("available") %}
       <div class="sys-row sys-row-main"><span class="sys-label">运行</span><span class="sys-value"><span data-system-bind="containers.running_count">{{ containers.get("running_count", 0) }}</span> / <span data-system-bind="containers.total_count">{{ containers.get("total_count", 0) }}</span></span></div>
       <div class="sys-row"><span class="sys-label">异常</span><span class="sys-value" data-system-bind="containers.abnormal_count">{{ containers.get("abnormal_count", 0) }}</span></div>
@@ -103,7 +104,7 @@
     </section>
 
     <section class="sys-section level-{{ extraction.get('level', 'warn') }}" data-system-section="extraction" data-system-card-level="extraction.level">
-      <h3>Emby 提取</h3>
+      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg></span>Emby 提取</h3>
       {% if extraction.get("available") %}
       <div class="sys-row"><span class="sys-label">媒体信息</span><span class="sys-value" data-system-bind="extraction.mediainfo.pct_display">{{ (extraction.get("mediainfo") or {}).get("pct_display") or "—" }}</span></div>
       <div class="sys-row sys-row-main"><span class="sys-label">指纹</span><span class="sys-value" data-system-bind="extraction.fingerprint.pct_display">{{ (extraction.get("fingerprint") or {}).get("pct_display") or "—" }}</span></div>
@@ -114,15 +115,15 @@
     </section>
 
     <section class="sys-section level-{{ tunnel.get('level', 'warn') }}" data-system-section="tunnel" data-system-card-level="tunnel.level">
-      <h3>隧道</h3>
+      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg></span>隧道</h3>
       <div class="sys-row sys-row-main"><span class="sys-label">连接数</span><span class="sys-value" data-system-bind="tunnel.ha_display">{{ tunnel.get("ha_display") or "不可用" }}</span></div>
       <div class="sys-row"><span class="sys-label">状态</span><span class="sys-value">{{ level_labels.get(tunnel.get("level", "warn"), "需注意") if tunnel.get("available") else "不可用" }}</span></div>
     </section>
 
     <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
-      <h3>Tesee</h3>
-      {# 版本号与 app/__init__.py 的 __version__ 对齐；后端 app.version 仍为日期版式，前端以模板常量为准，避免轮询覆盖 #}
-      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.1.0">v1.1.0</span></div>
+      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span>Tesee</h3>
+      {# 版本号与 app/__init__.py 的 __version__ 对齐；前端以模板常量为准，避免轮询覆盖 #}
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.1.1">v1.1.1</span></div>
       <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>
@@ -206,7 +207,7 @@
     {% endfor %}
   </ul>
   {% else %}
-  <p class="muted">暂无活动记录。归档、解锁、播放与转存的最近动态会合并显示在这里。</p>
+  {{ empty_state("暂无活动记录", "归档、解锁、播放与转存的最近动态会合并显示在这里。", icon="clock", small=true) }}
   {% endif %}
 </section>
 {% endblock %}

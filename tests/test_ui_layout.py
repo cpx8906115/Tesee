@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261209-1"
+STATIC_VERSION = "20261209-2"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -228,7 +228,9 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     for section in ("host", "storage", "containers", "extraction", "tunnel", "app"):
         assert f'data-system-section="{section}"' in html, section
     for title in ("主机", "存储", "容器", "Emby 提取", "隧道", "Tesee"):
-        assert f"<h3>{title}</h3>" in html, title
+        # 分区标题带小图标（sys-section-icon），标题文本仍在 h3 内
+        assert f">{title}</h3>" in html, title
+        assert "sys-section-icon" in html
     assert "data-system-overall" in html and "更新于" in html
     assert "data-system-abnormal" in html and "data-system-containers" in html
     assert "全部容器" in html  # 明细收进可展开区

@@ -1,3 +1,4 @@
+{% from "_empty_state.html" import empty_state %}
 <section class="card settings-section" id="system" data-search="系统 调度 轮询 日志 导入 导出 快照 审计 system">
   <h2>系统</h2>
   <form method="post" action="/settings/system" class="form">
@@ -114,6 +115,6 @@
     {% endfor %}
   </ul>
   {% else %}
-  <p class="muted">暂无变更记录。</p>
+  {{ empty_state("暂无变更记录", "设置变更会记录在这里，便于审计与回滚。", icon="clock", small=true) }}
   {% endif %}
 </section>
