@@ -325,8 +325,8 @@ Tesee 的重要变更记录于此文件。格式遵循
 ### Added / 新增
 
 - License activation (client side): Tesee now requires a license key
-  verified online by the license server (default
-  `https://license.899215.xyz`, overridable via `TESEE_LICENSE_SERVER`).
+  verified online by the license server (overridable via
+  `TESEE_LICENSE_SERVER`).
   Activation binds a machine fingerprint (persisted UUID plus hostname
   and machine-id hash); the server issues an Ed25519-signed token that
   Tesee verifies locally and re-verifies daily. Core features (archive
@@ -341,8 +341,7 @@ Tesee 的重要变更记录于此文件。格式遵循
   License section in Settings. License state changes can notify via
   Telegram (new "license" event toggle).
   新增授权激活（客户端）：Tesee 核心功能需授权 key 联网验证后使用
-  （默认授权服务器 https://license.899215.xyz，可用环境变量
-  TESEE_LICENSE_SERVER 覆盖）。激活绑定机器指纹（持久化 UUID +
+  （可用环境变量 TESEE_LICENSE_SERVER 覆盖授权服务器地址）。激活绑定机器指纹（持久化 UUID +
   hostname 与 machine-id 哈希），服务器签发 Ed25519 签名令牌，本地
   验签、每日复验；归档与 STRM 同步、订阅追更、播放反代、115 秒传、
   发现与下载联动按功能位在中间件、调度器与播放反代三层门控。
