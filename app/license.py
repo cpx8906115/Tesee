@@ -26,8 +26,8 @@
 - 终局令牌验签通过 → end_of_life 永久解锁，跳过复验。
 
 令牌与状态经 SettingsStore 加密落库（Fernet）；机器指纹的持久化 UUID
-存 ``data/machine.id``。环境变量 ``TESEE_LICENSE_MODE=off`` 为开发/测试
-旁路（状态视为 active、全功能），正式部署不得设置。
+存 ``data/machine.id``。授权模式仅由构造参数决定（默认 enforce）；
+测试经模块级 ``DEFAULT_MODE`` 注入旁路，生产代码不读环境变量。
 """
 
 from __future__ import annotations
@@ -55,18 +55,22 @@ from starlette.middleware.base import BaseHTTPMiddleware
 logger = logging.getLogger("mymedia.license")
 
 DEFAULT_LICENSE_SERVER = "https://license.899215.xyz"
-LICENSE_MODE_ENV = "TESEE_LICENSE_MODE"
+# 仅供测试注入：生产代码不读环境变量，改此值需改代码（与开源基线一致）。
+DEFAULT_MODE = "enforce"
 LICENSE_SERVER_ENV = "TESEE_LICENSE_SERVER"
 
 #: 功能位（§7）：archive 归档+STRM 同步；subs 订阅/解锁/转存/签到；
-#: proxy Emby 反代直链；rapid 115 秒传；mp 榜单/字幕/下载联动/AI 助手。
-FEATURES: tuple[str, ...] = ("archive", "subs", "proxy", "rapid", "mp")
+#: proxy Emby 反代直链；rapid 115 秒传；mp 榜单/字幕/下载联动/AI 助手；
+#: media 媒体服务端（网页 /media/*、设置 /settings/media-server/*、
+#: 独立端口 8140 的 Emby 协议服务，8140 运行时自行检查本功能位）。
+FEATURES: tuple[str, ...] = ("archive", "subs", "proxy", "rapid", "mp", "media")
 FEATURE_LABELS = {
     "archive": "归档与 STRM 同步",
     "subs": "订阅追更",
     "proxy": "播放反代与直链",
     "rapid": "115 秒传",
     "mp": "发现与下载联动",
+    "media": "媒体服务端",
 }
 
 #: Ed25519 公钥（kid -> base64 原始 32 字节公钥）。
@@ -250,7 +254,7 @@ class LicenseManager:
         self._transport = transport
         self.public_keys = dict(public_keys) if public_keys is not None else dict(LICENSE_PUBLIC_KEYS)
         self._clock = clock or time.time
-        raw_mode = mode if mode is not None else os.environ.get(LICENSE_MODE_ENV, "")
+        raw_mode = mode if mode is not None else DEFAULT_MODE
         self.mode = "off" if str(raw_mode).strip().lower() == "off" else "enforce"
         if version is None:
             try:
@@ -599,8 +603,10 @@ ALWAYS_ALLOW_PREFIXES: tuple[str, ...] = (
     "/playback/cache", "/p115", "/oauth/",
 )
 
-#: 功能位 -> 路径前缀（长前缀优先匹配）。
+#: 功能位 -> 路径前缀（与 ALWAYS_ALLOW_PREFIXES 一起按最长前缀胜出）。
 FEATURE_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("/settings/media-server", "media"),
+    ("/media", "media"),
     ("/tesee/subs", "subs"),
     ("/tesee/rules", "subs"),
     ("/tesee/unlocks", "subs"),
@@ -613,6 +619,7 @@ FEATURE_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
     ("/rapid", "rapid"),
     ("/clean", "rapid"),
     ("/tasks", "archive"),
+    ("/api/v1/webhook/clouddrive2", "archive"),
     ("/sync", "archive"),
     ("/history", "archive"),
     ("/recognize", "archive"),
@@ -621,16 +628,26 @@ FEATURE_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
 
 
 def feature_for_path(path: str) -> str | None:
-    """路径所属功能位；None 表示始终放行（登录/设置/只读/激活）。"""
+    """路径所属功能位；None 表示始终放行（登录/设置/只读/激活）。
+
+    放行前缀与功能位前缀按最长匹配胜出：``/settings/media-server``
+    （media）长于 ``/settings``（放行）故被门控，而 ``/playback/settings``、
+    ``/mp/settings`` 等放行前缀长于其功能位前缀，既有放行语义不变。
+    """
     p = str(path or "/")
     if p == "/":
         return None  # 仪表盘只读放行
+    allow_len = -1
     for prefix in ALWAYS_ALLOW_PREFIXES:
         if p == prefix or p.startswith(prefix):
-            return None
+            allow_len = max(allow_len, len(prefix))
+    best_feature: str | None = None
+    feature_len = -1
     for prefix, feature in FEATURE_PATH_PREFIXES:
-        if p == prefix or p.startswith(prefix + "/"):
-            return feature
+        if (p == prefix or p.startswith(prefix + "/")) and len(prefix) > feature_len:
+            best_feature, feature_len = feature, len(prefix)
+    if best_feature is not None and feature_len > allow_len:
+        return best_feature
     return None
 
 

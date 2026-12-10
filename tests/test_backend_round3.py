@@ -353,7 +353,7 @@ def _series_items(tmp_path: Path) -> dict[str, dict]:
     items = {}
     for ep in (1, 2):
         strm = tmp_path / f"ep{ep}.strm"
-        strm.write_text(f"/media/115/媒体/剧/ep{ep}.mkv", encoding="utf-8")
+        strm.write_text(f"/CloudNAS/115open/媒体/剧/ep{ep}.mkv", encoding="utf-8")
         items[str(ep)] = {
             "Id": str(ep), "Name": f"第{ep}集", "SeriesName": "测试剧",
             "SeriesId": "s1", "ParentIndexNumber": 1, "IndexNumber": ep,
@@ -426,21 +426,21 @@ def test_global_search_groups(tmp_path):
     with TestClient(app) as client:
         _setup(client)
         database = app.state.db
-        database.create_task({"name": "示例动画归档"})
+        database.create_task({"name": "沧元图归档"})
         for i in range(6):
-            database.create_task({"name": f"示例动画任务{i}"})
+            database.create_task({"name": f"沧元图任务{i}"})
         database.add_history({
-            "title": "示例动画", "file_name": "ExampleAnimation.EP01.mkv",
-            "target_path": "/media/示例动画/E01.mkv", "status": "success"})
+            "title": "沧元图", "file_name": "CangYuanTu.EP01.mkv",
+            "target_path": "/media/沧元图/E01.mkv", "status": "success"})
         database.execute(
             "INSERT INTO tesee_subs (title, year, state) VALUES (?, ?, ?)",
-            ("示例动画", "2023", "following"))
+            ("沧元图", "2023", "following"))
         database.add_redia_play_record(
-            server_id=1, item_id="9", item_name="示例动画 S01E01",
+            server_id=1, item_id="9", item_name="沧元图 S01E01",
             result="redirect", duration_ms=5)
-        data = client.get("/api/search", params={"q": "示例动画"}).json()
+        data = client.get("/api/search", params={"q": "沧元图"}).json()
         groups = {g["group"]: g["items"] for g in data["groups"]}
-        assert groups["subs"][0]["title"] == "示例动画"
+        assert groups["subs"][0]["title"] == "沧元图"
         assert groups["subs"][0]["url"].startswith("/tesee/subs/")
         assert groups["archive_history"]
         assert len(groups["tasks"]) == 5  # 每组上限 5
@@ -494,6 +494,50 @@ def test_backup_plain_package_and_tamper(tmp_path):
     assert parse_backup_package(package)["manifest"]["encrypted"] is False
     with pytest.raises(BackupError):
         parse_backup_package(b"not a backup")
+    database.close()
+
+
+def test_backup_secret_key_only_in_encrypted_package(tmp_path):
+    from cryptography.fernet import Fernet
+
+    db_path = tmp_path / "mymedia.db"
+    database = Database(db_path)
+    key = Fernet.generate_key()
+    # 加密包：密钥进包且可往返
+    package = build_backup_package(db_path, {}, "pw123456", secret_key=key)
+    parsed = parse_backup_package(package, "pw123456")
+    assert parsed["manifest"]["includes_secret_key"] is True
+    assert parsed["secret_key"] == key
+    # 明文包：即使传入密钥也不进包（密文与钥匙不放一起）
+    plain = build_backup_package(db_path, {}, None, secret_key=key)
+    parsed_plain = parse_backup_package(plain)
+    assert parsed_plain["manifest"]["includes_secret_key"] is False
+    assert parsed_plain["secret_key"] is None
+    assert key not in plain
+    database.close()
+
+
+def test_backup_restore_secret_key(tmp_path):
+    import os
+    import stat
+
+    from cryptography.fernet import Fernet
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db_path = data_dir / "mymedia.db"
+    database = Database(db_path)
+    old_key = Fernet.generate_key()
+    new_key = Fernet.generate_key()
+    (data_dir / "secret.key").write_bytes(old_key)
+    package = build_backup_package(db_path, {}, "pw123456", secret_key=new_key)
+    result = restore_backup(package, "pw123456", db_path,
+                            data_dir / "backups", database, data_dir=data_dir)
+    assert result["secret_key_restored"] is True
+    assert (data_dir / "secret.key").read_bytes() == new_key
+    assert stat.S_IMODE(os.stat(data_dir / "secret.key").st_mode) == 0o600
+    pre_key = Path(result["pre_restore_secret_path"])
+    assert pre_key.exists() and pre_key.read_bytes() == old_key
     database.close()
 
 

@@ -10,6 +10,20 @@
       <label data-search="tg_chat_id Chat ID telegram chat">Chat ID<input name="tg_chat_id" value="{{ tg_chat_id }}" placeholder="如：123456789"></label>
       <label data-search="tg_allowed_user_ids 允许的命令用户（逗号分隔）">允许的命令用户（逗号分隔）<input name="tg_allowed_user_ids" value="{{ tg_allowed_user_ids }}" placeholder="你的 Telegram 数字 ID"></label>
     </div>
+    <h3 data-search="tg_link_bot 收链接转存 机器人">收链接转存机器人</h3>
+    <p class="muted small">管理员在 TG 私聊把 115 / 光鸭 / 123 分享链接发给机器人，自动转存并触发归档后回复结果。仅私聊、仅管理员；与下方通知开关独立。</p>
+    <input type="hidden" name="tg_link_bot_present" value="1">
+    <label class="check" data-search="tg_link_bot_enabled 收链接转存机器人开关"><input type="checkbox" name="tg_link_bot_enabled" value="1" {% if tg_link_bot_enabled %}checked{% endif %}> 启用收链接转存机器人</label>
+    <label data-search="tg_admin_ids 机器人管理员 TG user id">机器人管理员 ID（逗号分隔）<input name="tg_admin_ids" value="{{ tg_admin_ids }}" placeholder="如：123456789">
+      <span class="hint">仅这些 TG 用户的私聊链接会被处理；为空时回落「允许的命令用户」，两者都空则机器人不处理链接。</span>
+    </label>
+    <p class="muted small">连接状态：最近轮询 {{ tg_link_bot_last_poll_at or "尚未轮询" }} · 最近处理 {{ tg_link_bot_last_message_at or "尚未处理" }}{% if tg_link_bot_enabled and not tg_admin_ids and not tg_allowed_user_ids %} · <span class="flash-err">未填写管理员 ID，机器人暂不可用</span>{% endif %}</p>
+    {% if tg_link_bot_recent %}
+    <p class="muted small">最近 TG 转存：</p>
+    <ul class="small">
+      {% for rec in tg_link_bot_recent %}<li>{{ rec.at }} · {{ rec.pan }} · {{ rec.status }} · {{ rec.text }}</li>{% endfor %}
+    </ul>
+    {% endif %}
     <label class="check" data-search="tg_notify_enabled 启用 Telegram 通知（总开关）"><input type="checkbox" name="tg_notify_enabled" value="1" {% if tg_notify_enabled %}checked{% endif %}> 启用 Telegram 通知（总开关）</label>
     <fieldset class="checks">
       <legend>分事件开关（保存后逐项落库，以分开关为准）</legend>

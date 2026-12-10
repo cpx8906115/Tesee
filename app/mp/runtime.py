@@ -57,7 +57,6 @@ class MPRuntime:
         # 授权门控：mp 功能位未开通时整轮跳过
         if self.license_manager is not None and not self.license_manager.feature_allowed("mp"):
             return
-
         now = time.monotonic()
         qb_interval = max(30, sget_int(self.settings, "qb_poll_interval_sec", 60))
         if sget_bool(self.settings, "qb_archive_enabled", False) and now - self._last_qb_run >= qb_interval:

@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% from "media_card.html" import media_card %}
+{% block title %}{{ person.title }} · Tesee{% endblock %}
+{% block content %}
+<div class="media-detail">
+  <div class="card media-detail-card">
+    <div class="media-detail-head">
+      <span class="media-detail-poster-wrap">
+        <span class="media-poster-fallback" aria-hidden="true">{{ person.title[:1] }}</span>
+        <img class="media-detail-poster" src="{{ person.poster_url }}" alt="{{ person.title }} 头像" fetchpriority="high" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
+      </span>
+      <div class="media-detail-main">
+        <h1 class="page-title media-detail-title">{{ person.title }}</h1>
+        <p class="media-detail-meta">
+          <span class="badge badge-info">人物</span>
+          <span>参演作品 {{ items|length }} 部</span>
+        </p>
+        {% if person.overview %}<p class="media-overview">{{ person.overview }}</p>{% endif %}
+        <div class="btn-row">
+          <a class="btn" href="/media">媒体库首页</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="card media-section" aria-label="参演作品">
+    <h2>参演作品</h2>
+    {% if items %}
+    <div class="media-grid">
+      {% for item in items %}{{ media_card(item) }}{% endfor %}
+    </div>
+    {% else %}
+    {{ empty_state("暂无参演作品", "演职员回填完成后，参演作品会显示在这里。", icon="list", small=true) }}
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

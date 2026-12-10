@@ -30,7 +30,7 @@ from app.settings_center import (  # noqa: E402
 )
 
 PASSWORD = "test-password-123"
-SECRET = "test-tmdb-secret-000"
+SECRET = "TMDB-SECRET-ROUND2-XYZ"
 
 
 @pytest.fixture()
@@ -164,7 +164,7 @@ def test_completeness_rendered_on_page(client):
 def test_export_redacts_secrets(app, client):
     app.state.settings.set_secret("tmdb_api_key", SECRET)
     app.state.settings.set_secret("tg_bot_token", "TG-SECRET-ROUND2")
-    app.state.settings.set("ai_model", "test-model-000")
+    app.state.settings.set("ai_model", "qwen4-max")
     resp = client.get("/settings/export")
     assert resp.status_code == 200
     assert SECRET not in resp.text
@@ -173,7 +173,7 @@ def test_export_redacts_secrets(app, client):
     assert doc["format"] == "tesee-settings-export"
     assert doc["encrypted"] is False
     assert doc["settings"]["tmdb_api_key"] == REDACTED
-    assert doc["settings"]["ai_model"] == "test-model-000"
+    assert doc["settings"]["ai_model"] == "qwen4-max"
     assert "tmdb_api_key" in doc["sensitive_keys"]
     # 永不导出应用自身凭据
     assert "session_secret" not in doc["settings"]

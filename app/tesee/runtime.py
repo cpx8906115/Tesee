@@ -60,6 +60,11 @@ class TeseeRuntime:
         self.transfer_engine = TransferEngine(
             db, settings, clients=self.clients, notify=notify,
             license_manager=license_manager)
+        from ..hdhaven_direct import HDHavenDirectService
+
+        self.hdhaven_direct = HDHavenDirectService(
+            db, settings, hdhaven_client=self.clients["hdhaven"],
+            transfer_engine=self.transfer_engine)
         self.subs_engine = SubsEngine(
             db, settings, clients=self.clients,
             transfer_engine=self.transfer_engine, notify=notify,

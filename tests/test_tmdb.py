@@ -8,9 +8,9 @@ from app.tmdb import TMDBClient, TMDBMatch, pick_best
 TV_SEARCH_RESPONSE = {
     "results": [
         {
-            "id": 123456,
-            "name": "示例动画",
-            "original_name": "Example Animation",
+            "id": 229192,
+            "name": "沧元图",
+            "original_name": "Cang Yuan Tu",
             "first_air_date": "2023-06-22",
             "genre_ids": [16, 10765],
             "origin_country": ["CN"],
@@ -18,8 +18,8 @@ TV_SEARCH_RESPONSE = {
         },
         {
             "id": 999,
-            "name": "示例动画外传",
-            "original_name": "Example Animation Extra",
+            "name": "沧元图外传",
+            "original_name": "Cang Yuan Tu Extra",
             "first_air_date": "2020-01-01",
             "genre_ids": [16],
             "origin_country": ["CN"],
@@ -42,9 +42,9 @@ MOVIE_SEARCH_RESPONSE = {
 }
 
 TV_DETAIL = {
-    "id": 123456,
-    "name": "示例动画",
-    "original_name": "Example Animation",
+    "id": 229192,
+    "name": "沧元图",
+    "original_name": "Cang Yuan Tu",
     "first_air_date": "2023-06-22",
     "genres": [{"id": 16, "name": "动画"}],
     "origin_country": ["CN"],
@@ -71,16 +71,16 @@ def test_search_tv_parsing():
     async def main():
         client = _client(handler)
         tmdb = TMDBClient("fake-key", client=client)
-        matches = await tmdb.search_tv("示例动画", 2023)
+        matches = await tmdb.search_tv("沧元图", 2023)
         await client.aclose()
         return matches
 
     matches = _run(main())
     assert len(matches) == 2
     first = matches[0]
-    assert first.id == 123456
-    assert first.title == "示例动画"
-    assert first.original_title == "Example Animation"
+    assert first.id == 229192
+    assert first.title == "沧元图"
+    assert first.original_title == "Cang Yuan Tu"
     assert first.year == 2023
     assert first.media_type == "tv"
     assert first.genre_ids == [16, 10765]
@@ -129,7 +129,7 @@ def test_search_http_error_returns_empty():
     async def main():
         client = _client(handler)
         tmdb = TMDBClient("bad-key", client=client)
-        matches = await tmdb.search_tv("示例动画")
+        matches = await tmdb.search_tv("沧元图")
         await client.aclose()
         return matches
 
@@ -138,31 +138,31 @@ def test_search_http_error_returns_empty():
 
 def test_get_tv_detail():
     def handler(request: httpx.Request) -> httpx.Response:
-        assert "/tv/123456" in str(request.url)
+        assert "/tv/229192" in str(request.url)
         return httpx.Response(200, json=TV_DETAIL)
 
     async def main():
         client = _client(handler)
         tmdb = TMDBClient("fake-key", client=client)
-        match = await tmdb.get_tv(123456)
+        match = await tmdb.get_tv(229192)
         await client.aclose()
         return match
 
     match = _run(main())
     assert match is not None
-    assert match.id == 123456
+    assert match.id == 229192
     assert match.genre_ids == [16]
     assert match.year == 2023
 
 
 def test_pick_best_cn_title_hit():
-    parsed = parse_filename("示例动画 第107集 4K.mkv")
+    parsed = parse_filename("沧元图 第107集 4K.mkv")
     matches = [
-        TMDBMatch(id=999, title="示例动画外传", original_title="Extra", year=2020, media_type="tv"),
-        TMDBMatch(id=123456, title="示例动画", original_title="Example Animation", year=2023, media_type="tv"),
+        TMDBMatch(id=999, title="沧元图外传", original_title="Extra", year=2020, media_type="tv"),
+        TMDBMatch(id=229192, title="沧元图", original_title="Cang Yuan Tu", year=2023, media_type="tv"),
     ]
     best, score = pick_best(matches, parsed)
-    assert best is not None and best.id == 123456
+    assert best is not None and best.id == 229192
     assert score >= 0.6
 
 
@@ -188,14 +188,14 @@ def test_pick_best_year_bonus():
 
 
 def test_pick_best_no_matches():
-    parsed = parse_filename("示例动画.mkv")
+    parsed = parse_filename("沧元图.mkv")
     best, score = pick_best([], parsed)
     assert best is None
     assert score == 0.0
 
 
 def test_pick_best_unrelated_low_score():
-    parsed = parse_filename("示例动画 第107集.mkv")
+    parsed = parse_filename("沧元图 第107集.mkv")
     matches = [TMDBMatch(id=5, title="完全无关的电影", original_title="Unrelated", year=1999, media_type="movie")]
     _, score = pick_best(matches, parsed)
     assert score < 0.6

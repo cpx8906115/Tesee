@@ -23,6 +23,34 @@
     </div>
   </form>
 
+  <h3 data-search="日志 清理 数据清理 历史 转存 暂存 缓存 cleanup">日志与数据清理</h3>
+  <p class="hint">按「日志保留天数」（当前 {{ log_retention_days }} 天，0=不清理历史类）删除保留期之前的历史/转存/暂存记录与过期缓存；日志文件清理为原位截断。每日自动维护：日志超过 10MB 轮转（保留尾部 1MB）+ 保留期清理 + 图片统计刷新{% if maintenance_last_run %}（上次：{{ maintenance_last_run }}）{% endif %}。清理不触碰配置、密钥、媒体库条目与播放记录。</p>
+  {% if cleanup_items %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead><tr><th>项目</th><th>说明</th><th>将删</th><th>操作</th></tr></thead>
+      <tbody>
+        {% for item in cleanup_items %}
+        <tr>
+          <td data-label="项目">{{ item.label }}</td>
+          <td data-label="说明"><span class="muted small">{{ item.detail }}</span></td>
+          <td data-label="将删">{{ item.count }} 项{% if item.bytes %} · {{ item.bytes_text }}{% endif %}</td>
+          <td data-label="操作"><form method="post" action="/settings/system/cleanup" class="inline-form"><input type="hidden" name="item" value="{{ item.key }}"><button class="btn btn-sm" type="submit">清理</button></form></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <form method="post" action="/settings/system/cleanup" data-confirm="按保留期清理全部项目？历史类记录删除后不可恢复。">
+    <input type="hidden" name="item" value="all">
+    <div class="btn-row"><button class="btn btn-danger" type="submit">全部清理</button></div>
+  </form>
+  {% else %}
+  <p class="muted">清理清单暂不可用。</p>
+  {% endif %}
+
+  <details class="settings-advanced">
+    <summary>高级：性能与慢请求</summary>
   <h3 data-search="性能 慢请求 请求数 perf slow">性能（近 1 小时）</h3>
   <div class="form-grid" data-search="perf requests_1h avg_ms slow_1h 慢请求">
     <p class="muted">请求数：<strong>{{ perf.requests_1h }}</strong> · 平均耗时：<strong>{% if perf.avg_ms is not none %}{{ perf.avg_ms }} ms{% else %}—{% endif %}</strong> · 慢请求（&gt;2 秒）：<strong>{{ perf.slow_1h }}</strong></p>
@@ -36,6 +64,7 @@
   {% else %}
   <p class="muted">近 1 小时无慢请求。</p>
   {% endif %}
+  </details>
 
   <h3 data-search="整站备份 恢复 backup restore tesee-backup">整站备份与恢复</h3>
   <p class="hint">备份包（.tesee-backup）含数据库快照与设置导出；每日 03:30 自动备份到服务器并保留 7 份。最近备份：{{ last_backup_at or "尚无" }}。{% if not backup_password_set %}未设备份口令时备份为明文，含全部数据，请妥善保管。{% endif %}</p>
@@ -70,6 +99,8 @@
     </div>
   </form>
 
+  <details class="settings-advanced">
+    <summary>高级：配置导入 / 导出、快照回滚与变更审计</summary>
   <h3 data-search="导入 导出 备份 快照 回滚 import export backup">配置导入 / 导出</h3>
   <p class="hint">导出为 JSON：敏感键默认脱敏为占位符（不会导出明文）；填写口令后敏感段加密导出，导入时需同一口令。导入前会自动快照当前配置，可一键回滚。</p>
   <div class="form-grid">
@@ -117,4 +148,5 @@
   {% else %}
   {{ empty_state("暂无变更记录", "设置变更会记录在这里，便于审计与回滚。", icon="clock", small=true) }}
   {% endif %}
+  </details>
 </section>

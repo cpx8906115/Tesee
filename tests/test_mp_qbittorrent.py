@@ -44,7 +44,7 @@ def _qb_transport():
                 "save_path": "/dl", "content_path": "/dl/片名.mkv", "size": 1000, "eta": 60,
             }, {
                 "hash": "h2", "name": "MP的任务", "progress": 1.0, "dlspeed": 0,
-                "upspeed": 5, "state": "uploading", "category": "moviepilot",
+                "upspeed": 5, "state": "uploading", "category": "other-tool",
                 "save_path": "/dl", "content_path": "/dl/x", "size": 10, "eta": 0,
             }])
         if path.endswith("/torrents/add") or path.endswith("/torrents/pause") \
@@ -58,7 +58,7 @@ def _qb_transport():
 async def test_qb_login_list_add():
     transport, calls = _qb_transport()
     async with httpx.AsyncClient(transport=transport) as client:
-        qb = QBittorrentClient("http://qb.local", "test-user", "test-pass-000", client=client)
+        qb = QBittorrentClient("http://qb.local", "admin", "pw", client=client)
         torrents = await qb.list_torrents()
         assert len(torrents) == 2
         assert torrents[0]["progress_pct"] == 50.0 and torrents[0]["is_tesee"] is True
@@ -74,7 +74,7 @@ async def test_qb_login_failure():
         return httpx.Response(200, text="Fails.")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        qb = QBittorrentClient("http://qb.local", "test-user", "test-pass-000", client=client)
+        qb = QBittorrentClient("http://qb.local", "a", "b", client=client)
         with pytest.raises(QBError, match="登录失败"):
             await qb.list_torrents()
 

@@ -140,7 +140,7 @@ from .tracking import (  # noqa: E402
 )
 
 PAN_LABELS = {"guangya": "光鸭", "p115": "115", "p123": "123"}
-SOURCE_LABELS = {"hdhaven": "资源站", "jying": "聚影", "radar": "雷达"}
+SOURCE_LABELS = {"hdhaven": "积分资源站", "jying": "聚影", "radar": "雷达"}
 
 
 # ---------------------------------------------------------------------------
@@ -2354,7 +2354,8 @@ class SubsEngine:
                                          "enabled": _truthy(item.get("enabled"), default=True)})
                 elif isinstance(item, str) and item.strip():
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(), "enabled": True})
-        # 公开版不预置默认频道：未配置时雷达不轮询任何频道
+        if not channels:
+            channels = [{"name": "hdhavenpd", "label": "hdhavenpd", "enabled": True}]
         return [c for c in channels if c.get("enabled", True)]
 
     def _radar_last_id(self, channel: str) -> int:

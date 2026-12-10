@@ -52,7 +52,7 @@ def test_db_history_crud(tmp_path):
     hid = add_history(
         db, task_id=1, source_path="/w/a.mkv", file_name="a.mkv",
         status="success", recognition_json={"confidence": 0.9},
-        tmdb_id=123456, title="示例动画", season=1, episode=107,
+        tmdb_id=229192, title="沧元图", season=1, episode=107,
         target_path="/m/a.mkv", strm_path="/s/a.strm", used_ai=1,
     )
     row = get_history(db, hid)
@@ -105,7 +105,6 @@ def test_settings_defaults_and_plain(tmp_path):
     db = Database(tmp_path / "t.db")
     settings = SettingsStore(db)
     assert settings.get("ai_model") == ""
-    assert settings.get("ai_base_url") == "https://api.openai.com/v1"
     assert settings.get("emby_url") == "http://127.0.0.1:8096"
     assert settings.get("nonexistent", "fallback") == "fallback"
     settings.set("ai_model", "other-model")

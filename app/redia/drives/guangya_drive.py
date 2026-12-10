@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
@@ -49,6 +50,11 @@ class GuangyaDrive:
 
     name = "guangya"
 
+    #: 目录列表缓存 TTL（秒）：路径解析的逐段列目录先查内存。
+    DIR_CACHE_TTL = 600.0
+    #: 路径 -> FileRef 缓存 TTL（秒）：重复播放同集免逐段解析。
+    REF_CACHE_TTL = 1800.0
+
     def __init__(self, settings: Any,
                  transport: httpx.AsyncBaseTransport | None = None,
                  timeout: float = 15.0,
@@ -56,6 +62,9 @@ class GuangyaDrive:
         self.settings = settings
         self.client = client or GuangyaClient(
             settings, transport=transport, timeout=timeout)
+        self._dir_cache: dict[str, tuple[float, list[DriveEntry]]] = {}
+        self._entry_cache: dict[tuple[str, str], tuple[float, DriveEntry]] = {}
+        self._ref_cache: dict[str, tuple[float, FileRef]] = {}
 
     async def aclose(self) -> None:
         await self.client.aclose()
@@ -131,16 +140,66 @@ class GuangyaDrive:
         return {"ok": False, "configured": True,
                 "message": message or "光鸭状态异常"}
 
+    @staticmethod
+    def _to_entry(e: Any) -> DriveEntry:
+        return DriveEntry(id=str(e.id), name=str(e.name),
+                          is_dir=bool(e.is_dir), size=int(e.size or 0))
+
     async def list_dir(self, parent_id: str = "") -> list[DriveEntry]:
+        parent = str(parent_id or "")
+        cached = self._dir_cache.get(parent)
+        if cached and time.monotonic() - cached[0] < self.DIR_CACHE_TTL:
+            return list(cached[1])
         try:
             entries = await self.client.list_dir(parent_id)
         except Exception as exc:
             raise _to_drive_error(exc) from exc
-        return [
-            DriveEntry(id=str(e.id), name=str(e.name),
-                       is_dir=bool(e.is_dir), size=int(e.size or 0))
-            for e in entries
-        ]
+        result = [self._to_entry(e) for e in entries]
+        self._dir_cache[parent] = (time.monotonic(), result)
+        return list(result)
+
+    async def _find_entry(self, parent_id: str, name: str) -> DriveEntry | None:
+        """在目录中按名找条目：缓存优先，未命中逐页找、命中即停。
+
+        大目录（如国产剧上千条目）不再为定位一段路径拉全部分页。
+        """
+        parent = str(parent_id or "")
+        hit = self._entry_cache.get((parent, name))
+        if hit and time.monotonic() - hit[0] < self.DIR_CACHE_TTL:
+            return hit[1]
+        cached = self._dir_cache.get(parent)
+        if cached and time.monotonic() - cached[0] < self.DIR_CACHE_TTL:
+            return next((e for e in cached[1] if e.name == name), None)
+        list_page = getattr(self.client, "list_dir_page", None)
+        if not callable(list_page):
+            entries = await self.list_dir(parent_id)
+            return next((e for e in entries if e.name == name), None)
+        page = 0
+        # 大目录（电影根上万子目录）按名查找：页大小拉到 1000 减少
+        # 请求数（接口若封顶 100，seen/total 逻辑仍正确）。
+        page_size = 1000
+        collected: list[DriveEntry] = []
+        seen = 0
+        try:
+            while True:
+                batch_raw, total = await list_page(parent_id, page, page_size)
+                batch = [self._to_entry(e) for e in batch_raw]
+                collected.extend(batch)
+                seen += len(batch)
+                found = next((e for e in batch if e.name == name), None)
+                if found is not None:
+                    self._entry_cache[(parent, name)] = (time.monotonic(), found)
+                    return found
+                if len(batch) < page_size or (total and seen >= total):
+                    break
+                page += 1
+                if page > 100:
+                    break
+        except Exception as exc:
+            raise _to_drive_error(exc) from exc
+        # 全量拉完仍未找到：完整列表入缓存，后续查找免请求
+        self._dir_cache[parent] = (time.monotonic(), collected)
+        return None
 
     async def list_root(self) -> list[DriveEntry]:
         return await self.list_dir("")
@@ -150,11 +209,14 @@ class GuangyaDrive:
         segments = split_cloud_path(cloud_path)
         if not segments:
             raise DriveError("云盘路径为空", kind="invalid")
+        normalized = "/".join(segments)
+        cached = self._ref_cache.get(normalized)
+        if cached and time.monotonic() - cached[0] < self.REF_CACHE_TTL:
+            return cached[1]
         parent = ""
         entry: DriveEntry | None = None
         for index, segment in enumerate(segments):
-            entries = await self.list_dir(parent)
-            entry = next((e for e in entries if e.name == segment), None)
+            entry = await self._find_entry(parent, segment)
             if entry is None:
                 raise DriveError(f"光鸭中未找到：{cloud_path}", kind="not_found")
             if index < len(segments) - 1:
@@ -166,12 +228,16 @@ class GuangyaDrive:
         if entry.is_dir:
             raise DriveError(
                 f"光鸭路径指向目录而非文件：{cloud_path}", kind="not_found")
-        return FileRef(drive=self.name, cloud_path="/".join(segments),
-                       file_id=entry.id, name=entry.name, size=entry.size)
+        ref = FileRef(drive=self.name, cloud_path=normalized,
+                      file_id=entry.id, name=entry.name, size=entry.size)
+        self._ref_cache[normalized] = (time.monotonic(), ref)
+        return ref
 
     async def direct_url(self, ref: FileRef, ua: str = "") -> DirectUrl:
         try:
             url, ttl = await self.client.direct_url(ref.file_id)
         except Exception as exc:
+            # 取链失败可能是路径缓存指向已移动/删除的文件：清缓存自愈
+            self._ref_cache.pop(str(ref.cloud_path or ""), None)
             raise _to_drive_error(exc) from exc
         return DirectUrl(url=url, ttl_seconds=ttl)

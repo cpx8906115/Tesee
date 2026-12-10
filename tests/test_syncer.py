@@ -1,7 +1,7 @@
 """STRM 同步引擎测试：app.syncer + app.db 同步任务 CRUD。
 
 全部离线：tmp_path 建 media/strm 目录，Database 用临时文件库；
-归档联动用例沿用 test_watcher 的 FakeTMDB / EXAMPLE 模式。
+归档联动用例沿用 test_watcher 的 FakeTMDB / CANG 模式。
 """
 from __future__ import annotations
 
@@ -38,21 +38,21 @@ from app.syncer import (
 from app.tmdb import TMDBMatch
 from app.watcher import process_task, scan_candidates
 
-EXAMPLE = TMDBMatch(
-    id=123456, title="示例动画", original_title="Example Animation",
+CANG = TMDBMatch(
+    id=229192, title="沧元图", original_title="Cang Yuan Tu",
     year=2023, media_type="tv", genre_ids=[16], origin_country=["CN"],
 )
 
 
 class FakeTMDB:
     async def search_tv(self, title, year=None):
-        return [EXAMPLE] if "示例动画" in title else []
+        return [CANG] if "沧元图" in title else []
 
     async def search_movie(self, title, year=None):
         return []
 
     async def get_tv(self, tmdb_id):
-        return EXAMPLE if tmdb_id == 123456 else None
+        return CANG if tmdb_id == 229192 else None
 
     async def get_movie(self, tmdb_id):
         return None
@@ -442,7 +442,7 @@ def test_archive_triggers_sync_and_skips_existing_strm(tmp_path):
     archive_task = get_task(db, archive_task_id)
     sync_task = _make_sync_task(db, target, strm_out, name="联动同步")
 
-    _put(watch / "示例动画 第107集.mkv")
+    _put(watch / "沧元图 第107集.mkv")
     scan_candidates(archive_task, db)  # 稳定性：先登记一次
     results = asyncio.run(
         process_task(archive_task, db, settings, tmdb_factory=lambda: FakeTMDB())
@@ -458,7 +458,7 @@ def test_archive_triggers_sync_and_skips_existing_strm(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 沿用既有工具现成 STRM 树（内容判定）
+# 沿用既有 STRM 树（内容判定）
 # ---------------------------------------------------------------------------
 
 def test_existing_strm_tree_reused(tmp_path):
@@ -467,8 +467,8 @@ def test_existing_strm_tree_reused(tmp_path):
     media = tmp_path / "media"
     strm = tmp_path / "strm"
     sources = [
-        media / "电视剧/国漫/示例动画 (2023) {tmdb-123456}/Season 1/示例动画.S01E107.mkv",
-        media / "电视剧/国漫/示例动画 (2023) {tmdb-123456}/Season 1/示例动画.S01E108.mkv",
+        media / "电视剧/国漫/沧元图 (2023) {tmdb-229192}/Season 1/沧元图.S01E107.mkv",
+        media / "电视剧/国漫/沧元图 (2023) {tmdb-229192}/Season 1/沧元图.S01E108.mkv",
         media / "电影/致命弯道 (2021).mkv",
     ]
     strm_files = []
@@ -498,7 +498,7 @@ def test_existing_strm_old_path_updated(tmp_path):
     media = tmp_path / "media"
     strm = tmp_path / "strm"
     src = _put(media / "电影/致命弯道 (2021).mkv")
-    dest = _put(strm / "电影/致命弯道 (2021).strm", b"/media/old-path/movie.mkv")
+    dest = _put(strm / "电影/致命弯道 (2021).strm", b"/CloudNAS/old-path/movie.mkv")
 
     task = _make_sync_task(db, media, strm)
     result = scan_and_sync(task, db)

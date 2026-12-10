@@ -62,7 +62,7 @@ ENV MYMEDIA_DATA_DIR=/data \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-EXPOSE 8120 8131
+EXPOSE 8120 8131 8140
 
 HEALTHCHECK --interval=60s --timeout=20s --start-period=120s --retries=3 \
   CMD python3 -c "import socket; s=socket.socket(); s.settimeout(5); s.connect(('127.0.0.1',8120)); s.sendall(b'GET /healthz HTTP/1.0\r\n\r\n'); d=s.recv(64); raise SystemExit(0 if b'200' in d else 1)" || exit 1

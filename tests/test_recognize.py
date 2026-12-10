@@ -3,8 +3,8 @@ import asyncio
 from app.recognize import recognize
 from app.tmdb import TMDBMatch
 
-EXAMPLE = TMDBMatch(
-    id=123456, title="示例动画", original_title="Example Animation",
+CANG = TMDBMatch(
+    id=229192, title="沧元图", original_title="Cang Yuan Tu",
     year=2023, media_type="tv", genre_ids=[16], origin_country=["CN"],
     popularity=42.5,
 )
@@ -51,10 +51,10 @@ class FakeAI:
 
 
 def test_hint_direct_hit():
-    tmdb = FakeTMDB(detail_map={("tv", 123456): EXAMPLE})
-    hint = {"tmdb_id": 123456, "media_type": "tv", "season": 2}
-    rec = _run(recognize("示例动画 EP107.mkv", hint, tmdb, None))
-    assert rec.match is not None and rec.match.id == 123456
+    tmdb = FakeTMDB(detail_map={("tv", 229192): CANG})
+    hint = {"tmdb_id": 229192, "media_type": "tv", "season": 2}
+    rec = _run(recognize("沧元图 EP107.mkv", hint, tmdb, None))
+    assert rec.match is not None and rec.match.id == 229192
     assert rec.confidence == 1.0
     assert rec.used_ai is False
     assert rec.season == 2  # 季取 hint
@@ -63,36 +63,36 @@ def test_hint_direct_hit():
 
 
 def test_search_hit_without_ai():
-    tmdb = FakeTMDB(search_map={"示例动画": [EXAMPLE]})
+    tmdb = FakeTMDB(search_map={"沧元图": [CANG]})
     ai = FakeAI({"title": "不应被调用"})
-    rec = _run(recognize("示例动画 第107集 4K.mkv", None, tmdb, ai, use_ai=True))
-    assert rec.match is not None and rec.match.id == 123456
+    rec = _run(recognize("沧元图 第107集 4K.mkv", None, tmdb, ai, use_ai=True))
+    assert rec.match is not None and rec.match.id == 229192
     assert rec.confidence >= 0.6
     assert rec.used_ai is False
     assert ai.calls == []
 
 
 def test_low_confidence_triggers_ai_then_hit():
-    # 规则标题 ExampleAnimation 搜不到；AI 给出中文名后命中
-    tmdb = FakeTMDB(search_map={"示例动画": [EXAMPLE]})
+    # 规则标题 CangYuanTu 搜不到；AI 给出中文名后命中
+    tmdb = FakeTMDB(search_map={"沧元图": [CANG]})
     ai = FakeAI({
-        "type": "tv", "title": "示例动画", "original_title": "Example Animation",
+        "type": "tv", "title": "沧元图", "original_title": "Cang Yuan Tu",
         "year": 2023, "season": 1, "episode": 107,
         "resolution": "2160p", "source": "WEB-DL", "release_group": None,
     })
-    rec = _run(recognize("ExampleAnimation.EP107.2160p.WEB-DL.H.265.mkv", None, tmdb, ai, use_ai=True))
+    rec = _run(recognize("CangYuanTu.EP107.2160p.WEB-DL.H.265.mkv", None, tmdb, ai, use_ai=True))
     assert ai.calls, "低置信应触发 AI"
     assert rec.used_ai is True
     assert rec.ai_result is not None
-    assert rec.match is not None and rec.match.id == 123456
+    assert rec.match is not None and rec.match.id == 229192
     assert rec.confidence >= 0.6
     assert rec.episode == 107
 
 
 def test_low_confidence_ai_disabled_no_match():
     tmdb = FakeTMDB(search_map={})
-    ai = FakeAI({"title": "示例动画"})
-    rec = _run(recognize("ExampleAnimation.EP107.mkv", None, tmdb, ai, use_ai=False))
+    ai = FakeAI({"title": "沧元图"})
+    rec = _run(recognize("CangYuanTu.EP107.mkv", None, tmdb, ai, use_ai=False))
     assert ai.calls == []
     assert rec.match is None
     assert rec.used_ai is False
@@ -101,7 +101,7 @@ def test_low_confidence_ai_disabled_no_match():
 def test_ai_fails_still_unmatched():
     tmdb = FakeTMDB(search_map={})
     ai = FakeAI(None)
-    rec = _run(recognize("ExampleAnimation.EP107.mkv", None, tmdb, ai, use_ai=True))
+    rec = _run(recognize("CangYuanTu.EP107.mkv", None, tmdb, ai, use_ai=True))
     assert ai.calls
     assert rec.match is None
     assert rec.used_ai is False
@@ -109,21 +109,21 @@ def test_ai_fails_still_unmatched():
 
 def test_ai_season_episode_fallback():
     # 文件名无集数信息，AI 补季集
-    tmdb = FakeTMDB(search_map={"示例动画": [EXAMPLE]})
+    tmdb = FakeTMDB(search_map={"沧元图": [CANG]})
     ai = FakeAI({
-        "type": "tv", "title": "示例动画", "original_title": None,
+        "type": "tv", "title": "沧元图", "original_title": None,
         "year": 2023, "season": 3, "episode": 9,
         "resolution": None, "source": None, "release_group": None,
     })
-    rec = _run(recognize("ExampleAnimation.mkv", None, tmdb, ai, use_ai=True))
+    rec = _run(recognize("CangYuanTu.mkv", None, tmdb, ai, use_ai=True))
     assert rec.match is not None
     assert rec.season == 3
     assert rec.episode == 9
 
 
 def test_hint_miss_falls_back_to_search():
-    tmdb = FakeTMDB(search_map={"示例动画": [EXAMPLE]}, detail_map={})
+    tmdb = FakeTMDB(search_map={"沧元图": [CANG]}, detail_map={})
     hint = {"tmdb_id": 424242, "media_type": "tv", "season": None}
-    rec = _run(recognize("示例动画 第107集.mkv", hint, tmdb, None))
-    assert rec.match is not None and rec.match.id == 123456
+    rec = _run(recognize("沧元图 第107集.mkv", hint, tmdb, None))
+    assert rec.match is not None and rec.match.id == 229192
     assert rec.confidence < 1.0  # 走搜索路径，不是直达

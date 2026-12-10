@@ -247,7 +247,7 @@
   window.setTimeout(markSystemSkeletonReady, 4000); // 系统数据迟迟未到也放行服务端渲染内容
 
   // ---------- PWA：service worker 注册（版本与静态版本号同源，协调者 bump 时同步 SW_VERSION） ----------
-  var SW_VERSION = "20261209-2"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
+  var SW_VERSION = "20261210-7"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION, { scope: "/" })

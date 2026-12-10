@@ -1,6 +1,6 @@
-"""积分资源站 OPENAPI 客户端。
+"""积分资源站（hdhaven.com）OPENAPI 客户端。
 
-依据资源站 OPENAPI 规格（经其实测验证）。
+依据站点 OPENAPI 完整规格（2026-12-07 经站点自身客户端实测）。
 
 鉴权：OAuth2 授权码 + PKCE(S256)。每个第三方应用有 APP_ID + App Key，
 用户令牌绑定签发应用。API 请求头：
@@ -127,7 +127,7 @@ DEFAULT_BASE = "https://hdhaven.com/api/openapi/v1"
 SITE_BASE = "https://hdhaven.com"
 DEFAULT_SCOPE = ("account:read checkin:write resources:read resources:unlock "
                  "notifications:read notifications:write")
-_UA = "Tesee/0.1 (personal NAS client)"
+_UA = "Tesee/1.3 (personal NAS client)"
 
 _AUTH_CODES = {
     "INVALID_ACCESS_TOKEN": "资源站令牌已失效，请重新绑定资源站",
@@ -253,7 +253,7 @@ def _format_size(n: int) -> str:
 
 
 class HDHavenClient:
-    """资源站 OPENAPI 客户端（OAuth2 + PKCE，令牌绑定应用）。"""
+    """HDHaven OPENAPI 客户端（OAuth2 + PKCE，令牌绑定应用）。"""
 
     def __init__(self, settings: Any, client: httpx.AsyncClient | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, timeout: float = 15.0) -> None:

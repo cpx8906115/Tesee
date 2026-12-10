@@ -1,6 +1,6 @@
 """播放（redia）测试共享 fixtures：临时 DB/设置、假网盘、假 Emby。
 
-播放模块测试辅助：构造方式适配 Tesee 的
+由旧版播放服务测试移植：构造方式适配 Tesee 的
 Database/SettingsStore 与 app.redia 子包路径。
 """
 
@@ -72,7 +72,7 @@ class FakeEmby:
         return self.item
 
     async def resolve_user(self, token):
-        return "Alice" if token else ""
+        return "tester" if token else ""
 
 
 @pytest.fixture()
@@ -93,8 +93,8 @@ def emby_server():
         "backend_url": "http://127.0.0.1:8096",
         "listen_port": 8131,
         "emby_api_key": "test-key",
-        "mappings_json": '[{"from": "/media/115/", "to": "", "drive": "115"},'
-                         ' {"from": "/media/guangya/", "to": "", "drive": "guangya"}]',
+        "mappings_json": '[{"from": "/CloudNAS/115open/", "to": "", "drive": "115"},'
+                         ' {"from": "/CloudNAS/光鸭云盘/", "to": "", "drive": "guangya"}]',
         "direct_enabled": 1,
         "fallback_proxy": 1,
         "enabled": 1,

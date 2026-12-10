@@ -30,7 +30,7 @@ def test_parse_pure_json():
         return httpx.Response(
             200,
             json=_chat_response(
-                '{"type": "tv", "title": "示例动画", "original_title": "Example Animation", '
+                '{"type": "tv", "title": "沧元图", "original_title": "Cang Yuan Tu", '
                 '"year": 2023, "season": 1, "episode": 107, "resolution": "2160p", '
                 '"source": "WEB-DL", "release_group": null}'
             ),
@@ -38,14 +38,14 @@ def test_parse_pure_json():
 
     async def main():
         ai, client = _make_ai(handler)
-        result = await ai.parse("ExampleAnimation.EP107.2160p.WEB-DL.H.265.mkv")
+        result = await ai.parse("CangYuanTu.EP107.2160p.WEB-DL.H.265.mkv")
         await client.aclose()
         return result
 
     result = _run(main())
     assert result is not None
     assert result["type"] == "tv"
-    assert result["title"] == "示例动画"
+    assert result["title"] == "沧元图"
     assert result["year"] == 2023
     assert result["season"] == 1
     assert result["episode"] == 107

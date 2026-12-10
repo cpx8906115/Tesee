@@ -13,10 +13,15 @@
         </select>
         <span class="hint">115 直链绑定取链 UA，client 策略下 302 后播放不会 403。</span>
       </label>
+    </div>
+    <details class="settings-advanced">
+      <summary>高级：固定 UA / 缓存 / 请求间隔</summary>
+    <div class="form-grid">
       <label data-search="ua_fixed 固定 UA（fixed 策略时使用，留空用内置浏览器 UA）">固定 UA（fixed 策略时使用，留空用内置浏览器 UA）<input name="ua_fixed" value="{{ ua_fixed }}"></label>
       <label data-search="url_cache_expire 直链缓存时长（秒）">直链缓存时长（秒）<input name="url_cache_expire" type="number" min="0" value="{{ url_cache_expire }}"></label>
       <label data-search="drive_min_interval_sec 网盘请求最小间隔（秒，下限 0.3）">网盘请求最小间隔（秒，下限 0.3）<input name="drive_min_interval_sec" value="{{ drive_min_interval_sec }}"></label>
     </div>
+    </details>
     <label class="check" data-search="tg_notify_fail_302 直链失败时发送 TG 通知（机器人与 Chat ID 在 通知 分组配置）"><input type="checkbox" name="tg_notify_fail_302" value="1" {% if tg_notify_fail_302 %}checked{% endif %}> 直链失败时发送 TG 通知（机器人与 Chat ID 在<a href="#notify">通知</a>分组配置）</label>
     <label class="check" data-search="prefetch_next_episode 播放预热 下一集 预取直链"><input type="checkbox" name="prefetch_next_episode" value="1" {% if prefetch_next_episode %}checked{% endif %}> 播放预热：播放成功后后台预取同剧下一集直链（切集更快，失败静默）</label>
     <div class="btn-row">

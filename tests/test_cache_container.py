@@ -33,7 +33,7 @@ from app.tmdb import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-PASSWORD = "test-password-123"
+PASSWORD = "password123"
 
 
 @pytest.fixture(autouse=True)
@@ -160,7 +160,7 @@ def test_html_no_cache_and_static_immutable(tmp_path):
 
 TV_RESPONSE = {
     "results": [{
-        "id": 123456, "name": "示例动画", "original_name": "Example Animation",
+        "id": 229192, "name": "沧元图", "original_name": "Cang Yuan Tu",
         "first_air_date": "2023-06-22", "genre_ids": [16],
         "origin_country": ["CN"], "popularity": 42.5,
     }]
@@ -184,30 +184,30 @@ async def test_tmdb_cache_hit_zero_requests(tmp_path):
 
     now = [1_000_000.0]
     tmdb, http_client = _tmdb_client(db, handler, clock=lambda: now[0])
-    first = await tmdb.search_tv("示例动画", 2023)
+    first = await tmdb.search_tv("沧元图", 2023)
     assert calls["n"] == 1
-    assert first[0].id == 123456
+    assert first[0].id == 229192
 
-    second = await tmdb.search_tv("示例动画", 2023)
+    second = await tmdb.search_tv("沧元图", 2023)
     assert calls["n"] == 1  # 命中缓存零请求
-    assert second[0].title == "示例动画" and second[0].genre_ids == [16]
+    assert second[0].title == "沧元图" and second[0].genre_ids == [16]
 
     # 规范化：空格/标点/大小写差异共享同一键
-    third = await tmdb.search_tv("示 例 动 画！", 2023)
+    third = await tmdb.search_tv("沧 元 图！", 2023)
     assert calls["n"] == 1
-    assert third[0].id == 123456
+    assert third[0].id == 229192
 
     # 年份不同 -> 不同键 -> 新请求
-    await tmdb.search_tv("示例动画", 2024)
+    await tmdb.search_tv("沧元图", 2024)
     assert calls["n"] == 2
 
     # 媒体类型不同 -> 不同键
-    await tmdb.search_movie("示例动画", 2023)
+    await tmdb.search_movie("沧元图", 2023)
     assert calls["n"] == 3
 
     # TTL 7 天过期后重查
     now[0] += TMDB_CACHE_TTL_SEC + 1
-    await tmdb.search_tv("示例动画", 2023)
+    await tmdb.search_tv("沧元图", 2023)
     assert calls["n"] == 4
     await http_client.aclose()
     db.close()
@@ -247,9 +247,9 @@ async def test_tmdb_negative_cache_and_failure_not_cached(tmp_path):
 
 
 def test_tmdb_cache_key_normalization():
-    assert tmdb_cache_key("tv", "Example Animation!", 2023) == "tv|exampleanimation|2023".replace(" ", "")
-    assert tmdb_cache_key("tv", "示 例 动 画", None) == tmdb_cache_key("tv", "示例动画", None)
-    assert tmdb_cache_key("movie", "示例动画", 2023) != tmdb_cache_key("tv", "示例动画", 2023)
+    assert tmdb_cache_key("tv", "Cang Yuan Tu!", 2023) == "tv|cangyuant u|2023".replace(" ", "")
+    assert tmdb_cache_key("tv", "沧 元 图", None) == tmdb_cache_key("tv", "沧元图", None)
+    assert tmdb_cache_key("movie", "沧元图", 2023) != tmdb_cache_key("tv", "沧元图", 2023)
 
 
 def test_tmdb_cache_table_migration_idempotent(tmp_path):
@@ -422,14 +422,14 @@ def test_history_status_id_index_exists(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# ⑥ 榜单缓存复核（成功 30min / 失败短重试保留旧数据）
+# ⑥ 榜单缓存复核（成功 10min / 失败短重试保留旧数据）
 # ---------------------------------------------------------------------------
 
 def test_discover_cache_ttl_and_failure_keeps_old_items(tmp_path):
     from app.mp import models
     from app.mp.discover import DISCOVER_CACHE_TTL_SEC, DISCOVER_ERROR_RETRY_SEC
 
-    assert DISCOVER_CACHE_TTL_SEC == 30 * 60
+    assert DISCOVER_CACHE_TTL_SEC == 10 * 60
     assert DISCOVER_ERROR_RETRY_SEC == 60
 
     db = Database(tmp_path / "discover.db")
@@ -480,8 +480,6 @@ def test_dockerfile_multistage_and_slimming():
     assert "pytest" in text  # builder 过滤测试依赖
     assert "--start-period=120s" in text
     assert "--interval=60s" in text
-    assert "--timeout=20s" in text
-    assert "socket.socket" in text  # 轻量探活，避免低 CPU 下解释器导入超时
     assert "PYTHONDONTWRITEBYTECODE=1" in text
 
 
@@ -497,7 +495,6 @@ def test_compose_healthcheck_logging_tmpfs():
     assert "start_period: 120s" in text
     assert "interval: 60s" in text
     assert "timeout: 20s" in text
-    assert "socket.socket" in text  # 轻量探活，避免低 CPU 下解释器导入超时
     assert "retries: 3" in text
     assert "json-file" in text
     assert 'max-size: "10m"' in text

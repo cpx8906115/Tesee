@@ -207,6 +207,18 @@ def sget_int(settings: Any, key: str, default: int = 0) -> int:
         return default
 
 
+def sget_bool(settings: Any, key: str, default: bool = False) -> bool:
+    try:
+        return bool(settings.get_bool(key, default))
+    except Exception:
+        raw = sget(settings, key, "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return default
+
+
 # --- DB 直查辅助（计数 / file_states 重置等 Web 层直操作） ---
 
 def _db_query_all(db: Any, sql: str, params: tuple = ()) -> list[dict[str, Any]] | None:
@@ -521,7 +533,7 @@ class _FallbackSettings:
 _FALLBACK_DEFAULT_SETTINGS: dict[str, str] = {
     "tmdb_api_key": "", "ai_base_url": "https://api.openai.com/v1", "ai_model": "",
     "ai_api_key": "", "emby_url": "", "emby_api_key": "", "tg_bot_token": "",
-    "tg_chat_id": "", "web_username": "", "web_password_hash": "",
+    "tg_chat_id": "", "web_username": "admin", "web_password_hash": "",
     "poll_interval_sec": "300", "max_files_per_run": "50", "session_secret": "",
 }
 
@@ -1861,6 +1873,10 @@ def _normalize_task(t: dict[str, Any]) -> dict[str, Any]:
     t["use_ai"] = 1 if _truthy(t.get("use_ai", 1)) else 0
     t["dry_run"] = 1 if _truthy(t.get("dry_run", 1)) else 0
     t["delete_empty_dir"] = 1 if _truthy(t.get("delete_empty_dir")) else 0
+    interval = _to_int(t.get("interval_minutes"), None)
+    t["interval_minutes"] = 5 if interval is None else max(0, interval)
+    t["last_trigger_at"] = str(t.get("last_trigger_at") or "")
+    t["last_trigger_source"] = str(t.get("last_trigger_source") or "")
     return t
 
 
@@ -2696,7 +2712,11 @@ def _current_session_id(request: Request) -> str:
     return payload.get("sid", "") if payload else ""
 
 
-_PUBLIC_PATHS = {"/healthz", "/login", "/setup", "/favicon.ico", "/sw.js"}
+_PUBLIC_PATHS = {
+    "/healthz", "/login", "/setup", "/favicon.ico", "/sw.js",
+    # CloudDrive2 file_notify 回调（无会话，靠 cd2_webhook_token 校验）
+    "/api/v1/webhook/clouddrive2/file_notify",
+}
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -2794,7 +2814,103 @@ async def _backup_scheduler_loop(app: FastAPI) -> None:
             logger.exception("自动备份失败")
 
 
+async def _maintenance_loop(app: FastAPI) -> None:
+    """每日维护：日志轮转（>10MB）+ 保留期清理 + 图片统计刷新。
+
+    启动后先等 5 分钟跑一轮，之后每 24 小时一轮；单轮失败只记
+    日志不退出。结果落 settings maintenance_last_run/summary。
+    """
+    from .maintenance import maintenance_daily
+
+    await asyncio.sleep(300)
+    while True:
+        try:
+            summary = await asyncio.to_thread(
+                maintenance_daily, app.state.db, app.state.data_dir,
+                app.state.settings)
+            app.state.maintenance_last = summary
+            logger.info("每日维护完成：%s", summary.get("ran_at"))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("每日维护失败")
+        await asyncio.sleep(24 * 3600)
+
+
+async def _staging_loop(app: FastAPI) -> None:
+    """下载暂存上云驱动：按 staging_interval_sec 周期扫描暂存目录。
+
+    每轮重读设置（开关/间隔保存后下一轮生效）；授权 archive
+    功能不可用时暂停（与归档轮询同一门控）。单轮失败只记
+    日志不退出循环。
+    """
+    from .staging_uploader import run_staging_once, staging_interval_sec
+
+    while True:
+        settings = app.state.settings
+        manager = getattr(app.state, "license_manager", None)
+        if manager is not None and not manager.feature_allowed("archive"):
+            await asyncio.sleep(staging_interval_sec(settings))
+            continue
+        try:
+            summary = await run_staging_once(app.state.db, settings)
+            app.state.staging_last = {
+                "ts": _now_str(), "summary": summary, "ok": True}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("暂存上云轮询失败")
+            app.state.staging_last = {
+                "ts": _now_str(), "summary": {"error": str(exc)[:200]},
+                "ok": False}
+        await asyncio.sleep(staging_interval_sec(settings))
+
+
+async def _discover_loop(app: FastAPI) -> None:
+    """发现榜单后台刷新：启动先查一轮，之后每 10 分钟检查过期榜单。
+
+    与页面触发共用 app.state.discover_refresh_task 去重（任一刷新
+    在跑时跳过本轮）；单轮失败只记日志不退出循环。
+    """
+    from .mp.discover import (
+        DISCOVER_REFRESH_CHECK_SEC, DoubanClient, TMDBDiscoverClient,
+        refresh_discover_if_due,
+    )
+
+    while True:
+        try:
+            existing = getattr(app.state, "discover_refresh_task", None)
+            tmdb_ready = getattr(app.state, "mp_tmdb", None) is not None or \
+                bool(sget_secret(app.state.settings, "tmdb_api_key"))
+            if tmdb_ready and (existing is None or existing.done()):
+                app.state.discover_loop_refreshing = True
+                try:
+                    tmdb = getattr(app.state, "mp_tmdb", None) or \
+                        TMDBDiscoverClient.from_settings(app.state.settings)
+                    douban = getattr(app.state, "mp_douban", None) or DoubanClient()
+                    triggered = await refresh_discover_if_due(
+                        app.state.db, app.state.settings, tmdb=tmdb, douban=douban)
+                finally:
+                    app.state.discover_loop_refreshing = False
+                app.state.discover_last = {
+                    "ts": _now_str(), "triggered": triggered, "ok": True}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("发现榜单定时刷新失败")
+            app.state.discover_last = {
+                "ts": _now_str(), "triggered": False,
+                "error": str(exc)[:200], "ok": False}
+        await asyncio.sleep(DISCOVER_REFRESH_CHECK_SEC)
+
+
 async def _watcher_loop(app: FastAPI) -> None:
+    """归档轮询驱动：按每任务 interval_minutes 检查到期任务（协调器执行）。
+
+    tick 间隔取 min(poll_interval_sec, 30) 秒，保证 1 分钟级任务间隔
+    也能及时触发；实际运行经 ArchiveTriggerCoordinator 与 webhook/
+    手动触发共用互斥与 pending 补跑。
+    """
     while True:
         manager = getattr(app.state, "license_manager", None)
         if manager is not None and not manager.feature_allowed("archive"):
@@ -2806,14 +2922,22 @@ async def _watcher_loop(app: FastAPI) -> None:
             await asyncio.sleep(_poll_interval(app.state.settings))
             continue
         try:
-            result = await _run_once(app.state.db, app.state.settings)
-            app.state.last_poll = {"ts": _now_str(), "summary": _summarize_run(result), "ok": True}
+            coordinator = getattr(app.state, "archive_trigger", None)
+            if coordinator is not None:
+                triggered = await coordinator.poll_tick()
+                summary = (
+                    f"轮询触发 {len(triggered)} 个归档任务"
+                    if triggered else "轮询检查完成：无到期变化")
+            else:
+                result = await _run_once(app.state.db, app.state.settings)
+                summary = _summarize_run(result)
+            app.state.last_poll = {"ts": _now_str(), "summary": summary, "ok": True}
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("run_once 失败")
+            logger.exception("归档轮询失败")
             app.state.last_poll = {"ts": _now_str(), "summary": f"失败：{str(exc)[:200]}", "ok": False}
-        await asyncio.sleep(_poll_interval(app.state.settings))
+        await asyncio.sleep(min(_poll_interval(app.state.settings), 30))
 
 
 # ---------------------------------------------------------------------------
@@ -2928,7 +3052,7 @@ async def api_prefs_theme_set(request: Request) -> JSONResponse:
 
 @router.get("/favicon.ico")
 async def favicon() -> FileResponse:
-    return FileResponse(STATIC_DIR / "icon.svg")
+    return FileResponse(STATIC_DIR / "icon-180.png")
 
 
 @router.get("/sw.js")
@@ -2938,6 +3062,528 @@ async def service_worker() -> FileResponse:
     return FileResponse(
         STATIC_DIR / "sw.js", media_type="application/javascript",
         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+# --- 媒体服务端网页端（/media 页面；JSON API 与 stream 由 app.mediaserver.web 提供） ---
+
+_MS_TICKS_PER_SEC = 10_000_000
+_MS_PER_PAGE = 48
+
+
+def _ms_adapter() -> Any:
+    """媒体服务端数据适配层（app.settings_center 的 ms_* 契约适配）。"""
+    from . import settings_center
+
+    return settings_center
+
+
+def _ms_id(raw: Any) -> Any:
+    text = str(raw).strip()
+    return int(text) if text.lstrip("-").isdigit() else text
+
+
+def _ms_first(row: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        value = row.get(key)
+        if value is not None and value != "":
+            return value
+    return default
+
+
+def _ms_seconds(row: dict[str, Any], tick_keys: tuple[str, ...],
+                sec_keys: tuple[str, ...]) -> float:
+    for key in tick_keys:
+        value = _to_int(row.get(key), None)
+        if value:
+            return value / _MS_TICKS_PER_SEC
+    for key in sec_keys:
+        try:
+            value = float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value:
+            return value
+    return 0.0
+
+
+def _ms_genres(row: dict[str, Any]) -> list[str]:
+    raw = _ms_first(row, "genres", "genres_json", "Genres", "genre", default="")
+    if isinstance(raw, (list, tuple)):
+        return [str(g).strip() for g in raw if str(g).strip()]
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(g).strip() for g in parsed if str(g).strip()]
+        except Exception:
+            pass
+    return [g.strip() for g in re.split(r"[,/|、;；]", text) if g.strip()]
+
+
+def _ms_item_view(row: dict[str, Any]) -> dict[str, Any]:
+    item_id = _ms_first(row, "id", "item_id", "Id", default="")
+    type_raw = str(_ms_first(row, "type", "item_type", "Type", "kind",
+                             default="movie") or "movie").lower()
+    type_map = {
+        "movie": "movie", "video": "movie", "film": "movie",
+        "series": "series", "tvshow": "series", "tv": "series", "show": "series",
+        "season": "season", "episode": "episode", "person": "person",
+    }
+    item_type = type_map.get(type_raw, type_raw or "movie")
+    progress = _ms_seconds(
+        row,
+        ("ps_position_ticks", "playback_position_ticks",
+         "PlaybackPositionTicks", "position_ticks"),
+        ("position_seconds", "progress_seconds", "resume_seconds",
+         "playback_position_seconds"))
+    runtime = _ms_seconds(
+        row,
+        ("runtime_ticks", "RunTimeTicks", "run_time_ticks", "duration_ticks"),
+        ("runtime_seconds", "duration_seconds"))
+    if not runtime:
+        minutes = _to_int(_ms_first(row, "runtime_minutes", "runtime"), None)
+        runtime = float(minutes * 60) if minutes else 0.0
+    pct = int(progress * 100 / runtime) if runtime > 0 and progress > 0 else 0
+    pct = max(0, min(100, pct))
+    played = bool(_ms_first(row, "ps_played", "played", "is_played",
+                            "Played", default=False)) \
+        or (_to_int(_ms_first(row, "ps_play_count", "play_count"), 0) or 0) > 0 \
+        or pct >= 95
+    rating_raw = _ms_first(row, "community_rating", "CommunityRating",
+                           "rating", "vote_average")
+    try:
+        rating = float(rating_raw) if rating_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        rating = None
+    return {
+        "id": item_id,
+        "title": str(_ms_first(row, "name", "title", "Name", default="未命名") or "未命名"),
+        "type": item_type,
+        "is_series": item_type == "series",
+        "is_season": item_type == "season",
+        "is_episode": item_type == "episode",
+        "is_playable": item_type in ("movie", "episode"),
+        "year": _to_int(_ms_first(row, "year", "production_year",
+                                  "ProductionYear", "premiere_year"), None),
+        "overview": str(_ms_first(row, "overview", "Overview", "description",
+                                  "synopsis", default="") or ""),
+        "genres": _ms_genres(row),
+        "rating": rating,
+        "rating_display": f"{rating:.1f}" if rating is not None else "",
+        "library_id": _ms_first(row, "library_id", "lib_id"),
+        "parent_id": _ms_first(row, "parent_id", "ParentId"),
+        "series_id": _ms_first(row, "series_id", "SeriesId"),
+        "series_name": str(_ms_first(row, "series_name", "SeriesName",
+                                     default="") or ""),
+        "season_number": _to_int(_ms_first(
+            row, "season_number", "season_no", "parent_index_number",
+            "ParentIndexNumber", "season"), None),
+        "episode_number": _to_int(_ms_first(
+            row, "episode_number", "episode_no", "index_number",
+            "IndexNumber", "episode"), None),
+        "progress_seconds": progress,
+        "runtime_seconds": runtime,
+        "progress_pct": pct,
+        "played": played,
+        "poster_url": f"/media/api/items/{item_id}/image/Primary",
+        "backdrop_url": f"/media/api/items/{item_id}/image/Backdrop",
+        "raw": row,
+    }
+
+
+def _ms_is_top_level(view: dict[str, Any]) -> bool:
+    if view["type"] in ("movie", "series"):
+        return True
+    return view["type"] not in ("season", "episode") and not view["parent_id"]
+
+
+def _ms_library_view(db: Any, lib: dict[str, Any]) -> dict[str, Any]:
+    adapter = _ms_adapter()
+    lib_id = lib.get("id")
+    count = lib.get("item_count")
+    if count is None:
+        count = adapter.ms_library_item_count(db, lib_id)
+    lib_type = str(lib.get("lib_type") or lib.get("type")
+                   or lib.get("collection_type") or "mixed")
+    return {
+        "id": lib_id,
+        "name": str(lib.get("name") or "未命名媒体库"),
+        "path": str(lib.get("path") or ""),
+        "lib_type": lib_type,
+        "lib_type_label": adapter.MS_LIB_TYPE_LABELS.get(lib_type, lib_type),
+        "item_count": count,
+    }
+
+
+def _ms_resume_items(db: Any) -> list[dict[str, Any]]:
+    adapter = _ms_adapter()
+    candidates: list[Any] = []
+    try:
+        users = adapter.ms_list_users(db)
+        if users:
+            candidates.append(users[0].get("id"))
+    except Exception:
+        pass
+    candidates.append(None)
+    seen: set[str] = set()
+    for user_id in candidates:
+        key = str(user_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            rows = adapter.ms_resume(db, user_id=user_id, limit=24)
+        except Exception:
+            rows = []
+        if rows:
+            return [_ms_item_view(r) for r in rows]
+    return []
+
+
+def _ms_children(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
+    """条目的直接子级（剧集->季/集，季->集）；核心查询无结果时按库内全量过滤。"""
+    adapter = _ms_adapter()
+    item_id = item["id"]
+    rows = adapter.ms_children(db, _ms_id(item_id))
+    if not rows and item.get("library_id") is not None:
+        all_rows, _t = adapter.ms_query_items(
+            db, library_id=item["library_id"], limit=10000)
+        rows = [
+            r for r in all_rows
+            if str(_ms_first(r, "parent_id", "ParentId", default="")) == str(item_id)
+            or str(_ms_first(r, "series_id", "SeriesId", default="")) == str(item_id)
+        ]
+    return [_ms_item_view(r) for r in rows]
+
+
+def _ms_seasons(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
+    """剧集/季详情的季集结构：[{number, label, episodes:[view...]}]。"""
+    children = _ms_children(db, item)
+    seasons: list[dict[str, Any]] = []
+    season_items = [c for c in children if c["is_season"]]
+    episodes = [c for c in children if c["is_episode"]]
+    if season_items:
+        for season in sorted(season_items,
+                             key=lambda s: (s["season_number"] or 0, str(s["id"]))):
+            eps = _ms_children(db, season)
+            eps = [e for e in eps if e["is_episode"]] or eps
+            seasons.append({
+                "number": season["season_number"],
+                "label": season["title"] or (
+                    f"第 {season['season_number']} 季"
+                    if season["season_number"] is not None else "季"),
+                "episodes": sorted(
+                    eps, key=lambda e: (e["episode_number"] or 0, str(e["id"]))),
+            })
+    if episodes:
+        by_season: dict[Any, list[dict[str, Any]]] = {}
+        for ep in episodes:
+            by_season.setdefault(ep["season_number"], []).append(ep)
+        for number in sorted(by_season, key=lambda n: (n is None, n or 0)):
+            seasons.append({
+                "number": number,
+                "label": f"第 {number} 季" if number is not None else "剧集",
+                "episodes": sorted(
+                    by_season[number],
+                    key=lambda e: (e["episode_number"] or 0, str(e["id"]))),
+            })
+    return seasons
+
+
+def _ms_subtitle_views(db: Any, item_id: Any) -> list[dict[str, Any]]:
+    adapter = _ms_adapter()
+    views: list[dict[str, Any]] = []
+    for pos, row in enumerate(adapter.ms_list_subtitles(db, _ms_id(item_id))):
+        index_no = _to_int(_ms_first(row, "index_no", "index", "Index",
+                                     "stream_index"), pos)
+        language = str(_ms_first(row, "language", "lang", "Language",
+                                 default="") or "")
+        views.append({
+            "index_no": index_no if index_no is not None else pos,
+            "language": language or "und",
+            "label": str(_ms_first(row, "title", "label", "name",
+                                   default="") or language or f"字幕 {pos + 1}"),
+            "codec": str(_ms_first(row, "codec", "format", default="") or ""),
+            "path": str(_ms_first(row, "path", "file_path", default="") or ""),
+            "url": f"/media/subtitles/{item_id}/{index_no if index_no is not None else pos}",
+        })
+    return views
+
+
+@router.get("/media")
+async def media_home(request: Request):
+    adapter = _ms_adapter()
+    db = _db(request)
+    libraries: list[dict[str, Any]] = []
+    resume: list[dict[str, Any]] = []
+    recent: list[dict[str, Any]] = []
+    ms_error = ""
+    try:
+        libraries = [_ms_library_view(db, lib)
+                     for lib in adapter.ms_list_libraries(db)]
+        resume = _ms_resume_items(db)
+        recent = [_ms_item_view(r) for r in adapter.ms_recent(db, limit=24)]
+        recent = [v for v in recent if not v["is_season"]]
+    except Exception as exc:
+        logger.exception("媒体库首页数据读取失败")
+        ms_error = f"媒体服务端数据读取失败：{exc}"
+    return _render(request, "media_home.html", libraries=libraries,
+                   resume=resume, recent=recent, ms_error=ms_error,
+                   ms_ready=getattr(request.app.state, "mediaserver", None) is not None)
+
+
+@router.get("/media/libraries/{library_id}")
+async def media_library(request: Request, library_id: str):
+    adapter = _ms_adapter()
+    db = _db(request)
+    lib = adapter.ms_get_library(db, _ms_id(library_id))
+    if lib is None:
+        return _redirect("/media", err="媒体库不存在")
+    query = str(request.query_params.get("q") or "").strip()
+    page = max(1, _to_int(request.query_params.get("page"), 1) or 1)
+
+    def _fetch(page_no: int) -> tuple[list[dict[str, Any]], int]:
+        rows, total = adapter.ms_query_items(
+            db, library_id=_ms_id(library_id), search=query,
+            limit=_MS_PER_PAGE, offset=(page_no - 1) * _MS_PER_PAGE,
+            types=["movie", "series"])
+        views = [_ms_item_view(r) for r in rows]
+        views = [v for v in views if _ms_is_top_level(v)]
+        return views, int(total if total is not None else len(views))
+
+    page_items, total = _fetch(page)
+    total_pages = max(1, (total + _MS_PER_PAGE - 1) // _MS_PER_PAGE)
+    if page > total_pages:
+        page = total_pages
+        page_items, total = _fetch(page)
+    page_numbers = [n for n in range(max(1, page - 2), min(total_pages, page + 2) + 1)]
+    return _render(
+        request, "media_library.html",
+        library=_ms_library_view(db, lib), items=page_items, q=query,
+        page=page, total_pages=total_pages, total=total,
+        has_prev=page > 1, has_next=page < total_pages,
+        page_numbers=page_numbers,
+        pager_base=f"/media/libraries/{library_id}",
+        pager_query=f"q={quote(query)}" if query else "")
+
+
+def _ms_enrich_episode(db: Any, item: dict[str, Any]) -> dict[str, Any]:
+    """单集补齐季号/剧名（沿 parent 链上溯：episode -> season -> series）。"""
+    if not item["is_episode"]:
+        return item
+    adapter = _ms_adapter()
+    parent_id = item.get("parent_id")
+    hops = 0
+    while parent_id is not None and hops < 3:
+        parent_row = adapter.ms_get_item(db, _ms_id(parent_id))
+        if parent_row is None:
+            break
+        parent = _ms_item_view(parent_row)
+        if parent["is_season"] and item["season_number"] is None:
+            item["season_number"] = parent["season_number"]
+        if parent["is_series"]:
+            if not item["series_name"]:
+                item["series_name"] = parent["title"]
+            break
+        parent_id = parent.get("parent_id")
+        hops += 1
+    return item
+
+
+@router.get("/media/items/{item_id}")
+async def media_item(request: Request, item_id: str):
+    adapter = _ms_adapter()
+    db = _db(request)
+    row = adapter.ms_get_item(db, _ms_id(item_id))
+    if row is None:
+        return _redirect("/media", err="条目不存在")
+    item = _ms_enrich_episode(db, _ms_item_view(row))
+    seasons: list[dict[str, Any]] = []
+    if item["is_series"] or item["is_season"]:
+        seasons = _ms_seasons(db, item)
+    subtitles = _ms_subtitle_views(db, item["id"]) if item["is_playable"] else []
+    library = None
+    if item.get("library_id") is not None:
+        lib = adapter.ms_get_library(db, item["library_id"])
+        if lib is not None:
+            library = _ms_library_view(db, lib)
+    people = _ms_people_views(db, item["id"])
+    return _render(request, "media_item.html", item=item, seasons=seasons,
+                   subtitles=subtitles, library=library, people=people)
+
+
+_KIND_LABELS = {
+    "Actor": "演员", "Director": "导演", "Writer": "编剧",
+    "Creator": "主创", "Producer": "制片",
+}
+
+
+def _ms_people_views(db: Any, item_id: Any) -> list[dict[str, Any]]:
+    """条目演职员视图（单集继承剧集）；旧库/测试替身无方法时返回空。"""
+    getter = getattr(db, "ms_get_item_people_effective", None)
+    if not callable(getter):
+        return []
+    try:
+        rows = getter(_ms_id(item_id))
+    except Exception:
+        return []
+    views: list[dict[str, Any]] = []
+    for row in rows or []:
+        person_id = row.get("person_id")
+        if person_id is None:
+            continue
+        kind = str(row.get("kind") or "Actor")
+        views.append({
+            "id": person_id,
+            "name": str(row.get("name") or ""),
+            "role": str(row.get("role") or ""),
+            "kind": kind,
+            "kind_label": _KIND_LABELS.get(kind, kind),
+            "poster_url": (
+                f"/media/api/items/{person_id}/image/Primary"
+                if row.get("poster_path") else ""),
+        })
+    return views
+
+
+@router.get("/media/persons/{person_id}")
+async def media_person(request: Request, person_id: str):
+    adapter = _ms_adapter()
+    db = _db(request)
+    row = adapter.ms_get_item(db, _ms_id(person_id))
+    if row is None or str(row.get("type") or "") != "person":
+        return _redirect("/media", err="人物不存在")
+    person = _ms_item_view(row)
+    items: list[dict[str, Any]] = []
+    lister = getattr(db, "ms_person_items", None)
+    if callable(lister):
+        try:
+            raw_items = lister(_ms_id(person_id)) or []
+        except Exception:
+            raw_items = []
+        items = [_ms_item_view(r) for r in raw_items]
+    return _render(request, "media_person.html", person=person,
+                   items=items)
+
+
+@router.get("/media/play/{item_id}")
+async def media_play(request: Request, item_id: str):
+    adapter = _ms_adapter()
+    db = _db(request)
+    row = adapter.ms_get_item(db, _ms_id(item_id))
+    if row is None:
+        return _redirect("/media", err="条目不存在")
+    item = _ms_enrich_episode(db, _ms_item_view(row))
+    if not item["is_playable"]:
+        return _redirect(f"/media/items/{item['id']}", err="该条目不可直接播放")
+    subtitles = _ms_subtitle_views(db, item["id"])
+    next_episode = None
+    if item["is_episode"]:
+        parent_id = item.get("parent_id") or item.get("series_id")
+        if parent_id is not None:
+            siblings = _ms_children(db, {"id": parent_id,
+                                         "library_id": item.get("library_id")})
+            siblings = sorted(
+                [s for s in siblings if s["is_episode"]],
+                key=lambda e: (e["season_number"] or 0,
+                               e["episode_number"] or 0, str(e["id"])))
+            for pos, sib in enumerate(siblings):
+                if str(sib["id"]) == str(item["id"]) and pos + 1 < len(siblings):
+                    next_episode = siblings[pos + 1]
+                    break
+            if next_episode is None:
+                # 跨季：当前季最后一集 -> 下一季第一集
+                parent_row = adapter.ms_get_item(db, _ms_id(parent_id))
+                if parent_row is not None:
+                    parent_view = _ms_item_view(parent_row)
+                    if parent_view["is_season"] and parent_view.get("parent_id") is not None:
+                        series_children = _ms_children(
+                            db, {"id": parent_view["parent_id"],
+                                 "library_id": item.get("library_id")})
+                        seasons = sorted(
+                            [s for s in series_children if s["is_season"]],
+                            key=lambda s: (s["season_number"] or 0, str(s["id"])))
+                        for pos, season in enumerate(seasons):
+                            if str(season["id"]) == str(parent_view["id"]) \
+                                    and pos + 1 < len(seasons):
+                                eps = sorted(
+                                    [e for e in _ms_children(db, seasons[pos + 1])
+                                     if e["is_episode"]],
+                                    key=lambda e: (e["episode_number"] or 0,
+                                                   str(e["id"])))
+                                next_episode = eps[0] if eps else None
+                                break
+    return _render(request, "media_play.html", item=item, subtitles=subtitles,
+                   next_episode=next_episode)
+
+
+def _srt_to_vtt(text: str) -> str:
+    body = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    body = re.sub(r"(\d{1,2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", body)
+    return "WEBVTT\n\n" + body + "\n"
+
+
+def _ass_to_vtt(text: str) -> str:
+    def _ts(raw: str) -> str:
+        raw = raw.strip()
+        m = re.match(r"(\d+):(\d{2}):(\d{2})[.:](\d{1,3})", raw)
+        if not m:
+            return "00:00:00.000"
+        h, mi, s, ms = m.groups()
+        return f"{int(h):02d}:{mi}:{s}.{ms.ljust(3, '0')[:3]}"
+
+    cues: list[str] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if not line.startswith("Dialogue:"):
+            continue
+        parts = line[len("Dialogue:"):].split(",", 9)
+        if len(parts) < 10:
+            continue
+        start, end, content = parts[1], parts[2], parts[9]
+        content = re.sub(r"\{[^}]*\}", "", content).replace("\\N", "\n").strip()
+        if content:
+            cues.append(f"{_ts(start)} --> {_ts(end)}\n{content}")
+    return "WEBVTT\n\n" + "\n\n".join(cues) + "\n"
+
+
+@router.get("/media/subtitles/{item_id}/{index}")
+async def media_subtitle(request: Request, item_id: str, index: int):
+    """网页字幕转发：8120 同源下发 WebVTT，避免播放页跨 8140 端口取字幕。
+
+    数据源 db.ms_list_subtitles(item_id) -> [{index_no,path,language,codec}]；
+    srt/ass 在此转 WebVTT（<track> 仅接受 WebVTT），vtt 原样下发。
+    """
+    db = _db(request)
+    subtitles = _ms_subtitle_views(db, item_id)
+    chosen = next((s for s in subtitles if s["index_no"] == index), None)
+    if chosen is None and 0 <= index < len(subtitles):
+        chosen = subtitles[index]
+    if chosen is None or not chosen["path"]:
+        return PlainTextResponse("字幕不存在", status_code=404)
+    path = Path(chosen["path"])
+    if not path.is_file():
+        return PlainTextResponse("字幕文件不存在", status_code=404)
+    raw = path.read_bytes()
+    text = ""
+    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw.decode("utf-8", errors="replace")
+    codec = (chosen["codec"] or path.suffix.lstrip(".")).lower()
+    if codec in ("vtt", "webvtt") or text.lstrip().startswith("WEBVTT"):
+        vtt = text if text.lstrip().startswith("WEBVTT") else "WEBVTT\n\n" + text
+    elif codec in ("ass", "ssa"):
+        vtt = _ass_to_vtt(text)
+    else:
+        vtt = _srt_to_vtt(text)
+    return PlainTextResponse(vtt, media_type="text/vtt; charset=utf-8")
 
 
 # --- 首次设置 / 登录 / 退出 ---
@@ -2950,14 +3596,11 @@ async def setup_page(request: Request):
 
 
 @router.post("/setup")
-async def setup_submit(request: Request, username: str = Form(""),
+async def setup_submit(request: Request, username: str = Form("admin"),
                        password: str = Form(""), confirm: str = Form("")):
     if _has_password(request):
         return _redirect("/login", err="已完成首次设置，请直接登录")
-    # 公开版无默认管理员：用户名必须由用户自填
-    username = (username or "").strip()
-    if not username:
-        return _render(request, "setup.html", status_code=400, error="请输入用户名")
+    username = (username or "admin").strip() or "admin"
     if len(password) < 8:
         return _render(request, "setup.html", status_code=400, error="密码至少 8 位")
     if password != confirm:
@@ -3137,23 +3780,27 @@ def _task_form_defaults() -> dict[str, Any]:
         "name": "", "watch_dir": "", "target_root": "", "strm_root": "",
         "category_rules": _rules_to_json(_safe_default_rules()),
         "enabled": False, "use_ai": True, "dry_run": True, "delete_empty_dir": False,
+        "interval_minutes": 5,
     }
 
 
 def _task_form_from_task(task: dict[str, Any]) -> dict[str, Any]:
+    interval = task.get("interval_minutes")
     return {
         "name": task.get("name", ""), "watch_dir": task.get("watch_dir", ""),
         "target_root": task.get("target_root", ""), "strm_root": task.get("strm_root", ""),
         "category_rules": task.get("category_rules") or _rules_to_json(_safe_default_rules()),
         "enabled": bool(task.get("enabled")), "use_ai": bool(task.get("use_ai")),
         "dry_run": bool(task.get("dry_run")), "delete_empty_dir": bool(task.get("delete_empty_dir")),
+        "interval_minutes": 5 if interval is None else int(interval),
     }
 
 
 def _parse_task_form(name: str, watch_dir: str, target_root: str, strm_root: str,
                      category_rules: str, enabled: Any, use_ai: Any, dry_run: Any,
                      delete_empty_dir: Any, flags_present: Any,
-                     existing: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
+                     existing: dict[str, Any] | None,
+                     interval_minutes: Any = None) -> tuple[dict[str, Any] | None, str]:
     name = (name or "").strip()
     watch_dir = (watch_dir or "").strip()
     target_root = (target_root or "").strip()
@@ -3184,11 +3831,18 @@ def _parse_task_form(name: str, watch_dir: str, target_root: str, strm_root: str
         delete_v = int(existing.get("delete_empty_dir", 0))
     else:
         enabled_v, use_ai_v, dry_run_v, delete_v = 0, 1, 1, 0
+    if interval_minutes is None or str(interval_minutes).strip() == "":
+        interval_v = int(existing.get("interval_minutes") or 5) \
+            if existing is not None else 5
+    else:
+        interval_v = _to_int(str(interval_minutes).strip(), None)
+        if interval_v is None or not (0 <= interval_v <= 1440):
+            return None, "轮询间隔须为 0–1440 的整数分钟（0=关闭轮询）"
     return {
         "name": name, "watch_dir": watch_dir, "target_root": target_root,
         "strm_root": strm_root, "category_rules": rules_text,
         "enabled": enabled_v, "use_ai": use_ai_v, "dry_run": dry_run_v,
-        "delete_empty_dir": delete_v,
+        "delete_empty_dir": delete_v, "interval_minutes": interval_v,
     }, ""
 
 
@@ -3209,9 +3863,11 @@ async def tasks_create(request: Request, name: str = Form(""), watch_dir: str = 
                        category_rules: str = Form(""), enabled: str | None = Form(None),
                        use_ai: str | None = Form(None), dry_run: str | None = Form(None),
                        delete_empty_dir: str | None = Form(None),
-                       flags_present: str | None = Form(None)):
+                       flags_present: str | None = Form(None),
+                       interval_minutes: str | None = Form(None)):
     data, err = _parse_task_form(name, watch_dir, target_root, strm_root, category_rules,
-                                 enabled, use_ai, dry_run, delete_empty_dir, flags_present, None)
+                                 enabled, use_ai, dry_run, delete_empty_dir, flags_present, None,
+                                 interval_minutes=interval_minutes)
     if data is None:
         return _redirect("/tasks/new", err=err)
     try:
@@ -3238,13 +3894,15 @@ async def tasks_update(request: Request, task_id: int, name: str = Form(""),
                        enabled: str | None = Form(None), use_ai: str | None = Form(None),
                        dry_run: str | None = Form(None),
                        delete_empty_dir: str | None = Form(None),
-                       flags_present: str | None = Form(None)):
+                       flags_present: str | None = Form(None),
+                       interval_minutes: str | None = Form(None)):
     db = _db(request)
     _, existing = _get_task_pair(db, task_id)
     if existing is None:
         return _redirect("/tasks", err="任务不存在")
     data, err = _parse_task_form(name, watch_dir, target_root, strm_root, category_rules,
-                                 enabled, use_ai, dry_run, delete_empty_dir, flags_present, existing)
+                                 enabled, use_ai, dry_run, delete_empty_dir, flags_present, existing,
+                                 interval_minutes=interval_minutes)
     if data is None:
         return _redirect(f"/tasks/{task_id}/edit", err=err)
     try:
@@ -3267,6 +3925,45 @@ async def tasks_delete(request: Request, task_id: int):
     return _redirect("/tasks", msg=f"任务「{task['name'] if task else task_id}」已删除")
 
 
+@router.post("/api/v1/webhook/clouddrive2/file_notify")
+async def clouddrive2_file_notify(request: Request):
+    """CloudDrive2 file_notify 接收端（与既有归档工具同路径，CD2 只改 base_url）。
+
+    无会话鉴权（AuthMiddleware 放行此路径），靠 cd2_webhook_token
+    校验 authorization 头；命中任务后防抖触发归档，双跑期可转发。
+    """
+    coordinator = getattr(request.app.state, "archive_trigger", None)
+    if coordinator is None:
+        return JSONResponse(
+            {"ok": False, "error": "archive trigger unavailable"},
+            status_code=503)
+    raw_body = await request.body()
+    outcome = await coordinator.handle_cd2_webhook(
+        raw_body, request.headers.get("authorization", ""))
+    status_code = int(outcome.get("status_code") or 200)
+    if status_code != 200:
+        return JSONResponse(
+            {"ok": False, "error": "unauthorized"}, status_code=status_code)
+    return JSONResponse({
+        "ok": True,
+        "matched_tasks": outcome.get("matched") or [],
+        "forwarded": bool(outcome.get("forwarded")),
+    })
+
+
+async def _trigger_archive_task(
+    request: Request, task_id: int, raw: Any, task: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """手动触发归档任务并等待结果（经协调器，与 webhook/轮询互斥）。"""
+    coordinator = getattr(request.app.state, "archive_trigger", None)
+    if coordinator is None:
+        return await _process_task(
+            raw if raw is not None else task, _db(request),
+            _settings(request))
+    outcome = await coordinator.trigger(task_id, source="manual", wait=True)
+    return list(outcome.get("results") or [])
+
+
 @router.post("/tasks/{task_id:int}/scan")
 async def tasks_scan(request: Request, task_id: int):
     db = _db(request)
@@ -3274,7 +3971,7 @@ async def tasks_scan(request: Request, task_id: int):
     if task is None:
         return _redirect("/tasks", err="任务不存在")
     try:
-        results = await _process_task(raw if raw is not None else task, db, _settings(request))
+        results = await _trigger_archive_task(request, task_id, raw, task)
     except Exception as exc:
         logger.exception("process_task 失败")
         return _redirect("/tasks", err=f"扫描失败：{str(exc)[:200]}")
@@ -4127,7 +4824,7 @@ async def history_retry(request: Request, history_id: int):
     if source_path:
         _reset_file_state(db, source_path, task_id)
     try:
-        results = await _process_task(raw if raw is not None else task, db, _settings(request))
+        results = await _trigger_archive_task(request, task_id, raw, task)
     except Exception as exc:
         logger.exception("重试 process_task 失败")
         return _redirect("/history", err=f"重试失败：{str(exc)[:200]}")
@@ -4608,6 +5305,41 @@ def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None,
     return None
 
 
+def _build_mediaserver_runtime(db: Any, settings: Any, data_dir: Any,
+                               license_manager: Any = None,
+                               redia_runtime: Any = None) -> Any:
+    """构建媒体服务端运行时（app.state.mediaserver）；失败返回 None，不阻断主应用。
+
+    契约：app.mediaserver.runtime.build_runtime(db, settings, data_dir,
+    license_manager=None, redia_runtime=None)；runtime 有 async start()/stop()、
+    port 属性、scan_library_async(library_id)、scan_status()。
+    """
+    candidates: list[tuple[str, str | None]] = []
+    if __package__:
+        candidates.append((".mediaserver.runtime", __package__))
+    candidates.append(("app.mediaserver.runtime", None))
+    for cand, pkg in candidates:
+        try:
+            mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
+        except Exception:
+            continue
+        try:
+            return mod.build_runtime(
+                db, settings, data_dir,
+                license_manager=license_manager, redia_runtime=redia_runtime)
+        except TypeError:
+            try:
+                return mod.build_runtime(db, settings, data_dir)
+            except Exception:
+                logger.exception("媒体服务端运行时构建失败，媒体服务端不可用")
+                return None
+        except Exception:
+            logger.exception("媒体服务端运行时构建失败，媒体服务端不可用")
+            return None
+    logger.exception("媒体服务端运行时构建失败，媒体服务端不可用")
+    return None
+
+
 def _build_mp_runtime(db: Any, settings: Any, license_manager: Any = None) -> Any:
     """构建 MP 运行时（app.state.mp）；失败返回 None，不阻断主应用。"""
     candidates: list[tuple[str, str | None]] = []
@@ -4676,6 +5408,8 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     tesee_runtime = _build_tesee_runtime(db, settings, license_manager)
     redia_runtime = _build_redia_runtime(db, settings, tesee_runtime, license_manager)
     mp_runtime = _build_mp_runtime(db, settings, license_manager)
+    mediaserver_runtime = _build_mediaserver_runtime(
+        db, settings, data_path, license_manager, redia_runtime)
 
     delay = _startup_delay(startup_delay)
 
@@ -4721,8 +5455,14 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                     logger.info("MP 调度已启动")
                 except Exception:
                     logger.exception("MP 调度启动失败")
+            # 下载暂存上云（CD2 替代三期）：监视暂存目录秒传 115
+            app.state.staging_task = asyncio.create_task(_staging_loop(app))
+            # 发现榜单定时刷新（每 10 分钟检查过期榜单）
+            app.state.discover_task = asyncio.create_task(_discover_loop(app))
             # 每日 03:30 自动备份（data/backups/，保留 7 份）
             app.state.backup_task = asyncio.create_task(_backup_scheduler_loop(app))
+            # 每日维护：日志轮转 + 保留期清理 + 图片统计刷新
+            app.state.maintenance_task = asyncio.create_task(_maintenance_loop(app))
             app.state.background_started = True
 
         async def _delayed_background() -> None:
@@ -4746,6 +5486,16 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                 logger.info("播放反代监听已启动")
             except Exception:
                 logger.exception("播放反代启动失败")
+        # 媒体服务端监听（默认 8140）与反代同级立即启动（不延迟）；
+        # 开关关闭时不绑定端口（保存后重启生效，与设置页提示一致）。
+        if mediaserver_runtime is not None and start_proxies \
+                and sget_bool(settings, "media_server_enabled", True):
+            try:
+                await mediaserver_runtime.start()
+                logger.info("媒体服务端监听已启动（端口 %s）",
+                            getattr(mediaserver_runtime, "port", None))
+            except Exception:
+                logger.exception("媒体服务端启动失败")
         yield
         if not delayed_task.done():
             delayed_task.cancel()
@@ -4774,6 +5524,11 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                 await license_task
             except asyncio.CancelledError:
                 pass
+        if mediaserver_runtime is not None:
+            try:
+                await mediaserver_runtime.stop()
+            except Exception:
+                logger.exception("媒体服务端停止失败")
         if redia_runtime is not None:
             try:
                 await redia_runtime.stop()
@@ -4798,6 +5553,12 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                 await task
             except asyncio.CancelledError:
                 pass
+        coordinator = getattr(app.state, "archive_trigger", None)
+        if coordinator is not None:
+            try:
+                await coordinator.stop()
+            except Exception:
+                logger.exception("归档触发协调器停止失败")
 
     app = FastAPI(title="Tesee", lifespan=lifespan)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -4816,6 +5577,28 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.tesee = tesee_runtime
     app.state.redia = redia_runtime
     app.state.mp = mp_runtime
+    app.state.mediaserver = mediaserver_runtime
+    # 归档触发协调器：CD2 webhook / 定时轮询 / 手动运行统一入口
+    from .archive_trigger import ArchiveTriggerCoordinator
+
+    app.state.archive_trigger = ArchiveTriggerCoordinator(
+        db, settings,
+        runner=lambda task: _process_task(task, db, settings),
+        license_manager=license_manager,
+        media_runtime_getter=lambda: getattr(app.state, "mediaserver", None))
+    # TG 收链接转存机器人：挂到既有 BotRunner 长轮询上（单轮询器）
+    from .tg_link_bot import TgLinkBotService
+
+    app.state.tg_link_bot = TgLinkBotService(
+        db, settings,
+        transfer_engine=getattr(tesee_runtime, "transfer_engine", None),
+        archive_trigger=app.state.archive_trigger,
+        hdhaven_direct=getattr(tesee_runtime, "hdhaven_direct", None))
+    _bot_runner = getattr(tesee_runtime, "bot_runner", None)
+    if _bot_runner is not None:
+        _bot_runner.services["link_bot"] = app.state.tg_link_bot
+    app.state.ms_import_state = {}
+    app.state.ms_import_report = None
     app.state.license_manager = license_manager
     app.state.license_task = None
     from .license import license_banner
@@ -4923,6 +5706,13 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
         app.include_router(_system_status_router)
     except Exception:
         logger.exception("播放/账号/状态路由加载失败")
+    # 媒体服务端 Web API（/media/api/*、/media/stream/*；页面路由在主 router）
+    try:
+        from .mediaserver.web import router as _mediaserver_router
+
+        app.include_router(_mediaserver_router)
+    except Exception:
+        logger.exception("媒体服务端 Web 路由加载失败")
     # MP（发现/字幕/下载/缺集/助手，/mp/*）
     try:
         from .mp import models as _mp_models

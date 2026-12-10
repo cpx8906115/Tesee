@@ -133,17 +133,17 @@ def _make_old_db(tmp_path):
     conn.execute(
         "INSERT INTO servers (id, name, kind, backend_url, listen_port, emby_api_key,"
         " mappings_json, direct_enabled, fallback_proxy, enabled, created, updated)"
-        " VALUES (7, 'Emby', 'emby', 'http://127.0.0.1:8096', 8131, 'test-old-key-000',"
-        " '[{\"from\": \"/media/115/\", \"to\": \"\", \"drive\": \"115\"}]', 1, 1, 1,"
+        " VALUES (7, 'Emby', 'emby', 'http://127.0.0.1:8096', 8131, 'old-key',"
+        " '[{\"from\": \"/CloudNAS/115open/\", \"to\": \"\", \"drive\": \"115\"}]', 1, 1, 1,"
         " '2026-12-08T00:00:00+00:00', '2026-12-08T00:00:00+00:00')")
     conn.execute(
         "INSERT INTO play_records (id, server_id, item_id, item_name, user_name,"
         " client, result, drive, cloud_path, duration_ms, error, created)"
-        " VALUES (3, 7, '42', '测试电影', 'Alice', 'Infuse', 'redirect', '115',"
+        " VALUES (3, 7, '42', '测试电影', 'tester', 'Infuse', 'redirect', '115',"
         " '媒体/x.mkv', 120, '', '2026-12-08T01:00:00+00:00')")
     settings_rows = {
-        "p115_cookie": cipher.encrypt_value("UID=test-old; CID=test-2; SEID=test-3; KID=test-4"),
-        "guangya_access_token": cipher.encrypt_value("test-token-000"),
+        "p115_cookie": cipher.encrypt_value("UID=old; CID=2; SEID=3; KID=4"),
+        "guangya_access_token": cipher.encrypt_value("gy-at-old"),
         "guangya_refresh_token": cipher.encrypt_value("gy-rt-old"),
         "ua_strategy": "fixed",
         "ua_fixed": "OldUA",
@@ -189,15 +189,15 @@ def test_migration_idempotent_and_priority(tmp_path):
     records = db_new.list_redia_play_records()
     assert records[0]["id"] == 3 and records[0]["item_name"] == "测试电影"
     # 设置：登录态迁入（重加密后可读）、播放设置覆盖、TG 机器人不迁、登录不迁
-    assert settings_new.get_secret("p115_cookie") == "UID=test-old; CID=test-2; SEID=test-3; KID=test-4"
-    assert settings_new.get_secret("guangya_access_token") == "test-token-000"
-    assert settings_new.get_secret("guangya_token") == "test-token-000"  # 镜像键同步
+    assert settings_new.get_secret("p115_cookie") == "UID=old; CID=2; SEID=3; KID=4"
+    assert settings_new.get_secret("guangya_access_token") == "gy-at-old"
+    assert settings_new.get_secret("guangya_token") == "gy-at-old"  # 镜像键同步
     assert settings_new.get("ua_strategy") == "fixed"
     assert settings_new.get("url_cache_expire") == "900"
     assert settings_new.get("tg_notify_fail_302") == "0"
     assert settings_new.get_secret("tg_bot_token") == ""
     assert settings_new.get("tg_chat_id") == ""
-    assert settings_new.get("web_username") == ""  # 登录不迁：新库无默认用户名，走首次设置
+    assert settings_new.get("web_username") == ""
     assert "tg_bot_token" not in keys and "web_password_hash" not in keys
     # 幂等：重跑行数不变、无重复行
     db_new2, _s2, counts2, _k2 = _run_migrate(tmp_path, old_path, old_dir)
@@ -228,7 +228,7 @@ def test_migration_keeps_new_login_state(tmp_path):
     assert "p115_cookie" not in keys
     assert settings_new.get("tg_chat_id") == "999"
     # 光鸭新库为空仍迁入
-    assert settings_new.get_secret("guangya_access_token") == "test-token-000"
+    assert settings_new.get_secret("guangya_access_token") == "gy-at-old"
 
 
 def test_migration_dry_run_writes_nothing(tmp_path):
@@ -268,8 +268,8 @@ def test_proxy_listener_start_stop_on_save(tmp_path):
     app.state.db.update_redia_server(int(seeded["id"]), {"enabled": 0})
     port = _free_port()
     with TestClient(app, raise_server_exceptions=False) as client:
-        client.post("/setup", data={"username": "admin", "password": "test-password-123",
-                                    "confirm": "test-password-123"}, follow_redirects=False)
+        client.post("/setup", data={"username": "admin", "password": "password123",
+                                    "confirm": "password123"}, follow_redirects=False)
         resp = client.post("/playback/servers/new", data={
             "name": "测试反代", "kind": "generic",
             "backend_url": "http://127.0.0.1:9", "listen_port": str(port),
@@ -298,8 +298,8 @@ def test_proxy_listener_start_stop_on_save(tmp_path):
 def test_playback_pages_login_guard(tmp_path):
     app = create_app(tmp_path / "data", start_watcher=False)
     with TestClient(app, raise_server_exceptions=False) as client:
-        client.post("/setup", data={"username": "admin", "password": "test-password-123",
-                                    "confirm": "test-password-123"}, follow_redirects=False)
+        client.post("/setup", data={"username": "admin", "password": "password123",
+                                    "confirm": "password123"}, follow_redirects=False)
         client.post("/logout", follow_redirects=False)
         for path in ("/playback", "/playback/records", "/playback/cache",
                      "/playback/settings", "/accounts", "/api/status"):
@@ -307,7 +307,7 @@ def test_playback_pages_login_guard(tmp_path):
             assert resp.status_code == 303, path
             assert resp.headers["location"].startswith("/login"), path
         # 登录后可访问
-        client.post("/login", data={"username": "admin", "password": "test-password-123"},
+        client.post("/login", data={"username": "admin", "password": "password123"},
                     follow_redirects=False)
         assert client.get("/api/status").status_code == 200
         assert client.get("/playback/settings").status_code == 200

@@ -2,14 +2,14 @@
 
 支持的集数写法：``S01E107`` / ``S1E7`` / ``EP107`` / ``E107`` /
 ``第107集`` / ``第107话`` / ``第3季第12话`` / ``Season 1`` /
-``Season 2 Episode 5`` / 中文标题+集数连写（如 ``示例动画107``）。
+``Season 2 Episode 5`` / 中文标题+集数连写（如 ``沧元图107``）。
 年份：``(2023)`` 或裸 ``2023``。分辨率：``2160p``/``1080p``/``4K`` 等
 （``4K`` 归一为 ``2160p``）。来源：``WEB-DL``/``BluRay``/``HDTV`` 等。
 制作组后缀：``-XXX`` / ``[XXX]`` / ``@XXX`` / ``【XXX】``。
 
 设计决定：
 - 有集数而无季数时 ``season`` 默认为 1（归档需要季号）。
-- 拼音连写标题保持原样（如 ``ExampleAnimation`` 不分词），保证稳定可复现。
+- 拼音连写标题保持原样（如 ``CangYuanTu`` 不分词），保证稳定可复现。
 """
 
 from __future__ import annotations
@@ -318,7 +318,7 @@ def parse_filename(name: str) -> ParsedMedia:
 def extract_tmdb_hint(path: str) -> dict | None:
     """从路径任意段提取 TMDB 标记。
 
-    支持 ``{tmdb-123456}`` 与 ``{[tmdbid=654321;type=tv;s=1]}``，
+    支持 ``{tmdb-229192}`` 与 ``{[tmdbid=223911;type=tv;s=1]}``，
     返回 ``{"tmdb_id": int, "media_type": str|None, "season": int|None}``，
     无标记返回 ``None``。
     """

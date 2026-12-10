@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% block title %}{{ item.title }} · Tesee{% endblock %}
+{% block content %}
+<div class="media-detail">
+  <div class="media-backdrop" aria-hidden="true">
+    <img src="{{ item.backdrop_url }}" alt="" loading="lazy" decoding="async" onerror="this.classList.add('is-broken')">
+  </div>
+  <div class="card media-detail-card">
+    <div class="media-detail-head">
+      <span class="media-detail-poster-wrap">
+        <span class="media-poster-fallback" aria-hidden="true">{{ item.title[:1] }}</span>
+        <img class="media-detail-poster" src="{{ item.poster_url }}" alt="{{ item.title }} 海报" fetchpriority="high" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
+      </span>
+      <div class="media-detail-main">
+        <h1 class="page-title media-detail-title">{{ item.title }}</h1>
+        <p class="media-detail-meta">
+          {% if item.is_series %}<span class="badge badge-info">剧集</span>
+          {% elif item.is_season %}<span class="badge badge-info">季</span>
+          {% elif item.is_episode %}<span class="badge badge-muted">剧集单集</span>
+          {% else %}<span class="badge badge-muted">电影</span>{% endif %}
+          {% if item.year %}<span>{{ item.year }}</span>{% endif %}
+          {% if item.rating_display %}<span class="media-rating" title="评分">★ {{ item.rating_display }}</span>{% endif %}
+          {% if item.played %}<span class="badge badge-ok">已播</span>{% endif %}
+          {% if item.is_episode and item.episode_number is not none %}<span>S{{ item.season_number if item.season_number is not none else "?" }}E{{ item.episode_number }}{% if item.series_name %} · {{ item.series_name }}{% endif %}</span>{% endif %}
+        </p>
+        {% if item.genres %}
+        <p class="media-genres" aria-label="流派">
+          {% for genre in item.genres %}<span class="badge badge-muted">{{ genre }}</span>{% endfor %}
+        </p>
+        {% endif %}
+        {% if item.progress_pct %}
+        <div class="media-detail-progress" aria-label="播放进度 {{ item.progress_pct }}%">
+          <span class="media-progress"><span class="media-progress-fill" style="width:{{ item.progress_pct }}%"></span></span>
+          <span class="muted small">已观看 {{ item.progress_pct }}%</span>
+        </div>
+        {% endif %}
+        <p class="media-overview">{{ item.overview if item.overview else "暂无简介。" }}</p>
+        <div class="btn-row">
+          {% if item.is_playable %}
+          <a class="btn btn-primary" href="/media/play/{{ item.id }}">{% if item.progress_pct and not item.played %}继续播放{% else %}播放{% endif %}</a>
+          {% endif %}
+          {% if library %}<a class="btn" href="/media/libraries/{{ library.id }}">返回{{ library.name }}</a>{% endif %}
+          <a class="btn" href="/media">媒体库首页</a>
+        </div>
+        {% if subtitles %}
+        <p class="muted small">字幕：{% for sub in subtitles %}{{ sub.label }}{% if not loop.last %}、{% endif %}{% endfor %}（播放页可切换）</p>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  {% if people %}
+  <section class="card media-section" aria-label="演职员">
+    <h2>演职员</h2>
+    <div class="media-people" role="list">
+      {% for person in people %}
+      <a class="media-person" role="listitem" href="/media/persons/{{ person.id }}">
+        <span class="media-person-avatar">
+          <span class="media-poster-fallback" aria-hidden="true">{{ person.name[:1] }}</span>
+          {% if person.poster_url %}<img src="{{ person.poster_url }}" alt="{{ person.name }} 头像" loading="lazy" decoding="async" width="185" height="278" onerror="this.classList.add('is-broken')">{% endif %}
+        </span>
+        <span class="media-person-name">{{ person.name }}</span>
+        <span class="media-person-role">{% if person.role %}{{ person.role }}{% else %}{{ person.kind_label }}{% endif %}</span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {% if item.is_series or item.is_season %}
+  <section class="card media-section" aria-label="季集列表">
+    <h2>季集</h2>
+    {% if seasons %}
+      {% for season in seasons %}
+      <h3 class="media-season-title">{{ season.label }}</h3>
+      <ol class="media-episodes">
+        {% for ep in season.episodes %}
+        <li class="media-episode">
+          <a class="media-episode-link" href="/media/play/{{ ep.id }}">
+            <span class="media-episode-no">{% if ep.episode_number is not none %}E{{ ep.episode_number }}{% else %}—{% endif %}</span>
+            <span class="media-episode-title">{{ ep.title }}</span>
+            {% if ep.played %}<span class="badge badge-ok">已播</span>
+            {% elif ep.progress_pct %}<span class="badge badge-info">已看 {{ ep.progress_pct }}%</span>{% endif %}
+          </a>
+          <a class="media-episode-detail" href="/media/items/{{ ep.id }}">详情</a>
+        </li>
+        {% endfor %}
+      </ol>
+      {% endfor %}
+    {% else %}
+    {{ empty_state("暂无剧集数据", "扫描完成后，季集列表会显示在这里。", icon="list", small=true) }}
+    {% endif %}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

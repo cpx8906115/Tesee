@@ -25,10 +25,10 @@ from .common import (
     is_set, sget, sget_bool, sget_int, sget_secret, sset, sset_secret, tg_notify, to_int, truthy,
 )
 from .discover import (
-    BOARD_LABELS, BOARDS, DiscoverError, DoubanClient, TMDBDiscoverClient,
-    discover_cache_view, discover_refreshing, enrich_cached_items,
-    enrich_items, normalize_discover_params, resolve_douban_item,
-    schedule_discover_refresh,
+    BOARD_LABELS, BOARDS, DOUBAN_BOARDS, DiscoverError, DoubanClient,
+    TMDBDiscoverClient, boards_for, discover_cache_view, discover_refreshing,
+    enrich_cached_items, enrich_items, normalize_discover_params,
+    resolve_douban_item, schedule_discover_refresh,
 )
 from .downloads import ConfirmationRequired, NotTeseeTask, guarded_write, run_archive_monitor
 from .emby import EmbyClient, EmbyError
@@ -59,7 +59,7 @@ def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
     from ..status import ui_status_context
 
     base: dict[str, Any] = {
-        "username": sget(_settings(request), "web_username", ""),
+        "username": sget(_settings(request), "web_username", "admin") or "admin",
         "current_path": request.url.path,
         "msg": request.query_params.get("msg", ""),
         "err": request.query_params.get("err", ""),
@@ -153,6 +153,7 @@ async def discover_page(request: Request):
     if source == "douban" and not douban_enabled:
         notice = "豆瓣榜单已在 MP 设置中禁用，已显示 TMDB 榜单"
         source = "tmdb"
+        _, board, _ = normalize_discover_params(media_type, board, source)
 
     cache = discover_cache_view(_db(request), source, media_type, board)
     requested_cache = cache
@@ -163,6 +164,7 @@ async def discover_page(request: Request):
             detail = cache.get("error") or "豆瓣榜单暂不可用"
             cache = fallback_cache
             source = "tmdb"
+            board = str(cache.get("board") or board)
             notice = f"豆瓣榜单暂时不可用，已降级仅显示 TMDB（{str(detail)[:120]}）"
 
     # 页面只读缓存；过期或缺失时后台刷新，避免慢网络阻塞首屏。
@@ -202,6 +204,8 @@ async def discover_page(request: Request):
         items=items, media_type=media_type, board=board, source=source,
         requested_source=requested_source,
         boards=BOARDS, board_labels=BOARD_LABELS, notice=notice, error=error,
+        tmdb_boards=boards_for("tmdb", media_type), douban_boards=DOUBAN_BOARDS,
+        douban_enabled=douban_enabled,
         tmdb_set=tmdb_set,
         discover_cache=cache,
         discover_loading=loading,

@@ -21,7 +21,7 @@ from mp_helpers import (
     discover_item, make_torrent, subtitle_candidate,
 )
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 @pytest.fixture()
@@ -134,6 +134,67 @@ def test_discover_cache_hit_skips_board_request(app, client):
     assert page.status_code == 200
     assert "缓存片" in page.text
     assert tmdb.board_calls == []
+
+
+def test_discover_poster_grid_and_friendly_meta(app, client):
+    from datetime import datetime, timedelta, timezone
+
+    create_subscription(app.state.db, title="已订片", media_type="movie", tmdb_id="200")
+    unreleased = discover_item("未上映片", "300")
+    unreleased.vote_average = 0
+    unreleased.overview = "这是一段足够长的简介，" * 12
+    now = datetime.now(timezone.utc)
+    models.save_discover_cache(
+        app.state.db,
+        source="tmdb",
+        media_type="movie",
+        board="trending_week",
+        items=[
+            discover_item("在库片", "100").to_dict(),
+            discover_item("已订片", "200").to_dict(),
+            unreleased.to_dict(),
+        ],
+        status="ok",
+        fetched_at=now.isoformat(timespec="seconds"),
+        attempted_at=now.isoformat(timespec="seconds"),
+        expires_at=(now + timedelta(minutes=30)).isoformat(timespec="seconds"),
+    )
+    app.state.mp_tmdb = FakeTMDBDiscover()
+    app.state.mp_emby = FakeEmby(items=[
+        {"Id": "e1", "Type": "Movie", "Name": "在库片", "ProviderIds": {"Tmdb": "100"}}])
+
+    page = client.get("/mp/discover?media_type=movie&board=trending_week")
+    assert page.status_code == 200
+    assert 'data-discover-grid' in page.text
+    assert page.text.count('<article class="discover-card" data-discover-card>') == 3
+    assert 'class="table"' not in page.text and 'data-label="海报"' not in page.text
+    assert 'class="poster discover-poster"' in page.text
+    # 首行（前 5 张）海报 eager + fetchpriority=high；本用例 3 张全在首行
+    assert 'fetchpriority="high"' in page.text and 'width="342"' in page.text
+    assert 'decoding="async"' in page.text
+    assert 'srcset="https://image.tmdb.org/t/p/w342/p.jpg 342w' in page.text
+    assert "badge-ok discover-status\">已入库" in page.text
+    assert "badge-info discover-status\">已订阅" in page.text
+    assert "badge-muted discover-status\">未入库" in page.text
+    assert "暂无评分" in page.text and ">0.0<" not in page.text
+    assert now.isoformat(timespec="seconds") not in page.text
+    assert re.search(r"更新于 \d{2}:\d{2}", page.text)
+    assert "data-discover-overview-toggle" in page.text
+    assert "展开简介" in page.text and "一键订阅" in page.text
+
+    css = (Path(__file__).resolve().parents[1] / "app/static/app.css").read_text(
+        encoding="utf-8")
+    assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in css
+    assert "grid-template-columns: repeat(4, minmax(0, 1fr))" in css
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in css
+    assert ".discover-filters" in css and "overflow-x: auto" in css
+    assert ".discover-card .discover-poster" in css and "aspect-ratio: 2 / 3" in css
+    assert "-webkit-line-clamp: 3" in css and "-webkit-line-clamp: 2" in css
+    root_theme, light_theme = css.split('html[data-theme="light"] {', 1)
+    for token in ("--info:", "--info-bg:", "--info-border:"):
+        assert token in root_theme and token in light_theme
+    # 第四轮徽标补同色边框：规则以 background/color 开头并带 border-color
+    assert ".badge-info { background: var(--info-bg); color: var(--info); border-color: var(--info-border); }" in css
 
 
 def test_discover_missing_tmdb_key_shows_notice(app, client):

@@ -40,7 +40,7 @@ before the first real run:
 
 | Setting | What to check |
 |---|---|
-| `ports` | `8120` (administration) and `8131` (playback proxy). If either port is taken on your host, change the host side, for example `"18120:8120"`, and use that port in your browser. |
+| `ports` | `8120` (administration), `8131` (playback proxy), and `8140` (built-in media server). If either port is taken on your host, change the host side, for example `"18120:8120"`, and use that port in your browser. |
 | `volumes` — data | `./data:/data` by default. Point the host side at a backed-up location if you prefer, for example `/srv/tesee/data:/data`. |
 | `volumes` — media | Add mounts for every directory Tesee must read or write: watch folders, archive targets, STRM output, media trees for sync, and rapid-transfer sources. Example: `/srv/media:/media`, `/srv/cloud/115:/media/115`. Task paths are container paths (`/media/...`), not host paths. |
 | `restart` | `unless-stopped` is recommended so Tesee returns after host reboots. |
@@ -101,6 +101,7 @@ two proxy routes — typically two hostnames:
 |---|---|---|
 | `tesee.example.com` | `http://127.0.0.1:8120` | Browsers (administration) |
 | `play.example.com` | `http://127.0.0.1:8131` | Emby clients (playback) |
+| `media.example.com` | `http://127.0.0.1:8140` | Emby clients (built-in media server) |
 
 ### 2.1 Caddy example
 
@@ -355,7 +356,15 @@ configuration.
   gaps per season, exports CSV, and can create a subscription for a
   gapped series with owned episodes pre-filled.
 
-### 4.7 License activation and status (from v1.1.0)
+### 4.7 Built-in media server (from v1.3.0)
+
+1. **Connect a client**: point SenPlayer, Infuse, or an Emby client at the media-server address (port `8140` by default, or your reverse-proxy domain for it) and sign in with a media user created under **Settings → Media Server**. No separate Emby server is needed.
+2. **Libraries**: create libraries in the same section; each library accepts multiple root paths (one per line), for example a 115 tree and a Guangya tree merged into one library. Use *Scan* for a manual scan; scheduled incremental scans run every 6 hours by default and skip themselves under high load. External tools can trigger scans with an API key created in the same section (`POST /Library/Refresh`, `POST /Library/Media/Updated`).
+3. **Metadata and cast**: scraping fills title, synopsis, rating, genres, artwork (stored at display sizes), and cast/crew from TMDB. If a title is misidentified, correct the `{tmdb-…}` marker in its folder name and rescan. Existing libraries backfill cast data in the background; progress shows in the Media Server section.
+4. **Migrating from Emby**: the Media Server section includes an importer that copies items, play states, intro markers, and images from an existing Emby `library.db` (point it at a copy of the Emby config directory). Run it once, verify counts and playback, then switch clients over.
+5. **No mount required**: 115 and Guangya scanning/archiving run over the drives' APIs with snapshot caches, so a FUSE mount is optional. Downloads organised into the local staging folder are rapid-uploaded to 115 automatically (see *Settings → Drives & Transfers → Download staging*).
+
+### 4.8 License activation and status (from v1.1.0)
 
 1. **Where to activate**: while unlicensed, opening the admin UI takes you to the activation page (`/license`); the same actions are available under **Settings → License**. Enter your license key and activate; core features unlock on success.
 2. **Checking status**: the *License* section in Settings shows the current state (active / grace period / expired / revoked), plan, expiry, remaining grace days, and this machine's fingerprint (truncated). The activation page shows the same and offers *Re-verify now*.

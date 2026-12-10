@@ -20,6 +20,7 @@ PAN_123 = "123"
 PAN_GUANGYA = "guangya"
 PAN_MAGNET = "magnet"
 PAN_ED2K = "ed2k"
+PAN_HDHAVEN = "hdhaven"
 
 _CODE_PARAM_NAMES = {
     "password",
@@ -352,5 +353,175 @@ def parse_share_links(text: str | None, hrefs: list[str] | None = None) -> list[
             if pos >= 0:
                 link.code = _pair_code(body, (pos, pos + len(cleaned)), spans)
         _add(link)
+
+    return [results[key] for key in order]
+
+
+# ----------------------------------------------------------------------
+# 积分资源站直达目标识别
+# ----------------------------------------------------------------------
+_SLUG_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_SLUG_IMP_RE = re.compile(r"imp-[0-9a-fA-F]{16,64}")
+_SLUG_TOKEN_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|imp-[0-9a-fA-F]{16,64})$")
+_TMDB_ID_RE = re.compile(r"TMDB\s*(?:ID)?\s*[:：#]?\s*(\d{3,})", re.IGNORECASE)
+_TITLE_BOOK_RE = re.compile(r"《([^》]{1,60})》")
+_QUALITY_TOKEN_RE = re.compile(
+    r"2160p|1080p|720p|4K|REMUX|HDR(?:10\+?)?|杜比视界|Dolby\s*Vision|HEVC|H\.?265|DTS",
+    re.IGNORECASE)
+_HD_HAVEN_HOST_RE = re.compile(r"(?:^|\.)hdhaven\.com$", re.IGNORECASE)
+
+
+@dataclass
+class HDHavenTarget:
+    """一个 HDHaven 直达转存目标（slug 直达或 TMDB 帖子文本）。"""
+
+    slug: str = ""
+    tmdb_id: str = ""
+    pan_pref: str = ""          # guangya / p115 / ""（无偏好）
+    title_hint: str = ""
+    media_type_hint: str = ""   # movie / tv / ""
+    quality_hints: tuple[str, ...] = ()
+    raw: str = ""
+    kind: str = PAN_HDHAVEN
+
+    @property
+    def dedupe_key(self) -> tuple[str, str]:
+        if self.slug:
+            return (PAN_HDHAVEN, self.slug.lower())
+        return (PAN_HDHAVEN, f"tmdb:{self.tmdb_id}:{self.pan_pref}")
+
+
+def _slug_from_text(fragment: str) -> str:
+    match = _SLUG_IMP_RE.search(fragment) or _SLUG_UUID_RE.search(fragment)
+    return match.group(0) if match else ""
+
+
+def _slug_from_hdhaven_url(url: str) -> str:
+    """从 HDHaven URL 的路径/查询中宽容提取 slug 候选。"""
+    try:
+        parts = urlsplit(url if "://" in url else f"https://{url}")
+    except ValueError:
+        return ""
+    slug = _slug_from_text(parts.path) or _slug_from_text(parts.query)
+    if slug:
+        return slug
+    for name, value in parse_qsl(parts.query, keep_blank_values=True):
+        if name.lower() in ("slug", "id", "resource", "resource_id") and value:
+            return value.strip()
+    segments = [s for s in parts.path.split("/") if s]
+    if segments:
+        last = segments[-1]
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,}", last) and last.lower() not in (
+                "resources", "resource", "posts", "post", "detail", "index"):
+            return last
+    return ""
+
+
+def _pan_pref_from_text(text: str) -> str:
+    """帖子文本里的网盘偏好：以最先出现的网盘提示为准。"""
+    hits: list[tuple[int, str]] = []
+    idx = text.find("光鸭")
+    if idx >= 0:
+        hits.append((idx, PAN_GUANGYA))
+    match = re.search(r"(?<![0-9A-Za-z])115(?![0-9])", text)
+    if match:
+        hits.append((match.start(), "p115"))
+    if not hits:
+        return ""
+    hits.sort()
+    return hits[0][1]
+
+
+def _media_type_from_text(text: str) -> str:
+    if re.search(r"S\d{1,2}E\d{1,3}|剧集|电视剧|国产剧|欧美剧|韩剧|日剧|动漫|综艺", text):
+        return "tv"
+    if "电影" in text:
+        return "movie"
+    return ""
+
+
+def _title_hint_from_text(text: str) -> str:
+    match = _TITLE_BOOK_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    # 形如「[欧美电影 · 光鸭网盘]《自由之声》 (2023)」已由书名号覆盖；
+    # 兜底取首行里括号/标签之后、年份之前的片段。
+    first = (text.strip().splitlines() or [""])[0]
+    first = re.sub(r"^\[[^\]]*\]\s*", "", first)
+    first = re.split(r"[（(]\d{4}[)）]", first)[0].strip(" ·-—")
+    return first[:60] if first and "TMDB" not in first.upper() else ""
+
+
+def _quality_hints_from_text(text: str) -> tuple[str, ...]:
+    seen: list[str] = []
+    for match in _QUALITY_TOKEN_RE.finditer(text):
+        token = match.group(0).upper().replace(" ", "")
+        if token not in seen:
+            seen.append(token)
+    return tuple(seen)
+
+
+def parse_hdhaven_targets(
+    text: str | None, hrefs: list[str] | None = None
+) -> list[HDHavenTarget]:
+    """识别 HDHaven 资源页 URL / 裸 slug / 帖子文本，产出直达目标。
+
+    与 :func:`parse_share_links` 并列使用：直达分享链接仍走原解析，
+    本函数只认 HDHaven 目标（slug 或 TMDB 帖子）。
+    """
+    body = "" if text is None else str(text)
+    results: dict[tuple[str, str], HDHavenTarget] = {}
+    order: list[tuple[str, str]] = []
+
+    def _add(target: HDHavenTarget) -> None:
+        key = target.dedupe_key
+        if key in results:
+            existing = results[key]
+            for field in ("pan_pref", "title_hint", "media_type_hint"):
+                if not getattr(existing, field) and getattr(target, field):
+                    setattr(existing, field, getattr(target, field))
+            if not existing.quality_hints and target.quality_hints:
+                existing.quality_hints = target.quality_hints
+            return
+        results[key] = target
+        order.append(key)
+
+    pan_pref = _pan_pref_from_text(body)
+    media_hint = _media_type_from_text(body)
+    quality = _quality_hints_from_text(body)
+    title_hint = _title_hint_from_text(body)
+
+    # a. HDHaven 资源页 URL（正文与 href）
+    urls: list[str] = [m.group(0) for m in _HTTP_TOKEN_RE.finditer(body)]
+    urls += [str(h) for h in (hrefs or []) if h]
+    for raw_url in urls:
+        cleaned = _clean_http_token(raw_url.strip())
+        host = _host_of(cleaned)
+        if not host or not _HD_HAVEN_HOST_RE.search(host):
+            continue
+        slug = _slug_from_hdhaven_url(cleaned)
+        if slug:
+            _add(HDHavenTarget(
+                slug=slug, pan_pref=pan_pref, title_hint=title_hint,
+                media_type_hint=media_hint, quality_hints=quality, raw=cleaned))
+
+    # c. 裸 slug（整段或独立 token）
+    for token in re.split(r"\s+", body.strip()):
+        token = token.strip(_TRAILING_JUNK)
+        if token and _SLUG_TOKEN_RE.match(token):
+            _add(HDHavenTarget(
+                slug=token, pan_pref=pan_pref, title_hint=title_hint,
+                media_type_hint=media_hint, quality_hints=quality, raw=token))
+
+    # b. 帖子文本：TMDB id + 网盘/标题提示
+    tmdb_match = _TMDB_ID_RE.search(body)
+    if tmdb_match:
+        _add(HDHavenTarget(
+            tmdb_id=tmdb_match.group(1), pan_pref=pan_pref,
+            title_hint=title_hint, media_type_hint=media_hint,
+            quality_hints=quality, raw=body.strip()[:500]))
 
     return [results[key] for key in order]

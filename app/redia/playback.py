@@ -17,6 +17,7 @@ UA 策略（设置 ``ua_strategy``）：
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +25,14 @@ from .cache import DirectUrlCache
 from .drives.base import DriveClient, DriveError
 from .drives.p115_drive import BROWSER_UA
 from .emby import EmbyClient, EmbyError, item_display_name, pick_media_source
-from .strm import is_http_url, is_strm_path, map_source_path, parse_mappings, read_strm_source
+from .strm import (
+    default_mappings,
+    is_http_url,
+    is_strm_path,
+    map_source_path,
+    parse_mappings,
+    read_strm_source,
+)
 
 
 @dataclass
@@ -37,6 +45,179 @@ class PlayDecision:
     cache_hit: bool = False
     prefetch_hit: bool = False
     error: str = ""
+
+
+def effective_ua(settings: Any, client_ua: str) -> str:
+    """按 UA 策略计算实际取链 UA（播放反代与媒体服务端共用）。"""
+    try:
+        strategy = str(settings.get("ua_strategy", "client") or "client").strip().lower()
+    except Exception:
+        strategy = "client"
+    if strategy == "fixed":
+        try:
+            fixed = str(settings.get("ua_fixed", "") or "").strip()
+        except Exception:
+            fixed = ""
+        return fixed or BROWSER_UA
+    return (client_ua or "").strip() or BROWSER_UA
+
+
+def mappings_json_for_db(db: Any) -> str:
+    """媒体服务端取映射规则：第一条启用 redia 服务器的 mappings_json。
+
+    无启用服务器或其映射为空/非法时回落默认映射（115open / 光鸭云盘），
+    保证媒体服务端在未配置播放反代时也能解析常见 STRM 源。
+    """
+    try:
+        servers = db.list_redia_servers()
+    except Exception:
+        servers = []
+    for server in servers or []:
+        if not server.get("enabled"):
+            continue
+        raw = str(server.get("mappings_json") or "")
+        if parse_mappings(raw):
+            return raw
+    return json.dumps(default_mappings(), ensure_ascii=False)
+
+
+async def resolve_source_direct_url(
+    source_path: str,
+    mappings_json: str | list | None,
+    ua: str,
+    item_name: str = "",
+    *,
+    cache: DirectUrlCache,
+    drives: dict[str, DriveClient],
+    cloud_file_id: str = "",
+    timeout: float | None = None,
+) -> PlayDecision:
+    """共享直链解析：STRM 源路径 -> http 直出 / 网盘直链（走直链缓存）。
+
+    播放反代（PlaybackResolver）与媒体服务端共用同一实现与同一缓存：
+    - 源为 http(s) URL：直接 redirect（drive="http"）。
+    - ``cloud_file_id`` 非空（光鸭 API 扫描回填）：优先按 file_id
+      直接取链，跳过逐段路径解析（CD2 撤除后仍可用）；失败回落
+      下面的路径映射解析。
+    - 源命中映射规则：经网盘驱动取直链，``ua`` 为实际取链 UA
+      （调用方先经 :func:`effective_ua` 计算）。
+    - 未命中映射：action="proxy"（调用方自行回退，如本地文件直出）。
+    - 网盘未配置或取链失败：action="failed"。
+    """
+    source = str(source_path or "").strip()
+    if not source and not cloud_file_id:
+        return PlayDecision(action="proxy", item_name=item_name,
+                            error="STRM 源路径为空")
+    if is_http_url(source):
+        return PlayDecision(action="redirect", url=source,
+                            item_name=item_name, drive="http",
+                            cloud_path=source)
+    effective = (ua or "").strip() or BROWSER_UA
+    if cloud_file_id:
+        # cloud_file_id 语义按网盘区分：光鸭为 file_id，115 为
+        # pickcode（115 直链只认 pickcode）。先按源路径映射定
+        # drive 再取链，避免把 115 的 pickcode 误送光鸭驱动；
+        # 映射未命中时按光鸭（存量行为）→115 顺序尝试。任一
+        # 分支失败回落下面的路径映射解析。
+        from .drives.base import FileRef
+
+        mapped_drive = ""
+        mapped_cloud_path = source
+        if source:
+            probe = map_source_path(source, parse_mappings(mappings_json))
+            if probe is None:
+                probe = map_source_path(
+                    source, parse_mappings(default_mappings()))
+            if probe is not None:
+                mapped_drive = probe.drive
+                mapped_cloud_path = probe.cloud_path
+        attempts = []
+        if mapped_drive == "115":
+            attempts = ["115"]
+        elif mapped_drive == "guangya":
+            attempts = ["guangya"]
+        else:
+            attempts = ["guangya", "115"]
+        for drive_name in attempts:
+            drive_client = drives.get(drive_name)
+            if drive_client is None:
+                continue
+            if drive_name == "115":
+                cache_key = f"pc:{cloud_file_id}"
+
+                async def _fetch_by_pc(_client=drive_client):
+                    ref = FileRef(drive="115",
+                                  cloud_path=mapped_cloud_path,
+                                  pickcode=str(cloud_file_id),
+                                  name=item_name)
+                    return await _client.direct_url(ref, effective)
+
+                fetch = _fetch_by_pc
+            else:
+                cache_key = f"id:{cloud_file_id}"
+
+                async def _fetch_by_id(_client=drive_client):
+                    ref = FileRef(drive="guangya", cloud_path=source,
+                                  file_id=str(cloud_file_id),
+                                  name=item_name)
+                    return await _client.direct_url(ref, effective)
+
+                fetch = _fetch_by_id
+            try:
+                url, cache_hit = await cache.get_or_fetch(
+                    drive_name, cache_key, effective,
+                    fetch, timeout=timeout)
+                prefetch_hit = bool(
+                    cache_hit and cache.consume_prefetched(
+                        drive_name, cache_key, effective))
+                return PlayDecision(
+                    action="redirect", url=url, item_name=item_name,
+                    drive=drive_name,
+                    cloud_path=(mapped_cloud_path
+                                if drive_name == "115" else source),
+                    cache_hit=cache_hit, prefetch_hit=prefetch_hit)
+            except Exception:
+                continue  # 回落路径映射解析
+    if not source:
+        return PlayDecision(action="proxy", item_name=item_name,
+                            error="STRM 源路径为空")
+    rules = parse_mappings(mappings_json)
+    mapped = map_source_path(source, rules)
+    if mapped is None:
+        # 配置映射未覆盖时回落默认映射（/media 形态等），避免
+        # 本可直链的条目因映射缺口退化为本地文件代理出流。
+        mapped = map_source_path(source, parse_mappings(default_mappings()))
+    if mapped is None:
+        return PlayDecision(action="proxy", item_name=item_name,
+                            error="STRM 源路径未命中映射规则")
+    drive_client = drives.get(mapped.drive)
+    if drive_client is None:
+        return PlayDecision(action="failed", item_name=item_name,
+                            drive=mapped.drive, cloud_path=mapped.cloud_path,
+                            error=f"网盘 {mapped.drive} 未配置")
+
+    async def _fetch():
+        ref = await drive_client.resolve(mapped.cloud_path)
+        return await drive_client.direct_url(ref, effective)
+
+    try:
+        url, cache_hit = await cache.get_or_fetch(
+            mapped.drive, mapped.cloud_path, effective, _fetch,
+            timeout=timeout)
+    except DriveError as exc:
+        return PlayDecision(action="failed", item_name=item_name,
+                            drive=mapped.drive, cloud_path=mapped.cloud_path,
+                            error=str(exc))
+    except Exception as exc:  # 兜底：直链链路任何异常都回退
+        return PlayDecision(action="failed", item_name=item_name,
+                            drive=mapped.drive, cloud_path=mapped.cloud_path,
+                            error=f"直链解析异常：{type(exc).__name__}")
+    prefetch_hit = bool(
+        cache_hit and cache.consume_prefetched(
+            mapped.drive, mapped.cloud_path, effective))
+    return PlayDecision(action="redirect", url=url, item_name=item_name,
+                        drive=mapped.drive, cloud_path=mapped.cloud_path,
+                        cache_hit=cache_hit, prefetch_hit=prefetch_hit)
 
 
 class PlaybackResolver:
@@ -75,11 +256,7 @@ class PlaybackResolver:
             return ""
 
     def _effective_ua(self, client_ua: str) -> str:
-        strategy = str(self.settings.get("ua_strategy", "client") or "client").strip().lower()
-        if strategy == "fixed":
-            fixed = str(self.settings.get("ua_fixed", "") or "").strip()
-            return fixed or BROWSER_UA
-        return (client_ua or "").strip() or BROWSER_UA
+        return effective_ua(self.settings, client_ua)
 
     def _prefetch_enabled(self) -> bool:
         try:
@@ -146,41 +323,11 @@ class PlaybackResolver:
         if not strm_source:
             return PlayDecision(action="proxy", item_name=item_name,
                                 error="STRM 文件不可读")
-        if is_http_url(strm_source):
-            return PlayDecision(action="redirect", url=strm_source,
-                                item_name=item_name, drive="http",
-                                cloud_path=strm_source)
-
-        rules = parse_mappings(str(server.get("mappings_json") or "[]"))
-        mapped = map_source_path(strm_source, rules)
-        if mapped is None:
-            return PlayDecision(action="proxy", item_name=item_name,
-                                error="STRM 源路径未命中映射规则")
-        drive_client = self.drives.get(mapped.drive)
-        if drive_client is None:
-            return PlayDecision(action="failed", item_name=item_name,
-                                drive=mapped.drive, cloud_path=mapped.cloud_path,
-                                error=f"网盘 {mapped.drive} 未配置")
-        ua = self._effective_ua(client_ua)
-
-        async def _fetch():
-            ref = await drive_client.resolve(mapped.cloud_path)
-            return await drive_client.direct_url(ref, ua)
-
-        try:
-            url, cache_hit = await self.cache.get_or_fetch(
-                mapped.drive, mapped.cloud_path, ua, _fetch)
-        except DriveError as exc:
-            return PlayDecision(action="failed", item_name=item_name,
-                                drive=mapped.drive, cloud_path=mapped.cloud_path,
-                                error=str(exc))
-        except Exception as exc:  # 兜底：直链链路任何异常都回退代理
-            return PlayDecision(action="failed", item_name=item_name,
-                                drive=mapped.drive, cloud_path=mapped.cloud_path,
-                                error=f"直链解析异常：{type(exc).__name__}")
-        prefetch_hit = bool(
-            cache_hit and self.cache.consume_prefetched(
-                mapped.drive, mapped.cloud_path, ua))
-        return PlayDecision(action="redirect", url=url, item_name=item_name,
-                            drive=mapped.drive, cloud_path=mapped.cloud_path,
-                            cache_hit=cache_hit, prefetch_hit=prefetch_hit)
+        return await resolve_source_direct_url(
+            strm_source,
+            str(server.get("mappings_json") or "[]"),
+            self._effective_ua(client_ua),
+            item_name=item_name,
+            cache=self.cache,
+            drives=self.drives,
+        )

@@ -1,6 +1,6 @@
-"""播放 Web 层：登录守卫/服务器 CRUD/播放设置/缓存/记录。
+"""播放 Web 层：登录守卫/服务器 CRUD/播放设置/缓存/记录（旧版 test_web 移植）。
 
-路由：/servers、/drives、/settings、/records、/cache
+路由适配：旧版的 /servers、/drives、/settings、/records、/cache
 合并为 Tesee 的 /playback、/playback/settings、/playback/records、
 /playback/cache；115 登录入口在主应用 /p115，本页只验状态显示与不回显。
 """
@@ -23,8 +23,8 @@ def client(tmp_path):
 @pytest.fixture()
 def authed(client):
     resp = client.post("/setup", data={"username": "admin",
-                                       "password": "test-password-123",
-                                       "confirm": "test-password-123"},
+                                       "password": "password123",
+                                       "confirm": "password123"},
                        follow_redirects=False)
     assert resp.status_code == 303
     return client
@@ -42,8 +42,8 @@ def test_setup_then_dashboard(authed):
 
 
 def test_login_guard(client):
-    client.post("/setup", data={"username": "admin", "password": "test-password-123",
-                                "confirm": "test-password-123"}, follow_redirects=False)
+    client.post("/setup", data={"username": "admin", "password": "password123",
+                                "confirm": "password123"}, follow_redirects=False)
     client.post("/logout", follow_redirects=False)
     resp = client.get("/playback", follow_redirects=False)
     assert resp.status_code == 303
@@ -51,7 +51,7 @@ def test_login_guard(client):
     resp = client.post("/login", data={"username": "admin", "password": "wrong-pass"},
                        follow_redirects=False)
     assert resp.status_code == 401
-    resp = client.post("/login", data={"username": "admin", "password": "test-password-123"},
+    resp = client.post("/login", data={"username": "admin", "password": "password123"},
                        follow_redirects=False)
     assert resp.status_code == 303
 
@@ -60,18 +60,18 @@ def test_default_server_seeded(authed):
     resp = authed.get("/playback")
     assert "Emby" in resp.text
     assert "8131" in resp.text
-    assert "127.0.0.1:8096" in resp.text
+    assert "172.17.0.1:8096" in resp.text
 
 
 def test_server_crud(authed):
     resp = authed.post("/playback/servers/new", data={
-        "name": "示例服务", "kind": "generic", "backend_url": "http://127.0.0.1:8080",
+        "name": "fnOS", "kind": "generic", "backend_url": "http://127.0.0.1:56662",
         "listen_port": "8132", "emby_api_key": "", "mappings_text": "",
         "enabled": "",
     }, follow_redirects=False)
     assert resp.status_code == 303
     resp = authed.get("/playback")
-    assert "示例服务" in resp.text
+    assert "fnOS" in resp.text
     # 端口冲突被拒绝
     resp = authed.post("/playback/servers/new", data={
         "name": "冲突", "kind": "generic", "backend_url": "http://127.0.0.1:1",
@@ -80,9 +80,9 @@ def test_server_crud(authed):
     assert "err=" in resp.headers["location"]
     # 删除
     servers = authed.app.state.db.list_redia_servers()
-    target = next(s for s in servers if s["name"] == "示例服务")
+    target = next(s for s in servers if s["name"] == "fnOS")
     authed.post(f"/playback/servers/{target['id']}/delete", follow_redirects=False)
-    assert "示例服务" not in authed.get("/playback").text
+    assert "fnOS" not in authed.get("/playback").text
 
 
 def test_server_mappings_validation(authed):
@@ -135,7 +135,7 @@ def test_playback_settings_p115_status(authed):
 def test_records_page(authed):
     db = authed.app.state.db
     db.add_redia_play_record(server_id=1, item_id="42", item_name="测试电影",
-                             user_name="Alice", client="Infuse", result="redirect",
+                             user_name="tester", client="Infuse", result="redirect",
                              drive="115", cloud_path="媒体/x.mkv", duration_ms=120)
     resp = authed.get("/playback/records")
     assert "测试电影" in resp.text

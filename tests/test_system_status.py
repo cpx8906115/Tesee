@@ -13,10 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import Database
 from app.main import create_app
-from app.system_status import (
-    build_system_status, cpu_limit_constraint_pct, parse_ha_connections)
+from app.system_status import build_system_status, parse_ha_connections
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 def _write_proc(root: Path) -> None:
@@ -29,8 +28,8 @@ def _write_proc(root: Path) -> None:
     (root / "uptime").write_text("90061.00 100000.00\n", encoding="utf-8")
 
 
-def _write_progress(host_data_dir: Path) -> None:
-    path = host_data_dir / "extraction" / "progress.json"
+def _write_progress(hostvol1: Path) -> None:
+    path = hostvol1 / "1000" / "docker" / "strm-guard" / "progress.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
         "guard_mode": "normal",
@@ -41,7 +40,7 @@ def _write_progress(host_data_dir: Path) -> None:
 
 
 def _fake_statvfs(path: str):
-    if "hostdata" in str(path):
+    if "hostvol1" in str(path):
         # 100 GB 总量、80 GB 已用（80% 预警）
         return SimpleNamespace(f_blocks=100, f_bavail=20, f_frsize=1024**3)
     return SimpleNamespace(f_blocks=40, f_bavail=30, f_frsize=1024**3)
@@ -52,13 +51,13 @@ def _docker_client() -> httpx.AsyncClient:
         {"Id": "emby-id", "Names": ["/embyserver"], "State": "running"},
         {"Id": "tesee-id", "Names": ["/Tesee"], "State": "running"},
         {"Id": "bad-id", "Names": ["/badsvc"], "State": "running"},
-        {"Id": "stop-id", "Names": ["/oldsvc"], "State": "exited"},
+        {"Id": "stop-id", "Names": ["/tgto123"], "State": "exited"},
     ]
     inspects = {
         "emby-id": {"Name": "/embyserver", "State": {"Status": "running", "Health": {"Status": "healthy"}}, "HostConfig": {"NanoCpus": 600_000_000}},
         "tesee-id": {"Name": "/Tesee", "State": {"Status": "running", "Health": {"Status": "unhealthy"}}, "HostConfig": {"NanoCpus": 30_000_000}},
         "bad-id": {"Name": "/badsvc", "State": {"Status": "running"}, "HostConfig": {"NanoCpus": 370_000_000}},
-        "stop-id": {"Name": "/oldsvc", "State": {"Status": "exited"}, "HostConfig": {"NanoCpus": 0}},
+        "stop-id": {"Name": "/tgto123", "State": {"Status": "exited"}, "HostConfig": {"NanoCpus": 0}},
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -84,9 +83,9 @@ def _metrics_client() -> httpx.AsyncClient:
 
 async def test_build_system_status_assembly(tmp_path):
     proc = tmp_path / "proc"
-    host_data_dir = tmp_path / "hostdata"
+    hostvol1 = tmp_path / "hostvol1"
     _write_proc(proc)
-    _write_progress(host_data_dir)
+    _write_progress(hostvol1)
     db = Database(tmp_path / "test.db")
     db.add_redia_play_record(
         server_id=1, item_id="1", item_name="电影甲",
@@ -96,8 +95,7 @@ async def test_build_system_status_assembly(tmp_path):
         db,
         {},
         proc_root=proc,
-        host_data_dir=host_data_dir,
-        metrics_url="http://127.0.0.1:20241/metrics",
+        hostvol1=hostvol1,
         docker_client=_docker_client(),
         metrics_client=_metrics_client(),
         cpu_count=6,
@@ -106,8 +104,8 @@ async def test_build_system_status_assembly(tmp_path):
     assert payload["host"]["load"]["pct1"] == 50.0
     assert payload["host"]["memory"]["pct"] == 75.0
     assert payload["host"]["uptime_display"].startswith("1 天")
-    assert payload["storage"]["data"]["pct"] == 80.0
-    assert payload["storage"]["data"]["level"] == "warn"
+    assert payload["storage"]["vol1"]["pct"] == 80.0
+    assert payload["storage"]["vol1"]["level"] == "warn"
     assert payload["storage"]["system"]["pct"] == 25.0
     assert payload["containers"]["running_count"] == 3
     assert payload["containers"]["cpu_limit_total_cores"] == 1.0
@@ -115,7 +113,7 @@ async def test_build_system_status_assembly(tmp_path):
     by_name = {item["name"]: item for item in payload["containers"]["items"]}
     assert by_name["Tesee"]["status_label"] == "unhealthy"
     assert by_name["Tesee"]["level"] == "error"
-    assert by_name["oldsvc"]["level"] == "error"
+    assert by_name["tgto123"]["level"] == "error"
     assert payload["extraction"]["fingerprint"]["pct"] == 12.5
     assert payload["extraction"]["fingerprint"]["eta_display"] == "2027-01-20 04:31"
     assert payload["tunnel"]["ha_connections"] == 4
@@ -133,8 +131,7 @@ async def test_build_system_status_degrades_missing_sources(tmp_path):
         db,
         {},
         proc_root=tmp_path / "missing-proc",
-        host_data_dir=tmp_path / "missing-hostdata",
-        metrics_url="http://127.0.0.1:20241/metrics",
+        hostvol1=tmp_path / "missing-hostvol1",
         docker_socket=tmp_path / "missing.sock",
         metrics_client=httpx.AsyncClient(transport=httpx.MockTransport(fail_metrics)),
         statvfs_func=lambda _path: (_ for _ in ()).throw(OSError("no fs")),
@@ -155,13 +152,12 @@ def test_parse_ha_connections():
 
 def test_system_status_endpoint_and_dashboard(tmp_path):
     proc = tmp_path / "proc"
-    host_data_dir = tmp_path / "hostdata"
+    hostvol1 = tmp_path / "hostvol1"
     _write_proc(proc)
-    _write_progress(host_data_dir)
+    _write_progress(hostvol1)
     app = create_app(tmp_path / "data", start_watcher=False)
     app.state.system_status_proc_root = proc
-    app.state.system_status_host_data_dir = host_data_dir
-    app.state.system_status_metrics_url = "http://127.0.0.1:20241/metrics"
+    app.state.system_status_hostvol1 = hostvol1
     app.state.system_status_docker_client = _docker_client()
     app.state.system_status_metrics_client = _metrics_client()
     with TestClient(app) as client:
@@ -176,8 +172,7 @@ def test_system_status_endpoint_and_dashboard(tmp_path):
         payload = api.json()
         for key in ("host", "storage", "containers", "extraction", "tunnel", "app"):
             assert key in payload
-        assert payload["containers"]["cpu_limit_constraint_pct"] is None
-        assert payload["containers"]["cpu_limit_constraint_display"] == "未设置"
+        assert payload["containers"]["cpu_limit_constraint_pct"] == 29
         page = client.get("/")
         assert page.status_code == 200
         assert "当前系统情况" in page.text
@@ -185,12 +180,3 @@ def test_system_status_endpoint_and_dashboard(tmp_path):
         assert "2027-01-20 04:31" in page.text
         assert page.text.count("data-system-single-card") == 1
         assert page.text.index("当前系统情况") < page.text.index("业务概览")
-
-
-def test_cpu_limit_constraint_pct_env(monkeypatch):
-    monkeypatch.delenv("TESEE_CPU_LIMIT_PCT", raising=False)
-    assert cpu_limit_constraint_pct() is None
-    monkeypatch.setenv("TESEE_CPU_LIMIT_PCT", "50")
-    assert cpu_limit_constraint_pct() == 50.0
-    monkeypatch.setenv("TESEE_CPU_LIMIT_PCT", "bad")
-    assert cpu_limit_constraint_pct() is None

@@ -99,8 +99,8 @@ def test_build_status_aggregation(db, settings):
 def test_api_status_endpoint(tmp_path):
     app = create_app(tmp_path / "data", start_watcher=False)
     with TestClient(app, raise_server_exceptions=False) as client:
-        client.post("/setup", data={"username": "admin", "password": "test-password-123",
-                                    "confirm": "test-password-123"}, follow_redirects=False)
+        client.post("/setup", data={"username": "admin", "password": "password123",
+                                    "confirm": "password123"}, follow_redirects=False)
         resp = client.get("/api/status")
         assert resp.status_code == 200
         payload = resp.json()
@@ -165,7 +165,7 @@ def test_unlock_and_transfer_notify_gates(db, settings):
 
 def test_fail_302_notify_gate(db, settings, emby_server, tmp_path):
     strm = tmp_path / "x.strm"
-    strm.write_text("/media/guangya/media/x.mkv", encoding="utf-8")
+    strm.write_text("/CloudNAS/光鸭云盘/media/x.mkv", encoding="utf-8")
     item = {"Name": "测试电影", "Path": str(strm),
             "MediaSources": [{"Id": "ms1", "Path": str(strm)}]}
     cache = DirectUrlCache(db, default_expire=1800)

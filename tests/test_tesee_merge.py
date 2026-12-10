@@ -1,14 +1,14 @@
-"""Tesee 合并专项测试。
+"""Tesee 融入 MyMedia 的合并专项测试。
 
 覆盖融入后才成立的合并语义（Tesee 原测试不覆盖的部分）：
 
 - 解锁门控：auto_unlock=0 / unlock_daily_max=0 / unlock_max_per_run=0
   任一成立即零解锁（与 Tesee 原门控语义一致，且融入后生产默认值为暂停态）；
   门控打开时解锁发生且 tesee_unlock_log 记录 points_before/points_after。
-- 115 同会话：Tesee 异步适配层与秒传同步客户端共用同一份
+- 115 同会话：Tesee 异步适配层与 MyMedia 秒传同步客户端共用同一份
   settings p115_cookie（QR 登录落库、两条路径请求 Cookie 头一致、
   同步客户端以该 cookie 可 check_login 且转存幂等互通）。
-- TG 设置合并：runtime 的 TelegramClient 与主应用 notify（tg_send）
+- TG 设置合并：runtime 的 TelegramClient 与 MyMedia notify（tg_send）
   共用同一份 tg_bot_token / tg_chat_id 设置。
 - 调度默认值：subs 1800s、radar 1200s、每日签到 06:13。
 
@@ -57,8 +57,8 @@ def env(tmp_path):
 # ----------------------------------------------------------------------
 # 解锁门控语义
 # ----------------------------------------------------------------------
-class FakeResourceSite:
-    """命中一条需解锁候选的假资源站客户端（积分 100，解锁扣 5）。"""
+class FakeHDHaven:
+    """命中一条需解锁候选的假 HDHaven 客户端（积分 100，解锁扣 5）。"""
 
     def __init__(self):
         self.unlocks = 0
@@ -95,7 +95,7 @@ class FakeGuangya:
 
 
 def _gating_run(db, settings, **gates):
-    """建一条订阅并跑一轮 SubsEngine（假资源站命中候选）。"""
+    """建一条订阅并跑一轮 SubsEngine（假 HDHaven 命中候选）。"""
     for key, value in gates.items():
         settings.set(key, value)
     rule_id = models.create_rule(
@@ -106,7 +106,7 @@ def _gating_run(db, settings, **gates):
         db, title="醉梦", media_type="tv", tmdb_id="279923",
         rule_id=rule_id, pan_pref="guangya",
     )
-    hdhaven, guangya = FakeResourceSite(), FakeGuangya()
+    hdhaven, guangya = FakeHDHaven(), FakeGuangya()
     notes: list[str] = []
     transfer = TransferEngine(db, settings, clients={"guangya": guangya}, notify=notes.append)
     engine = SubsEngine(
@@ -237,7 +237,7 @@ def test_p115_adapter_and_sync_client_share_one_session(env):
         done = await adapter.poll_qr_login(session.session_id)
         assert done.status == "confirmed"
         result = await adapter.transfer_share(
-            "https://115.com/s/swtest000001?password=test")
+            "https://115.com/s/swnd82q3zx1?password=ua89")
         assert result.ok is True and result.landed_names == ["movie.mkv"]
 
     run(scenario())
@@ -265,7 +265,7 @@ def test_p115_adapter_and_sync_client_share_one_session(env):
     assert sso_calls and sso_calls[-1]["headers"].get("Cookie") == cookie
 
     # 同一会话下同步客户端转存幂等命中（适配层已转存的文件可见）
-    again = sync.transfer_share("swtest000001", "test", "Tesee")
+    again = sync.transfer_share("swnd82q3zx1", "ua89", "Tesee")
     assert again["ok"] is True and again["status"] == "exists"
     sync_cookies = {
         c["headers"].get("Cookie") for c in state["calls"]
@@ -283,14 +283,14 @@ def test_p115_adapter_without_cookie_needs_login(env):
         assert status.ok is False and status.configured is False
         assert status.needs_login is True
         with pytest.raises(ClientError) as excinfo:
-            await adapter.transfer_share("https://115.com/s/swtest000001?password=test")
+            await adapter.transfer_share("https://115.com/s/swnd82q3zx1?password=ua89")
         assert excinfo.value.kind == "auth"
 
     run(scenario())
 
 
 # ----------------------------------------------------------------------
-# TG 设置合并：runtime tg client 与主应用 notify 共用一份设置
+# TG 设置合并：runtime tg client 与 MyMedia notify 共用一份设置
 # ----------------------------------------------------------------------
 def test_tg_settings_shared_between_runtime_and_notify(env):
     db, settings = env
@@ -313,11 +313,11 @@ def test_tg_settings_shared_between_runtime_and_notify(env):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             client = TelegramClient(settings, client=http)
             await client.send_message("tesee hello")
-            # 主应用 watcher 的读取方式：get_secret(tg_bot_token) + get(tg_chat_id)
+            # MyMedia watcher 的读取方式：get_secret(tg_bot_token) + get(tg_chat_id)
             ok = await tg_send(
                 settings.get_secret("tg_bot_token"),
                 settings.get("tg_chat_id"),
-                "tesee hello",
+                "mymedia hello",
                 client=http,
             )
             assert ok is True

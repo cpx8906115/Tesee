@@ -70,11 +70,16 @@ class FakeDouban:
     def __init__(self, items=None, fail=False):
         self._items = items or []
         self._fail = fail
+        self.board_calls = []
 
-    async def hot(self, media_type, limit=20):
+    async def board(self, media_type, board):
+        self.board_calls.append((media_type, board))
         if self._fail:
             raise RuntimeError("豆瓣接口 403")
         return list(self._items)
+
+    async def hot(self, media_type, limit=20):
+        return await self.board(media_type, "hot")
 
 
 class FakeQB:

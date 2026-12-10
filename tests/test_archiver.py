@@ -14,7 +14,7 @@ from app.recognize import Recognition
 from app.tmdb import TMDBMatch
 
 TV_MATCH = TMDBMatch(
-    id=123456, title="示例动画", original_title="Example Animation",
+    id=229192, title="沧元图", original_title="Cang Yuan Tu",
     year=2023, media_type="tv", genre_ids=[16], origin_country=["CN"],
 )
 MOVIE_MATCH = TMDBMatch(
@@ -43,7 +43,7 @@ def _task(tmp_path, **overrides):
 
 def _rec(match, season=1, episode=107):
     return Recognition(
-        parsed=parse_filename("示例动画 第107集.mkv"),
+        parsed=parse_filename("沧元图 第107集.mkv"),
         match=match,
         confidence=1.0 if match else 0.0,
         season=season,
@@ -52,7 +52,7 @@ def _rec(match, season=1, episode=107):
     )
 
 
-def _source(tmp_path, name="示例动画 第107集.mkv", subdir=""):
+def _source(tmp_path, name="沧元图 第107集.mkv", subdir=""):
     folder = Path(tmp_path / "watch" / subdir)
     folder.mkdir(parents=True, exist_ok=True)
     src = folder / name
@@ -66,7 +66,7 @@ def test_video_exts():
 
 def test_build_relpath_tv():
     rel = build_target_relpath(TV_MATCH, 1, 107, ".mkv", "动漫")
-    assert rel == "动漫/示例动画 (2023) {tmdb-123456}/Season 1/示例动画.S01E107.mkv"
+    assert rel == "动漫/沧元图 (2023) {tmdb-229192}/Season 1/沧元图.S01E107.mkv"
 
 
 def test_build_relpath_movie():
@@ -100,7 +100,7 @@ def test_archive_success_and_strm(tmp_path):
     target = Path(result["target_path"])
     assert target.exists()
     assert target.read_bytes() == b"fake-video"
-    assert str(target).endswith("动漫/示例动画 (2023) {tmdb-123456}/Season 1/示例动画.S01E107.mkv")
+    assert str(target).endswith("动漫/沧元图 (2023) {tmdb-229192}/Season 1/沧元图.S01E107.mkv")
     strm = Path(result["strm_path"])
     assert strm.exists()
     assert strm.read_text(encoding="utf-8") == str(target)
@@ -123,8 +123,8 @@ def test_archive_conflict_skipped(tmp_path):
     task = _task(tmp_path)
     src = _source(tmp_path)
     existing = (
-        tmp_path / "media" / "动漫" / "示例动画 (2023) {tmdb-123456}"
-        / "Season 1" / "示例动画.S01E107.mkv"
+        tmp_path / "media" / "动漫" / "沧元图 (2023) {tmdb-229192}"
+        / "Season 1" / "沧元图.S01E107.mkv"
     )
     existing.parent.mkdir(parents=True)
     existing.write_bytes(b"original")
@@ -139,7 +139,7 @@ def test_archive_dry_run_no_touch(tmp_path):
     src = _source(tmp_path)
     result = archive_file(task, src, _rec(TV_MATCH), None)
     assert result["status"] == "dry_run"
-    assert result["target_path"].endswith("示例动画.S01E107.mkv")
+    assert result["target_path"].endswith("沧元图.S01E107.mkv")
     assert src.exists()
     assert not Path(result["target_path"]).exists()
     assert not Path(result["strm_path"]).exists()
@@ -193,12 +193,12 @@ def test_rename_archived_file_moves_media_and_strm(tmp_path):
     old_strm = Path(archived["strm_path"])
 
     corrected = TMDBMatch(
-        id=999001, title="示例动画修正", original_title="Example Animation",
+        id=999001, title="沧元图修正", original_title="Cang Yuan Tu",
         year=2023, media_type="tv", genre_ids=[16], origin_country=["CN"],
     )
     plan = plan_rename_archived_file(task, _archived_history(archived), corrected, 1, 108)
     assert plan["status"] == "ready"
-    assert plan["target_path"].endswith("动漫/示例动画修正 (2023) {tmdb-999001}/Season 1/示例动画修正.S01E108.mkv")
+    assert plan["target_path"].endswith("动漫/沧元图修正 (2023) {tmdb-999001}/Season 1/沧元图修正.S01E108.mkv")
 
     result = rename_archived_file(task, _archived_history(archived), corrected, 1, 108)
     assert result["status"] == "success"
@@ -220,12 +220,12 @@ def test_rename_archived_file_conflict_and_unchanged(tmp_path):
     assert unchanged["status"] == "unchanged"
 
     corrected = TMDBMatch(
-        id=999001, title="示例动画修正", year=2023,
+        id=999001, title="沧元图修正", year=2023,
         media_type="tv", genre_ids=[16], origin_country=["CN"],
     )
     conflict = (
-        tmp_path / "media" / "动漫" / "示例动画修正 (2023) {tmdb-999001}"
-        / "Season 1" / "示例动画修正.S01E108.mkv"
+        tmp_path / "media" / "动漫" / "沧元图修正 (2023) {tmdb-999001}"
+        / "Season 1" / "沧元图修正.S01E108.mkv"
     )
     conflict.parent.mkdir(parents=True)
     conflict.write_bytes(b"existing")

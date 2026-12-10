@@ -743,6 +743,18 @@ class BotRunner:
             log.exception("TG 回复发送失败")
 
     async def _handle_message(self, message: dict, ctx: Any):
+        # 收链接转存机器人（启用时优先接管私聊链接消息；命令与
+        # 未启用时保持原有按钮流程）
+        link_bot = self.services.get("link_bot")
+        if link_bot is not None:
+            try:
+                if link_bot.enabled():
+                    handled = await link_bot.handle_message(
+                        message, self._reply)
+                    if handled:
+                        return
+            except Exception:
+                log.exception("TG 收链接处理失败，回落原流程")
         sender = message.get("from") or {}
         if not self.tg.is_allowed(sender.get("id")):
             return  # 非白名单静默忽略
@@ -872,6 +884,12 @@ class BotRunner:
         except (TypeError, ValueError):
             offset = 0
         updates = await self.tg.get_updates(offset=offset or None, timeout=timeout)
+        link_bot = self.services.get("link_bot")
+        if link_bot is not None:
+            try:
+                link_bot.note_poll()
+            except Exception:
+                pass
         for update in updates:
             await self.handle_update(update)
         return len(updates)

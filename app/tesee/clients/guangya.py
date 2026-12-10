@@ -61,6 +61,7 @@ except Exception:  # pragma: no cover - 核心层未就绪时的兜底（字段�
         size: int = 0
         is_dir: bool = False
         parent_id: str = ""
+        modified: float = 0.0
         raw: dict = field(default_factory=dict)
 
     @dataclass
@@ -94,12 +95,15 @@ except Exception:  # pragma: no cover - 核心层未就绪时的兜底（字段�
             self.min_interval = max(0.0, float(min_interval))
             self._last = 0.0
             self._lock: asyncio.Lock | None = None
+            self._lock_loop: Any = None
 
         async def acquire(self) -> None:
             if self.min_interval <= 0:
                 return
-            if self._lock is None:
+            loop = asyncio.get_running_loop()
+            if self._lock is None or self._lock_loop is not loop:
                 self._lock = asyncio.Lock()
+                self._lock_loop = loop
             async with self._lock:
                 now = time.monotonic()
                 wait = self._last + self.min_interval - now
@@ -238,19 +242,38 @@ def _extract_list(body: Any) -> list[dict]:
 def _entry_from_share(raw: dict, parent_id: str = "") -> FileEntry:
     fid = str(_first(raw, "fid", "fileId", "id", "resId", default="") or "")
     name = str(_first(raw, "file_name", "fileName", "name", "title", default="") or "")
+    # resType: 1=文件 2=文件夹；fileType 是文件类别（2=视频），不能判目录
+    # （2026-12-10 实测 mkv 条目 resType=1/fileType=2，曾被误判为目录）。
     is_dir = (_truthy(_first(raw, "dir", "isDir", "isFolder", "folder", default=False))
-              or _as_int(raw.get("resType"), 0) == 2 or _as_int(raw.get("fileType"), 0) == 2)
+              or _as_int(raw.get("resType"), 0) == 2)
     size = _as_int(_first(raw, "fileSize", "size", "file_size", default=0), 0)
     return FileEntry(id=fid, name=name, size=size, is_dir=is_dir, parent_id=parent_id, raw=raw)
+
+
+def _parse_modified(raw: dict) -> float:
+    """从条目原始字段提取修改时间（秒级 epoch；毫秒自动折算；无则 0）。"""
+    value = _first(raw, "updateTime", "modifyTime", "lastModifyTime",
+                   "modifiedTime", "mtime", "update_time", default=None)
+    if value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if number > 1e12:  # 毫秒
+        number /= 1000.0
+    return number if number > 0 else 0.0
 
 
 def _entry_from_own(raw: dict, parent_id: str = "") -> FileEntry:
     fid = str(_first(raw, "fileId", "fid", "id", "resId", default="") or "")
     name = str(_first(raw, "fileName", "file_name", "name", "title", default="") or "")
-    is_dir = _as_int(raw.get("resType"), 0) == 2 or _as_int(raw.get("fileType"), 0) == 2
+    # resType: 1=文件 2=文件夹；fileType 是文件类别（2=视频），不能判目录。
+    is_dir = _as_int(raw.get("resType"), 0) == 2
     size = _as_int(_first(raw, "fileSize", "size", "file_size", default=0), 0)
     return FileEntry(id=fid, name=name, size=size, is_dir=is_dir,
-                     parent_id=str(_first(raw, "parentId", default=parent_id) or parent_id), raw=raw)
+                     parent_id=str(_first(raw, "parentId", default=parent_id) or parent_id),
+                     modified=_parse_modified(raw), raw=raw)
 
 
 def parse_guangya_link(link: Any) -> tuple[str, str]:
@@ -329,13 +352,36 @@ class GuangyaClient:
         self._own_client = client is None
         self.client = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout), transport=transport,
                                                   follow_redirects=True, trust_env=False)
-        self._serial_lock = asyncio.Lock()
+        # 锁按事件循环惰性创建：同一客户端会被主应用循环（播放/归档）
+        # 与 Tesee 专属线程循环（转存/订阅）共用，asyncio.Lock 跨循环
+        # 竞争会抛 "bound to a different event loop"。
+        self._locks: dict[str, tuple[Any, asyncio.Lock]] = {}
         self._limiter = RateLimiter(_sget_float(settings, "guangya_min_interval_sec", 0.35))
-        self._refresh_lock = asyncio.Lock()
+        # access_token 内存缓存：避免每次请求都读设置（解密）；
+        # 最长缓存 60 秒，外部改写令牌后至多 60 秒内生效，
+        # 401 时刷新路径会强制重读。
+        self._token_cache: tuple[str, float] = ("", 0.0)
         self._qr_sessions: dict[str, dict] = {}
         self._sms_sessions: dict[str, dict] = {}
         self._device_id = ""
         self._smid = ""
+
+    def _loop_lock(self, name: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        current = self._locks.get(name)
+        if current is None or current[0] is not loop:
+            lock = asyncio.Lock()
+            self._locks[name] = (loop, lock)
+            return lock
+        return current[1]
+
+    @property
+    def _serial_lock(self) -> asyncio.Lock:  # type: ignore[override]
+        return self._loop_lock("serial")
+
+    @property
+    def _refresh_lock(self) -> asyncio.Lock:  # type: ignore[override]
+        return self._loop_lock("refresh")
 
     async def aclose(self) -> None:
         if self._own_client:
@@ -413,12 +459,21 @@ class GuangyaClient:
             "smid": self._smid_value(),
         }
         if auth and not anonymous:
-            token = self._access_token()
+            token = self._access_token_cached()
             if token:
                 headers["authorization"] = f"Bearer {token}"
         return headers
 
     # -- 令牌存取 ---------------------------------------------------------
+    def _access_token_cached(self) -> str:
+        """内存缓存的 access_token（60 秒）；过期或为空时重读设置。"""
+        token, until = self._token_cache
+        if token and time.monotonic() < until:
+            return token
+        token = self._access_token()
+        self._token_cache = (token, time.monotonic() + 60.0)
+        return token
+
     def _access_token(self) -> str:
         return (_sget(self.settings, "guangya_access_token", "", secret=True)
                 or _sget(self.settings, "guangya_token", "", secret=True))
@@ -435,6 +490,7 @@ class GuangyaClient:
             _sset(self.settings, "guangya_refresh_token", refresh_token, secret=True)
         ttl = _as_int(expires_in, 7200) or 7200
         _sset(self.settings, "guangya_token_expires_at", str(int(time.time() + ttl)))
+        self._token_cache = (access_token, time.monotonic() + 60.0)
 
     def _token_expires_at(self) -> float:
         # JWT exp 优先（设置页粘贴的 token 没有本地过期记录，以 JWT 为准）
@@ -698,17 +754,20 @@ class GuangyaClient:
             raise _err("network", "光鸭令牌刷新失败，请稍后重试", status_code=status_code)
 
     async def ensure_token(self) -> str:
-        """确保 access_token 可用：过期前 5 分钟主动刷新。"""
-        access = self._access_token()
-        refresh = self._refresh_token_value()
-        if not access and not refresh:
+        """确保 access_token 可用：过期前 5 分钟主动刷新。
+
+        令牌有效时走内存缓存快路径（60 秒内不重读设置）；刷新
+        失败的 401 由 _api_post 的 retry_auth 兜底强制刷新。
+        """
+        access = self._access_token_cached()
+        if access:
+            expires_at = self._token_expires_at()
+            if not expires_at or expires_at - time.time() > 300:
+                return access
+            return await self.refresh_token()
+        if not self._refresh_token_value():
             raise _err("not_configured", "光鸭尚未登录，请先扫码登录")
-        if not access:
-            return await self.refresh_token()
-        expires_at = self._token_expires_at()
-        if expires_at and expires_at - time.time() <= 300:
-            return await self.refresh_token()
-        return access
+        return await self.refresh_token()
 
     # -- 分享（匿名） -------------------------------------------------------
     async def _share_summary(self, share_id: str) -> bool:
@@ -781,22 +840,30 @@ class GuangyaClient:
         text = str(parent_id or "")
         return "" if text in ("0", "/", "root") else text
 
-    async def list_dir(self, parent_id: str = "") -> list[FileEntry]:
-        """列个人盘目录（page 从 0 起，聚合全部分页）。"""
+    async def list_dir_page(
+        self, parent_id: str = "", page: int = 0, page_size: int = 100,
+    ) -> tuple[list[FileEntry], int]:
+        """列个人盘目录单页：返回 (条目, 总数)。供按名查找时早停分页。"""
         await self.ensure_token()
         parent = self._normalize_parent(parent_id)
+        payload = await self._api_post(
+            "/userres/v1/file/get_file_list",
+            {"parentId": parent, "page": int(page), "pageSize": int(page_size),
+             "orderBy": 3, "sortType": 1, "clientId": CLIENT_ID})
+        items = _extract_list(payload)
+        entries = [_entry_from_own(item, parent) for item in items]
+        total = _as_int(_first(payload.get("data") or {}, "total", default=0), 0)
+        return entries, total
+
+    async def list_dir(self, parent_id: str = "") -> list[FileEntry]:
+        """列个人盘目录（page 从 0 起，聚合全部分页）。"""
         entries: list[FileEntry] = []
         page = 0
         page_size = 100
         while True:
-            payload = await self._api_post(
-                "/userres/v1/file/get_file_list",
-                {"parentId": parent, "page": page, "pageSize": page_size, "orderBy": 3,
-                 "sortType": 1, "clientId": CLIENT_ID})
-            items = _extract_list(payload)
-            entries.extend(_entry_from_own(item, parent) for item in items)
-            total = _as_int(_first(payload.get("data") or {}, "total", default=0), 0)
-            if len(items) < page_size or (total and len(entries) >= total):
+            batch, total = await self.list_dir_page(parent_id, page, page_size)
+            entries.extend(batch)
+            if len(batch) < page_size or (total and len(entries) >= total):
                 break
             page += 1
             if page > 100:
@@ -861,6 +928,65 @@ class GuangyaClient:
                 raise _err("invalid", f"光鸭目录「{segment}」创建后未能确认")
         assert current is not None
         return current
+
+    # -- 文件操作（移动/重命名/删除） --------------------------------------
+    async def _wait_task_if_any(self, payload: dict, action: str) -> None:
+        """响应带 taskId 时轮询到终态；失败/超时抛错（调用方再列表核实）。"""
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        task_id = str(_first(data, "taskId", "task_id", default="") or "")
+        if not task_id:
+            return
+        outcome = await self._poll_task(task_id)
+        if outcome != "done":
+            raise _err("network", f"光鸭{action}任务未完成（{outcome}）")
+
+    async def move_file(self, file_id: str, target_parent_id: str) -> None:
+        """移动文件/目录到目标目录（``/file/move_file``，异步任务轮询）。
+
+        接口族与 AList GuangYaPan 驱动一致（create_dir/delete_file/
+        rename 同族）；部署后须经对照校验实测。业务错误由 _api_post
+        分类抛出（auth/throttle/invalid/network），调用方应再列表核实
+        落点，避免「接口报成功但未落盘」。
+        """
+        await self.ensure_token()
+        # 目标目录字段名是 parentId（2026-12-10 实测：targetParentId 会被
+        # 接口忽略、文件被移到根目录）
+        payload = await self._api_post(
+            "/nd.bizuserres.s/v1/file/move_file",
+            {"fileIds": [str(file_id or "")],
+             "parentId": self._normalize_parent(target_parent_id)})
+        await self._wait_task_if_any(payload, "移动")
+
+    async def rename_file(self, file_id: str, new_name: str) -> None:
+        """重命名文件/目录（``/file/rename``）。"""
+        name = str(new_name or "").strip()
+        if not name:
+            raise _err("invalid", "光鸭重命名目标名为空")
+        await self.ensure_token()
+        payload = await self._api_post(
+            "/nd.bizuserres.s/v1/file/rename",
+            {"fileId": str(file_id or ""), "newName": name})
+        await self._wait_task_if_any(payload, "重命名")
+
+    async def delete_file(self, file_id: str) -> None:
+        """删除文件/目录（``/file/delete_file``，异步任务轮询）。"""
+        await self.ensure_token()
+        payload = await self._api_post(
+            "/nd.bizuserres.s/v1/file/delete_file",
+            {"fileIds": [str(file_id or "")]})
+        await self._wait_task_if_any(payload, "删除")
+
+    async def download_text(self, file_id: str,
+                            max_bytes: int = 65536) -> str:
+        """下载小文本文件内容（STRM 等）：取直链后 GET，截断到 max_bytes。"""
+        url, _ttl = await self.direct_url(file_id)
+        response = await self._raw_request("GET", url)
+        if response.status_code >= 400:
+            raise _err("network",
+                       f"光鸭文件下载失败（HTTP {response.status_code}）",
+                       status_code=response.status_code)
+        return response.content[:max_bytes].decode(
+            "utf-8", errors="replace").strip()
 
     # -- 转存 -------------------------------------------------------------
     async def _poll_task(self, task_id: str, timeout_sec: float = 60.0) -> str:

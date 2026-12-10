@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% from "media_card.html" import media_card %}
+{% block title %}媒体库 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">媒体库</h1>
+  <a class="btn btn-sm" href="/settings#media-server">媒体服务端设置</a>
+</div>
+{% if not ms_ready %}
+<div class="flash flash-warn">媒体服务端运行时未就绪：以下为已入库数据的浏览视图，播放与扫描需启用媒体服务端并重启 Tesee 后可用。</div>
+{% endif %}
+{% if ms_error %}<div class="flash flash-err" role="alert">{{ ms_error }}</div>{% endif %}
+
+{% if libraries %}
+<div class="media-lib-cards" aria-label="媒体库列表">
+  {% for lib in libraries %}
+  <a class="media-lib-card" href="/media/libraries/{{ lib.id }}">
+    <span class="media-lib-name">{{ lib.name }}</span>
+    <span class="media-lib-meta"><span class="badge badge-muted">{{ lib.lib_type_label }}</span> {{ lib.item_count if lib.item_count is not none else "—" }} 个条目</span>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card">
+  {{ empty_state("尚无媒体库", "在设置中心添加一个指向 STRM 库目录的媒体库并扫描后，这里会显示海报墙。", action_href="/settings#media-server", action_label="去添加媒体库", icon="film") }}
+</div>
+{% endif %}
+
+{% if resume %}
+<section class="card media-section" aria-label="继续观看">
+  <h2>继续观看</h2>
+  <div class="media-row">
+    {% for item in resume %}{{ media_card(item) }}{% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{% if recent %}
+<section class="card media-section" aria-label="最近添加">
+  <h2>最近添加</h2>
+  <div class="media-grid">
+    {% for item in recent %}{{ media_card(item) }}{% endfor %}
+  </div>
+</section>
+{% elif libraries %}
+<section class="card media-section" aria-label="最近添加">
+  <h2>最近添加</h2>
+  {{ empty_state("暂无条目", "媒体库扫描完成后，新条目会显示在这里。", action_href="/settings#media-server", action_label="去扫描媒体库", icon="film", small=true) }}
+</section>
+{% endif %}
+{% endblock %}

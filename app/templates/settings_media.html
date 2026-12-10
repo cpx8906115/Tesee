@@ -7,6 +7,8 @@
              placeholder="{% if tmdb_set %}已设置（留空不修改）{% else %}未设置，请输入 TMDB API Key{% endif %}">
     </label>
 
+    <details class="settings-advanced">
+      <summary>高级：外部 Emby 连接（订阅存在性检查等）</summary>
     <h3 data-search="Emby">Emby</h3>
     <div class="form-grid">
       <label data-search="emby_url Emby 地址">Emby 地址<input name="emby_url" value="{{ emby_url }}" placeholder="http://127.0.0.1:8096"></label>
@@ -15,6 +17,7 @@
       <input name="emby_api_key" type="password" autocomplete="off"
              placeholder="{% if emby_set %}已设置（留空不修改）{% else %}未设置，请输入 Emby API Key{% endif %}">
     </label>
+    </details>
 
     <h3 data-search="AI 识别">AI 识别</h3>
     <div class="form-grid">
@@ -26,6 +29,8 @@
              placeholder="{% if ai_set %}已设置（留空不修改）{% else %}未设置，请输入 AI API Key{% endif %}">
     </label>
 
+    <details class="settings-advanced">
+      <summary>高级：字幕补全（OpenSubtitles）</summary>
     <h3 data-search="字幕补全（OpenSubtitles）">字幕补全（OpenSubtitles）</h3>
     <div class="form-grid">
       <label data-search="subtitle_provider 字幕源 OpenSubtitles（已实现） 射手网（预留接口，未实现）">字幕源
@@ -53,6 +58,7 @@
       <label data-search="subtitle_auto_hour 自动补全时刻（小时）">自动补全时刻（小时）<input name="subtitle_auto_hour" type="number" min="0" max="23" value="{{ subtitle_auto_hour }}"></label>
       <label data-search="subtitle_interval_sec 条目间隔（秒）">条目间隔（秒）<input name="subtitle_interval_sec" value="{{ subtitle_interval_sec }}"></label>
     </div>
+    </details>
 
     <h3 data-search="发现">发现</h3>
     <label class="check" data-search="mp_discover_douban_enabled 启用豆瓣热门榜单（失败时自动降级只显示 TMDB）"><input type="checkbox" name="mp_discover_douban_enabled" value="1" {% if mp_discover_douban_enabled %}checked{% endif %}> 启用豆瓣热门榜单（失败时自动降级只显示 TMDB）</label>

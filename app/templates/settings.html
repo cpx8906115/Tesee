@@ -11,6 +11,11 @@
 .settings-anchor-bar a:hover,.settings-anchor-bar a:focus{color:var(--text);text-decoration:none}
 .settings-section{scroll-margin-top:76px}
 .settings-section>h2{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.settings-group{scroll-margin-top:76px;margin:0 0 8px}
+.settings-group-title{font-size:15px;margin:22px 2px 10px;padding:0 2px;color:var(--muted);letter-spacing:.04em}
+.settings-advanced{margin:14px 0;border:1px dashed var(--border);border-radius:10px;padding:10px 14px}
+.settings-advanced>summary{cursor:pointer;font-weight:600;color:var(--muted);padding:2px 0}
+.settings-advanced[open]>summary{margin-bottom:8px}
 .pan-status{margin:0 0 10px}
 .qr-svg-wrap{display:inline-block;background:var(--qr-bg);padding:10px;border-radius:10px;line-height:0;margin-top:10px}
 @media (max-width:860px){.settings-section{scroll-margin-top:64px}.settings-anchor-bar{top:0}}
@@ -48,28 +53,51 @@
 </div>
 
 <nav class="settings-anchor-bar" aria-label="设置分组导航">
-  <a href="#security">账户与安全</a>
-  <a href="#pan-accounts">网盘账号</a>
-  <a href="#media">媒体服务</a>
-  <a href="#downloader">下载器</a>
-  <a href="#notify">通知</a>
-  <a href="#playback">播放</a>
-  <a href="#subs">订阅</a>
-  <a href="#license">授权</a>
-  <a href="#system">系统</a>
+  <a href="#group-common">常用</a>
+  <a href="#group-notify">通知</a>
+  <a href="#group-media">媒体服务端</a>
+  <a href="#group-transfer">网盘与转存</a>
+  <a href="#group-subs">订阅与发现</a>
+  <a href="#group-system">系统与维护</a>
 </nav>
 
-{% include "settings_security.html" %}
-{% include "settings_pan.html" %}
-{% include "settings_media.html" %}
-{% include "settings_downloader.html" %}
-{% include "settings_notify.html" %}
-{% include "settings_playback.html" %}
-{% include "settings_subs.html" %}
-{% include "settings_license.html" %}
-{% include "settings_system.html" %}
+<div class="settings-group" id="group-common">
+  <h2 class="settings-group-title">常用</h2>
+  {% include "settings_pan.html" %}
+  {% include "settings_media_server.html" %}
+</div>
 
-<script src="/static/settings.js?v=20261209-2"></script>
+<div class="settings-group" id="group-notify">
+  <h2 class="settings-group-title">通知</h2>
+  {% include "settings_notify.html" %}
+</div>
+
+<div class="settings-group" id="group-media">
+  <h2 class="settings-group-title">媒体服务端</h2>
+  {% include "settings_media.html" %}
+  {% include "settings_playback.html" %}
+</div>
+
+<div class="settings-group" id="group-transfer">
+  <h2 class="settings-group-title">网盘与转存</h2>
+  {% include "settings_archive_trigger.html" %}
+  {% include "settings_staging.html" %}
+  {% include "settings_downloader.html" %}
+</div>
+
+<div class="settings-group" id="group-subs">
+  <h2 class="settings-group-title">订阅与发现</h2>
+  {% include "settings_subs.html" %}
+</div>
+
+<div class="settings-group" id="group-system">
+  <h2 class="settings-group-title">系统与维护</h2>
+  {% include "settings_security.html" %}
+  {% include "settings_license.html" %}
+  {% include "settings_system.html" %}
+</div>
+
+<script src="/static/settings.js?v=20261210-7"></script>
 <script>
 (function () {
   "use strict";

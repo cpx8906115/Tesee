@@ -12,9 +12,9 @@ def test_xianni_s01e170():
     assert p.source == "WEB-DL"
 
 
-def test_exampleanimation_ep107():
-    p = parse_filename("ExampleAnimation.EP107.2160p.WEB-DL.H.265.mkv")
-    assert p.title == "ExampleAnimation"
+def test_cangyuantu_ep107():
+    p = parse_filename("CangYuanTu.EP107.2160p.WEB-DL.H.265.mkv")
+    assert p.title == "CangYuanTu"
     assert p.season == 1
     assert p.episode == 107
     assert p.media_type_hint == "tv"
@@ -22,9 +22,9 @@ def test_exampleanimation_ep107():
     assert p.source == "WEB-DL"
 
 
-def test_exampleanimation_cn_episode_4k():
-    p = parse_filename("示例动画 第107集 4K.mkv")
-    assert p.title == "示例动画"
+def test_cangyuantu_cn_episode_4k():
+    p = parse_filename("沧元图 第107集 4K.mkv")
+    assert p.title == "沧元图"
     assert p.season == 1
     assert p.episode == 107
     assert p.resolution == "2160p"
@@ -105,8 +105,8 @@ def test_cn_season_episode():
 
 
 def test_pure_cn_no_episode():
-    p = parse_filename("示例动画.mkv")
-    assert p.title == "示例动画"
+    p = parse_filename("沧元图.mkv")
+    assert p.title == "沧元图"
     assert p.season is None
     assert p.episode is None
     assert p.year is None
@@ -114,8 +114,8 @@ def test_pure_cn_no_episode():
 
 
 def test_cn_title_trailing_episode_number():
-    p = parse_filename("示例动画107.mkv")
-    assert p.title == "示例动画"
+    p = parse_filename("沧元图107.mkv")
+    assert p.title == "沧元图"
     assert p.episode == 107
     assert p.season == 1
     assert p.media_type_hint == "tv"
@@ -181,15 +181,15 @@ def test_hdtv_source():
 
 
 def test_release_group_bracket_middle():
-    p = parse_filename("示例动画 [XXX] S01E107 1080p.mkv")
-    assert p.title == "示例动画"
+    p = parse_filename("沧元图 [XXX] S01E107 1080p.mkv")
+    assert p.title == "沧元图"
     assert p.episode == 107
     assert p.release_group == "XXX"
 
 
 def test_bracket_resolution_kept():
-    p = parse_filename("示例动画 [1080p] 第107集.mkv")
-    assert p.title == "示例动画"
+    p = parse_filename("沧元图 [1080p] 第107集.mkv")
+    assert p.title == "沧元图"
     assert p.episode == 107
     assert p.resolution == "1080p"
     assert p.release_group is None
@@ -214,14 +214,14 @@ def test_raw_preserved():
 
 
 def test_extract_hint_simple():
-    hint = extract_tmdb_hint("/media/示例动画 (2023) {tmdb-123456}/Season 1/a.mkv")
-    assert hint == {"tmdb_id": 123456, "media_type": None, "season": None}
+    hint = extract_tmdb_hint("/media/沧元图 (2023) {tmdb-229192}/Season 1/a.mkv")
+    assert hint == {"tmdb_id": 229192, "media_type": None, "season": None}
 
 
 def test_extract_hint_bracket():
-    hint = extract_tmdb_hint("/media/{[tmdbid=654321;type=tv;s=1]}/a.mkv")
-    assert hint == {"tmdb_id": 654321, "media_type": "tv", "season": 1}
+    hint = extract_tmdb_hint("/media/{[tmdbid=223911;type=tv;s=1]}/a.mkv")
+    assert hint == {"tmdb_id": 223911, "media_type": "tv", "season": 1}
 
 
 def test_extract_hint_none():
-    assert extract_tmdb_hint("/media/示例动画/a.mkv") is None
+    assert extract_tmdb_hint("/media/沧元图/a.mkv") is None

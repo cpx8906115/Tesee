@@ -29,13 +29,14 @@ Non-goals:
 
 ## 2. System overview
 
-Tesee is a Python application built on FastAPI. A single process serves two
+Tesee is a Python application built on FastAPI. A single process serves three
 HTTP listeners and runs all background schedulers:
 
 | Listener | Role |
 |---|---|
 | Administration (`8120` by default) | Login, dashboard, settings, task management, JSON status APIs, health check. |
 | Playback proxy (`8131` by default) | Reverse proxy in front of Emby; resolves cloud-drive direct links for STRM items and answers with a redirect, or proxies the stream as a fallback. |
+| Media server (`8140` by default) | Built-in Emby-protocol-compatible media server: libraries, items, images, playback info with direct-link streaming, progress, and refresh notifications for Emby clients. |
 
 All durable state lives in one data directory: a SQLite database plus a
 key file used to encrypt stored secrets. Everything else — tasks,
@@ -58,13 +59,16 @@ and notification helpers.
 | Area | Responsibility |
 |---|---|
 | Web shell (`app/main.py`, templates, static assets) | Application startup, authentication guard, page rendering, the shared layout (sidebar, status bar), error pages, and the health endpoint. |
-| Settings (`app/config.py`, `app/settings_center.py`) | The settings store (plain and encrypted values), the eight-group Settings Center, validation, export/import with snapshots and rollback, and the change-audit trail. |
+| Settings (`app/config.py`, `app/settings_center.py`) | The settings store (plain and encrypted values), the six-group Settings Center (advanced options folded), validation, export/import with snapshots and rollback, and the change-audit trail. |
 | Archiving (`app/parser.py`, `app/tmdb.py`, `app/ai.py`, `app/recognize.py`, `app/archiver.py`, `app/watcher.py`) | Filename parsing, TMDB matching, optional AI parsing, the recognition pipeline, target-path generation and file moves, STRM generation, directory watching, and per-file history. |
 | STRM sync (`app/syncer.py`) | Recursive media scans, STRM mirroring and reuse, metadata copying, orphan detection, run records, and scheduling (manual, interval, archive-triggered). |
 | 115 rapid transfer (`app/rapid.py`, `app/clients/`, hashing and code helpers) | QR login session, streaming hash computation, rapid-upload checks, chunked-upload fallback, rapid-code import/export, recycle-bin and empty-folder cleanup. |
 | Subscriptions (`app/tesee/`) | Subscription and rule models, episode tracking, candidate scoring, source clients (resource sources, drives, radar, messaging), the unlock/transfer/check-in engines, retry handling, briefings, and its scheduler. |
 | Playback proxy (`app/redia/`) | Proxy server entries, the reverse-proxy listener, Emby item resolution, drive direct-link drivers, link caching, user-agent strategy, and playback records. |
 | Discovery and assistance (`app/mp/`) | Discovery charts and their cache, subtitle completion, qBittorrent integration and download archiving, missing-episode library scans, and the AI assistant with its tool allowlist. |
+| Media server (`app/mediaserver/`) | The Emby-protocol API and web poster wall, the multi-root library scanner (mount and drive-API roots with per-directory snapshot caches), TMDB metadata and cast scraping, image sizing/WebP maintenance, the Emby importer, and scheduled incremental scans. |
+| Drive-API archiving (`app/archive_trigger.py`, `app/p115_archive.py`, `app/guangya_archive.py`, `app/staging_uploader.py`, `app/hdhaven_direct.py`) | Archive triggering (webhook receiver plus API polling), API-native 115/Guangya archiving, staging-folder rapid upload, and resource-site direct unlock-and-transfer. |
+| Maintenance (`app/maintenance.py`) | Daily log rotation, retention-based history/cache cleanup, and image-statistics cache refresh. |
 | Status and system views (`app/status.py`, `app/system_status.py`) | The aggregated per-group status behind the status bar and sidebar dots, and the dashboard system card (host, storage, containers where available). |
 | Cross-cutting (`app/db.py`, `app/crypto.py`, `app/notify.py`, `app/logredact.py`, `app/http_pool.py`, cache helpers) | Schema and queries, secret encryption, Emby refresh and Telegram notification, log redaction, shared HTTP connection pooling, and small in-process caches. |
 
@@ -439,3 +443,38 @@ core pipelines:
   workflow-YAML validation) and, on `v*` tags, builds and publishes
   `linux/amd64` + `linux/arm64` images to GHCR
   (`.github/workflows/docker.yml`).
+
+## 13. Media server and API-native operation (v1.3.0)
+
+The media server (`app/mediaserver/`) is a self-contained Emby-protocol
+implementation. Items live in `ms_*` tables; persons reuse the item table
+with `type='person'` and link through `ms_item_people`, so Emby `People`
+arrays, `/Persons` search, and person filmographies share one model.
+Libraries carry a JSON list of root paths; the scanner runs a per-root
+pipeline (list → upsert) and finalises deletions only after all roots,
+so cross-root series merge correctly and a failed root never deletes
+stock. Drive-API roots (115, Guangya) list through the drives' APIs
+with per-directory snapshot caches: a directory whose version signal
+(or, when the API reports no signal, entry signature) is unchanged is
+reused with zero requests; snapshots force a re-list after 30 days,
+and no-signal directories re-list after one hour. API roots require
+two consecutive absences before an item is deleted.
+
+Playback reuses the proxy's direct-link drivers: `PlaybackInfo`
+pre-resolves the current and next episode into the link cache, and the
+stream endpoint answers 302 to the drive CDN, so video bytes never
+transit the NAS. Archiving mirrors the same API-native design: the
+115/Guangya archive paths list, move, rename, and verify through the
+drives' APIs (writing the STRM locally first and rolling it back on
+failure), the staging uploader rapid-uploads organised downloads from
+a local folder, and the archive trigger polls drive APIs for changes
+when no mount exists. Resource-site direct transfer resolves a link,
+slug, or post text to a candidate, gates unlocking on a configurable
+point cap, and reuses the transfer engine and archive trigger.
+
+Image handling stores TMDB artwork at display sizes (poster w500,
+backdrop w1280, stills w300; a compact w342/w780 tier is available),
+optionally converts to WebP when smaller, and can scan for and delete
+orphan image files with an on-disk manifest. The license gate gains a
+`media` feature bit; license mode is decided only by constructor
+parameters — the former environment-variable bypass was removed.

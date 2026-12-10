@@ -99,6 +99,13 @@ class P115Drive:
 
     name = "115"
 
+    #: 目录列表缓存 TTL（秒）：路径解析的逐段列目录先查内存。
+    DIR_CACHE_TTL = 600.0
+    #: 路径 -> FileRef 缓存 TTL（秒）：重复播放同集免逐段解析。
+    REF_CACHE_TTL = 1800.0
+    #: 登录校验结果缓存 TTL（秒）：有效期内 check_login 不发请求。
+    LOGIN_CACHE_TTL = 300.0
+
     def __init__(self, settings: Any, transport: httpx.BaseTransport | None = None,
                  timeout: float = 20.0) -> None:
         self.settings = settings
@@ -111,6 +118,11 @@ class P115Drive:
         except Exception:
             pass
         self._throttle = SerialThrottle(interval)
+        self._dir_cache: dict[str, tuple[float, list[DriveEntry]]] = {}
+        self._entry_cache: dict[tuple[str, str], tuple[float, DriveEntry]] = {}
+        self._ref_cache: dict[str, tuple[float, FileRef]] = {}
+        self._login_ok_until = 0.0
+        self._login_uid = ""
 
     # -- 基础 ----------------------------------------------------------
     def _cookie(self) -> str:
@@ -167,6 +179,7 @@ class P115Drive:
             raise DriveError("115 响应格式异常", kind="network")
         errno = _errno_of(payload)
         if errno == 99:
+            self._login_ok_until = 0.0
             raise DriveError("115 登录已过期，请重新填写 cookie", kind="auth", errno=99)
         return payload
 
@@ -196,6 +209,9 @@ class P115Drive:
     async def check_login(self) -> dict:
         if not self.configured():
             return {"ok": False, "configured": False, "message": "尚未填写 115 cookie"}
+        if time.monotonic() < self._login_ok_until:
+            return {"ok": True, "configured": True,
+                    "message": "115 登录正常", "uid": self._login_uid}
         try:
             payload = await self._request_json("GET", _USER_AQ_URL)
         except DriveError as exc:
@@ -204,6 +220,8 @@ class P115Drive:
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         uid = data.get("uid") or payload.get("uid")
         if uid:
+            self._login_uid = str(uid)
+            self._login_ok_until = time.monotonic() + self.LOGIN_CACHE_TTL
             self._stamp_check(True, str(uid))
             return {"ok": True, "configured": True, "message": "115 登录正常", "uid": str(uid)}
         self._stamp_check(False)
@@ -252,6 +270,10 @@ class P115Drive:
         return {"count": count, "items": items}
 
     async def list_dir(self, cid: str) -> list[DriveEntry]:
+        key = str(cid or "0")
+        cached = self._dir_cache.get(key)
+        if cached and time.monotonic() - cached[0] < self.DIR_CACHE_TTL:
+            return list(cached[1])
         items: list[DriveEntry] = []
         offset = 0
         while True:
@@ -263,7 +285,35 @@ class P115Drive:
             offset += len(batch)
             if len(items) >= page["count"]:
                 break
-        return items
+        self._dir_cache[key] = (time.monotonic(), items)
+        return list(items)
+
+    async def _find_entry(self, cid: str, name: str) -> DriveEntry | None:
+        """在目录中按名找条目：缓存优先，未命中逐页找、命中即停。"""
+        key = str(cid or "0")
+        hit = self._entry_cache.get((key, name))
+        if hit and time.monotonic() - hit[0] < self.DIR_CACHE_TTL:
+            return hit[1]
+        cached = self._dir_cache.get(key)
+        if cached and time.monotonic() - cached[0] < self.DIR_CACHE_TTL:
+            return next((e for e in cached[1] if e.name == name), None)
+        items: list[DriveEntry] = []
+        offset = 0
+        while True:
+            page = await self._list_dir_page(cid, offset, 1000)
+            batch = page["items"]
+            if not batch:
+                break
+            items.extend(batch)
+            found = next((e for e in batch if e.name == name), None)
+            if found is not None:
+                self._entry_cache[(key, name)] = (time.monotonic(), found)
+                return found
+            offset += len(batch)
+            if len(items) >= page["count"]:
+                break
+        self._dir_cache[key] = (time.monotonic(), items)
+        return None
 
     async def list_root(self) -> list[DriveEntry]:
         return await self.list_dir("0")
@@ -273,11 +323,14 @@ class P115Drive:
         segments = split_cloud_path(cloud_path)
         if not segments:
             raise DriveError("云盘路径为空", kind="invalid")
+        normalized = "/".join(segments)
+        cached = self._ref_cache.get(normalized)
+        if cached and time.monotonic() - cached[0] < self.REF_CACHE_TTL:
+            return cached[1]
         cid = "0"
         entry: DriveEntry | None = None
         for index, segment in enumerate(segments):
-            entries = await self.list_dir(cid)
-            entry = next((e for e in entries if e.name == segment), None)
+            entry = await self._find_entry(cid, segment)
             if entry is None:
                 raise DriveError(f"115 中未找到：{cloud_path}", kind="not_found")
             if index < len(segments) - 1:
@@ -289,9 +342,11 @@ class P115Drive:
             raise DriveError(f"115 路径指向目录而非文件：{cloud_path}", kind="not_found")
         if not entry.pickcode:
             raise DriveError("115 文件缺少 pickcode，无法取直链", kind="invalid")
-        return FileRef(drive=self.name, cloud_path="/".join(segments),
-                       file_id=entry.id, pickcode=entry.pickcode,
-                       name=entry.name, size=entry.size)
+        ref = FileRef(drive=self.name, cloud_path=normalized,
+                      file_id=entry.id, pickcode=entry.pickcode,
+                      name=entry.name, size=entry.size)
+        self._ref_cache[normalized] = (time.monotonic(), ref)
+        return ref
 
     async def direct_url(self, ref: FileRef, ua: str = "") -> DirectUrl:
         """取直链：主走 chrome/downurl（M115），失败时降级 webapi files/download。"""
@@ -300,7 +355,12 @@ class P115Drive:
         except DriveError as primary_exc:
             if primary_exc.kind in ("auth", "throttle"):
                 raise
-            return await self._direct_url_webapi(ref, ua)
+            try:
+                return await self._direct_url_webapi(ref, ua)
+            except DriveError:
+                # 双路皆败可能是路径缓存 pickcode 已失效：清缓存自愈
+                self._ref_cache.pop(str(ref.cloud_path or ""), None)
+                raise
 
     async def _direct_url_downurl(self, ref: FileRef, ua: str) -> DirectUrl:
         body = json.dumps({"pickcode": ref.pickcode}, separators=(",", ":")).encode()

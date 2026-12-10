@@ -1,6 +1,6 @@
 """SQLite 存储层：settings / tasks / history / file_states。
 
-设计（沿用 MyHaven 的模式）：
+设计：
 - WAL 模式、外键开启、行以 dict 返回。
 - 复用单条长连接并用一把锁串行化，保证调度循环 + Web 请求多线程下安全；
   连接调优：cache_size=-8000（8MB 页缓存）、synchronous=NORMAL、
@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     use_ai           INTEGER DEFAULT 1,
     dry_run          INTEGER DEFAULT 1,
     delete_empty_dir INTEGER DEFAULT 1,
+    interval_minutes INTEGER DEFAULT 5,
+    last_trigger_at  TEXT,
+    last_trigger_source TEXT,
     created          TEXT,
     updated          TEXT
 );
@@ -203,7 +206,7 @@ CREATE TABLE IF NOT EXISTS clean_runs (
     message             TEXT
 );
 
--- 播放反代相关表（字段与旧版播放模块表结构对齐，便于迁移脚本逐行搬运）
+-- 播放反代相关表（字段与旧版播放服务原表逐列对齐，便于迁移脚本逐行搬运）
 CREATE TABLE IF NOT EXISTS redia_servers (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT,
@@ -418,6 +421,27 @@ CREATE TABLE IF NOT EXISTS tesee_tasks (
     message  TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS staging_uploads (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    path           TEXT NOT NULL UNIQUE,
+    rel_path       TEXT NOT NULL DEFAULT '',
+    name           TEXT NOT NULL DEFAULT '',
+    size           INTEGER NOT NULL DEFAULT 0,
+    sha1           TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'pending',
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_error     TEXT NOT NULL DEFAULT '',
+    next_retry_at  REAL NOT NULL DEFAULT 0,
+    first_seen_at  REAL NOT NULL DEFAULT 0,
+    last_size      INTEGER NOT NULL DEFAULT -1,
+    last_mtime     REAL NOT NULL DEFAULT 0,
+    cloud_name     TEXT NOT NULL DEFAULT '',
+    pickcode       TEXT NOT NULL DEFAULT '',
+    notified       INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS tesee_app_logs (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     ts      TEXT NOT NULL DEFAULT '',
@@ -451,7 +475,7 @@ CREATE INDEX IF NOT EXISTS idx_clean_tasks_enabled ON clean_tasks(enabled);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_task ON clean_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_status ON clean_runs(status);
 
--- 媒体发现与下载联动功能（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
+-- 媒体发现与下载联动（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
 CREATE TABLE IF NOT EXISTS mp_library_scan (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scanned_at TEXT NOT NULL DEFAULT '',
@@ -645,6 +669,126 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_seen TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
+
+-- 媒体服务端（Emby 协议兼容，app.mediaserver）：媒体库 / 条目 / 用户 /
+-- 令牌 / 播放状态 / 外挂字幕。ms_items.path 为库内唯一键（文件或目录路径，
+-- 剧集/季为目录路径）；parent_id 构成 series->season->episode 层级，
+-- 顶层条目 parent_id 为 NULL。genres_json 为 JSON 数组字符串。
+CREATE TABLE IF NOT EXISTS ms_libraries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL DEFAULT '',
+    path       TEXT NOT NULL DEFAULT '',
+    root_paths TEXT NOT NULL DEFAULT '[]',
+    lib_type   TEXT NOT NULL DEFAULT 'mixed',
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ms_items (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    library_id          INTEGER,
+    parent_id           INTEGER,
+    type                TEXT NOT NULL DEFAULT 'movie',
+    name                TEXT NOT NULL DEFAULT '',
+    sort_name           TEXT NOT NULL DEFAULT '',
+    year                INTEGER,
+    tmdb_id             INTEGER,
+    overview            TEXT NOT NULL DEFAULT '',
+    poster_path         TEXT NOT NULL DEFAULT '',
+    backdrop_path       TEXT NOT NULL DEFAULT '',
+    path                TEXT NOT NULL DEFAULT '',
+    source_path         TEXT NOT NULL DEFAULT '',
+    season_no           INTEGER,
+    episode_no          INTEGER,
+    runtime_ticks       INTEGER NOT NULL DEFAULT 0,
+    added_at            TEXT,
+    updated_at          TEXT,
+    genres_json         TEXT NOT NULL DEFAULT '[]',
+    community_rating    REAL,
+    official_rating     TEXT NOT NULL DEFAULT '',
+    intro_start_ticks   INTEGER,
+    intro_end_ticks     INTEGER,
+    credits_start_ticks INTEGER,
+    runtime_probed_at   TEXT,
+    emby_id             TEXT NOT NULL DEFAULT '',
+    cloud_file_id       TEXT NOT NULL DEFAULT '',
+    file_size           INTEGER,
+    file_mtime          REAL,
+    missing_rounds      INTEGER NOT NULL DEFAULT 0,
+    people_fetched_at   TEXT
+);
+-- 演职员：人物条目复用 ms_items（type='person'，library_id 为 NULL，
+-- tmdb_id 为 TMDB 人物 id，poster_path 为本地头像缓存相对路径）；
+-- 本表为作品<->人物链接（kind 为 Emby 风格 Actor/Director/Writer/
+-- Creator/Producer，role 为角色名/职务说明）。
+CREATE TABLE IF NOT EXISTS ms_item_people (
+    item_id    INTEGER NOT NULL,
+    person_id  INTEGER NOT NULL,
+    role       TEXT NOT NULL DEFAULT '',
+    kind       TEXT NOT NULL DEFAULT 'Actor',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (item_id, person_id, kind, role)
+);
+CREATE INDEX IF NOT EXISTS idx_ms_item_people_item
+    ON ms_item_people(item_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_ms_item_people_person
+    ON ms_item_people(person_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ms_items_lib_path ON ms_items(library_id, path);
+CREATE INDEX IF NOT EXISTS idx_ms_items_parent ON ms_items(parent_id);
+CREATE INDEX IF NOT EXISTS idx_ms_items_library_type ON ms_items(library_id, type);
+CREATE INDEX IF NOT EXISTS idx_ms_items_type ON ms_items(type);
+CREATE INDEX IF NOT EXISTS idx_ms_items_sort ON ms_items(sort_name);
+CREATE INDEX IF NOT EXISTS idx_ms_items_tmdb ON ms_items(tmdb_id, type);
+CREATE INDEX IF NOT EXISTS idx_ms_items_added ON ms_items(added_at);
+CREATE INDEX IF NOT EXISTS idx_ms_items_emby ON ms_items(emby_id);
+CREATE INDEX IF NOT EXISTS idx_ms_items_lib_parent_sort
+    ON ms_items(library_id, parent_id, sort_name);
+CREATE INDEX IF NOT EXISTS idx_ms_items_type_added ON ms_items(type, added_at);
+CREATE TABLE IF NOT EXISTS ms_users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL DEFAULT '',
+    is_admin      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT,
+    updated_at    TEXT
+);
+CREATE TABLE IF NOT EXISTS ms_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    created_at TEXT,
+    last_seen  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ms_tokens_user ON ms_tokens(user_id);
+CREATE TABLE IF NOT EXISTS ms_playstate (
+    user_id        INTEGER NOT NULL,
+    item_id        INTEGER NOT NULL,
+    position_ticks INTEGER NOT NULL DEFAULT 0,
+    play_count     INTEGER NOT NULL DEFAULT 0,
+    played         INTEGER NOT NULL DEFAULT 0,
+    favorite       INTEGER NOT NULL DEFAULT 0,
+    last_played_at TEXT,
+    PRIMARY KEY (user_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ms_playstate_item ON ms_playstate(item_id);
+CREATE INDEX IF NOT EXISTS idx_ms_playstate_user_played ON ms_playstate(user_id, played);
+CREATE TABLE IF NOT EXISTS ms_subtitles (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id  INTEGER NOT NULL,
+    path     TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT '',
+    codec    TEXT NOT NULL DEFAULT '',
+    index_no INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (item_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_ms_subtitles_item ON ms_subtitles(item_id);
+CREATE TABLE IF NOT EXISTS ms_api_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL DEFAULT '',
+    key_hash     TEXT NOT NULL UNIQUE,
+    created_at   TEXT,
+    last_used_at TEXT,
+    revoked      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ms_api_keys_hash ON ms_api_keys(key_hash);
 """
 
 _TASK_FIELDS = (
@@ -657,6 +801,7 @@ _TASK_FIELDS = (
     "use_ai",
     "dry_run",
     "delete_empty_dir",
+    "interval_minutes",
 )
 
 _HISTORY_FIELDS = (
@@ -883,6 +1028,13 @@ def _normalize_task_data(data: dict[str, Any]) -> dict[str, Any]:
             if value is None:
                 continue
             out[key] = _to_int_flag(value)
+        elif key == "interval_minutes":
+            if value is None or value == "":
+                continue
+            try:
+                out[key] = max(0, min(int(float(value)), 1440))
+            except (TypeError, ValueError):
+                continue
         else:
             out[key] = "" if value is None else str(value)
     return out
@@ -1164,6 +1316,7 @@ class Database:
         """
         self._migrate_tesee_columns()
         self.executescript(_SCHEMA)
+        self._migrate_ms_columns()
 
     def _migrate_tesee_columns(self) -> None:
         """订阅追更完善（集数跟踪/候选/重试/规则增强）的幂等加列迁移。
@@ -1201,6 +1354,11 @@ class Database:
             "redia_play_records": {
                 "prefetch_hit": "INTEGER DEFAULT 0",
             },
+            "tasks": {
+                "interval_minutes": "INTEGER DEFAULT 5",
+                "last_trigger_at": "TEXT",
+                "last_trigger_source": "TEXT",
+            },
         }
         with self.connection() as conn:
             for table, columns in additions.items():
@@ -1213,6 +1371,52 @@ class Database:
                 for column, ddl in columns.items():
                     if column not in existing:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+    def _migrate_ms_columns(self) -> None:
+        """媒体服务端增列迁移（幂等）：旧版 ms_items 缺列时逐列 ALTER 补齐。
+
+        新库的 CREATE TABLE 已含全部列；此迁移只兜底早期开发库与
+        集成阶段先建表的情形，重复执行无副作用。
+        """
+        additions = {
+            "genres_json": "TEXT NOT NULL DEFAULT '[]'",
+            "community_rating": "REAL",
+            "official_rating": "TEXT NOT NULL DEFAULT ''",
+            "intro_start_ticks": "INTEGER",
+            "intro_end_ticks": "INTEGER",
+            "credits_start_ticks": "INTEGER",
+            "runtime_probed_at": "TEXT",
+            "emby_id": "TEXT NOT NULL DEFAULT ''",
+            "cloud_file_id": "TEXT NOT NULL DEFAULT ''",
+            "file_size": "INTEGER",
+            "file_mtime": "REAL",
+            "missing_rounds": "INTEGER NOT NULL DEFAULT 0",
+            "people_fetched_at": "TEXT",
+        }
+        with self.connection() as conn:
+            existing = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(ms_items)").fetchall()
+            }
+            if not existing:
+                return
+            for column, ddl in additions.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE ms_items ADD COLUMN {column} {ddl}")
+            lib_existing = {
+                str(row[1])
+                for row in conn.execute(
+                    "PRAGMA table_info(ms_libraries)").fetchall()
+            }
+            if lib_existing and "root_paths" not in lib_existing:
+                conn.execute(
+                    "ALTER TABLE ms_libraries ADD COLUMN root_paths "
+                    "TEXT NOT NULL DEFAULT '[]'")
+        # 多根回填：旧库 root_paths 为空时按条目路径推导（幂等）
+        try:
+            self.ms_backfill_library_roots()
+        except Exception:
+            pass
 
     # -- 通用操作 --------------------------------------------------------
     def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
@@ -1297,6 +1501,43 @@ class Database:
     def delete_task(self, task_id: int) -> bool:
         return delete_task(self, task_id)
 
+    def set_task_trigger_info(
+        self, task_id: int, source: str, at: str | None = None
+    ) -> bool:
+        """记录归档任务最近一次触发时间与来源（webhook/poll/manual）。"""
+        return self.execute(
+            "UPDATE tasks SET last_trigger_at=?, last_trigger_source=? "
+            "WHERE id=?",
+            (at or now_iso(), str(source or ""), int(task_id))) > 0
+
+    def unprocessed_file_state_count(self, path_prefix: str) -> int:
+        """watch_dir 前缀下未处理文件数（轮询签名门控用）。"""
+        prefix = str(path_prefix or "")
+        if not prefix:
+            return 0
+        row = self.query_one(
+            "SELECT COUNT(*) AS c FROM file_states "
+            "WHERE processed=0 AND path LIKE ? ESCAPE '\\'",
+            (prefix.replace("\\", "\\\\").replace("%", "\\%")
+             .replace("_", "\\_") + "%",))
+        return int((row or {}).get("c") or 0)
+
+    def unstable_file_state_count(self, path_prefix: str) -> int:
+        """watch_dir 前缀下已登记但未达稳定门槛（stable_count<1）的文件数。
+
+        归档触发两遍扫描用：首遍登记后仍有未稳定文件时，短延迟补跑一遍
+        取候选（签名变化者 stable_count 会被重置，不会误取传输中文件）。
+        """
+        prefix = str(path_prefix or "")
+        if not prefix:
+            return 0
+        row = self.query_one(
+            "SELECT COUNT(*) AS c FROM file_states "
+            "WHERE processed=0 AND stable_count<1 AND path LIKE ? ESCAPE '\\'",
+            (prefix.replace("\\", "\\\\").replace("%", "\\%")
+             .replace("_", "\\_") + "%",))
+        return int((row or {}).get("c") or 0)
+
     def add_history(self, data: dict | None = None, **kwargs: Any) -> int:
         return add_history(self, data, **kwargs)
 
@@ -1338,11 +1579,11 @@ class Database:
     def list_sync_runs(self, task_id: int, limit: int = 20) -> list[dict]:
         return list_sync_runs(self, task_id, limit=limit)
 
-    def get_running_sync_run(self, task_id: int) -> dict | None:
-        return get_running_sync_run(self, task_id)
-
     def latest_runs_by_task(self, table: str, task_ids: Sequence[int]) -> dict[int, dict]:
         return latest_runs_by_task(self, table, task_ids)
+
+    def get_running_sync_run(self, task_id: int) -> dict | None:
+        return get_running_sync_run(self, task_id)
 
     # -- rapid / clean CRUD（方法版，委托模块级函数） ---------------------
     def list_rapid_tasks(self) -> list[dict]:
@@ -1602,6 +1843,1403 @@ class Database:
     def redia_cache_prune_expired(self, now_ts: float) -> int:
         return self.execute(
             "DELETE FROM redia_url_cache WHERE expires_at<=?", (float(now_ts),))
+
+    # -- 媒体服务端 ms_*（app.mediaserver） --------------------------------
+    # 约定：条目 type 取 movie/series/season/episode；列表查询一律 SQL
+    # 分页（LIMIT/OFFSET + COUNT），不全表加载。ms_query_items 在传入
+    # user_id 时 LEFT JOIN 播放状态并附带 child_count / recursive_item_count
+    # 与季/剧关联字段，供 Emby DTO 直接组装。
+    _MS_LIB_TYPES = ("movies", "tvshows", "mixed")
+    _MS_ITEM_TYPES = ("movie", "series", "season", "episode", "person")
+    _MS_ITEM_FIELDS = (
+        "library_id", "parent_id", "type", "name", "sort_name", "year",
+        "tmdb_id", "overview", "poster_path", "backdrop_path", "path",
+        "source_path", "season_no", "episode_no", "runtime_ticks",
+        "genres_json", "community_rating", "official_rating",
+        "intro_start_ticks", "intro_end_ticks", "credits_start_ticks",
+        "runtime_probed_at", "emby_id",
+        "cloud_file_id", "file_size", "file_mtime", "people_fetched_at",
+    )
+
+    # -- ms_libraries ------------------------------------------------------
+    def ms_list_libraries(self) -> list[dict]:
+        return self.query_all("SELECT * FROM ms_libraries ORDER BY id")
+
+    def ms_get_library(self, library_id: int) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_libraries WHERE id=?", (int(library_id),))
+
+    # -- 多根回填与覆盖 ----------------------------------------------------
+    @staticmethod
+    def _derive_root_from_paths(paths: list[str]) -> str:
+        """由一组同驱动条目路径推导库根：目录段最长公共前缀，深度
+        按条目层级钳制（电影类文件深度≤5 -> 根深 3：
+        /media/<驱动>/<分类>；剧集类更深 -> 根深 4：
+        /media/<驱动>/<分类>/<子分类>，与 Emby 原根深度一致）。"""
+        dir_segments: list[list[str]] = []
+        max_depth = 0
+        for path in paths:
+            parts = [p for p in str(path or "").split("/") if p]
+            if len(parts) >= 2:
+                dir_segments.append(parts[:-1])
+                max_depth = max(max_depth, len(parts))
+        if not dir_segments:
+            return ""
+        common: list[str] = []
+        for group in zip(*dir_segments):
+            if len(set(group)) == 1:
+                common.append(group[0])
+            else:
+                break
+        if not common:
+            return ""
+        target_depth = 4 if max_depth >= 6 else 3
+        if len(common) > target_depth:
+            common = common[:target_depth]
+        return "/" + "/".join(common)
+
+    @staticmethod
+    def _path_under_roots(path: str, roots: list[str]) -> bool:
+        text = str(path or "")
+        return any(text == root or text.startswith(root + "/")
+                   for root in roots)
+
+    def ms_backfill_library_roots(self) -> dict:
+        """为 root_paths 为空的库按条目路径推导多根（幂等）。
+
+        旧 path 列（导入时存的 115 根）保留为首根；其余驱动组
+        （/media/光鸭云盘 等）按条目目录公共前缀推导根。返回
+        {library_id: {roots, uncovered, other_groups}} 报告。
+        """
+        report: dict[int, dict] = {}
+        try:
+            libraries = self.ms_list_libraries()
+        except Exception:
+            return report
+        for library in libraries:
+            library_id = int(library.get("id") or 0)
+            existing = self._parse_root_paths(library.get("root_paths"))
+            path = str(library.get("path") or "").strip().rstrip("/")
+            roots: list[str] = []
+            if path:
+                roots.append(path)
+            for root in existing:
+                if root not in roots:
+                    roots.append(root)
+            rows = self.query_all(
+                "SELECT path FROM ms_items WHERE library_id=? "
+                "AND type IN ('movie', 'episode', 'series')",
+                (library_id,))
+            item_paths = [str(r.get("path") or "") for r in rows
+                          if str(r.get("path") or "").startswith("/")]
+            uncovered_paths = [
+                p for p in item_paths
+                if not self._path_under_roots(p, roots)]
+            other_groups: dict[str, int] = {}
+            if uncovered_paths:
+                groups: dict[str, list[str]] = {}
+                for item_path in uncovered_paths:
+                    parts = [p for p in item_path.split("/") if p]
+                    drive_key = "/".join(parts[:2]) if len(parts) >= 2 \
+                        else (parts[0] if parts else "")
+                    groups.setdefault(drive_key, []).append(item_path)
+                for drive_key, group_paths in sorted(groups.items()):
+                    root = self._derive_root_from_paths(group_paths)
+                    if root and root not in roots:
+                        roots.append(root)
+                    if drive_key not in ("media/115open", "media/光鸭云盘"):
+                        other_groups[drive_key] = len(group_paths)
+            still_uncovered = [
+                p for p in item_paths
+                if not self._path_under_roots(p, roots)]
+            if roots and roots != existing:
+                self.ms_update_library(library_id, {"root_paths": roots})
+            report[library_id] = {
+                "name": str(library.get("name") or ""),
+                "roots": roots,
+                "uncovered": len(still_uncovered),
+                "uncovered_samples": still_uncovered[:5],
+                "other_groups": other_groups,
+            }
+        return report
+
+    def ms_library_root_coverage(self, library_id: int) -> dict:
+        """库内条目落在全部 roots 之外的计数（设置页警告用）。"""
+        library = self.ms_get_library(int(library_id))
+        roots = self.ms_library_roots(library)
+        rows = self.query_all(
+            "SELECT path FROM ms_items WHERE library_id=?",
+            (int(library_id),))
+        uncovered = [
+            str(r.get("path") or "") for r in rows
+            if str(r.get("path") or "").startswith("/")
+            and not self._path_under_roots(str(r.get("path") or ""), roots)]
+        return {
+            "roots": roots,
+            "total": len(rows),
+            "uncovered": len(uncovered),
+            "uncovered_samples": uncovered[:5],
+        }
+
+    def ms_find_series(
+        self, library_id: int, tmdb_id: int | None = None,
+        name: str = "", year: int | None = None,
+    ) -> dict | None:
+        """按 tmdb_id 或（名称+年份）找库内已有剧（跨根合并用）。"""
+        if tmdb_id:
+            row = self.query_one(
+                "SELECT * FROM ms_items WHERE library_id=? AND type='series' "
+                "AND tmdb_id=? ORDER BY id LIMIT 1",
+                (int(library_id), int(tmdb_id)))
+            if row is not None:
+                return row
+        if name:
+            if year:
+                return self.query_one(
+                    "SELECT * FROM ms_items WHERE library_id=? "
+                    "AND type='series' AND name=? AND year=? "
+                    "ORDER BY id LIMIT 1",
+                    (int(library_id), str(name), int(year)))
+            return self.query_one(
+                "SELECT * FROM ms_items WHERE library_id=? "
+                "AND type='series' AND name=? ORDER BY id LIMIT 1",
+                (int(library_id), str(name)))
+        return None
+
+    def ms_find_season(
+        self, series_id: int, season_no: int,
+    ) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_items WHERE parent_id=? AND type='season' "
+            "AND season_no=? ORDER BY id LIMIT 1",
+            (int(series_id), int(season_no)))
+
+    def ms_find_library(self, name: str, path: str) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_libraries WHERE name=? AND path=?",
+            (str(name or ""), str(path or "")))
+
+    @staticmethod
+    def _parse_root_paths(raw: Any) -> list[str]:
+        """root_paths 入参归一：JSON 数组/列表/多行文本 -> 去重根列表。"""
+        roots: list[str] = []
+        items: list[Any] = []
+        if isinstance(raw, (list, tuple)):
+            items = list(raw)
+        elif isinstance(raw, str) and raw.strip():
+            text = raw.strip()
+            if text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                    items = parsed if isinstance(parsed, list) else []
+                except (TypeError, ValueError):
+                    items = []
+            else:
+                items = text.splitlines()
+        for item in items:
+            root = str(item or "").strip().rstrip("/")
+            if root and root not in roots:
+                roots.append(root)
+        return roots
+
+    @staticmethod
+    def ms_library_roots(library: dict | None) -> list[str]:
+        """库的全部根路径（root_paths 优先，旧 path 兜底兼容）。"""
+        if not library:
+            return []
+        roots = Database._parse_root_paths(library.get("root_paths"))
+        path = str(library.get("path") or "").strip().rstrip("/")
+        if path and path not in roots:
+            roots.insert(0, path)
+        return roots
+
+    def _ms_library_values(self, data: dict[str, Any]) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        if "name" in data:
+            values["name"] = str(data.get("name") or "")
+        roots = self._parse_root_paths(
+            data.get("root_paths", data.get("paths")))
+        if roots:
+            values["root_paths"] = json.dumps(roots, ensure_ascii=False)
+            values["path"] = roots[0]
+        elif "path" in data:
+            path = str(data.get("path") or "").strip().rstrip("/")
+            values["path"] = path
+            if path:
+                values["root_paths"] = json.dumps(
+                    [path], ensure_ascii=False)
+        if "lib_type" in data or "type" in data:
+            lib_type = str(data.get("lib_type", data.get("type")) or "mixed").lower()
+            values["lib_type"] = lib_type if lib_type in self._MS_LIB_TYPES else "mixed"
+        return values
+
+    def ms_create_library(self, data: dict | None = None, **kwargs: Any) -> int:
+        merged = dict(data or {})
+        merged.update(kwargs)
+        values = self._ms_library_values(merged)
+        values.setdefault("name", "")
+        values.setdefault("path", "")
+        values.setdefault("root_paths", "[]")
+        values.setdefault("lib_type", "mixed")
+        values["created_at"] = now_iso()
+        values["updated_at"] = now_iso()
+        cols = ", ".join(values.keys())
+        marks = ", ".join("?" for _ in values)
+        return self.execute(
+            f"INSERT INTO ms_libraries ({cols}) VALUES ({marks})",
+            tuple(values.values()))
+
+    def ms_update_library(
+        self, library_id: int, data: dict | None = None, **kwargs: Any
+    ) -> bool:
+        merged = dict(data or {})
+        merged.update(kwargs)
+        values = self._ms_library_values(merged)
+        if not values:
+            return False
+        values["updated_at"] = now_iso()
+        assignments = ", ".join(f"{k}=?" for k in values)
+        return self.execute(
+            f"UPDATE ms_libraries SET {assignments} WHERE id=?",
+            (*values.values(), int(library_id))) > 0
+
+    def ms_delete_library(self, library_id: int) -> bool:
+        library_id = int(library_id)
+        with self.connection() as conn:
+            item_ids = [int(r[0]) for r in conn.execute(
+                "SELECT id FROM ms_items WHERE library_id=?",
+                (library_id,)).fetchall()]
+            for start in range(0, len(item_ids), 500):
+                chunk = item_ids[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM ms_playstate WHERE item_id IN ({marks})", chunk)
+                conn.execute(
+                    f"DELETE FROM ms_subtitles WHERE item_id IN ({marks})", chunk)
+            conn.execute(
+                "DELETE FROM ms_items WHERE library_id=?", (library_id,))
+            cur = conn.execute(
+                "DELETE FROM ms_libraries WHERE id=?", (library_id,))
+            return int(cur.rowcount) > 0
+
+    # -- ms_users / ms_tokens ---------------------------------------------
+    def ms_list_users(self) -> list[dict]:
+        return self.query_all("SELECT * FROM ms_users ORDER BY id")
+
+    def ms_get_user(self, user_id: int) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_users WHERE id=?", (int(user_id),))
+
+    def ms_get_user_by_name(self, name: str) -> dict | None:
+        row = self.query_one(
+            "SELECT * FROM ms_users WHERE name=?", (str(name or ""),))
+        if row is None:
+            row = self.query_one(
+                "SELECT * FROM ms_users WHERE name=? COLLATE NOCASE",
+                (str(name or ""),))
+        return row
+
+    def _ms_user_values(self, data: dict[str, Any]) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        if "name" in data:
+            values["name"] = str(data.get("name") or "").strip()
+        if "password_hash" in data:
+            values["password_hash"] = str(data.get("password_hash") or "")
+        elif "password" in data:
+            password = str(data.get("password") or "")
+            if password:
+                from .settings_center import hash_password
+
+                values["password_hash"] = hash_password(password)
+            else:
+                values["password_hash"] = ""
+        if "is_admin" in data:
+            values["is_admin"] = _to_int_flag(data.get("is_admin"))
+        return values
+
+    def ms_create_user(self, data: dict | None = None, **kwargs: Any) -> int:
+        merged = dict(data or {})
+        merged.update(kwargs)
+        values = self._ms_user_values(merged)
+        if not values.get("name"):
+            raise ValueError("媒体用户名不能为空")
+        if self.ms_get_user_by_name(values["name"]) is not None:
+            raise ValueError(f"媒体用户已存在：{values['name']}")
+        values.setdefault("password_hash", "")
+        values.setdefault("is_admin", 0)
+        values["created_at"] = now_iso()
+        values["updated_at"] = now_iso()
+        cols = ", ".join(values.keys())
+        marks = ", ".join("?" for _ in values)
+        return self.execute(
+            f"INSERT INTO ms_users ({cols}) VALUES ({marks})",
+            tuple(values.values()))
+
+    def ms_update_user(
+        self, user_id: int, data: dict | None = None, **kwargs: Any
+    ) -> bool:
+        merged = dict(data or {})
+        merged.update(kwargs)
+        values = self._ms_user_values(merged)
+        if not values:
+            return False
+        values["updated_at"] = now_iso()
+        assignments = ", ".join(f"{k}=?" for k in values)
+        return self.execute(
+            f"UPDATE ms_users SET {assignments} WHERE id=?",
+            (*values.values(), int(user_id))) > 0
+
+    def ms_delete_user(self, user_id: int) -> bool:
+        user_id = int(user_id)
+        with self.connection() as conn:
+            conn.execute("DELETE FROM ms_tokens WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM ms_playstate WHERE user_id=?", (user_id,))
+            cur = conn.execute("DELETE FROM ms_users WHERE id=?", (user_id,))
+            return int(cur.rowcount) > 0
+
+    @staticmethod
+    def _ms_token_hash(raw_token: str) -> str:
+        import hashlib
+
+        return hashlib.sha256(str(raw_token or "").encode("utf-8")).hexdigest()
+
+    def ms_create_token(self, user_id: int) -> str:
+        """签发访问令牌：返回明文令牌，库中只存 sha256 哈希。"""
+        import secrets
+
+        raw = secrets.token_urlsafe(32)
+        self.execute(
+            "INSERT INTO ms_tokens (token_hash, user_id, created_at, last_seen) "
+            "VALUES (?, ?, ?, ?)",
+            (self._ms_token_hash(raw), int(user_id), now_iso(), now_iso()))
+        return raw
+
+    def ms_touch_token(self, raw_token: str) -> bool:
+        return self.execute(
+            "UPDATE ms_tokens SET last_seen=? WHERE token_hash=?",
+            (now_iso(), self._ms_token_hash(raw_token))) > 0
+
+    def ms_user_by_token(self, raw_token: str) -> dict | None:
+        if not raw_token:
+            return None
+        token_hash = self._ms_token_hash(raw_token)
+        row = self.query_one(
+            "SELECT u.*, t.last_seen AS _token_last_seen FROM ms_tokens t "
+            "JOIN ms_users u ON u.id=t.user_id WHERE t.token_hash=?",
+            (token_hash,))
+        if row is None:
+            return None
+        # last_seen 节流更新：60 秒内不重复写库，避免每请求一次写事务。
+        last_seen = str(row.pop("_token_last_seen", "") or "")
+        try:
+            from datetime import datetime as _dt
+
+            stale = True
+            if last_seen:
+                seen_dt = _dt.fromisoformat(last_seen)
+                stale = (datetime.now(timezone.utc) - seen_dt).total_seconds() > 60
+        except Exception:
+            stale = True
+        if stale:
+            try:
+                self.execute(
+                    "UPDATE ms_tokens SET last_seen=? WHERE token_hash=?",
+                    (now_iso(), token_hash))
+            except Exception:
+                pass
+        return row
+
+    def ms_revoke_token(self, raw_token: str) -> bool:
+        return self.execute(
+            "DELETE FROM ms_tokens WHERE token_hash=?",
+            (self._ms_token_hash(raw_token),)) > 0
+
+    # -- ms_api_keys（供外部系统调用刷新接口） ------
+    def ms_create_api_key(self, name: str) -> tuple[int, str]:
+        """生成 API Key：返回 (id, 明文)；库中只存 sha256 哈希，明文仅此一次。"""
+        import secrets
+
+        raw = secrets.token_urlsafe(32)
+        key_id = self.execute(
+            "INSERT INTO ms_api_keys (name, key_hash, created_at) "
+            "VALUES (?, ?, ?)",
+            (str(name or "").strip(), self._ms_token_hash(raw), now_iso()))
+        return int(key_id), raw
+
+    def ms_list_api_keys(self) -> list[dict]:
+        """API Key 列表（不含哈希与明文）。"""
+        return self.query_all(
+            "SELECT id, name, created_at, last_used_at, revoked "
+            "FROM ms_api_keys ORDER BY id")
+
+    def ms_revoke_api_key(self, key_id: int) -> bool:
+        return self.execute(
+            "UPDATE ms_api_keys SET revoked=1 WHERE id=? AND revoked=0",
+            (int(key_id),)) > 0
+
+    def ms_api_key_valid(self, raw_key: str) -> dict | None:
+        """校验 API Key：命中未吊销 key 时更新 last_used_at 并返回该行。"""
+        if not raw_key:
+            return None
+        key_hash = self._ms_token_hash(raw_key)
+        row = self.query_one(
+            "SELECT id, name, created_at, last_used_at, revoked "
+            "FROM ms_api_keys WHERE key_hash=? AND revoked=0",
+            (key_hash,))
+        if row is None:
+            return None
+        # last_used_at 节流更新：60 秒内不重复写库（同 ms_tokens 策略）。
+        last_used = str(row.get("last_used_at") or "")
+        stale = True
+        if last_used:
+            try:
+                seen_dt = datetime.fromisoformat(last_used)
+                stale = (datetime.now(timezone.utc)
+                         - seen_dt).total_seconds() > 60
+            except Exception:
+                stale = True
+        if stale:
+            try:
+                self.execute(
+                    "UPDATE ms_api_keys SET last_used_at=? WHERE id=?",
+                    (now_iso(), int(row["id"])))
+                row["last_used_at"] = now_iso()
+            except Exception:
+                pass
+        return row
+
+    # -- ms_items ----------------------------------------------------------
+    def _ms_item_values(self, data: dict[str, Any]) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        int_fields = ("library_id", "parent_id", "year", "tmdb_id",
+                      "season_no", "episode_no", "runtime_ticks",
+                      "intro_start_ticks", "intro_end_ticks",
+                      "credits_start_ticks", "file_size")
+        for key in self._MS_ITEM_FIELDS:
+            if key == "genres_json":
+                continue
+            if key not in data:
+                continue
+            value = data.get(key)
+            if key in int_fields:
+                values[key] = None if value is None or value == "" else int(value)
+            elif key in ("community_rating", "file_mtime"):
+                values[key] = None if value is None or value == "" else float(value)
+            elif key == "type":
+                item_type = str(value or "movie").lower()
+                values[key] = item_type if item_type in self._MS_ITEM_TYPES else "movie"
+            else:
+                values[key] = "" if value is None else str(value)
+        if "genres" in data or "genres_json" in data:
+            genres = data.get("genres", data.get("genres_json"))
+            if isinstance(genres, (list, tuple)):
+                values["genres_json"] = json.dumps(
+                    [str(g) for g in genres if str(g)], ensure_ascii=False)
+            elif isinstance(genres, str) and genres.strip():
+                values["genres_json"] = genres
+            else:
+                values["genres_json"] = "[]"
+        if values.get("runtime_ticks") is None and "runtime_ticks" in values:
+            values["runtime_ticks"] = 0
+        if "name" in values and not values.get("sort_name"):
+            values["sort_name"] = values["name"]
+        return values
+
+    def ms_item_counts(self) -> dict[str, int]:
+        """按 type 统计媒体条目数（Emby Items/Counts 用）。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT type, COUNT(*) AS n FROM ms_items GROUP BY type"
+            ).fetchall()
+        return {str(r["type"]): int(r["n"]) for r in rows}
+
+    def ms_get_item(self, item_id: int) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_items WHERE id=?", (int(item_id),))
+
+    def ms_find_item_by_path(self, library_id: int, path: str) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_items WHERE library_id=? AND path=?",
+            (int(library_id), str(path or "")))
+
+    def ms_find_item_by_tmdb(
+        self, library_id: int, tmdb_id: int, item_type: str,
+        season_no: int | None = None, episode_no: int | None = None,
+    ) -> dict | None:
+        sql = ("SELECT * FROM ms_items WHERE library_id=? AND tmdb_id=? "
+               "AND type=?")
+        params: list[Any] = [int(library_id), int(tmdb_id), str(item_type)]
+        if season_no is not None:
+            sql += " AND season_no=?"
+            params.append(int(season_no))
+        if episode_no is not None:
+            sql += " AND episode_no=?"
+            params.append(int(episode_no))
+        return self.query_one(sql + " ORDER BY id LIMIT 1", tuple(params))
+
+    def ms_upsert_item(self, data: dict | None = None, **kwargs: Any) -> int:
+        """按 (library_id, path) 唯一键 upsert 单个条目，返回条目 id。
+
+        更新时保留 added_at；path 为空时退化为直接插入（调用方应保证
+        可播放条目与剧/季条目都有路径）。
+        """
+        merged = dict(data or {})
+        merged.update(kwargs)
+        values = self._ms_item_values(merged)
+        values.setdefault("library_id", None)
+        values.setdefault("type", "movie")
+        values.setdefault("path", "")
+        existing = None
+        if values.get("path"):
+            existing = self.ms_find_item_by_path(
+                int(values.get("library_id") or 0), str(values["path"]))
+        if existing is None:
+            values["added_at"] = str(merged.get("added_at") or now_iso())
+            values["updated_at"] = now_iso()
+            cols = ", ".join(values.keys())
+            marks = ", ".join("?" for _ in values)
+            return self.execute(
+                f"INSERT INTO ms_items ({cols}) VALUES ({marks})",
+                tuple(values.values()))
+        item_id = int(existing["id"])
+        updates = {k: v for k, v in values.items()
+                   if k not in ("library_id", "path")}
+        if updates:
+            updates["updated_at"] = now_iso()
+            assignments = ", ".join(f"{k}=?" for k in updates)
+            self.execute(
+                f"UPDATE ms_items SET {assignments} WHERE id=?",
+                (*updates.values(), item_id))
+        return item_id
+
+    def ms_upsert_items_batch(self, items: list[dict]) -> list[int]:
+        """批量 upsert（单事务）：返回与输入等长的 id 列表。
+
+        先按 (library_id, path) 批量查存量，字段无变化的行不写库
+        （增量扫描快路径），新增走 executemany 插入、变化走批量更新，
+        避免逐条事务的 O(n) 次提交。
+        """
+        if not items:
+            return []
+        prepared = [self._ms_item_values(dict(item)) for item in items]
+        result: list[int] = [0] * len(prepared)
+        with self.connection() as conn:
+            # 按库分组批量查存量
+            by_library: dict[int, list[int]] = {}
+            for idx, values in enumerate(prepared):
+                by_library.setdefault(int(values.get("library_id") or 0), []).append(idx)
+            existing_by_key: dict[tuple[int, str], dict] = {}
+            for library_id, idxs in by_library.items():
+                paths = [str(prepared[i].get("path") or "") for i in idxs
+                         if prepared[i].get("path")]
+                for start in range(0, len(paths), 400):
+                    chunk = paths[start:start + 400]
+                    marks = ", ".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM ms_items WHERE library_id=? "
+                        f"AND path IN ({marks})",
+                        (library_id, *chunk)).fetchall()
+                    for row in rows:
+                        existing_by_key[(library_id, str(row["path"]))] = dict(row)
+            inserts: list[tuple[int, dict]] = []
+            updates: list[tuple[int, dict]] = []
+            tmdb_changed_ids: list[int] = []
+            aliases: dict[int, int] = {}
+            pending_keys: dict[tuple[int, str], int] = {}
+            for idx, values in enumerate(prepared):
+                key = (int(values.get("library_id") or 0),
+                       str(values.get("path") or ""))
+                existing = existing_by_key.get(key) if key[1] else None
+                if existing is None:
+                    if key[1] and key in pending_keys:
+                        # 同批重复 path：复用先行插入的 id
+                        aliases[idx] = pending_keys[key]
+                        continue
+                    if key[1]:
+                        pending_keys[key] = idx
+                    inserts.append((idx, values))
+                    continue
+                result[idx] = int(existing["id"])
+                changed = {
+                    k: v for k, v in values.items()
+                    if k not in ("library_id", "path")
+                    and existing.get(k) != v
+                }
+                if "tmdb_id" in changed:
+                    # tmdb 识别变化：旧演职员链接失效，待重拉 credits
+                    changed["people_fetched_at"] = None
+                    tmdb_changed_ids.append(int(existing["id"]))
+                if changed:
+                    updates.append((int(existing["id"]), changed))
+            now = now_iso()
+            for idx, values in inserts:
+                row = dict(values)
+                row.setdefault("added_at", now)
+                row["updated_at"] = now
+                cols = ", ".join(row.keys())
+                marks = ", ".join("?" for _ in row)
+                cur = conn.execute(
+                    f"INSERT INTO ms_items ({cols}) VALUES ({marks})",
+                    tuple(row.values()))
+                result[idx] = int(cur.lastrowid or 0)
+                # 同批重复 path：后续同键条目复用刚插入的 id
+                key = (int(values.get("library_id") or 0),
+                       str(values.get("path") or ""))
+                if key[1]:
+                    existing_by_key[key] = {"id": result[idx], **row}
+            for item_id, changed in updates:
+                changed = dict(changed)
+                changed["updated_at"] = now
+                assignments = ", ".join(f"{k}=?" for k in changed)
+                conn.execute(
+                    f"UPDATE ms_items SET {assignments} WHERE id=?",
+                    (*changed.values(), item_id))
+            if tmdb_changed_ids:
+                marks = ", ".join("?" for _ in tmdb_changed_ids)
+                conn.execute(
+                    f"DELETE FROM ms_item_people WHERE item_id IN ({marks})",
+                    tuple(tmdb_changed_ids))
+            for alias_idx, first_idx in aliases.items():
+                result[alias_idx] = result[first_idx]
+        return result
+
+    def ms_update_item(
+        self, item_id: int, data: dict | None = None, **kwargs: Any
+    ) -> bool:
+        merged = dict(data or {})
+        merged.update(kwargs)
+        values = self._ms_item_values(merged)
+        if not values:
+            return False
+        values["updated_at"] = now_iso()
+        assignments = ", ".join(f"{k}=?" for k in values)
+        return self.execute(
+            f"UPDATE ms_items SET {assignments} WHERE id=?",
+            (*values.values(), int(item_id))) > 0
+
+    def ms_update_item_runtime(
+        self, item_id: int, runtime_ticks: int, probed_at: str | None = None
+    ) -> bool:
+        return self.execute(
+            "UPDATE ms_items SET runtime_ticks=?, runtime_probed_at=?, "
+            "updated_at=? WHERE id=?",
+            (int(runtime_ticks or 0), probed_at or now_iso(), now_iso(),
+             int(item_id))) > 0
+
+    # -- ms people（演职员） -------------------------------------------------
+    _MS_PERSON_KINDS = ("Actor", "Director", "Writer", "Creator", "Producer")
+
+    def ms_upsert_person(
+        self, tmdb_id: int, name: str, poster_path: str = "",
+        overview: str = "",
+    ) -> int:
+        """按 TMDB 人物 id upsert 人物条目（type='person'），返回条目 id。
+
+        同一 TMDB 人物跨作品共用一行；poster_path/overview 非空时
+        才覆盖（避免无头像的后到作品清掉已有头像）。
+        """
+        tmdb_id = int(tmdb_id or 0)
+        existing = None
+        if tmdb_id:
+            existing = self.query_one(
+                "SELECT * FROM ms_items WHERE type='person' AND tmdb_id=? "
+                "ORDER BY id LIMIT 1", (tmdb_id,))
+        now = now_iso()
+        if existing is None:
+            return self.execute(
+                "INSERT INTO ms_items (library_id, parent_id, type, name, "
+                "sort_name, tmdb_id, overview, poster_path, path, "
+                "added_at, updated_at) VALUES (NULL, NULL, 'person', "
+                "?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(name or ""), str(name or ""), tmdb_id or None,
+                 str(overview or ""), str(poster_path or ""),
+                 f"tmdb-person-{tmdb_id}" if tmdb_id else "", now, now))
+        person_id = int(existing["id"])
+        updates: dict[str, Any] = {"updated_at": now}
+        if name and str(existing.get("name") or "") != str(name):
+            updates["name"] = str(name)
+            updates["sort_name"] = str(name)
+        if poster_path and str(existing.get("poster_path") or "") != str(
+                poster_path):
+            updates["poster_path"] = str(poster_path)
+        if overview and str(existing.get("overview") or "") != str(overview):
+            updates["overview"] = str(overview)
+        if len(updates) > 1:
+            assignments = ", ".join(f"{k}=?" for k in updates)
+            self.execute(
+                f"UPDATE ms_items SET {assignments} WHERE id=?",
+                (*updates.values(), person_id))
+        return person_id
+
+    def ms_set_item_people(
+        self, item_id: int, people: Sequence[dict[str, Any]]
+    ) -> int:
+        """整体替换条目的演职员链接（重扫/tmdb 变化时刷新），返回链接数。
+
+        people 元素：{person_id, role, kind, sort_order}。空列表
+        表示清空（credits 成功但无人时）。
+        """
+        item_id = int(item_id)
+        rows: list[tuple[int, int, str, str, int]] = []
+        seen: set[tuple[int, str, str]] = set()
+        for entry in people or []:
+            person_id = int(entry.get("person_id") or 0)
+            if not person_id:
+                continue
+            kind = str(entry.get("kind") or "Actor")
+            if kind not in self._MS_PERSON_KINDS:
+                kind = "Actor"
+            role = str(entry.get("role") or "")
+            key = (person_id, kind, role)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((item_id, person_id, role, kind,
+                         int(entry.get("sort_order") or 0)))
+        with self.connection() as conn:
+            conn.execute(
+                "DELETE FROM ms_item_people WHERE item_id=?", (item_id,))
+            if rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO ms_item_people "
+                    "(item_id, person_id, role, kind, sort_order) "
+                    "VALUES (?, ?, ?, ?, ?)", rows)
+        return len(rows)
+
+    def ms_get_item_people(self, item_id: int) -> list[dict]:
+        """条目自身演职员（按 sort_order），含人物姓名/头像/tmdb_id。"""
+        return self.query_all(
+            "SELECT p.id AS person_id, p.name AS name, "
+            "p.tmdb_id AS tmdb_id, p.poster_path AS poster_path, "
+            "p.updated_at AS person_updated_at, "
+            "l.role AS role, l.kind AS kind, l.sort_order AS sort_order "
+            "FROM ms_item_people l JOIN ms_items p ON p.id=l.person_id "
+            "WHERE l.item_id=? AND p.type='person' "
+            "ORDER BY l.sort_order, l.kind, p.name",
+            (int(item_id),))
+
+    def ms_get_item_people_effective(self, item_id: int) -> list[dict]:
+        """条目有效演职员：单集/季无自身链接时继承所属剧集。
+
+        继承链 episode -> season -> series，逐级向上找首个有
+        链接的祖先（剧集人物挂在 series 条目上）。
+        """
+        current: int | None = int(item_id)
+        hops = 0
+        while current and hops < 4:
+            people = self.ms_get_item_people(current)
+            if people:
+                return people
+            row = self.query_one(
+                "SELECT parent_id FROM ms_items WHERE id=?", (current,))
+            if row is None:
+                break
+            parent = row.get("parent_id")
+            current = int(parent) if parent else None
+            hops += 1
+        return []
+
+    def ms_query_people(
+        self, search: str | None = None, start: int = 0,
+        limit: int | None = 100,
+    ) -> tuple[list[dict], int]:
+        """人物分页查询（/Persons 用），返回 (rows, total)。"""
+        where = ["type='person'"]
+        params: list[Any] = []
+        if search:
+            pattern = f"%{self._ms_escape_like(str(search))}%"
+            where.append(
+                "(name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR sort_name LIKE ? ESCAPE '\\' COLLATE NOCASE)")
+            params.extend([pattern, pattern])
+        where_sql = " WHERE " + " AND ".join(where)
+        total_row = self.query_one(
+            "SELECT COUNT(*) AS c FROM ms_items" + where_sql, tuple(params))
+        total = int((total_row or {}).get("c") or 0)
+        page_limit = 10000 if limit is None else max(0, int(limit))
+        rows = self.query_all(
+            "SELECT * FROM ms_items" + where_sql
+            + " ORDER BY sort_name COLLATE NOCASE, id LIMIT ? OFFSET ?",
+            (*params, page_limit, max(0, int(start or 0))))
+        return rows, total
+
+    def ms_person_items(self, person_id: int) -> list[dict]:
+        """人物参演/参与的作品条目（电影/剧集，去重按名排序）。"""
+        return self.query_all(
+            "SELECT i.* FROM ms_items i JOIN ms_item_people l "
+            "ON l.item_id=i.id WHERE l.person_id=? "
+            "AND i.type IN ('movie', 'series') "
+            "GROUP BY i.id ORDER BY i.sort_name COLLATE NOCASE, i.id",
+            (int(person_id),))
+
+    def ms_people_backfill_candidates(
+        self, limit: int = 50, after_id: int = 0
+    ) -> list[dict]:
+        """待回填演职员的电影/剧集条目（有 tmdb_id 且未标记已拉取）。"""
+        return self.query_all(
+            "SELECT id, type, tmdb_id, name FROM ms_items "
+            "WHERE type IN ('movie', 'series') AND tmdb_id IS NOT NULL "
+            "AND tmdb_id > 0 AND (people_fetched_at IS NULL "
+            "OR people_fetched_at='') AND id > ? "
+            "ORDER BY id LIMIT ?",
+            (int(after_id or 0), max(1, int(limit or 50))))
+
+    def ms_mark_people_fetched(
+        self, item_id: int, fetched_at: str | None = None
+    ) -> bool:
+        return self.execute(
+            "UPDATE ms_items SET people_fetched_at=?, updated_at=? "
+            "WHERE id=?",
+            (fetched_at or now_iso(), now_iso(), int(item_id))) > 0
+
+    def ms_people_stats(self) -> dict[str, int]:
+        """演职员回填进度统计：作品总数/已拉取/待拉取/人物数/链接数。"""
+        row = self.query_one(
+            "SELECT "
+            "SUM(CASE WHEN type IN ('movie','series') AND tmdb_id > 0 "
+            "THEN 1 ELSE 0 END) AS works, "
+            "SUM(CASE WHEN type IN ('movie','series') AND tmdb_id > 0 "
+            "AND people_fetched_at IS NOT NULL AND people_fetched_at != '' "
+            "THEN 1 ELSE 0 END) AS fetched, "
+            "SUM(CASE WHEN type='person' THEN 1 ELSE 0 END) AS people "
+            "FROM ms_items") or {}
+        links_row = self.query_one(
+            "SELECT COUNT(*) AS c FROM ms_item_people") or {}
+        works = int(row.get("works") or 0)
+        fetched = int(row.get("fetched") or 0)
+        return {
+            "works": works,
+            "fetched": fetched,
+            "pending": max(works - fetched, 0),
+            "people": int(row.get("people") or 0),
+            "links": int(links_row.get("c") or 0),
+        }
+
+    def ms_count_items(
+        self, library_id: int | None = None, item_type: str | None = None
+    ) -> int:
+        sql = "SELECT COUNT(*) AS c FROM ms_items WHERE 1=1"
+        params: list[Any] = []
+        if library_id is not None:
+            sql += " AND library_id=?"
+            params.append(int(library_id))
+        if item_type:
+            sql += " AND type=?"
+            params.append(str(item_type))
+        row = self.query_one(sql, tuple(params))
+        return int((row or {}).get("c") or 0)
+
+    _MS_ITEM_SELECT = (
+        "SELECT i.*, "
+        "(SELECT COUNT(*) FROM ms_items c WHERE c.parent_id=i.id) "
+        "AS child_count, "
+        "CASE WHEN i.type='series' THEN "
+        "(SELECT COUNT(*) FROM ms_items e JOIN ms_items s ON e.parent_id=s.id "
+        "WHERE s.parent_id=i.id) "
+        "WHEN i.type='season' THEN "
+        "(SELECT COUNT(*) FROM ms_items c2 WHERE c2.parent_id=i.id) "
+        "ELSE 0 END AS recursive_item_count, "
+        "season.name AS season_name, season.poster_path AS season_poster_path, "
+        "series.id AS series_id, series.name AS series_name, "
+        "series.poster_path AS series_poster_path, "
+        "series.backdrop_path AS series_backdrop_path, "
+        "series.updated_at AS series_updated_at "
+        "FROM ms_items i "
+        "LEFT JOIN ms_items season ON season.id=i.parent_id AND i.type='episode' "
+        "LEFT JOIN ms_items series ON series.id=season.parent_id "
+    )
+    _MS_ITEM_SELECT_WITH_PS = (
+        "SELECT i.*, "
+        "(SELECT COUNT(*) FROM ms_items c WHERE c.parent_id=i.id) "
+        "AS child_count, "
+        "CASE WHEN i.type='series' THEN "
+        "(SELECT COUNT(*) FROM ms_items e JOIN ms_items s ON e.parent_id=s.id "
+        "WHERE s.parent_id=i.id) "
+        "WHEN i.type='season' THEN "
+        "(SELECT COUNT(*) FROM ms_items c2 WHERE c2.parent_id=i.id) "
+        "ELSE 0 END AS recursive_item_count, "
+        "season.name AS season_name, season.poster_path AS season_poster_path, "
+        "series.id AS series_id, series.name AS series_name, "
+        "series.poster_path AS series_poster_path, "
+        "series.backdrop_path AS series_backdrop_path, "
+        "series.updated_at AS series_updated_at, "
+        "COALESCE(ps.position_ticks, 0) AS ps_position_ticks, "
+        "COALESCE(ps.play_count, 0) AS ps_play_count, "
+        "COALESCE(ps.played, 0) AS ps_played, "
+        "COALESCE(ps.favorite, 0) AS ps_favorite, "
+        "ps.last_played_at AS ps_last_played_at "
+        "FROM ms_items i "
+        "LEFT JOIN ms_items season ON season.id=i.parent_id AND i.type='episode' "
+        "LEFT JOIN ms_items series ON series.id=season.parent_id "
+        "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+    )
+
+    @staticmethod
+    def _ms_escape_like(term: str) -> str:
+        return (term.replace("\\", "\\\\").replace("%", "\\%")
+                .replace("_", "\\_"))
+
+    def ms_query_items(
+        self, *, library_id: int | None = None, parent_id: int | None = None,
+        recursive: bool = False, types: Sequence[str] | None = None,
+        search: str | None = None, sort: str = "SortName",
+        sort_order: str = "Ascending", start: int = 0,
+        limit: int | None = 100, user_id: int | None = None,
+        played: bool | None = None, favorite: bool | None = None,
+        resumable: bool | None = None, ids: Sequence[int] | None = None,
+    ) -> tuple[list[dict], int]:
+        """条目分页查询，返回 (items, total)。
+
+        - ``parent_id`` 给定时查其子条目（recursive 时含全部后代）；
+          未给且非 recursive、非搜索、非 ids 时查顶层条目。
+        - ``library_id`` 限定媒体库；``types`` 限定条目类型。
+        - ``played``/``favorite``/``resumable`` 需配合 ``user_id``。
+        - ``sort`` 取 SortName/DateCreated/ProductionYear/PremiereDate/
+          DatePlayed（大小写不敏感），``sort_order`` 取
+          Ascending/Descending。
+        """
+        where: list[str] = []
+        params: list[Any] = []
+        if ids:
+            clean_ids = [int(i) for i in ids if str(i).isdigit() or isinstance(i, int)]
+            if not clean_ids:
+                return [], 0
+            marks = ", ".join("?" for _ in clean_ids)
+            where.append(f"i.id IN ({marks})")
+            params.extend(clean_ids)
+        elif parent_id is not None:
+            if recursive:
+                where.append(
+                    "i.id IN (WITH RECURSIVE sub(id) AS ("
+                    "SELECT id FROM ms_items WHERE parent_id=? "
+                    "UNION ALL SELECT c.id FROM ms_items c "
+                    "JOIN sub ON c.parent_id=sub.id) SELECT id FROM sub)")
+                params.append(int(parent_id))
+            else:
+                where.append("i.parent_id=?")
+                params.append(int(parent_id))
+        elif not recursive and not search:
+            where.append("i.parent_id IS NULL")
+        if library_id is not None:
+            where.append("i.library_id=?")
+            params.append(int(library_id))
+        if types:
+            clean_types = [str(t).lower() for t in types
+                           if str(t).lower() in self._MS_ITEM_TYPES]
+            if clean_types:
+                marks = ", ".join("?" for _ in clean_types)
+                where.append(f"i.type IN ({marks})")
+                params.extend(clean_types)
+        elif not ids:
+            # 未限定类型时人物条目不混入媒体列表（人物走 /Persons
+            # 或显式 IncludeItemTypes=Person）；按 Ids 查人物不受影响。
+            where.append("i.type != 'person'")
+        if search:
+            pattern = f"%{self._ms_escape_like(str(search))}%"
+            where.append(
+                "(i.name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR i.sort_name LIKE ? ESCAPE '\\' COLLATE NOCASE)")
+            params.extend([pattern, pattern])
+        if user_id is not None:
+            if played is not None:
+                where.append("COALESCE(ps.played, 0)=?")
+                params.append(1 if played else 0)
+            if favorite is not None:
+                where.append("COALESCE(ps.favorite, 0)=?")
+                params.append(1 if favorite else 0)
+            if resumable is not None:
+                if resumable:
+                    where.append(
+                        "COALESCE(ps.position_ticks, 0)>0 "
+                        "AND COALESCE(ps.played, 0)=0")
+                else:
+                    where.append(
+                        "(COALESCE(ps.position_ticks, 0)=0 "
+                        "OR COALESCE(ps.played, 0)=1)")
+        sort_key = str(sort or "SortName").strip().lower()
+        descending = str(sort_order or "").strip().lower().startswith("desc")
+        direction = "DESC" if descending else "ASC"
+        if sort_key in ("datecreated", "date_created", "added"):
+            order = f"i.added_at {direction}, i.id {direction}"
+        elif sort_key in ("productionyear", "premiereDate".lower(), "year"):
+            order = (f"COALESCE(i.year, 0) {direction}, "
+                     f"i.sort_name COLLATE NOCASE {direction}, i.id {direction}")
+        elif sort_key in ("dateplayed", "lastplayed") and user_id is not None:
+            order = (f"COALESCE(ps.last_played_at, '') {direction}, "
+                     f"i.id {direction}")
+        else:  # SortName 及其余兜底
+            order = (f"i.sort_name COLLATE NOCASE {direction}, "
+                     f"COALESCE(i.season_no, 0) {direction}, "
+                     f"COALESCE(i.episode_no, 0) {direction}, i.id {direction}")
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        count_sql = (
+            "SELECT COUNT(*) AS c FROM ms_items i "
+            "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+            + where_sql)
+        count_params = [int(user_id) if user_id is not None else -1, *params]
+        total_row = self.query_one(count_sql, tuple(count_params))
+        total = int((total_row or {}).get("c") or 0)
+        page_limit = 10000 if limit is None else max(0, int(limit))
+        page_start = max(0, int(start or 0))
+        # 两阶段分页：先只查 id 页（走索引排序+LIMIT），再对页内 id
+        # 取完整行（含 child_count 等相关子查询），使子查询成本只与
+        # 页大小相关，避免全表逐行计算。
+        id_rows = self.query_all(
+            "SELECT i.id AS id FROM ms_items i "
+            "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+            + where_sql + f" ORDER BY {order} LIMIT ? OFFSET ?",
+            tuple([*count_params, page_limit, page_start]))
+        page_ids = [int(r["id"]) for r in id_rows]
+        if not page_ids:
+            return [], total
+        marks = ", ".join("?" for _ in page_ids)
+        if user_id is not None:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT_WITH_PS + f"WHERE i.id IN ({marks})",
+                tuple([int(user_id), *page_ids]))
+        else:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT + f"WHERE i.id IN ({marks})",
+                tuple(page_ids))
+        by_id = {int(r["id"]): r for r in rows}
+        return [by_id[i] for i in page_ids if i in by_id], total
+
+    def ms_children(
+        self, parent_id: int, user_id: int | None = None
+    ) -> list[dict]:
+        rows, _total = self.ms_query_items(
+            parent_id=int(parent_id), user_id=user_id,
+            sort="SortName", limit=None)
+        rows.sort(key=lambda r: (
+            int(r.get("season_no") or 0), int(r.get("episode_no") or 0),
+            str(r.get("sort_name") or "")))
+        return rows
+
+    def _ms_delete_item_ids(self, conn: sqlite3.Connection,
+                            item_ids: list[int]) -> int:
+        deleted = 0
+        for start in range(0, len(item_ids), 500):
+            chunk = item_ids[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM ms_playstate WHERE item_id IN ({marks})", chunk)
+            conn.execute(
+                f"DELETE FROM ms_subtitles WHERE item_id IN ({marks})", chunk)
+            conn.execute(
+                f"DELETE FROM ms_item_people WHERE item_id IN ({marks}) "
+                f"OR person_id IN ({marks})", (*chunk, *chunk))
+            cur = conn.execute(
+                f"DELETE FROM ms_items WHERE id IN ({marks})", chunk)
+            deleted += int(cur.rowcount)
+        return deleted
+
+    def ms_delete_item(self, item_id: int) -> bool:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "WITH RECURSIVE sub(id) AS ("
+                "SELECT id FROM ms_items WHERE id=? "
+                "UNION ALL SELECT c.id FROM ms_items c "
+                "JOIN sub ON c.parent_id=sub.id) SELECT id FROM sub",
+                (int(item_id),)).fetchall()
+            ids = [int(r[0]) for r in rows]
+            if not ids:
+                return False
+            return self._ms_delete_item_ids(conn, ids) > 0
+
+    def ms_delete_items_not_seen(
+        self, library_id: int, seen_paths: Sequence[str],
+        roots: Sequence[str] | None = None,
+    ) -> int:
+        """删除库中 path 不在 seen_paths 的条目（增量扫描清理）。
+
+        先在内存比对存量 (id, path) 求差集，再分批删除并级联清理
+        playstate/字幕；随后清掉失去子条目的季/剧空壳。返回删除条数。
+
+        ``roots`` 非空时只处理位于这些根之下的条目（本轮已扫的根）；
+        未扫根（被移除/扫描失败）下的条目本轮不删除。
+        """
+        library_id = int(library_id)
+        seen = {str(p) for p in seen_paths}
+        scope_roots = [str(r).rstrip("/") for r in (roots or []) if str(r)]
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, path FROM ms_items WHERE library_id=?",
+                (library_id,)).fetchall()
+            stale = [
+                int(r[0]) for r in rows
+                if str(r[1] or "") not in seen
+                and (not scope_roots
+                     or self._path_under_roots(str(r[1] or ""), scope_roots))]
+            deleted = self._ms_delete_item_ids(conn, stale)
+            deleted += self._ms_delete_empty_shells(conn, library_id,
+                                                    scope_roots)
+            return deleted
+
+    def _ms_delete_empty_shells(
+        self, conn: Any, library_id: int,
+        scope_roots: list[str] | None = None,
+    ) -> int:
+        """清掉失去子条目的季/剧空壳（roots 非空时只清作用域内）。"""
+        deleted = 0
+        for _ in range(3):
+            rows = conn.execute(
+                "SELECT id, path FROM ms_items WHERE library_id=? "
+                "AND type IN ('season', 'series') AND id NOT IN "
+                "(SELECT DISTINCT parent_id FROM ms_items "
+                "WHERE parent_id IS NOT NULL)",
+                (library_id,)).fetchall()
+            shell_ids = [
+                int(r[0]) for r in rows
+                if not scope_roots
+                or self._path_under_roots(str(r[1] or ""), scope_roots)]
+            if not shell_ids:
+                break
+            deleted += self._ms_delete_item_ids(conn, shell_ids)
+        return deleted
+
+    def ms_library_item_index(self, library_id: int) -> dict[str, dict]:
+        """库内条目 path -> {source_path, cloud_file_id, file_size,
+        file_mtime} 索引（API 扫描增量复用 STRM 源与变化判定用）。"""
+        rows = self.query_all(
+            "SELECT path, source_path, cloud_file_id, file_size, "
+            "file_mtime FROM ms_items WHERE library_id=?",
+            (int(library_id),))
+        return {str(r.get("path") or ""): r for r in rows}
+
+    def ms_mark_missing_items(
+        self, library_id: int, seen_paths: Sequence[str],
+        threshold: int = 2, roots: Sequence[str] | None = None,
+    ) -> tuple[int, int]:
+        """API 扫描的防误删删除：未见条目 missing_rounds+1，连续
+        ``threshold`` 轮缺失才删除；见到的条目清零。
+
+        返回 (本轮删除数, 已标记待删数)。季/剧空壳清理与
+        ms_delete_items_not_seen 一致（仅在有删除时执行）。
+        ``roots`` 非空时只标记/删除位于这些根之下的条目。
+        """
+        library_id = int(library_id)
+        seen = {str(p) for p in seen_paths}
+        scope_roots = [str(r).rstrip("/") for r in (roots or []) if str(r)]
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, path, missing_rounds FROM ms_items "
+                "WHERE library_id=?", (library_id,)).fetchall()
+            to_delete: list[int] = []
+            pending = 0
+            reset_ids: list[int] = []
+            bump_ids: list[int] = []
+            for row in rows:
+                item_id, path, rounds = int(row[0]), str(row[1] or ""), int(row[2] or 0)
+                if scope_roots and not self._path_under_roots(
+                        path, scope_roots):
+                    continue
+                if path in seen:
+                    if rounds:
+                        reset_ids.append(item_id)
+                    continue
+                rounds += 1
+                if rounds >= max(1, int(threshold)):
+                    to_delete.append(item_id)
+                else:
+                    bump_ids.append(item_id)
+                    pending += 1
+            for start in range(0, len(reset_ids), 500):
+                chunk = reset_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"UPDATE ms_items SET missing_rounds=0 WHERE id IN ({marks})",
+                    chunk)
+            for start in range(0, len(bump_ids), 500):
+                chunk = bump_ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(
+                    "UPDATE ms_items SET missing_rounds=missing_rounds+1 "
+                    f"WHERE id IN ({marks})", chunk)
+            deleted = self._ms_delete_item_ids(conn, to_delete)
+            if deleted:
+                deleted += self._ms_delete_empty_shells(
+                    conn, library_id, scope_roots)
+            return deleted, pending
+
+    def ms_recent(
+        self, limit: int = 20, user_id: int | None = None,
+        types: Sequence[str] | None = None, library_id: int | None = None,
+        start: int = 0,
+    ) -> list[dict]:
+        rows, _total = self.ms_query_items(
+            library_id=library_id, recursive=True,
+            types=types or ("movie", "series", "episode"),
+            sort="DateCreated", sort_order="Descending",
+            start=start, limit=max(1, int(limit or 20)), user_id=user_id)
+        return rows
+
+    def ms_resume(
+        self, user_id: int, limit: int = 12, start: int = 0
+    ) -> list[dict]:
+        rows = self.query_all(
+            self._MS_ITEM_SELECT_WITH_PS
+            + "WHERE ps.user_id=? AND ps.position_ticks>0 AND ps.played=0 "
+              "AND i.type IN ('movie', 'episode') "
+              "ORDER BY ps.last_played_at DESC, ps.item_id DESC "
+              "LIMIT ? OFFSET ?",
+            (int(user_id), int(user_id), max(1, int(limit or 12)),
+             max(0, int(start or 0))))
+        return rows
+
+    def ms_next_up(self, user_id: int, limit: int = 12) -> list[dict]:
+        """下一集：用户已开始的每部剧取第一集未看且不在续播中的集。
+
+        按该剧最近播放时间倒序，每剧一集。先用 CTE 一次算出每剧
+        活跃度，再窗口函数取每剧第一集，避免逐行相关子查询。
+        """
+        uid = int(user_id)
+        id_rows = self.query_all(
+            "WITH activity AS ("
+            "SELECT s.parent_id AS series_id, "
+            "MAX(p.last_played_at) AS last_activity "
+            "FROM ms_playstate p "
+            "JOIN ms_items e ON e.id=p.item_id "
+            "JOIN ms_items s ON s.id=e.parent_id "
+            "WHERE p.user_id=? AND e.type='episode' "
+            "AND (p.played=1 OR p.play_count>0 OR p.position_ticks>0) "
+            "GROUP BY s.parent_id), "
+            "ranked AS ("
+            "SELECT i.id AS id, activity.last_activity AS last_activity, "
+            "ROW_NUMBER() OVER (PARTITION BY series.id "
+            "ORDER BY COALESCE(i.season_no, 0), "
+            "COALESCE(i.episode_no, 0), i.id) AS rn "
+            "FROM ms_items i "
+            "JOIN ms_items season ON season.id=i.parent_id "
+            "JOIN ms_items series ON series.id=season.parent_id "
+            "JOIN activity ON activity.series_id=series.id "
+            "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+            "WHERE i.type='episode' AND COALESCE(ps.played, 0)=0 "
+            "AND COALESCE(ps.position_ticks, 0)=0) "
+            "SELECT id FROM ranked WHERE rn=1 "
+            "ORDER BY COALESCE(last_activity, '') DESC, id LIMIT ?",
+            (uid, uid, max(1, int(limit or 12))))
+        page_ids = [int(r["id"]) for r in id_rows]
+        if not page_ids:
+            return []
+        marks = ", ".join("?" for _ in page_ids)
+        rows = self.query_all(
+            self._MS_ITEM_SELECT_WITH_PS + f"WHERE i.id IN ({marks})",
+            tuple([uid, *page_ids]))
+        by_id = {int(r["id"]): r for r in rows}
+        return [by_id[i] for i in page_ids if i in by_id]
+
+    # -- ms_playstate ------------------------------------------------------
+    def ms_get_playstate(self, user_id: int, item_id: int) -> dict | None:
+        return self.query_one(
+            "SELECT * FROM ms_playstate WHERE user_id=? AND item_id=?",
+            (int(user_id), int(item_id)))
+
+    def ms_get_playstates(
+        self, user_id: int, item_ids: Sequence[int]
+    ) -> dict[int, dict]:
+        clean = [int(i) for i in item_ids]
+        if not clean:
+            return {}
+        marks = ", ".join("?" for _ in clean)
+        rows = self.query_all(
+            f"SELECT * FROM ms_playstate WHERE user_id=? "
+            f"AND item_id IN ({marks})",
+            (int(user_id), *clean))
+        return {int(r["item_id"]): r for r in rows}
+
+    def ms_upsert_playstate(
+        self, user_id: int, item_id: int, *,
+        position_ticks: int | None = None, play_count: int | None = None,
+        played: bool | int | None = None, favorite: bool | int | None = None,
+        last_played_at: str | None = None,
+    ) -> dict:
+        """部分更新播放状态（只写传入字段），返回更新后的行。"""
+        user_id = int(user_id)
+        item_id = int(item_id)
+        existing = self.ms_get_playstate(user_id, item_id)
+        if existing is None:
+            self.execute(
+                "INSERT INTO ms_playstate (user_id, item_id, position_ticks, "
+                "play_count, played, favorite, last_played_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id, item_id,
+                 int(position_ticks or 0), int(play_count or 0),
+                 _to_int_flag(played) if played is not None else 0,
+                 _to_int_flag(favorite) if favorite is not None else 0,
+                 last_played_at))
+        else:
+            updates: dict[str, Any] = {}
+            if position_ticks is not None:
+                updates["position_ticks"] = int(position_ticks)
+            if play_count is not None:
+                updates["play_count"] = int(play_count)
+            if played is not None:
+                updates["played"] = _to_int_flag(played)
+            if favorite is not None:
+                updates["favorite"] = _to_int_flag(favorite)
+            if last_played_at is not None:
+                updates["last_played_at"] = last_played_at
+            if updates:
+                assignments = ", ".join(f"{k}=?" for k in updates)
+                self.execute(
+                    f"UPDATE ms_playstate SET {assignments} "
+                    "WHERE user_id=? AND item_id=?",
+                    (*updates.values(), user_id, item_id))
+        return self.ms_get_playstate(user_id, item_id) or {
+            "user_id": user_id, "item_id": item_id, "position_ticks": 0,
+            "play_count": 0, "played": 0, "favorite": 0,
+            "last_played_at": None,
+        }
+
+    # -- ms_subtitles ------------------------------------------------------
+    def ms_list_subtitles(self, item_id: int) -> list[dict]:
+        return self.query_all(
+            "SELECT * FROM ms_subtitles WHERE item_id=? "
+            "ORDER BY index_no, id",
+            (int(item_id),))
+
+    def ms_replace_subtitles(self, item_id: int, subs: Sequence[dict]) -> int:
+        return self.ms_replace_subtitles_batch({int(item_id): list(subs)})
+
+    def ms_replace_subtitles_batch(
+        self, mapping: dict[int, Sequence[dict]]
+    ) -> int:
+        """批量替换字幕关联（单事务）：mapping 为 item_id -> 字幕列表。
+
+        每条字幕 dict 含 path/language/codec；index_no 按列表顺序从 0 编号，
+        同路径去重。返回写入的字幕总条数。
+        """
+        total = 0
+        with self.connection() as conn:
+            for item_id, subs in mapping.items():
+                conn.execute(
+                    "DELETE FROM ms_subtitles WHERE item_id=?",
+                    (int(item_id),))
+                seen_paths: set[str] = set()
+                index_no = 0
+                for sub in subs or []:
+                    path = str((sub or {}).get("path") or "")
+                    if not path or path in seen_paths:
+                        continue
+                    seen_paths.add(path)
+                    conn.execute(
+                        "INSERT INTO ms_subtitles "
+                        "(item_id, path, language, codec, index_no) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (int(item_id), path,
+                         str((sub or {}).get("language") or ""),
+                         str((sub or {}).get("codec") or ""),
+                         index_no))
+                    index_no += 1
+                    total += 1
+        return total
+
+    def ms_subtitle_item_ids(self, library_id: int) -> set[int]:
+        rows = self.query_all(
+            "SELECT DISTINCT s.item_id AS item_id FROM ms_subtitles s "
+            "JOIN ms_items i ON i.id=s.item_id WHERE i.library_id=?",
+            (int(library_id),))
+        return {int(r["item_id"]) for r in rows}
 
     # -- TMDB 搜索缓存 ----------------------------------------------------
     def tmdb_cache_get(self, cache_key: str) -> dict | None:

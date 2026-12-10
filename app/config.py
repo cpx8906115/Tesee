@@ -112,6 +112,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "hdhaven_access_token": "",
     "hdhaven_api_base": "https://hdhaven.com/api/openapi/v1",
     "hdhaven_daily_max": "200",
+    "hdhaven_direct_max_points": "0",
     "hdhaven_scope": "account:read checkin:write resources:read resources:unlock notifications:read notifications:write",
     "jying_username": "",
     "jying_password": "",
@@ -124,9 +125,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "p123_token": "",
     "p123_username": "",
     "p123_password": "",
-    # 日志
+    # 日志与数据清理：log_retention_days 为历史类记录保留天数
+    # （默认 90，0=不清理历史类）；每日维护做日志轮转（>10MB
+    # 保留尾部 1MB）+ 保留期清理 + 图片统计缓存刷新
     "log_level": "INFO",
-    "log_retention_days": "30",
+    "log_retention_days": "90",
+    "maintenance_last_run": "",
+    "maintenance_last_summary": "",
     # ---- 播放反代 ----
     # 直链缓存（秒）
     "url_cache_expire": "1800",
@@ -184,6 +189,94 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "license_last_verified_at": "",
     "license_last_verify_result": "",
     "license_last_error": "",
+    # ---- 媒体服务端（自建，app.mediaserver；Emby 协议兼容，默认 8140）----
+    # 开关/端口/服务器名在设置中心「媒体服务端（自建）」分组维护；
+    # 端口在运行时启动时绑定，变更后重启 Tesee 生效。
+    # media_server_id 为服务器标识（非敏感，键名不命中敏感词表）。
+    "media_server_enabled": "1",
+    "media_server_port": "8140",
+    "media_server_name": "Tesee",
+    "media_server_id": "",
+    "media_auto_scan_hours": "6",
+    # media_image_size_mode：sized=TMDB 图片按展示尺寸落盘（海报
+    # w500/背景 w1280/剧照 w300），导入重跑时超尺寸存量重下替换；
+    # compact=省空间档（海报 w342/背景 w780/剧照 w185）；
+    # original=不改写图片 URL（旧行为，原图落盘）
+    "media_image_size_mode": "sized",
+    # media_image_webp：新下载图片转 WebP（质量 80，默认开；
+    # Pillow 无 WebP 支持时自动降级）；存量走批量转换任务
+    "media_image_webp": "1",
+    "image_stats_cache": "",
+    "image_webp_progress": "",
+    "image_webp_stop": "0",
+    # ---- 归档触发（CloudDrive2 webhook 接管触发链）----
+    # cd2_webhook_forward_url：双跑期把 CD2 通知原样转发给既有归档工具的
+    # 地址（空=不转发）；cd2_webhook_token：校验 CD2 的 authorization
+    # 头（空=不校验，敏感键加密落库）；cd2_path_prefix_map：CD2 路径
+    # 前缀 -> Tesee 本地路径前缀的 JSON 映射（部署时以实测路径为准）。
+    "cd2_webhook_forward_url": "",
+    "cd2_webhook_token": "",
+    "cd2_path_prefix_map": (
+        '{"/115open": "/CloudNAS/115open", '
+        '"/光鸭云盘": "/CloudNAS/光鸭云盘"}'
+    ),
+    "cd2_webhook_last_at": "",
+    "cd2_webhook_last_tasks": "",
+    # ---- CD2 替代一期：光鸭 API 原生化 ----
+    # media_scan_api_guangya / archive_api_guangya：光鸭库扫描与 GY
+    # 归档是否走光鸭 API（关=回退挂载遍历/文件操作，双跑期对照用）；
+    # media_guangya_mount_prefix：媒体库光鸭根的挂载前缀（逻辑路径
+    # 去掉该前缀即光鸭云内相对路径）。
+    # media_guangya_api_bases：挂载前缀 -> 光鸭 API 目录基底（JSON
+    # 对象，""=API 根目录）；/media/光鸭云盘 对应 API 的 media
+    # 文件夹，/CloudNAS/光鸭云盘 对应 API 根目录（实测结构）。
+    "media_scan_api_guangya": "1",
+    "archive_api_guangya": "1",
+    "media_guangya_mount_prefix": "/media/光鸭云盘",
+    "media_guangya_api_bases": (
+        '{"/media/光鸭云盘": "media", "/CloudNAS/光鸭云盘": ""}'),
+    "guangya_compare_last_at": "",
+    "guangya_compare_last_result": "",
+    "gy_compare_last_at": "",
+    "gy_compare_last_result": "",
+    # ---- CD2 替代二期：115 API 原生化 ----
+    # media_scan_api_115 / archive_api_115：115 库扫描与 115open
+    # 归档是否走 115 API（关=回退挂载遍历/文件操作）；
+    # media_p115_api_bases：挂载前缀 -> 115 API 目录基底（JSON
+    # 对象，""=API 根目录）；115 API 根无 115open 文件夹，
+    # /media/115open 对应「媒体」，/CloudNAS/115open 对应根目录。
+    # p115_min_interval_sec：115 请求全局串行最小间隔（秒）。
+    "media_scan_api_115": "1",
+    "archive_api_115": "1",
+    "media_p115_mount_prefix": "/media/115open",
+    "media_p115_api_bases": (
+        '{"/media/115open": "媒体", "/CloudNAS/115open": ""}'),
+    "p115_min_interval_sec": "0.35",
+    "p115_compare_last_at": "",
+    "p115_compare_last_result": "",
+    "p115_archive_compare_last_at": "",
+    "p115_archive_compare_last_result": "",
+    # ---- CD2 替代三期：下载暂存上云 ----
+    # 下载整理工具把文件整理到本地暂存目录后，Tesee 监视暂存并秒传
+    # 到 115 目标目录，核实落盘后删本地文件，随后归档链路照常。
+    # staging_min_free_gb：暂存所在文件系统剩余空间低于此值
+    # 时暂停上传并 TG 告警一次（恢复自动继续）。
+    "staging_enabled": "1",
+    "staging_dir": "/data/staging",
+    "staging_target_dir": "Tesee",
+    "staging_interval_sec": "60",
+    "staging_stable_sec": "120",
+    "staging_min_free_gb": "5",
+    "staging_max_attempts": "5",
+    "staging_last_run_at": "",
+    "staging_last_result": "",
+    "staging_space_alert_active": "0",
+    # TG 收链接转存机器人（长轮询；管理员私聊发链接自动转存+归档）
+    "tg_link_bot_enabled": "0",
+    "tg_admin_ids": "",
+    "tg_link_bot_last_poll_at": "",
+    "tg_link_bot_last_message_at": "",
+    "tg_link_bot_recent": "[]",
     # TG 分事件开关（tg_notify_archive/unlock/transfer/checkin/fail_302/
     # proxy_start）不在此预置：未单独设置时回落 tg_notify_enabled 总开关，
     # 见 app.notify.tg_event_enabled；设置页保存后才落库。

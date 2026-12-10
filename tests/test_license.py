@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from app.license import (
+    FEATURE_LABELS,
     FEATURES,
     LicenseManager,
     feature_for_path,
@@ -318,6 +319,29 @@ def test_features_subset_gating(tmp_path, server, signer, clock):
     assert manager.feature_allowed("archive")
     assert not manager.feature_allowed("subs")
     assert not manager.feature_allowed("proxy")
+    assert not manager.feature_allowed("media")
+
+
+def test_media_feature_registered():
+    assert "media" in FEATURES
+    assert FEATURE_LABELS["media"] == "媒体服务端"
+    # 每个功能位都有展示文案（授权页/设置页按 FEATURE_LABELS 展示）
+    assert set(FEATURE_LABELS) == set(FEATURES)
+
+
+def test_media_old_token_then_reverify(tmp_path, server, signer, clock):
+    """老令牌不含 media：feature_allowed 为 False；复验换新令牌后 True。"""
+    server.features = ["archive", "subs", "proxy", "rapid", "mp"]
+    manager = make_manager(tmp_path, server, signer, clock)
+    manager.activate(GOOD_KEY)
+    assert manager.state() == "active"
+    assert manager.feature_allowed("media") is False
+    assert "media" not in manager.status()["features"]
+    # 服务器存量补位后复验签发的新令牌带 media
+    server.features = list(FEATURES)
+    assert manager.verify()["ok"]
+    assert manager.feature_allowed("media") is True
+    assert "media" in manager.status()["features"]
 
 
 def test_token_stored_encrypted(tmp_path, server, signer, clock):
@@ -367,10 +391,18 @@ def test_feature_for_path():
     assert feature_for_path("/playback/settings") is None
     assert feature_for_path("/mp/discover") == "mp"
     assert feature_for_path("/mp/settings") is None
+    # media：网页与设置端点门控；/settings 本体仍放行，/mp 不受影响
+    assert feature_for_path("/media") == "media"
+    assert feature_for_path("/media/libraries") == "media"
+    assert feature_for_path("/settings/media-server") == "media"
+    assert feature_for_path("/settings/media-server/save") == "media"
+    assert feature_for_path("/settings") is None
+    assert feature_for_path("/settings/backup") is None
+    assert feature_for_path("/mediacenter") is None  # 前缀须以 / 分界
 
 
 def _enforce_client(tmp_path, server, signer, clock, monkeypatch):
-    monkeypatch.setenv("TESEE_LICENSE_MODE", "enforce")
+    monkeypatch.setattr("app.license.DEFAULT_MODE", "enforce")
     from app.main import create_app
 
     application = create_app(tmp_path / "data", start_watcher=False)
@@ -440,6 +472,43 @@ def test_web_gating_features_subset(tmp_path, server, signer, clock, monkeypatch
         resp = client.get("/tesee/subs", follow_redirects=False)
         assert resp.status_code == 303
         assert resp.headers["location"].startswith("/license")
+
+
+def test_web_gating_media_feature(tmp_path, server, signer, clock, monkeypatch):
+    """enforce 模式：无 media 位时 /media 跳激活页、API 风格回 403；有位放行。"""
+    server.features = ["archive", "subs", "proxy", "rapid", "mp"]  # 老令牌
+    application, manager = _enforce_client(tmp_path, server, signer, clock, monkeypatch)
+    with TestClient(application) as client:
+        _setup_login(client)
+        client.post("/license/activate", data={"key": GOOD_KEY}, follow_redirects=True)
+        assert manager.feature_allowed("media") is False
+        # HTML 请求：跳转激活页
+        resp = client.get("/media", follow_redirects=False)
+        assert resp.status_code == 303
+        assert resp.headers["location"].startswith("/license")
+        resp = client.get("/settings/media-server", follow_redirects=False)
+        assert resp.status_code == 303
+        assert resp.headers["location"].startswith("/license")
+        # API 风格请求：403 JSON 且标明 media
+        resp = client.get("/media", headers={"accept": "application/json"})
+        assert resp.status_code == 403
+        assert resp.json()["error"] == "license_required"
+        assert resp.json()["feature"] == "media"
+        # 既有路径不受影响
+        assert client.get("/settings").status_code == 200
+        assert client.get("/tasks").status_code == 200
+        # 复验拿到带 media 的新令牌后不再被授权门控拦截
+        server.features = list(FEATURES)
+        assert manager.verify()["ok"]
+        assert manager.feature_allowed("media") is True
+        resp = client.get("/media", follow_redirects=False)
+        assert not (resp.status_code == 303
+                    and resp.headers.get("location", "").startswith("/license"))
+        resp = client.get("/media", headers={"accept": "application/json"})
+        assert resp.status_code != 403 or resp.json().get("error") != "license_required"
+        resp = client.get("/settings/media-server", follow_redirects=False)
+        assert not (resp.status_code == 303
+                    and resp.headers.get("location", "").startswith("/license"))
 
 
 def test_web_grace_banner(tmp_path, server, signer, clock, monkeypatch):

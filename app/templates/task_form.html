@@ -11,6 +11,7 @@
       <label for="task-watch-dir">监控目录<input id="task-watch-dir" name="watch_dir" value="{{ form.watch_dir }}" placeholder="/vol1/1000/downloads" required></label>
       <label for="task-target-root">目标根目录<input id="task-target-root" name="target_root" value="{{ form.target_root }}" placeholder="/vol1/1000/media" required></label>
       <label>STRM 根目录<span class="hint">生成 .strm 文件的目录，留空则由引擎决定（通常与目标根目录一致）</span><input id="task-strm-root" name="strm_root" value="{{ form.strm_root }}" placeholder="/vol1/1000/media"></label>
+      <label for="task-interval">轮询间隔（分钟）<span class="hint">定时检查监控目录变化并自动归档；0=关闭轮询（仍可由 CloudDrive2 通知或手动触发）</span><input id="task-interval" name="interval_minutes" type="number" min="0" max="1440" value="{{ form.interval_minutes }}"></label>
     </div>
     <label>分类规则（JSON）<span class="hint">决定文件落入哪个分类目录，如电影 / 国产剧 / 欧美剧 / 国漫 / 纪录片。留空使用默认规则。</span>
       <textarea name="category_rules" rows="8" class="mono" spellcheck="false">{{ form.category_rules }}</textarea>

@@ -75,6 +75,9 @@ class FileEntry:
     size: int = 0
     is_dir: bool = False
     parent_id: str = ""
+    # 修改时间（秒级 epoch；接口未提供时为 0.0）。增量扫描/归档稳定性
+    # 判断用，不保证各网盘都有值。
+    modified: float = 0.0
     raw: dict = field(default_factory=dict)
 
 

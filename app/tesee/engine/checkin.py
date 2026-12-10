@@ -1,4 +1,4 @@
-"""签到编排：聚影签到 + 资源站签到（接口待映射时每日记一条待映射）。
+"""签到编排：聚影签到 + HDHaven 签到（接口待映射时每日记一条待映射）。
 
 结果写 checkin_log 并 TG 通知汇总。今日已有 ok 记录时跳过（force 可重跑）。
 """
@@ -72,7 +72,7 @@ def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-SITE_LABELS = {"jying": "聚影", "hdhaven": "资源站"}
+SITE_LABELS = {"jying": "聚影", "hdhaven": "积分资源站"}
 
 
 class CheckinEngine:

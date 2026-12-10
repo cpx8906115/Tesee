@@ -12,7 +12,7 @@ SQLite（``tmdb_search_cache`` 表，建表幂等），命中跳过网络请求�
   长负缓存会拖慢识别；1 小时足以吸收同批文件的重复搜索。
 - 网络/HTTP 失败：不缓存，下次重试，避免把故障固化成「无匹配」。
 规范化：小写、去空格与标点、只留字母数字与 CJK（与打分归一化同口径），
-故「示 例 动 画！」与「示例动画」共享同一缓存键。
+故「沧 元 图！」与「沧元图」共享同一缓存键。
 
 缓存后端经 ``set_default_tmdb_cache`` 注册（Database 文件库构造时自动
 注册），故 ``TMDBClient(api_key)`` 的既有调用方无需改签名即获缓存；
@@ -49,6 +49,9 @@ class TMDBMatch:
     genre_ids: list[int] = field(default_factory=list)
     origin_country: list[str] = field(default_factory=list)
     popularity: float = 0.0
+    rating: float | None = None
+    overview: str = ""
+    poster_path: str = ""
 
 
 def _year_from_date(value: str | None) -> int | None:
@@ -76,6 +79,10 @@ def _match_from_search(item: dict, media_type: str) -> TMDBMatch:
         genre_ids=[int(g) for g in (item.get("genre_ids") or [])],
         origin_country=[str(c) for c in (item.get("origin_country") or [])],
         popularity=float(item.get("popularity") or 0.0),
+        rating=(float(item["vote_average"])
+                if item.get("vote_average") not in (None, "") else None),
+        overview=str(item.get("overview") or ""),
+        poster_path=str(item.get("poster_path") or ""),
     )
 
 
@@ -120,6 +127,9 @@ def _match_to_dict(match: TMDBMatch) -> dict:
         "genre_ids": list(match.genre_ids),
         "origin_country": list(match.origin_country),
         "popularity": match.popularity,
+        "rating": match.rating,
+        "overview": match.overview,
+        "poster_path": match.poster_path,
     }
 
 
@@ -133,6 +143,10 @@ def _match_from_dict(data: dict) -> TMDBMatch:
         genre_ids=[int(g) for g in (data.get("genre_ids") or [])],
         origin_country=[str(c) for c in (data.get("origin_country") or [])],
         popularity=float(data.get("popularity") or 0.0),
+        rating=(float(data["rating"])
+                if data.get("rating") not in (None, "") else None),
+        overview=str(data.get("overview") or ""),
+        poster_path=str(data.get("poster_path") or ""),
     )
 
 

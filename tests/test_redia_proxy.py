@@ -99,7 +99,7 @@ def test_range_passthrough(db, settings, emby_server):
 
 def test_stream_redirect_302_and_record(db, settings, emby_server, tmp_path):
     strm = tmp_path / "x.strm"
-    strm.write_text("/media/115/媒体/x.mkv", encoding="utf-8")
+    strm.write_text("/CloudNAS/115open/媒体/x.mkv", encoding="utf-8")
     drive = FakeDrive(files={"媒体/x.mkv": "https://cdn115.example/x.mkv?t=9999999999"})
     ctx = _make_ctx(db, settings, _item(str(strm)), {"115": drive})
     client = TestClient(make_proxy_app(emby_server, ctx), raise_server_exceptions=False)
@@ -109,13 +109,13 @@ def test_stream_redirect_302_and_record(db, settings, emby_server, tmp_path):
     assert resp.headers["location"] == "https://cdn115.example/x.mkv?t=9999999999"
     records = db.list_redia_play_records()
     assert records[0]["result"] == "redirect"
-    assert records[0]["user_name"] == "Alice"
+    assert records[0]["user_name"] == "tester"
     assert records[0]["drive"] == "115"
 
 
 def test_direct_failure_falls_back_and_notifies(db, settings, emby_server, tmp_path):
     strm = tmp_path / "x.strm"
-    strm.write_text("/media/guangya/media/x.mkv", encoding="utf-8")
+    strm.write_text("/CloudNAS/光鸭云盘/media/x.mkv", encoding="utf-8")
     drive = FakeDrive(name="guangya", fail=True)
     tg_calls: list[str] = []
     ctx = _make_ctx(db, settings, _item(str(strm)), {"guangya": drive}, tg_calls=tg_calls)
@@ -130,7 +130,7 @@ def test_direct_failure_falls_back_and_notifies(db, settings, emby_server, tmp_p
 
 def test_direct_failure_no_fallback_returns_502(db, settings, emby_server, tmp_path):
     strm = tmp_path / "x.strm"
-    strm.write_text("/media/115/媒体/x.mkv", encoding="utf-8")
+    strm.write_text("/CloudNAS/115open/媒体/x.mkv", encoding="utf-8")
     server = dict(emby_server, fallback_proxy=0)
     ctx = _make_ctx(db, settings, _item(str(strm)), {"115": FakeDrive(fail=True)})
     client = TestClient(make_proxy_app(server, ctx), raise_server_exceptions=False)

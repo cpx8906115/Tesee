@@ -370,6 +370,44 @@ def rename_archived_file(
         return plan
 
 
+def plan_archive_target(
+    task: dict, source_name: str, recognition: Recognition
+) -> dict:
+    """纯计划计算：识别结果 -> 目标媒体路径与 STRM 路径（不碰文件系统）。
+
+    挂载模式与光鸭 API 模式共用同一计划，保证双跑对照的目标路径
+    一致。返回 ``{"status", "target_path", "strm_path", "relpath",
+    "error"}``；status=planned 表示计划可用，unmatched/failed 时
+    error 说明原因。路径为逻辑路径（target_root/strm_root 原样拼接，
+    不做 resolve——挂载模式在执行时再 resolve 越界校验）。
+    """
+    result = {"status": "failed", "target_path": "", "strm_path": "",
+              "relpath": "", "error": ""}
+    match = recognition.match if recognition is not None else None
+    if match is None:
+        result["status"] = "unmatched"
+        result["error"] = (recognition.note if recognition else "") or "未匹配到 TMDB"
+        return result
+    target_root_raw = str(task.get("target_root") or "").rstrip("/")
+    if not target_root_raw:
+        result["error"] = "任务未配置 target_root"
+        return result
+    ext = Path(str(source_name or "")).suffix.lower()
+    subdir = category_for(match, task.get("category_rules"))
+    relpath = build_target_relpath(
+        match, recognition.season, recognition.episode, ext, subdir)
+    if relpath.startswith("/") or ".." in Path(relpath).parts:
+        result["error"] = "目标路径越界（不在 target_root 内）"
+        return result
+    result["relpath"] = relpath
+    result["target_path"] = f"{target_root_raw}/{relpath}"
+    strm_root_raw = str(task.get("strm_root") or "").rstrip("/")
+    if strm_root_raw:
+        result["strm_path"] = f"{strm_root_raw}/{_strm_relpath(relpath)}"
+    result["status"] = "planned"
+    return result
+
+
 def archive_file(
     task: dict, source: Path, recognition: Recognition, db=None
 ) -> dict:
@@ -381,25 +419,14 @@ def archive_file(
     """
     result = {"status": "failed", "target_path": "", "strm_path": "", "error": ""}
     source = Path(source)
-    match = recognition.match if recognition is not None else None
-    if match is None:
-        result["status"] = "unmatched"
-        result["error"] = (recognition.note if recognition else "") or "未匹配到 TMDB"
+    plan = plan_archive_target(task, source.name, recognition)
+    if plan["status"] != "planned":
+        result["status"] = plan["status"]
+        result["error"] = plan["error"]
         return result
 
-    target_root_raw = str(task.get("target_root") or "")
-    if not target_root_raw:
-        result["error"] = "任务未配置 target_root"
-        return result
-
-    ext = source.suffix.lower()
-    subdir = category_for(match, task.get("category_rules"))
-    relpath = build_target_relpath(
-        match, recognition.season, recognition.episode, ext, subdir
-    )
-
-    target_root = Path(target_root_raw).resolve()
-    target = (target_root / relpath).resolve()
+    target_root = Path(str(task.get("target_root") or "")).resolve()
+    target = (target_root / plan["relpath"]).resolve()
     # 越界校验：resolve 后必须位于 target_root 内
     if not target.is_relative_to(target_root):
         result["error"] = "目标路径越界（不在 target_root 内）"
@@ -409,8 +436,7 @@ def archive_file(
     strm_root_raw = str(task.get("strm_root") or "")
     if strm_root_raw:
         strm_root = Path(strm_root_raw).resolve()
-        strm_rel = _strm_relpath(relpath)
-        strm_target = (strm_root / strm_rel).resolve()
+        strm_target = (strm_root / _strm_relpath(plan["relpath"])).resolve()
         if not strm_target.is_relative_to(strm_root):
             result["error"] = "STRM 路径越界（不在 strm_root 内）"
             return result

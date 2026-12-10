@@ -294,7 +294,17 @@ class P123Client:
         self._qr_sessions: dict[str, dict] = {}
         self._sms_sessions: dict[str, dict] = {}
         self._probe_at = 0.0
-        self._relogin_lock = asyncio.Lock()
+        # 锁按事件循环惰性创建：客户端被主循环与 Tesee 线程循环共用，
+        # asyncio.Lock 跨循环竞争会抛 bound-to-different-loop。
+        self._relogin_lock_state: tuple[Any, asyncio.Lock] | None = None
+
+    @property
+    def _relogin_lock(self) -> asyncio.Lock:  # type: ignore[override]
+        loop = asyncio.get_running_loop()
+        if self._relogin_lock_state is None \
+                or self._relogin_lock_state[0] is not loop:
+            self._relogin_lock_state = (loop, asyncio.Lock())
+        return self._relogin_lock_state[1]
 
     async def aclose(self) -> None:
         if self._own_client:

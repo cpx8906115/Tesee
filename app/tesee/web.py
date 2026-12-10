@@ -2,7 +2,7 @@
 
 融入主应用：复用主应用的登录守卫（AuthMiddleware）、会话与
 Jinja2 模板环境；运行时句柄取 ``app.state.tesee``（TeseeRuntime），
-数据访问走 ``app.tesee.models``。资源站 OAuth 回调注册在根路径
+数据访问走 ``app.tesee.models``。HDHaven OAuth 回调注册在根路径
 ``/oauth/hdhaven/callback``（见 oauth_router），与站点应用注册的
 回调地址保持一致。
 
@@ -53,7 +53,7 @@ JOB_LABELS = {"subs": "订阅轮询", "radar": "雷达扫描", "checkin": "签�
               "briefing": "每日简报", "retry": "转存重试"}
 JOB_PAGES = {"subs": "/tesee/subs", "radar": "/tesee/radar", "checkin": "/tesee/checkins",
              "briefing": "/tesee/settings", "retry": "/tesee/transfers"}
-SOURCE_LABELS = {"hdhaven": "资源站", "jying": "聚影", "radar": "雷达"}
+SOURCE_LABELS = {"hdhaven": "积分资源站", "jying": "聚影", "radar": "雷达"}
 CANDIDATE_BADGES = {"pending": "warn", "unlocked": "warn", "ignored": "muted",
                     "transferred": "ok", "skipped": "muted"}
 CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
@@ -1070,7 +1070,50 @@ async def transfers_page(request: Request):
         item["retry_max"] = retry_max
     return _render(request, "tesee_transfers.html", transfers=rows, pan=pan,
                    status=status, pans=PANS, pan_labels=PAN_LABELS,
-                   retry_queue=queue, retry_max=retry_max)
+                   retry_queue=queue, retry_max=retry_max,
+                   hdhaven_confirm=None)
+
+
+async def _do_hdhaven_direct(request: Request, raw_input: str,
+                             confirm: bool = False) -> tuple[str, str, dict | None]:
+    """HDHaven 直达转存；返回 (status, message, confirm_ctx)。"""
+    from ..hdhaven_direct import trigger_archive_for_pan
+    from .engine.links import parse_hdhaven_targets
+
+    targets = parse_hdhaven_targets(raw_input)
+    if not targets:
+        return "failed", "未识别到资源站资源", None
+    rt = _runtime(request)
+    service = getattr(rt, "hdhaven_direct", None) if rt is not None else None
+    if service is None:
+        return "failed", "资源站直达转存未就绪", None
+    result = await _call(request, service.execute(
+        targets[0], confirm=confirm, source="web_hdhaven_direct",
+        notify=True), timeout=300.0)
+    status = str(getattr(result, "status", "") or "")
+    title = str(getattr(result, "title", "") or targets[0].title_hint or "该资源")
+    pan = str(getattr(result, "pan", "") or "")
+    if status == "needs_confirm":
+        ctx = {
+            "input": raw_input, "title": title,
+            "pan_label": PAN_LABELS.get(pan, pan or "网盘"),
+            "points_cost": int(getattr(result, "points_cost", 0) or 0),
+            "points_balance": getattr(result, "points_balance", None),
+            "size_text": str(getattr(result, "size_text", "") or ""),
+        }
+        return status, str(getattr(result, "message", "") or ""), ctx
+    if status in ("ok", "exists"):
+        coordinator = getattr(request.app.state, "archive_trigger", None)
+        archive_text = await trigger_archive_for_pan(
+            _db(request), coordinator, pan, source="web_hdhaven_direct")
+        cost = int(getattr(result, "points_cost", 0) or 0)
+        if status == "exists":
+            msg = f"《{title}》已转存过，不重复转存。{archive_text}"
+        else:
+            msg = (f"《{title}》已转存到{PAN_LABELS.get(pan, pan)}"
+                   f"（积分消耗 {cost}）。{archive_text}")
+        return status, msg[:500], None
+    return status or "failed", str(getattr(result, "message", "") or "转存失败")[:300], None
 
 
 @router.post("/transfers/retry-queue/run")
@@ -1105,11 +1148,32 @@ async def _do_transfer(request: Request, url: str, pan: str, target_dir: str,
 
 @router.post("/transfers/manual")
 async def transfers_manual(request: Request, url: str = Form(""),
-                           pan: str = Form("guangya"), target_dir: str = Form("")):
+                           pan: str = Form("guangya"), target_dir: str = Form(""),
+                           hdhaven_confirm: str = Form("")):
     url = (url or "").strip()
     pan = PAN_ALIASES.get((pan or "guangya").lower(), "guangya")
     if not url:
         return _redirect("/tesee/transfers", err="请填写分享链接")
+    # HDHaven 链接/帖子文本走直达解锁转存
+    from .engine.links import parse_hdhaven_targets, parse_share_links
+
+    if parse_hdhaven_targets(url) and not parse_share_links(url):
+        try:
+            status, msg, ctx = await _do_hdhaven_direct(
+                request, url, confirm=_truthy(hdhaven_confirm))
+        except Exception as exc:
+            status, msg, ctx = "failed", f"转存失败：{str(exc)[:200]}", None
+        if status == "needs_confirm" and ctx is not None:
+            rows = [_enrich_transfer(t.to_dict())
+                    for t in models.list_transfers(_db(request), limit=200)]
+            retry_max = _sget_int(_settings(request), "transfer_retry_max", 3)
+            return _render(request, "tesee_transfers.html", transfers=rows,
+                           pan="", status="", pans=PANS, pan_labels=PAN_LABELS,
+                           retry_queue=[], retry_max=retry_max,
+                           hdhaven_confirm=ctx)
+        ok = status in ("ok", "exists")
+        _log_event(request, "INFO" if ok else "ERROR", f"HDHaven 直达转存：{msg}")
+        return _redirect("/tesee/transfers", msg=msg) if ok else _redirect("/tesee/transfers", err=msg)
     try:
         ok, msg = await _do_transfer(request, url, pan, (target_dir or "").strip())
     except Exception as exc:
@@ -1207,7 +1271,8 @@ def _parse_channels(settings: Any) -> list[dict[str, Any]]:
                 elif isinstance(item, str) and item.strip():
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(),
                                      "enabled": True})
-    # 公开版不预置默认频道
+    if not channels:
+        channels = [{"name": "hdhavenpd", "label": "hdhavenpd", "enabled": True}]
     return channels
 
 
@@ -1606,7 +1671,7 @@ async def jying_login(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# 资源站 OAuth（根路径回调）
+# HDHaven OAuth（根路径回调）
 # ---------------------------------------------------------------------------
 
 @oauth_router.get("/oauth/hdhaven/start")
@@ -1637,7 +1702,7 @@ async def hdhaven_oauth_callback(request: Request, code: str = "", state: str = 
         prof = await _call(request, client.complete_oauth(code, state, redirect_uri), timeout=30.0)
     except Exception as exc:
         return _redirect("/tesee/accounts", err=f"资源站绑定失败：{str(exc)[:200]}")
-    _log_event(request, "INFO", "资源站已绑定")
+    _log_event(request, "INFO", "HDHaven 已绑定")
     name = ""
     if isinstance(prof, dict):
         name = str(prof.get("nickname") or prof.get("id") or "")
@@ -1673,10 +1738,10 @@ def _settings_view(request: Request) -> dict[str, Any]:
         "tesee_scheduler_enabled": _sget_bool(settings, "tesee_scheduler_enabled", True),
         "guangya_target_dir": _sget(settings, "guangya_target_dir", "来自：分享"),
         "guangya_offline_dir": _sget(settings, "guangya_offline_dir", "来自：离线"),
-        "p115_target_dir": _sget(settings, "p115_target_dir", "MyHaven"),
-        "p115_offline_dir": _sget(settings, "p115_offline_dir", "MyHaven/离线"),
-        "p123_target_dir": _sget(settings, "p123_target_dir", "MyHaven"),
-        "p123_offline_dir": _sget(settings, "p123_offline_dir", "MyHaven/离线"),
+        "p115_target_dir": _sget(settings, "p115_target_dir", "Tesee"),
+        "p115_offline_dir": _sget(settings, "p115_offline_dir", "Tesee/离线"),
+        "p123_target_dir": _sget(settings, "p123_target_dir", "Tesee"),
+        "p123_offline_dir": _sget(settings, "p123_offline_dir", "Tesee/离线"),
         "transfer_delay_sec": _sget_int(settings, "transfer_delay_sec", 0),
         "p115_offline_daily_max": _sget_int(settings, "p115_offline_daily_max", 10),
         "transfer_retry_max": _sget_int(settings, "transfer_retry_max", 3),

@@ -4,9 +4,9 @@
 
 ## 1. Overview
 
-Tesee is a self-hosted, single-user media automation tool for a personal media library. It brings archiving, STRM synchronisation, cloud-drive transfer, subscription tracking, and Emby playback proxying into one web application, so a typical personal workflow — *discover → obtain → archive → generate STRM → play in Emby* — can be managed from a single dashboard.
+Tesee is a self-hosted, single-user media automation tool for a personal media library. It brings archiving, STRM synchronisation, cloud-drive transfer, subscription tracking, Emby playback proxying, and a built-in Emby-compatible media server into one web application, so a typical personal workflow — *discover → obtain → archive → generate STRM → play* — can be managed from a single dashboard.
 
-Tesee is designed for a home server, NAS, or small VPS. It stores its data in a local SQLite database, encrypts secrets at rest, and runs as a single container with two HTTP listeners: an administration UI and an Emby playback proxy. It is a personal-learning project; see [Section 14](#14-acknowledgements-disclaimer-and-license) for the disclaimer.
+Tesee is designed for a home server, NAS, or small VPS. It stores its data in a local SQLite database, encrypts secrets at rest, and runs as a single container with three HTTP listeners: an administration UI, an Emby playback proxy, and the built-in media server. It is a personal-learning project; see [Section 14](#14-acknowledgements-disclaimer-and-license) for the disclaimer.
 
 > This README contains no screenshots. The interface is described in words in [Section 9](#9-user-interface-tour). For step-by-step operating detail, see the [User Guide](docs/USER_GUIDE.md).
 
@@ -55,7 +55,7 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 
 ### 2.6 Discovery charts, subtitles, and downloads
 
-- Discovery pages show TMDB charts (trending, top rated; movies and series) and, where available, additional chart sources. Items already in your library or already subscribed are marked, and any item can become a subscription in one click. Chart data is cached locally and refreshed in the background, so the page stays responsive.
+- Discovery pages show 17 chart boards (TMDB movies and series, plus Douban boards where available) with roughly 60–100 items each, refreshed in the background every 10 minutes. Items already in your library or already subscribed are marked, and any item can become a subscription in one click. Chart data is cached locally and refreshed in the background, so the page stays responsive.
 - Subtitle completion scans your Emby library for episodes missing your preferred subtitle language, searches a configured subtitle source (OpenSubtitles, using your own API key), matches strictly by season and episode, and writes the subtitle next to the media file. A daily automatic run is available and is off by default.
 - qBittorrent integration lists your torrents read-only by default. Torrents added by Tesee are tagged with the `tesee` category; only those can be paused, resumed, or deleted from Tesee, after an explicit confirmation. Optionally, completed `tesee` downloads are hard-linked (or copied) into the archiving pipeline while the original keeps seeding.
 
@@ -65,7 +65,14 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 - The assistant uses a hard-coded tool allowlist. Read-only tools run directly. Anything that changes state — creating a subscription, triggering a poll, starting subtitle completion — only produces a confirmation card; nothing happens until you confirm it in the page.
 - If no AI model is configured, or a model call fails, the assistant falls back to keyword routing for common requests. Conversation history is stored locally.
 
-### 2.8 Themes, global search, and keyboard shortcuts
+### 2.8 Built-in media server and cast metadata
+
+- A built-in media server (port 8140) speaks the Emby protocol, so SenPlayer, Infuse, and Emby clients can connect directly without a separate Emby server. It covers authentication, libraries with multiple root paths (for example a 115 tree and a Guangya tree merged into one library), item queries, resume/next-up, images, subtitles, and direct-link 302 playback. A web poster wall with detail and playback pages is included, and an importer migrates an existing Emby library (items, play states, intro markers, images) in one pass.
+- Scraping fills title, synopsis, year, rating, genres, poster/backdrop (stored at display sizes), and cast/crew from TMDB: top-billed cast plus directors, writers, creators, and producers. Item details expose Emby-style `People`, episodes inherit their series' people, and person pages list filmographies. Existing libraries backfill in the background.
+- Scanning and archiving run over the 115 and Guangya APIs with per-directory snapshot caches, so no FUSE mount is required: unchanged subtrees are skipped with zero requests, downloads organised into a local staging folder are rapid-uploaded automatically, and archive triggering polls the drive APIs. Scheduled incremental scans run every 6 hours by default.
+- Archive completion notifications are grouped per series/season or film and sent as a poster photo with a rich caption over Telegram, falling back to plain text if needed. Image maintenance (orphan cleanup, WebP conversion, compact size tier) and log/data cleanup live in the Settings Center.
+
+### 2.9 Themes, global search, and keyboard shortcuts
 
 The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings Center, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
 
@@ -150,7 +157,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.1.1
+docker pull ghcr.io/cpx8906115/tesee:v1.3.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -164,12 +171,13 @@ services:
     ports:
       - "8120:8120"
       - "8131:8131"
+      - "8140:8140"
     volumes:
       - ./data:/data
       - /srv/media:/media
 ```
 
-The current version is v1.0.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+The current version is v1.3.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
 ## 5. Configuration: the Settings Center
 
@@ -323,7 +331,7 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 
 ## 13. Licensing (from v1.1.0)
 
-From v1.1.0, Tesee's core features (archiving and STRM sync, subscription tracking, the playback proxy, 115 rapid transfer, and discover/downloads) require activation with a license key. While unlicensed, only the activation page, Settings, and read-only dashboard status are available. Versions up to v1.0.0 are unaffected; after upgrading to v1.1.0 an install starts unlicensed until activated once.
+From v1.1.0, Tesee's core features (archiving and STRM sync, subscription tracking, the playback proxy, the built-in media server, 115 rapid transfer, and discover/downloads) require activation with a license key. While unlicensed, only the activation page, Settings, and read-only dashboard status are available. Versions up to v1.0.0 are unaffected; after upgrading to v1.1.0 an install starts unlicensed until activated once.
 
 **Activation flow**: on first start (or first opening after upgrade) you land on the activation page (`/license`). Enter your license key and submit. Tesee verifies the key with the license server (default `https://license.899215.xyz`; set `TESEE_LICENSE_SERVER` to use a self-hosted server) and binds this machine's fingerprint (a hash of the persisted UUID in the data directory; only the hash is sent. Since v1.1.1 the fingerprint no longer mixes in the hostname, so recreating the container does not change it; installs activated under the old fingerprint simply re-activate once with the same key). The server issues an Ed25519-signed token, which Tesee verifies locally, stores encrypted, and re-verifies online once a day with rolling renewal. License state, plan, and expiry are visible in the *License* section of the Settings Center.
 

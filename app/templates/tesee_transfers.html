@@ -9,7 +9,7 @@
   <h2>手动转存</h2>
   <form method="post" action="/tesee/transfers/manual" class="form">
     <div class="form-grid">
-      <label>分享链接<input name="url" placeholder="粘贴光鸭 / 115 / 123 分享链接（含提取码也可）" required></label>
+      <label>分享链接<textarea name="url" rows="3" placeholder="粘贴光鸭 / 115 / 123 分享链接（含提取码也可），或资源站帖子链接 / 帖子文本" required></textarea></label>
       <label>网盘
         <select name="pan">{% for p in pans %}<option value="{{ p }}">{{ pan_labels[p] }}</option>{% endfor %}</select>
       </label>
@@ -17,7 +17,26 @@
     </div>
     <div class="btn-row"><button class="btn btn-primary" type="submit">转存</button></div>
   </form>
-  <p class="hint">转存会先核对目标目录，避免重复文件；失败原因（需重登 / 需验证码 / 链接失效）会显示在列表中。115 登录请到<a href="/p115">115 账号页</a>扫码。</p>
+  <p class="hint">转存会先核对目标目录，避免重复文件；失败原因（需重登 / 需验证码 / 链接失效）会显示在列表中。115 登录请到<a href="/p115">115 账号页</a>扫码。资源站链接会自动解锁并转存到对应网盘（光鸭落「来自：分享」、115 落目标目录），积分超过设置上限时会先请你确认。</p>
+  {% if hdhaven_confirm %}
+  <div class="record-card" id="hdhaven-confirm">
+    <div class="task-card-head">
+      <span class="record-title">🔒 资源站解锁确认</span>
+      <span class="task-pills"><span class="pill pill-warn">需 {{ hdhaven_confirm.points_cost }} 积分</span></span>
+    </div>
+    <div class="record-meta">
+      <span class="meta-item">《{{ hdhaven_confirm.title }}》→ {{ hdhaven_confirm.pan_label }}</span>
+      {% if hdhaven_confirm.size_text %}<span class="meta-item">大小 {{ hdhaven_confirm.size_text }}</span>{% endif %}
+      {% if hdhaven_confirm.points_balance is not none %}<span class="meta-item">当前余额 {{ hdhaven_confirm.points_balance }} 积分</span>{% endif %}
+    </div>
+    <form method="post" action="/tesee/transfers/manual" class="form"
+          onsubmit="return confirm('解锁《{{ hdhaven_confirm.title }}》需 {{ hdhaven_confirm.points_cost }} 积分{% if hdhaven_confirm.points_balance is not none %}（余额 {{ hdhaven_confirm.points_balance }}）{% endif %}，确认解锁并转存？');">
+      <input type="hidden" name="url" value="{{ hdhaven_confirm.input }}">
+      <input type="hidden" name="hdhaven_confirm" value="1">
+      <div class="btn-row"><button class="btn btn-primary" type="submit">确认解锁并转存</button></div>
+    </form>
+  </div>
+  {% endif %}
 </div>
 
 

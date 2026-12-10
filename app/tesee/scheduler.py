@@ -459,12 +459,12 @@ class Scheduler:
         self._set_task("daily_briefing", next_run=_fmt(self._next_briefing()))
         self._set_task("transfer_retry", next_run=_fmt(datetime.now() + timedelta(seconds=30)))
         self._tasks = [
-            asyncio.create_task(self._job_loop("tesee_subs", initial_delay=20), name="tesee-subs"),
-            asyncio.create_task(self._job_loop("radar", initial_delay=10), name="tesee-radar"),
-            asyncio.create_task(self._checkin_loop(), name="tesee-checkin"),
+            asyncio.create_task(self._job_loop("tesee_subs", initial_delay=20), name="myhaven-subs"),
+            asyncio.create_task(self._job_loop("radar", initial_delay=10), name="myhaven-radar"),
+            asyncio.create_task(self._checkin_loop(), name="myhaven-checkin"),
             asyncio.create_task(self._briefing_loop(), name="tesee-briefing"),
             asyncio.create_task(self._retry_loop(), name="tesee-transfer-retry"),
-            asyncio.create_task(self._tg_loop(), name="tesee-tg"),
+            asyncio.create_task(self._tg_loop(), name="myhaven-tg"),
         ]
         log.info("调度器已启动")
 

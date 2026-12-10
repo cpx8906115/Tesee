@@ -56,31 +56,31 @@ def _link_field(link, *names):
 def test_radar_parse_ids_and_dates():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "testchannel")
+    posts = parse_channel_html(_load_fixture(), "resourcepd")
     assert [p.post_id for p in posts] == [101, 102, 103]
     assert posts[0].date == "2026-12-07T01:02:03+00:00"
     assert posts[0].views == "3.21K"
-    assert posts[0].url == "https://t.me/testchannel/101"
+    assert posts[0].url == "https://t.me/resourcepd/101"
 
 
 def test_radar_parse_115_link_with_code():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "testchannel")
+    posts = parse_channel_html(_load_fixture(), "resourcepd")
     links = posts[0].links
     assert links, "应解析出 115 链接"
     link = links[0]
     assert _link_field(link, "pan", "pan_type") in ("p115", "115")
-    assert "115.com/s/swtest000001" in _link_field(link, "url", "href", "link")
-    assert _link_field(link, "code", "password") == "test"
-    assert "示例动画" in posts[0].title_candidate
+    assert "115.com/s/swnd82q3zx1" in _link_field(link, "url", "href", "link")
+    assert _link_field(link, "code", "password") == "ua89"
+    assert "沧元图" in posts[0].title_candidate
     assert "更新至42集" in posts[0].text.replace(" ", "")
 
 
 def test_radar_parse_anchor_href_and_123_code():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "testchannel")
+    posts = parse_channel_html(_load_fixture(), "resourcepd")
     post = posts[1]
     assert "https://www.guangyapan.com/s/gAbc123Xy" in post.hrefs
     pans = [_link_field(l, "pan", "pan_type") for l in post.links]
@@ -94,7 +94,7 @@ def test_radar_parse_anchor_href_and_123_code():
 def test_radar_video_duration_time_trap_and_edited():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "testchannel")
+    posts = parse_channel_html(_load_fixture(), "resourcepd")
     post = posts[2]
     # 日期必须来自 .tgme_widget_message_date time[datetime]，不是视频时长 02:47
     assert post.date == "2026-12-07T03:04:05+00:00"
@@ -148,7 +148,7 @@ def _rule(**overrides):
 
 
 def _sub(**overrides):
-    base = dict(id=1, media_type="tv", title="示例动画", enabled=1, rule_id=1,
+    base = dict(id=1, media_type="tv", title="沧元图", enabled=1, rule_id=1,
                 pan_pref="guangya", wait_upgrade=0, target_res="1080p")
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -156,7 +156,7 @@ def _sub(**overrides):
 
 def _cand(**overrides):
     base = dict(
-        title="示例动画 更新至42集 1080P", source="jying", slug="abc",
+        title="沧元图 更新至42集 1080P", source="jying", slug="abc",
         link=None, pan_type="guangya", episode_range="第1-42集", res="1080p",
         size_bytes=int(18.6e9), size_text="18.6G", points=5, uploader="",
         needs_unlock=True, raw_text="", media_type="tv",
@@ -175,11 +175,11 @@ def test_match_rule_basic_pass():
 def test_match_rule_include_exclude():
     from app.tesee.engine.subs import match_rule
 
-    ok, reason = match_rule(_cand(title="示例动画 枪版"), _rule(exclude_words="枪版"), _sub())
+    ok, reason = match_rule(_cand(title="沧元图 枪版"), _rule(exclude_words="枪版"), _sub())
     assert not ok and "排除词" in reason
     ok, reason = match_rule(_cand(), _rule(include_words="中字"), _sub())
     assert not ok and "包含词" in reason
-    ok, _ = match_rule(_cand(title="示例动画 中字 1080P"), _rule(include_words="中字"), _sub())
+    ok, _ = match_rule(_cand(title="沧元图 中字 1080P"), _rule(include_words="中字"), _sub())
     assert ok
 
 
@@ -267,6 +267,31 @@ def test_candidate_is_new_movie():
 
 
 # ---------------------------------------------------------------------------
+def test_p115_target_dir_legacy_mapping():
+    """115 转存目标：遗留目录名映射到默认目标，未配置默认 Tesee。"""
+    from app.tesee.engine.transfer import TransferEngine
+
+    class FakeSettings:
+        def __init__(self, values):
+            self.values = values
+
+        def get(self, key, default=None):
+            return self.values.get(key, default)
+
+    legacy = TransferEngine(None, FakeSettings({"p115_target_dir": "MyHaven"}), {})
+    assert legacy._target_dir("115", None) == "Tesee"
+    legacy_off = TransferEngine(
+        None, FakeSettings({"p115_offline_dir": "MyHaven/离线"}), {})
+    assert legacy_off._target_dir("115", None, offline=True) == "Tesee"
+    empty = TransferEngine(None, FakeSettings({}), {})
+    assert empty._target_dir("115", None) == "Tesee"
+    custom = TransferEngine(None, FakeSettings({"p115_target_dir": "我的目录"}), {})
+    assert custom._target_dir("115", None) == "我的目录"
+    assert custom._target_dir("115", "显式目录") == "显式目录"
+    # 其他网盘不受影响
+    assert empty._target_dir("guangya", None) == ""
+
+
 # 转存幂等
 # ---------------------------------------------------------------------------
 def test_transfer_idempotency():
@@ -401,7 +426,7 @@ def test_tg_whitelist_and_pending_flow():
             "update_id": 2,
             "message": {
                 "from": {"id": 123456789}, "chat": {"id": 123456789},
-                "text": "示例动画 https://115.com/s/swtest000001 访问码：test",
+                "text": "沧元图 https://115.com/s/swnd82q3zx1 访问码：ua89",
             },
         })
         assert tg.sent, "应回复转存按钮"
@@ -461,7 +486,7 @@ class _E2ESettings:
         self.values = {
             "search_interval_sec": "0",
             "guangya_target_dir": "来自：分享",
-            "radar_channels": "testchannel",
+            "radar_channels": "resourcepd",
             "unlock_max_per_run": "12",
             "unlock_daily_max": "50",
         }
@@ -487,7 +512,7 @@ def test_subs_engine_end_to_end():
 
         async def search(self, keyword, media_type=""):
             return [ResourceCandidate(
-                source="jying", slug="m42", title="示例动画 更新至42集 1080P",
+                source="jying", slug="m42", title="沧元图 更新至42集 1080P",
                 media_type="tv", episode_range="第1-42集", res="1080p",
                 size_bytes=int(18e9), size_text="18G", pan_type="guangya",
                 points=5, needs_unlock=True,
@@ -521,7 +546,7 @@ def test_subs_engine_end_to_end():
                 auto_unlock=True, auto_transfer=True, target_res="1080p",
             )
             sub_id = models.create_sub(
-                db, title="示例动画", media_type="tv", rule_id=rule_id, pan_pref="guangya",
+                db, title="沧元图", media_type="tv", rule_id=rule_id, pan_pref="guangya",
             )
             notes = []
             jying, guangya = FakeJying(), FakeGuangya()
@@ -570,7 +595,7 @@ def test_radar_engine_end_to_end():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             rule_id = models.create_rule(db, name="剧集", media_type="tv", pans="115,guangya,p123")
-            models.create_sub(db, title="示例动画", media_type="tv", rule_id=rule_id, pan_pref="p115")
+            models.create_sub(db, title="沧元图", media_type="tv", rule_id=rule_id, pan_pref="p115")
             notes = []
             p115 = Fake115()
             settings = _E2ESettings()
@@ -582,7 +607,7 @@ def test_radar_engine_end_to_end():
             assert summary["posts"] == 3, summary
             assert summary["transferred"] >= 1, summary
             assert p115.calls >= 1
-            assert models.get_radar_last_id(db, "testchannel") == 103
+            assert models.get_radar_last_id(db, "resourcepd") == 103
             # 第二轮无新帖
             summary2 = await engine.run_radar_once()
             assert summary2["posts"] == 0
@@ -598,18 +623,18 @@ def test_checkin_engine_end_to_end():
         async def checkin(self):
             return {"points": 5, "message": "签到成功", "total": 105}
 
-    class FakeResourceSite:
+    class FakeHDHaven:
         async def checkin(self):
             from app.tesee.errors import ClientError
 
-            raise ClientError("资源站接口待映射", kind="not_implemented")
+            raise ClientError("HDHaven 接口待映射", kind="not_implemented")
 
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             notes = []
             engine = CheckinEngine(
-                db, _E2ESettings(), {"jying": FakeJying(), "hdhaven": FakeResourceSite()},
+                db, _E2ESettings(), {"jying": FakeJying(), "hdhaven": FakeHDHaven()},
                 notify=notes.append,
             )
             summary = await engine.run_once()
@@ -617,7 +642,7 @@ def test_checkin_engine_end_to_end():
             assert summary["hdhaven"]["message"] == "待接口映射"
             rows = models.list_checkins(db)
             assert len(rows) == 2
-            # 第二轮：聚影已签到跳过，资源站待映射不重复记
+            # 第二轮：聚影已签到跳过，HDHaven 待映射不重复记
             summary2 = await engine.run_once()
             assert summary2["jying"]["skipped"] is True
             assert len(models.list_checkins(db)) == 2

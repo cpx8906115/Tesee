@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.main import create_app  # noqa: E402
 from app.tesee import models  # noqa: E402
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 # ---------------------------------------------------------------------------
@@ -35,9 +35,9 @@ def _status(ok=True, configured=True, message="正常", points=None):
 class FakeTMDB:
     async def search(self, query, media_type=""):
         return [{
-            "tmdb_id": "123456", "id": 123456, "title": "示例动画", "year": "2023",
+            "tmdb_id": "229192", "id": 229192, "title": "沧元图", "year": "2023",
             "media_type": "tv", "poster_path": "/poster.jpg",
-            "overview": "示例简介的故事", "vote_average": 8.5,
+            "overview": "少年孟川的故事", "vote_average": 8.5,
         }]
 
 
@@ -90,7 +90,7 @@ class FakeP123:
         return "fake-token"
 
 
-class FakeResourceSite:
+class FakeHDHaven:
     def __init__(self):
         self.oauth_starts = []
         self.oauth_completes = []
@@ -145,7 +145,7 @@ class FakeRuntime:
     def __init__(self):
         self._loop = None
         self.clients = {
-            "hdhaven": FakeResourceSite(),
+            "hdhaven": FakeHDHaven(),
             "jying": FakeJying(),
             "guangya": FakeGuangya(),
             "p115": SimpleNamespace(),
@@ -206,8 +206,8 @@ def do_setup(client: TestClient):
     return resp
 
 
-def create_sub(client: TestClient, title="示例动画", **overrides) -> int:
-    data = {"title": title, "media_type": "tv", "tmdb_id": "123456",
+def create_sub(client: TestClient, title="沧元图", **overrides) -> int:
+    data = {"title": title, "media_type": "tv", "tmdb_id": "229192",
             "year": "2023", "pan_pref": "guangya"}
     data.update(overrides)
     resp = client.post("/tesee/subs", data=data, follow_redirects=False)
@@ -249,8 +249,8 @@ def test_sub_create_list_detail_update_toggle_delete(app, client, fake):
     sub_id = create_sub(client)
     subs = models.list_subs(app.state.db)
     assert len(subs) == 1
-    assert subs[0].title == "示例动画"
-    assert subs[0].tmdb_id == "123456"
+    assert subs[0].title == "沧元图"
+    assert subs[0].tmdb_id == "229192"
     assert subs[0].enabled is True
 
     detail = client.get(f"/tesee/subs/{sub_id}")
@@ -273,7 +273,7 @@ def test_sub_create_list_detail_update_toggle_delete(app, client, fake):
 
     client.post(f"/tesee/subs/{sub_id}/delete", follow_redirects=False)
     assert models.list_subs(app.state.db) == []
-    assert "示例动画" not in client.get("/tesee/subs").text
+    assert "沧元图" not in client.get("/tesee/subs").text
 
 
 def test_sub_create_requires_title(client, fake):
@@ -286,21 +286,21 @@ def test_sub_create_requires_title(client, fake):
 def test_tmdb_search_and_subscribe_from_result(app, client, fake):
     do_setup(client)
     app.state.settings.set_secret("tmdb_api_key", "fake-key")
-    page = client.get("/tesee/subs/new", params={"q": "示例动画", "media_type": "tv"})
+    page = client.get("/tesee/subs/new", params={"q": "沧元图", "media_type": "tv"})
     assert page.status_code == 200
-    assert "示例动画" in page.text
-    assert "123456" in page.text
+    assert "沧元图" in page.text
+    assert "229192" in page.text
 
-    api = client.post("/tesee/api/tmdb/search", data={"q": "示例动画", "media_type": "tv"})
+    api = client.post("/tesee/api/tmdb/search", data={"q": "沧元图", "media_type": "tv"})
     assert api.status_code == 200
     assert api.json()["ok"] is True
-    assert api.json()["results"][0]["tmdb_id"] == 123456
+    assert api.json()["results"][0]["tmdb_id"] == 229192
 
     sub_id = create_sub(client)
     assert models.get_sub(app.state.db, sub_id).poster_path == ""  # 手动字段未传海报
     # 重复订阅同一 TMDB 条目应被拦下
-    resp = client.post("/tesee/subs", data={"title": "示例动画", "media_type": "tv",
-                                            "tmdb_id": "123456"}, follow_redirects=False)
+    resp = client.post("/tesee/subs", data={"title": "沧元图", "media_type": "tv",
+                                            "tmdb_id": "229192"}, follow_redirects=False)
     assert resp.status_code == 303
     assert "err=" in resp.headers["location"]
     assert len(models.list_subs(app.state.db)) == 1
@@ -425,7 +425,7 @@ def test_accounts_page_reachable_and_links_p115(client, fake):
 
 def test_accounts_secrets_not_echoed(app, client, fake):
     do_setup(client)
-    secret = "test-app-key-000"
+    secret = "SECRET-APP-KEY-12345"
     resp = client.post("/tesee/accounts/hdhaven/save", data={
         "hdhaven_app_id": "app-1", "hdhaven_app_key": secret,
         "hdhaven_api_base": "https://hdhaven.com/api/openapi/v1",
@@ -437,7 +437,7 @@ def test_accounts_secrets_not_echoed(app, client, fake):
     assert secret not in page.text
     assert "已设置" in page.text
 
-    jsecret = "test-jying-pass-000"
+    jsecret = "JYING-PASS-67890"
     client.post("/tesee/accounts/jying/save", data={
         "jying_username": "user1", "jying_password": jsecret,
     }, follow_redirects=False)
@@ -468,12 +468,12 @@ def test_guangya_qr_and_sms_login(client, fake):
 def test_p123_password_login_and_qr(app, client, fake):
     do_setup(client)
     resp = client.post("/tesee/accounts/p123/password-login",
-                       data={"username": "user@example.com", "password": "test-pass-000"})
+                       data={"username": "user@example.com", "password": "p123pass"})
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
-    assert fake.clients["p123"].password_logins == [("user@example.com", "test-pass-000")]
+    assert fake.clients["p123"].password_logins == [("user@example.com", "p123pass")]
     assert app.state.settings.get("p123_username") == "user@example.com"
-    assert "test-pass-000" not in client.get("/tesee/accounts").text
+    assert "p123pass" not in client.get("/tesee/accounts").text
 
     start = client.post("/tesee/accounts/p123/qr/start")
     assert start.json()["ok"] is True
@@ -481,7 +481,7 @@ def test_p123_password_login_and_qr(app, client, fake):
     assert poll.json()["status"] == "scanned"
 
 
-def test_resource_site_oauth_start_and_callback(client, fake):
+def test_hdhaven_oauth_start_and_callback(client, fake):
     do_setup(client)
     start = client.get("/oauth/hdhaven/start", follow_redirects=False)
     assert start.status_code == 303
@@ -559,7 +559,7 @@ def test_manual_transfer_and_retry(app, client, fake):
 
     tid = models.add_transfer(app.state.db, pan="p123",
                               share_url="https://example.invalid/share/xyz",
-                              target_dir="Tesee", status="failed", error="boom")
+                              target_dir="MyHaven", status="failed", error="boom")
     page = client.get("/tesee/transfers")
     assert "失败" in page.text
     client.post(f"/tesee/transfers/{tid}/retry", follow_redirects=False)
@@ -570,7 +570,7 @@ def test_manual_transfer_and_retry(app, client, fake):
 def test_unlocks_and_checkins_pages(app, client, fake):
     do_setup(client)
     sub_id = create_sub(client)
-    models.add_unlock_log(app.state.db, source="hdhaven", sub_id=sub_id, title="示例动画",
+    models.add_unlock_log(app.state.db, source="hdhaven", sub_id=sub_id, title="沧元图",
                           pan_type="guangya", points_before=317, points_after=312,
                           episode_range="E107", status="ok")
     page = client.get("/tesee/unlocks")
@@ -594,7 +594,7 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
     app.state.settings.set_secret("hdhaven_access_token", "fake-token")
     sub_id = create_sub(client)
     models.add_unlock_log(app.state.db, source="hdhaven", sub_id=sub_id,
-                          title="示例动画", status="ok")
+                          title="沧元图", status="ok")
     models.add_transfer(app.state.db, pan="guangya", share_url="https://example.invalid/a",
                         status="pending")
     resp = client.get("/")
@@ -602,7 +602,7 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
     assert "追更订阅" in resp.text
     assert "今日解锁" in resp.text
     assert "资源站积分余额" in resp.text
-    assert "312" in resp.text  # 假资源站 profile 积分
+    assert "312" in resp.text  # 假 HDHaven profile 积分
     assert "待转存" in resp.text
     assert "Tesee" in resp.text
     assert "MyMedia" not in resp.text
@@ -610,7 +610,7 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
 
 def test_dashboard_points_dash_when_unavailable(client, fake):
     do_setup(client)
-    # 未绑定资源站：积分显示 —
+    # 未绑定 HDHaven：积分显示 —
     fake.clients["hdhaven"] = SimpleNamespace(
         status=lambda: _status(ok=False, configured=False, message="未绑定"))
     resp = client.get("/")

@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}播放 {{ item.title }} · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title media-play-title">{{ item.title }}</h1>
+  <a class="btn btn-sm" href="/media/items/{{ item.id }}">返回详情</a>
+</div>
+<p class="muted page-sub">
+  {% if item.is_episode %}S{{ item.season_number if item.season_number is not none else "?" }}E{{ item.episode_number if item.episode_number is not none else "?" }}{% if item.series_name %} · {{ item.series_name }}{% endif %}{% elif item.year %}{{ item.year }}{% endif %}
+  {% if item.progress_pct and not item.played %} · 将从 {{ item.progress_pct }}% 处续播{% endif %}
+</p>
+
+<div class="card media-player-card">
+  <video id="media-player" class="media-player" controls playsinline preload="metadata"
+         src="/media/stream/{{ item.id }}" poster="{{ item.poster_url }}"
+         data-item-id="{{ item.id }}" data-resume-seconds="{{ item.progress_seconds }}">
+    {% for sub in subtitles %}
+    <track kind="subtitles" src="{{ sub.url }}" srclang="{{ sub.language }}" label="{{ sub.label }}"{% if loop.first %} default{% endif %}>
+    {% endfor %}
+    您的浏览器不支持 HTML5 视频播放。
+  </video>
+  <p class="muted small media-player-hint" id="media-player-hint">直链播放（无转码）；进度每 10 秒自动保存，暂停或播完时也会上报。{% if subtitles %}字幕可在播放器字幕菜单中切换。{% endif %}</p>
+  <div class="btn-row">
+    {% if next_episode %}<a class="btn btn-primary" href="/media/play/{{ next_episode.id }}">下一集：{{ next_episode.title }}</a>{% endif %}
+    <a class="btn" href="/media/items/{{ item.id }}">条目详情</a>
+    <a class="btn" href="/media">媒体库首页</a>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var video = document.getElementById("media-player");
+  if (!video) return;
+  var itemId = video.getAttribute("data-item-id");
+  var resume = parseFloat(video.getAttribute("data-resume-seconds") || "0") || 0;
+  var hint = document.getElementById("media-player-hint");
+  var TICKS = 10000000;
+
+  video.addEventListener("loadedmetadata", function () {
+    if (resume > 5 && (!video.duration || resume < video.duration - 10)) {
+      try { video.currentTime = resume; } catch (e) {}
+    }
+  });
+
+  function report(eventName, keepalive) {
+    if (!itemId || !isFinite(video.currentTime)) return;
+    var duration = isFinite(video.duration) ? video.duration : 0;
+    var payload = {
+      event: eventName || "progress",
+      position_seconds: video.currentTime,
+      duration_seconds: duration,
+      position_ticks: Math.round(video.currentTime * TICKS),
+      runtime_ticks: Math.round(duration * TICKS),
+      PositionTicks: Math.round(video.currentTime * TICKS),
+      PlaybackPositionTicks: Math.round(video.currentTime * TICKS),
+      RunTimeTicks: Math.round(duration * TICKS),
+      ItemId: itemId,
+      played: video.ended || (duration > 0 && video.currentTime / duration >= 0.95)
+    };
+    try {
+      fetch("/media/api/items/" + encodeURIComponent(itemId) + "/progress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        credentials: "same-origin",
+        keepalive: !!keepalive
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
+  setInterval(function () { if (!video.paused && !video.ended) report("progress", false); }, 10000);
+  video.addEventListener("play", function () { report("playing", false); });
+  video.addEventListener("pause", function () { report("stopped", false); });
+  video.addEventListener("ended", function () { report("stopped", false); });
+  window.addEventListener("beforeunload", function () { report("stopped", true); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") report("stopped", true);
+  });
+  video.addEventListener("error", function () {
+    if (hint) hint.textContent = "播放失败：直链可能已失效或浏览器不支持该编码，可稍后重试，或改用支持直链的播放器连接媒体服务端。";
+  }, true);
+})();
+</script>
+{% endblock %}

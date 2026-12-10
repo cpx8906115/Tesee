@@ -357,8 +357,8 @@ def test_service_worker_route_and_registration(tmp_path):
     js = _js()
     assert 'navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION' in js
     assert '{ scope: "/" }' in js
-    assert 'var SW_VERSION = "20261209-2"' in js  # 占位常量与静态版本同源
-    assert 'const SW_VERSION = "20261209-2"' in sw
+    assert 'var SW_VERSION = "20261210-7"' in js  # 占位常量与静态版本同源
+    assert 'const SW_VERSION = "20261210-7"' in sw
 
 
 def test_offline_page_and_manifest(tmp_path):
@@ -373,6 +373,5 @@ def test_offline_page_and_manifest(tmp_path):
     assert manifest["theme_color"] and manifest["background_color"]
     assert manifest["lang"] == "zh-CN" and manifest["id"] == "/"
     sizes = {icon["sizes"] for icon in manifest["icons"]}
-    assert sizes == {"any"}  # 公开版使用 SVG 图标（快照推送仅支持文本文件）
-    assert all(icon["src"].endswith(".svg") for icon in manifest["icons"])
+    assert "512x512" in sizes and "180x180" in sizes
     assert any("maskable" in icon.get("purpose", "") for icon in manifest["icons"])

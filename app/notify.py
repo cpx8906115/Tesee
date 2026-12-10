@@ -159,3 +159,43 @@ async def tg_send(
         return True
     except Exception:
         return False
+
+
+async def tg_send_photo(
+    token: str, chat_id: str, photo: str, caption: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    """POST Telegram Bot API sendPhoto（photo 为 URL 或 file_id）。
+
+    caption 上限 1024 字符，超长截断。失败返回 False 不抛异常。
+    """
+    bot_token = str(token or "").strip()
+    target = str(chat_id or "").strip()
+    photo_url = str(photo or "").strip()
+    if not bot_token or not target or not photo_url:
+        return False
+    url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+    payload = {
+        "chat_id": target,
+        "photo": photo_url,
+        "caption": str(caption or "")[:1024],
+    }
+    try:
+        if client is not None:
+            resp = await client.post(url, json=payload)
+        else:
+            from .http_pool import get_shared_client
+
+            own = get_shared_client("notify", timeout=20.0)
+            resp = await own.post(url, json=payload, timeout=20.0)
+        if resp.status_code != 200:
+            return False
+        try:
+            data = resp.json()
+        except Exception:
+            return True
+        if isinstance(data, dict) and "ok" in data:
+            return bool(data["ok"])
+        return True
+    except Exception:
+        return False

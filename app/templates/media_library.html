@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% from "media_card.html" import media_card %}
+{% block title %}{{ library.name }} · 媒体库 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">{{ library.name }}</h1>
+  <a class="btn btn-sm" href="/media">全部媒体库</a>
+</div>
+<p class="muted page-sub"><span class="badge badge-muted">{{ library.lib_type_label }}</span> 共 {{ total }} 个条目{% if library.path %} · <code>{{ library.path }}</code>{% endif %}</p>
+
+<form class="media-search" method="get" action="/media/libraries/{{ library.id }}" role="search">
+  <label class="sr-only" for="media-search-input">搜索本库条目</label>
+  <input id="media-search-input" name="q" type="search" value="{{ q }}" placeholder="搜索本库条目…" autocomplete="off">
+  <button class="btn btn-primary" type="submit">搜索</button>
+  {% if q %}<a class="btn" href="/media/libraries/{{ library.id }}">清除</a>{% endif %}
+</form>
+
+<div class="card media-section">
+  {% if items %}
+  <div class="media-grid">
+    {% for item in items %}{{ media_card(item) }}{% endfor %}
+  </div>
+  {% set pager_base = pager_base %}
+  {% set pager_query = pager_query %}
+  {% include "_pager.html" %}
+  {% elif q %}
+  {{ empty_state("没有匹配的条目", "换个关键词试试，或清除搜索查看全部条目。", action_href="/media/libraries/" ~ library.id, action_label="查看全部", icon="film") }}
+  {% else %}
+  {{ empty_state("本库暂无条目", "在设置中心对本库点「立即扫描」后，条目会显示在这里。", action_href="/settings#media-server", action_label="去扫描", icon="film") }}
+  {% endif %}
+</div>
+{% endblock %}

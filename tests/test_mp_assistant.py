@@ -53,7 +53,7 @@ async def test_read_tools(ctx):
     create_subscription(ctx.db, title="在追剧", media_type="tv", tmdb_id="1")
     tesee_models.add_checkin(ctx.db, site="hdhaven", ok=True, points=5, total=317)
     ctx.db.insert("redia_play_records", {
-        "item_id": "e1", "item_name": "某集", "user_name": "alice",
+        "item_id": "e1", "item_name": "某集", "user_name": "davide",
         "client": "Emby", "result": "redirect", "drive": "115",
         "created": "2026-12-08T00:00:00+00:00"})
     add_history(ctx.db, file_name="a.mkv", status="success", title="片")

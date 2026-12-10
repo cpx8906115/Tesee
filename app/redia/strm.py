@@ -2,12 +2,13 @@
 
 - Emby 条目 Path / MediaSources[].Path 以 ``.strm`` 结尾时为 STRM 条目；
   读取 STRM 文件首行得源地址：可能是 FUSE 绝对路径（如
-  ``/media/115/媒体/x.mkv``）、http(s) 直链或本地路径。
+  ``/CloudNAS/115open/媒体/x.mkv``）、http(s) 直链或本地路径。
 - 映射规则（服务器配置 ``mappings_json``）：每条
-  ``{"from": "/media/115/", "to": "", "drive": "115"}``，
+  ``{"from": "/CloudNAS/115open/", "to": "", "drive": "115"}``，
   源路径命中 ``from`` 前缀时，云盘路径 = ``to`` + 剩余部分，
   网盘类型取 ``drive``（``115`` / ``guangya``）。
-  网盘别名前缀（如 ``115/``）在本实现中等价于 drive=115、to=""。
+  与 Redia 的 filepath_mapping 对应（Redia 的 ``115open/`` 别名前缀
+  在本实现中等价于 drive=115、to=""）。
 """
 
 from __future__ import annotations
@@ -58,10 +59,20 @@ def parse_mappings(raw: str | list | None) -> list[MappingRule]:
 
 
 def default_mappings() -> list[dict]:
-    """默认映射示例（115 / 光鸭云盘），可在服务器配置中按实际目录修改。"""
+    """默认路径映射：CD2 挂载形态与媒体库 /media 形态都覆盖。
+
+    - ``/CloudNAS/115open/`` -> 115 根；``/media/115open/`` 同。
+    - ``/CloudNAS/光鸭云盘/`` -> 光鸭 API 根（media/来自：分享…）；
+      ``/media/光鸭云盘/`` 是光鸭 media 文件夹的挂载别名，
+      映射时补 ``media/`` 前缀；``/CloudNAS/光鸭云盘/媒体/``
+      为历史中文名形态，同样归一到 ``media/``。
+    """
     return [
-        {"from": "/media/115/", "to": "", "drive": "115"},
-        {"from": "/media/guangya/", "to": "", "drive": "guangya"},
+        {"from": "/CloudNAS/115open/", "to": "", "drive": "115"},
+        {"from": "/media/115open/", "to": "", "drive": "115"},
+        {"from": "/CloudNAS/光鸭云盘/媒体/", "to": "media/", "drive": "guangya"},
+        {"from": "/CloudNAS/光鸭云盘/", "to": "", "drive": "guangya"},
+        {"from": "/media/光鸭云盘/", "to": "media/", "drive": "guangya"},
     ]
 
 

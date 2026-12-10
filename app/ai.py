@@ -1,6 +1,6 @@
 """AI 辅助解析客户端：OpenAI 兼容 chat/completions（httpx）。
 
-注意：某些 OpenAI 兼容网关对 Python-urllib 返回 401，
+注意：千问网关（maas.qianwenaiapi.com）对 Python-urllib 返回 401，
 必须用 httpx 发送请求（本模块只用 httpx）。
 
 容错：从回复文本中提取第一个 ``{...}`` JSON 块；解析失败或任何异常

@@ -62,7 +62,7 @@ def test_client_error_defaults():
 # ---------------------------------------------------------------- crypto
 def test_cipher_roundtrip_and_permissions(tmp_path):
     cipher = CredentialCipher(tmp_path / "data")
-    secret = "test-secret-000"
+    secret = "s3cr3t-value"
     encrypted = cipher.encrypt_value(secret)
     assert encrypted.startswith("enc:")
     assert secret not in encrypted
@@ -158,8 +158,8 @@ def test_logs_transfers_checkin_state(db):
     assert models.has_checkin(db, "hdhaven")
     assert models.latest_checkin_total(db, "hdhaven") == 105
 
-    models.set_radar_last_id(db, "testchannel", 42)
-    assert models.get_radar_last_id(db, "testchannel") == 42
+    models.set_radar_last_id(db, "resourcepd", 42)
+    assert models.get_radar_last_id(db, "resourcepd") == 42
     assert models.get_radar_last_id(db, "nope") == 0
 
     models.set_tg_state(db, "last_update_id", 7)
@@ -246,7 +246,7 @@ def test_resolution_rank():
 
 def test_normalize_title():
     assert normalize_title("The  Matrix: Reloaded!") == "thematrixreloaded"
-    assert normalize_title("【示例动画】 第 二 季") == "示例动画第二季"
+    assert normalize_title("【沧元图】 第 二 季") == "沧元图第二季"
     assert normalize_title(None) == ""
 
 

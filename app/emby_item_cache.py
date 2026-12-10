@@ -1,4 +1,4 @@
-"""Emby 条目查询短缓存（播放解析与榜单标注共用）。
+"""Emby 条目查询短缓存（播放解析 redia 与标注 mp 共用）。
 
 - TTL 60 秒内存缓存：同一条目在窗口内重复查询（播放连点、榜单标注
   反复扫库）只发一次 Emby 请求。
@@ -126,7 +126,7 @@ class EmbyItemCache:
         return result
 
 
-#: 进程级共享实例：播放解析与榜单标注共用同一份 60 秒缓存。
+#: 进程级共享实例：redia 播放与 mp 标注共用同一份 60 秒缓存。
 shared_item_cache = EmbyItemCache()
 
 

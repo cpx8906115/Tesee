@@ -14,11 +14,10 @@ import pytest
 from app.db import Database
 from app.logredact import RedactFilter, install_log_redaction, redact_text
 
-TMDB_KEY = "test-tmdb-key-000"
-# 合成形态：保留 Telegram token 的数字:AAE 前缀形态以验证打码正则，非真实凭据
-TG_TOKEN = "123456789:AAEtest-token-000000000000000000"
+TMDB_KEY = "tmdb-secret-key-0123456789"
+TG_TOKEN = "123456789:AAEfake-token_0123456789abcdefghij"
 BEARER = "eyJhbGciOiJIUzI1NiJ9.fake-payload.fake-signature"
-EMBY_KEY = "test-emby-key-000"
+EMBY_KEY = "emby-secret-key-9876543210"
 COOKIE_VALUE = "UID=12345; CID=fakecid; SEID=fake-seid-secret; KID=fake-kid-secret"
 
 
@@ -41,17 +40,17 @@ def _filtered_text(record):
 def test_redact_tmdb_api_key_url_keeps_structure():
     out = redact_text(
         f"GET https://api.themoviedb.org/3/search/tv?api_key={TMDB_KEY}"
-        "&query=示例动画&language=zh-CN 200")
+        "&query=沧元图&language=zh-CN 200")
     assert TMDB_KEY not in out
     assert "api_key=***" in out
-    assert "query=示例动画" in out and "language=zh-CN" in out
+    assert "query=沧元图" in out and "language=zh-CN" in out
     assert out.startswith("GET https://api.themoviedb.org/3/search/tv?")
 
 
 def test_redact_tg_bot_token_url():
     out = redact_text(f"POST https://api.telegram.org/bot{TG_TOKEN}/sendMessage 失败")
     assert TG_TOKEN not in out
-    assert "AAEtest" not in out
+    assert "AAEfake" not in out
     assert "/bot***/sendMessage" in out
 
 
@@ -97,27 +96,27 @@ def test_redact_query_secret_variants():
 
 
 def test_redact_url_userinfo_password():
-    out = redact_text("connect https://alice:test-password-000@example.com:9090/path ok")
-    assert "test-password-000" not in out
-    assert "https://alice:***@example.com:9090/path" in out
+    out = redact_text("connect https://davide:p4ssw0rd-secret@example.com:9090/path ok")
+    assert "p4ssw0rd-secret" not in out
+    assert "https://davide:***@example.com:9090/path" in out
 
 
 def test_redact_json_and_dict_forms():
-    out = redact_text('{"password": "test-password-000", "user": "alice"}')
-    assert "test-password-000" not in out
-    assert '"password": "***"' in out and '"user": "alice"' in out
+    out = redact_text('{"password": "hunter2-secret", "user": "davide"}')
+    assert "hunter2-secret" not in out
+    assert '"password": "***"' in out and '"user": "davide"' in out
     out2 = redact_text("{'access_token': 'at-secret-2', 'ok': True}")
     assert "at-secret-2" not in out2
     assert "'access_token': '***'" in out2
 
 
 def test_redact_keeps_plain_text_and_key_names():
-    plain = "归档完成：示例动画 S01E107 -> Season 1，共 3 个文件"
+    plain = "归档完成：沧元图 S01E107 -> Season 1，共 3 个文件"
     assert redact_text(plain) == plain
     # 只含键名、无值的日志保持可读（裸 key= 短标识符豁免）
     assert redact_text("settings.set 失败 key=tmdb_api_key") == "settings.set 失败 key=tmdb_api_key"
     # 长裸 key 值仍打码
-    assert redact_text("key=test-google-key-0000000000") == "key=***"
+    assert redact_text("key=AIzaSyFakeGoogleKey0123456789abcd") == "key=***"
 
 
 def test_redact_is_idempotent():

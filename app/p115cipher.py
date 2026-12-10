@@ -147,8 +147,18 @@ def lz4_decompress_115(data: bytes) -> bytes:
 
 
 def decrypt_response(data: bytes) -> dict:
-    """解密 initupload 响应体：AES 解密 → 115 LZ4 解压 → JSON。"""
-    plain = lz4_decompress_115(aes_decrypt(data))
+    """解密 initupload 响应体：AES 解密 → 115 LZ4 解压 → JSON。
+
+    响应帧格式（2026-12-10 NAS 实测）：``[AES-CBC 密文（16 的倍数）]
+    [12 字节尾帧]``，尾帧不参与解密（与 p115cipher 参考实现的
+    ``view[:len & -16]`` 截断一致）。故先截断到 16 的倍数再解密；
+    截断后不足一块视为畸形响应。
+    """
+    raw = bytes(data)
+    cipher_len = len(raw) & ~15
+    if cipher_len < 16:
+        raise ValueError("115 响应帧过短")
+    plain = lz4_decompress_115(aes_decrypt(raw[:cipher_len]))
     result = json.loads(plain.decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("115 响应 JSON 不是对象")

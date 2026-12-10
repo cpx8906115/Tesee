@@ -109,11 +109,14 @@ def _encrypted_response(payload: dict, chunk_size=64):
             for index in range(0, len(plain), chunk_size)
         )
     )
-    return 200, {}, aes_encrypt(framed)
+    # 真实帧格式：密文后带 12 字节尾帧（NAS 实测），解密时截断忽略。
+    return 200, {}, aes_encrypt(framed) + bytes(range(12))
 
 
-def _decrypt_form_data(data_b64: str) -> dict:
-    plain = aes_decrypt(base64.b64decode(data_b64)).decode("utf-8")
+def _decrypt_form_data(data_b64) -> dict:
+    # 请求体现为裸密文字节；兼容旧 base64 字符串入参。
+    raw = base64.b64decode(data_b64) if isinstance(data_b64, str) else bytes(data_b64)
+    plain = aes_decrypt(raw).decode("utf-8")
     return {key: values[0] for key, values in parse_qs(plain).items()}
 
 
@@ -305,6 +308,30 @@ def test_decrypt_response_roundtrip():
     assert decrypt_response(body) == payload
 
 
+def test_decrypt_response_real_frame_trailer():
+    """回归：真实响应为「密文 + 12 字节尾帧」（156 字节样本），尾帧不参与解密。
+
+    样本为 2026-12-10 NAS 实测的 status 4 响应帧（密文 144 + 尾帧 12）。
+    """
+    body = bytes.fromhex(
+        "33ef3f22d47d500572a4db5381265b6d8baddd674a464320c1313a3b2b770850"
+        "d3fdc2d1b705ada2b84bda3714ae2a5c8baa5785c00058de4e154ef0ec75da34"
+        "bd57347622f159064b592e60f165d8feea4f3dc51359cb74f10abe2c93187d8"
+        "980c6a40cef92e77dd8320a93bb3af32e344d86eaea82bc8c95604c46a882850"
+        "89ca180caf990add48fc015d6e0e14c9266f5f5f5010100f54a649753"
+    )
+    assert len(body) == 156
+    result = decrypt_response(body)
+    assert result["status"] == 4
+    assert result["statuscode"] == 402
+    assert result["request"] == "upload"
+    # 无尾帧的纯密文同样可解；过短帧报错。
+    _status, _headers, pure = _encrypted_response({"status": 1})
+    assert decrypt_response(pure[:-12]) == {"status": 1}
+    with pytest.raises(ValueError):
+        decrypt_response(b"\x00" * 12)
+
+
 # -- 秒传码 ---------------------------------------------------------------------
 def test_code_roundtrip_chinese():
     sha1, preid = "A" * 40, "B" * 40
@@ -385,12 +412,12 @@ def test_check_login_wechatmini_state_zero_with_user_id():
     client, _t, _c = _make_client(
         lambda call: _json_response({
             "state": 0, "check_ssd": True,
-            "data": {"user_id": 10115135, "user_name": "tester"},
+            "data": {"user_id": 10000001, "user_name": "tester"},
         })
     )
     result = client.check_login()
     assert result["ok"] is True
-    assert result["userid"] == "10115135"
+    assert result["userid"] == "10000001"
 
 
 def test_check_login_empty_data_not_logged_in():
@@ -405,7 +432,7 @@ def test_check_login_empty_data_not_logged_in():
 def test_check_login_errno99_beats_user_id():
     client, _t, _c = _make_client(
         lambda call: _json_response({
-            "state": 0, "errno": 99, "data": {"user_id": 10115135},
+            "state": 0, "errno": 99, "data": {"user_id": 10000001},
         })
     )
     assert client.check_login()["ok"] is False
@@ -431,11 +458,12 @@ def test_list_dir_normalize_and_error():
     assert result["count"] == 2
     assert result["items"][0] == {
         "fid": "900", "name": "剧集", "is_dir": True, "size": 0,
-        "pid": "123", "pickcode": "pcdir", "sha1": "",
+        "pid": "123", "pickcode": "pcdir", "sha1": "", "modified": 0.0,
     }
     assert result["items"][1] == {
         "fid": "901", "name": "a.mkv", "is_dir": False, "size": 555,
         "pid": "123", "pickcode": "pcfile", "sha1": "AB" * 20,
+        "modified": 0.0,
     }
 
     client2, _t2, _c2 = _make_client(
@@ -530,9 +558,12 @@ def test_rapid_init_status2_request_and_response():
     call = captures[0]
     assert call["headers"]["User-Agent"] == UA_115
     assert call["headers"]["Cookie"] == COOKIE
+    # 请求体为裸密文字节（表单 data=base64 会被服务端判 402，NAS 实测）。
+    assert isinstance(call["data"], bytes)
+    assert call["headers"]["Content-Type"] == "application/x-www-form-urlencoded"
     query = parse_qs(urlsplit(call["url"]).query)
     assert "k_ec" in query and query["k_ec"][0]
-    fields = _decrypt_form_data(call["data"]["data"])
+    fields = _decrypt_form_data(call["data"])
     assert fields["fileid"] == SHA1_HELLO
     assert fields["target"] == "U_1_123"
     assert fields["sig"] == make_sig(10001, SHA1_HELLO, "U_1_123", USERKEY)
@@ -594,7 +625,7 @@ def test_upload_file_challenge_then_rapid(tmp_path):
     result = client.upload_file(path, 0)
     assert result["mode"] == "rapid" and result["pickcode"] == "pc-after"
     assert len(captures) == 2
-    second_fields = _decrypt_form_data(captures[1]["data"]["data"])
+    second_fields = _decrypt_form_data(captures[1]["data"])
     assert second_fields["sign_key"] == "SK7"
     assert second_fields["sign_val"] == hashlib.sha1(content[:100]).hexdigest().upper()
 
@@ -632,7 +663,7 @@ def test_upload_file_hashed_param(tmp_path):
     hashed = {"sha1": "F" * 40, "preid": "E" * 40, "size": 999}
     result = client.upload_file(path, 0, hashed=hashed)
     assert result["sha1"] == "F" * 40 and result["size"] == 999
-    fields = _decrypt_form_data(captures[0]["data"]["data"])
+    fields = _decrypt_form_data(captures[0]["data"])
     assert fields["fileid"] == "F" * 40 and fields["filesize"] == "999"
 
 
@@ -683,6 +714,8 @@ def _oss_handler(sts_payload, complete_body=b'{"state": true, "pickcode": "pc-os
             return 200, {}, body
         if "uploadId" in query:
             return 200, {}, complete_body
+        if call["method"] == "PUT" and not query:
+            return put_status, {}, complete_body  # 简单 PUT（单片）
         raise AssertionError(f"unexpected OSS url: {url}")
 
     return handler
@@ -710,7 +743,7 @@ def test_upload_file_oss_full_flow(tmp_path, monkeypatch):
     oss_calls = [call for call in transport.calls if "oss-cn" in call["url"]]
     assert len(oss_calls) == 5  # initiate + 3 PUT + complete
     initiate = oss_calls[0]
-    assert "uploads=" in initiate["url"]
+    assert initiate["url"].endswith("?uploads")  # 空值子资源只写 key（uploads= 会签名不匹配）
     puts = [call for call in oss_calls if call["method"] == "PUT"]
     assert [len(call["data"]) for call in puts] == [100, 100, 50]
     for call in oss_calls:
@@ -724,8 +757,8 @@ def test_upload_file_oss_full_flow(tmp_path, monkeypatch):
     assert complete["headers"]["x-oss-callback"] == base64.b64encode(b"cb-body").decode()
     assert complete["headers"]["x-oss-callback-var"] == base64.b64encode(b"var-body").decode()
     body = complete["data"].decode()
-    assert "<PartNumber>1</PartNumber><ETag>etag-1</ETag>" in body
-    assert "<PartNumber>3</PartNumber><ETag>etag-3</ETag>" in body
+    assert '<PartNumber>1</PartNumber><ETag>"etag-1"</ETag>' in body
+    assert '<PartNumber>3</PartNumber><ETag>"etag-3"</ETag>' in body
     assert body.startswith("<CompleteMultipartUpload>") and body.endswith("</CompleteMultipartUpload>")
 
 
@@ -758,6 +791,60 @@ def test_oss_errors_raise(tmp_path):
     )
     with pytest.raises(P115Error):
         client2.oss_upload(path, init)
+
+
+def test_oss_single_part_put_and_callback_failure(tmp_path):
+    """单片走简单 PUT 带回调头；回调 state:false（校验失败）必须报错。"""
+    path = _write_file(tmp_path, b"small-content")
+    init = {
+        "bucket": "bkt", "object": "dir/obj.bin", "pickcode": "pc-init",
+        "callback": {"callback": "cb-body", "callback_var": "var-body"},
+    }
+    client, transport, _c = _make_client(_oss_handler(STS_NESTED))
+    assert client.oss_upload(path, init) == {"pickcode": "pc-oss"}
+    oss_calls = [call for call in transport.calls if "oss-cn" in call["url"]]
+    assert len(oss_calls) == 1  # 只有一次简单 PUT，无分片初始化
+    put = oss_calls[0]
+    assert put["method"] == "PUT" and put["data"] == b"small-content"
+    assert put["headers"]["x-oss-callback"] == base64.b64encode(b"cb-body").decode()
+
+    failing = _oss_handler(
+        STS_NESTED,
+        complete_body=b'{"state": false, "message": "verify failed", "code": 10002}',
+    )
+    client2, _t2, _c2 = _make_client(failing)
+    with pytest.raises(P115Error, match="回调校验失败"):
+        client2.oss_upload(path, init)
+
+
+def test_share_create_and_cancel():
+    calls = []
+
+    def handler(call):
+        calls.append(call)
+        if "share/send" in call["url"]:
+            return _json_response({
+                "state": True,
+                "data": {"share_code": "swtest123", "receive_code": "ab12"},
+            })
+        if "share/updateshare" in call["url"]:
+            return _json_response({"state": True})
+        raise AssertionError(call["url"])
+
+    client, _t, _c = _make_client(handler)
+    created = client.share_create(["111", "222"])
+    assert created == {"share_code": "swtest123", "receive_code": "ab12"}
+    assert calls[0]["data"]["file_ids"] == "111,222"
+    assert calls[0]["data"]["ignore_warn"] == 1
+    assert client.share_cancel("swtest123") == {"ok": True}
+    assert calls[1]["data"] == {"share_code": "swtest123", "action": "cancel"}
+
+    def failing(call):
+        return _json_response({"state": False, "errno": 0, "error": "服务器开小差了"})
+
+    client2, _t2, _c2 = _make_client(failing)
+    with pytest.raises(P115Error):
+        client2.share_create("111")
 
 
 def test_part_size_logic():

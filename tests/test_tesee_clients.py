@@ -98,7 +98,7 @@ def jying_handler(state: dict):
         if path == "/api/app/login/":
             body = json.loads(request.content or b"{}")
             state["login_body"] = body
-            if body.get("password") != "test-pass-000":
+            if body.get("password") != "pw":
                 return json_resp({"status": "error", "message": "用户名或密码错误"})
             return json_resp({"status": "success", "token": "tok1"})
         if path == "/api/app/movies/":
@@ -122,8 +122,8 @@ def jying_handler(state: dict):
             ]}, headers={"x-refreshed-token": "tok2"})
         if path == "/api/app/resource/11/access/":
             state["access11"] = state.get("access11", 0) + 1
-            return json_resp({"status": "success", "target": "https://115.com/s/swtest000001",
-                              "access_code": "test"})
+            return json_resp({"status": "success", "target": "https://115.com/s/swnd82q3zx1",
+                              "access_code": "ua89"})
         if path == "/api/app/resource/13/access/":
             return json_resp({"status": "success",
                               "target": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
@@ -139,7 +139,7 @@ def jying_handler(state: dict):
             assert body.get("pool_id") == 7
             return json_resp({"status": "success", "points": 3})
         if path == "/api/app/profile/":
-            return json_resp({"status": "success", "user": {"username": "alice", "points": 108}})
+            return json_resp({"status": "success", "user": {"username": "davide", "points": 108}})
         return json_resp({"status": "error", "message": f"unexpected {path}"}, status=404)
 
     return handler
@@ -147,7 +147,7 @@ def jying_handler(state: dict):
 
 def test_jying_login_search_unlock_checkin():
     state: dict = {}
-    settings = make_settings(jying_username="user1", jying_password="test-pass-000")
+    settings = make_settings(jying_username="user1", jying_password="pw")
     client = JyingClient(settings, transport=httpx.MockTransport(jying_handler(state)))
 
     async def scenario():
@@ -162,11 +162,11 @@ def test_jying_login_search_unlock_checkin():
         assert first.points == 5
         # 登录已发生且 x-refreshed-token 已持久化
         assert settings.get_secret("jying_token") == "tok2"
-        assert state["login_body"] == {"username": "user1", "password": "test-pass-000"}
+        assert state["login_body"] == {"username": "user1", "password": "pw"}
 
         unlocked = await client.unlock(first)
         assert unlocked.pan_type == "115"
-        assert unlocked.link == "https://115.com/s/swtest000001?password=test"
+        assert unlocked.link == "https://115.com/s/swnd82q3zx1?password=ua89"
         # 10 分钟缓存：二次解锁不再打接口
         again = await client.unlock(first)
         assert again.link == unlocked.link
@@ -197,7 +197,7 @@ def test_jying_login_search_unlock_checkin():
 
 def test_jying_login_failure_cooldown():
     state: dict = {}
-    settings = make_settings(jying_username="user1", jying_password="test-wrong-pass-000")
+    settings = make_settings(jying_username="user1", jying_password="wrong")
     client = JyingClient(settings, transport=httpx.MockTransport(jying_handler(state)))
 
     async def scenario():
@@ -312,24 +312,24 @@ def test_guangya_qr_refresh_and_transfer():
 
         # 匿名校验：带码有效 / 无码需要提取码
         ok = await client.validate_share(
-            "https://www.guangyapan.com/s/1000000000000000000_aBcDeFgHiJkLmNoP?code=ab12")
+            "https://www.guangyapan.com/s/1946224319800246312_aedZqpwocgzRgIb2?code=ab12")
         assert ok["ok"] is True
         needs = await client.validate_share(
-            "https://www.guangyapan.com/s/1000000000000000000_aBcDeFgHiJkLmNoP")
+            "https://www.guangyapan.com/s/1946224319800246312_aedZqpwocgzRgIb2")
         assert needs["ok"] is False and needs["needs_code"] is True
 
         # 转存
         result = await client.transfer_share(
-            "https://www.guangyapan.com/s/1000000000000000000_aBcDeFgHiJkLmNoP?code=ab12")
+            "https://www.guangyapan.com/s/1946224319800246312_aedZqpwocgzRgIb2?code=ab12")
         assert result.ok is True
         assert result.landed_names == ["movie.mkv", "subfolder"]
-        assert state["share_id_seen"] == "1000000000000000000_aBcDeFgHiJkLmNoP"  # 大小写敏感
+        assert state["share_id_seen"] == "1946224319800246312_aedZqpwocgzRgIb2"  # 大小写敏感
         assert state["restore_body"]["fileIds"] == ["f1", "f2"]
         assert state["restore_body"]["parentId"] == "dir1"
 
         # 幂等：再次转存直接 exists，不再 restore
         again = await client.transfer_share(
-            "https://www.guangyapan.com/s/1000000000000000000_aBcDeFgHiJkLmNoP?code=ab12")
+            "https://www.guangyapan.com/s/1946224319800246312_aedZqpwocgzRgIb2?code=ab12")
         assert again.ok is True and again.status == "exists"
         restores = [c for c in state["calls"] if c[1].endswith("restore_share")]
         assert len(restores) == 1
@@ -343,7 +343,7 @@ def test_guangya_qr_refresh_and_transfer():
 
 def test_guangya_refresh_invalid_grant():
     state: dict = {}
-    settings = make_settings(guangya_access_token="test-token-000", guangya_refresh_token="test-refresh-000",
+    settings = make_settings(guangya_access_token="at-old", guangya_refresh_token="bad-rt",
                              guangya_token_expires_at="1")
     client = GuangyaClient(settings, transport=httpx.MockTransport(guangya_handler(state)))
 
@@ -452,28 +452,28 @@ def test_p115_qr_cookie_and_share_receive():
         entries = await client.list_dir("0")
         assert [e.name for e in entries] == ["Tesee"]
         assert entries[0].is_dir and entries[0].id == "100"
-        snap = await client.share_snap("swtest000001", "test")
+        snap = await client.share_snap("swnd82q3zx1", "ua89")
         assert snap["count"] == 1
         assert snap["files"][0].name == "movie.mkv" and snap["files"][0].id == "f1"
         ensured = await client.ensure_dir("Tesee")
         assert ensured.id == "100" and ensured.is_dir
 
-        result = await client.transfer_share("https://115.com/s/swtest000001?password=test")
+        result = await client.transfer_share("https://115.com/s/swnd82q3zx1?password=ua89")
         assert result.ok is True
         assert result.landed_names == ["movie.mkv"]
         assert state["receive_form"]["file_id"] == "f1"
         assert state["receive_form"]["cid"] == "100"
-        assert state["receive_form"]["share_code"] == "swtest000001"
-        assert state["receive_form"]["receive_code"] == "test"
+        assert state["receive_form"]["share_code"] == "swnd82q3zx1"
+        assert state["receive_form"]["receive_code"] == "ua89"
 
         # 幂等：再次转存跳过 receive
-        again = await client.transfer_share("https://115.com/s/swtest000001?password=test")
+        again = await client.transfer_share("https://115.com/s/swnd82q3zx1?password=ua89")
         assert again.status == "exists"
         receives = [c for c in state["calls"] if c["path"] == "/share/receive"]
         assert len(receives) == 1
 
         with pytest.raises(ClientError) as excinfo:
-            await client.transfer_share("https://115.com/s/swtest000001?password=wrong")
+            await client.transfer_share("https://115.com/s/swnd82q3zx1?password=wrong")
         assert excinfo.value.kind == "invalid"
         assert "访问码错误" in excinfo.value.message
 
@@ -486,7 +486,7 @@ def test_p115_qr_cookie_and_share_receive():
 
 def test_p115_offline_add_and_errors():
     state: dict = {}
-    settings = make_settings(p115_cookie="UID=test-u1; CID=test-c1; SEID=test-s1; KID=test-k1")
+    settings = make_settings(p115_cookie="UID=u1; CID=c1; SEID=s1; KID=k1")
     client = P115Client(settings, transport=p115_transport(state))
 
     async def scenario():
@@ -558,7 +558,7 @@ def p123_handler(state: dict):
             auth = request.headers.get("authorization", "")
             if state.get("force_401") and auth != "Bearer new.token.here":
                 return json_resp({"code": 401, "message": "token invalid"})
-            return json_resp({"code": 0, "data": {"Nickname": "alice"}})
+            return json_resp({"code": 0, "data": {"Nickname": "davide"}})
         if path == "/b/api/file/list/new":
             parent = params.get("parentFileId", "0")
             if parent == "0":
@@ -649,7 +649,7 @@ def test_p123_qr_login_and_transfer_copy_payload():
 
 def test_p123_password_relogin_on_401():
     state: dict = {"force_401": True}
-    settings = make_settings(p123_token="test-token-000", p123_username="13800000000",
+    settings = make_settings(p123_token="old.token.x", p123_username="13800000000",
                              p123_password="pw")
     client = P123Client(settings, transport=httpx.MockTransport(p123_handler(state)))
 
@@ -676,7 +676,7 @@ def test_p123_set_token_strips_bearer():
 
 
 # ----------------------------------------------------------------------
-# TMDB / 资源站
+# TMDB / HDHaven
 # ----------------------------------------------------------------------
 def tmdb_handler(state: dict):
     def handler(request: httpx.Request) -> httpx.Response:
@@ -700,7 +700,7 @@ def tmdb_handler(state: dict):
 
 def test_tmdb_search_and_details():
     state: dict = {}
-    settings = make_settings(tmdb_api_key="test-tmdb-key-000")
+    settings = make_settings(tmdb_api_key="test-key")
     client = TMDBClient(settings, transport=httpx.MockTransport(tmdb_handler(state)))
 
     async def scenario():
@@ -719,7 +719,7 @@ def test_tmdb_search_and_details():
         assert details["seasons"][0]["episode_count"] == 12
         assert details["genres"] == ["剧情"]
         # api_key 走查询参数且带中文语言
-        assert state["calls"][0][1]["api_key"] == "test-tmdb-key-000"
+        assert state["calls"][0][1]["api_key"] == "test-key"
         assert state["calls"][0][1]["language"] == "zh-CN"
         await client.aclose()
 
@@ -738,7 +738,7 @@ def test_tmdb_missing_key():
     run(scenario())
 
 
-def test_resource_site_search_unlock_checkin():
+def test_hdhaven_search_unlock_checkin():
     seen = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -793,7 +793,7 @@ def test_resource_site_search_unlock_checkin():
     run(scenario())
 
 
-def test_resource_site_oauth_pkce_flow():
+def test_hdhaven_oauth_pkce_flow():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/openapi/oauth/token":
             body = json.loads(request.content)
@@ -825,7 +825,7 @@ def test_resource_site_oauth_pkce_flow():
     run(scenario())
 
 
-def test_resource_site_error_states():
+def test_hdhaven_error_states():
     def blocked(request: httpx.Request) -> httpx.Response:
         return json_resp({"message": "blocked", "code": "ACTION_BLOCKED"}, 403)
 

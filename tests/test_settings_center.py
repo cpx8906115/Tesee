@@ -66,7 +66,11 @@ def test_settings_center_renders_all_groups(client):
     html = resp.text
     for anchor in GROUP_ANCHORS:
         assert f'id="{anchor}"' in html, f"缺少分组锚点 {anchor}"
-        assert f'href="#{anchor}"' in html, f"缺少锚点导航 {anchor}"
+    # 顶层分组导航（2026-12-10 精简重组：6 组，节锚点保留在组内）
+    for group in ("group-common", "group-notify", "group-media",
+                  "group-transfer", "group-subs", "group-system"):
+        assert f'id="{group}"' in html, f"缺少顶层分组 {group}"
+        assert f'href="#{group}"' in html, f"缺少分组导航 {group}"
     # 各分组关键字段
     for field in (
         "new_username", "current_password", "new_password",          # 账户与安全
@@ -157,7 +161,7 @@ def test_legacy_redirect_preserves_msg(client):
 # ---------------------------------------------------------------------------
 
 def test_media_save_roundtrip_and_secret_encrypted(app, client):
-    secret = "test-tmdb-secret-000"
+    secret = "TMDB-SECRET-XYZ"
     resp = client.post("/settings/media", data={
         "tmdb_api_key": secret,
         "ai_base_url": "https://example.invalid/v1",
@@ -373,23 +377,23 @@ def test_subs_gate_semantics_unchanged(app, client):
 
 def test_security_change_username_and_password(app, client):
     bad = client.post("/settings/security", data={
-        "new_username": "alice", "current_password": "wrong-pass",
+        "new_username": "davide", "current_password": "wrong-pass",
     }, follow_redirects=False)
     assert "err=" in bad.headers["location"]
     assert app.state.settings.get("web_username") == "admin"
 
     ok = client.post("/settings/security", data={
-        "new_username": "alice", "current_password": PASSWORD,
+        "new_username": "davide", "current_password": PASSWORD,
         "new_password": "newpass456", "confirm_password": "newpass456",
     }, follow_redirects=False)
     assert ok.status_code == 303
     assert "err=" not in ok.headers["location"]
-    assert app.state.settings.get("web_username") == "alice"
+    assert app.state.settings.get("web_username") == "davide"
 
     client.post("/logout", follow_redirects=False)
     fresh = TestClient(app)
     login = fresh.post("/login", data={
-        "username": "alice", "password": "newpass456", "next": "/",
+        "username": "davide", "password": "newpass456", "next": "/",
     }, follow_redirects=False)
     assert login.status_code == 303
     assert fresh.get("/settings").status_code == 200

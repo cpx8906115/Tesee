@@ -137,12 +137,17 @@ def parse_115_link(link: Any) -> tuple[str, str]:
 
 
 def _to_entry(item: dict, parent_cid: str = "") -> FileEntry:
+    try:
+        modified = float(item.get("modified") or 0)
+    except (TypeError, ValueError):
+        modified = 0.0
     return FileEntry(
         id=str(item.get("fid") or ""),
         name=str(item.get("name") or ""),
         size=int(item.get("size") or 0),
         is_dir=bool(item.get("is_dir")),
         parent_id=str(item.get("pid") or parent_cid or ""),
+        modified=modified,
         raw=dict(item.get("raw") or item),
     )
 
@@ -160,9 +165,9 @@ class P115Client:
     def _sync_client(self) -> _SyncP115Client:
         cookie = _sget(self.settings, "p115_cookie", "", secret=True).strip()
         try:
-            min_interval = float(_sget(self.settings, "p115_min_interval_sec", "0.3") or 0.3)
+            min_interval = float(_sget(self.settings, "p115_min_interval_sec", "0.35") or 0.35)
         except ValueError:
-            min_interval = 0.3
+            min_interval = 0.35
         return _SyncP115Client(cookie, transport=self._transport, min_interval=min_interval)
 
     def _cookie(self) -> str:
@@ -266,6 +271,64 @@ class P115Client:
             raise _wrap_error(exc) from exc
         segments = [s for s in str(name or "").split("/") if s]
         return FileEntry(id=cid, name=segments[-1] if segments else "", is_dir=True)
+
+    async def ensure_dir_path(self, path: str) -> str:
+        """确保 API 目录路径存在，返回其 cid（归档建目标目录用）。"""
+        entry = await self.ensure_dir(path)
+        return entry.id
+
+    async def upload_file(self, path: str, pid: str,
+                          filename: str | None = None) -> dict:
+        """秒传/真实上传本地文件到目录 ``pid``（暂存上云用）。
+
+        返回同步客户端的 ``{"mode", "pickcode", "sha1", "preid",
+        "size"}``（mode: rapid/uploaded）；``filename`` 非空时以
+        该名落盘（同名冲突改名用）。API 调用走全局串行节流，
+        OSS 数据传输不受节流影响。
+        """
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            return await asyncio.to_thread(
+                client.upload_file, str(path), str(pid), filename=filename)
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    async def move_file(self, file_id: str, target_cid: str) -> None:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            await asyncio.to_thread(
+                client.move_file, str(file_id or ""), str(target_cid or "0"))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    async def rename_file(self, file_id: str, new_name: str) -> None:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            await asyncio.to_thread(
+                client.rename_file, str(file_id or ""), str(new_name or ""))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    async def delete_file(self, file_id: str) -> None:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            await asyncio.to_thread(client.delete_items, [str(file_id or "")])
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
+
+    async def download_text(self, pickcode: str,
+                            max_bytes: int = 65536) -> str:
+        self._require_cookie()
+        client = self._sync_client()
+        try:
+            return await asyncio.to_thread(
+                client.download_text, str(pickcode or ""), int(max_bytes))
+        except P115Error as exc:
+            raise _wrap_error(exc) from exc
 
     # -- 分享转存 -----------------------------------------------------------
     async def share_snap(self, share_code: str, receive_code: str = "",

@@ -7,8 +7,9 @@ params=None, timeout=30) -> (status, headers, body_bytes)``，``data`` 为 dict
 纪律：
 
 - cookie / userkey / STS 密钥永不进日志与异常文本；异常只带 errno 与状态码。
-- 所有 115 接口请求限速（默认间隔 0.3s）并对网络异常 / HTTP 5xx / 401
-  退避重试（1s、2s、4s，最多 3 次重试）。
+- 所有 115 接口请求全局串行限速（跨实例共享节流状态，默认间隔
+  0.3s）并对网络异常 / HTTP 5xx / 401 退避重试（1s、2s、4s，最多
+  3 次重试）；HTTP 429 限流用更长退避（2s、5s、10s，最多 3 次）。
 - 秒传命中（initupload status 2）不产生任何上传流量；status 1 才走 OSS
   分片，``rapid_only=True`` 时只报告 ``need_upload`` 不上传（dry-run 用）。
 """
@@ -42,6 +43,14 @@ BROWSER_UA = (
 Transport = Callable[..., tuple[int, dict, bytes]]
 
 _RETRY_BACKOFFS = (1, 2, 4)
+_RATE_LIMIT_BACKOFFS = (2, 5, 10)
+
+# 全局串行节流：115 请求跨实例共享同一把锁与上次请求时刻，避免
+# 异步适配层每次新建同步客户端时节流状态清零。clock 对象变化
+# （测试注入假时钟）时重置 last，避免跨时钟污染。
+_GLOBAL_REQUEST_LOCK = threading.Lock()
+_GLOBAL_THROTTLE_LOCK = threading.Lock()
+_GLOBAL_THROTTLE: dict = {"clock": None, "last": None}
 _OSS_HOST_SUFFIX = "oss-cn-shenzhen.aliyuncs.com"
 _STS_CACHE_SECONDS = 3600
 _PART_SIZE_TARGET = 10 * 1024 * 1024
@@ -180,14 +189,22 @@ def _part_size_for(size: int) -> int:
     return math.ceil(raw / _PART_SIZE_GRANULARITY) * _PART_SIZE_GRANULARITY
 
 
+def _oss_subresource_query(subresources) -> str:
+    """子资源串：空值只写 key（如 ``uploads``，写 ``uploads=`` 会签名不匹配）。"""
+    parts = []
+    for key, value in sorted(subresources or []):
+        parts.append(key if value == "" else f"{key}={quote(str(value), safe='')}")
+    return "&".join(parts)
+
+
 def _oss_string_to_sign(method, content_type, date, oss_headers, bucket, obj, subresources) -> str:
-    """拼 OSS V1 签名的 string-to-sign（子资源按 key 排序 urlencode）。"""
+    """拼 OSS V1 签名的 string-to-sign（子资源按 key 排序）。"""
     canonical_headers = "\n".join(
         f"{key}:{oss_headers[key]}" for key in sorted(oss_headers)
     )
     query = ""
     if subresources:
-        query = "?" + urlencode(sorted(subresources))
+        query = "?" + _oss_subresource_query(subresources)
     resource = f"/{bucket}/{obj}{query}"
     return f"{method}\n\n{content_type}\n{date}\n{canonical_headers}\n{resource}"
 
@@ -238,40 +255,62 @@ class P115Client:
         return headers
 
     def _throttle(self) -> None:
-        if self._min_interval <= 0:
-            self._last_request_at = self._clock()
-            return
-        now = self._clock()
-        if self._last_request_at is not None:
-            wait = self._min_interval - (now - self._last_request_at)
-            if wait > 0:
-                self._sleeper(wait)
-        self._last_request_at = self._clock()
+        """全局串行节流：跨实例共享上次请求时刻（见模块级状态）。"""
+        with _GLOBAL_THROTTLE_LOCK:
+            if _GLOBAL_THROTTLE["clock"] is not self._clock:
+                _GLOBAL_THROTTLE["clock"] = self._clock
+                _GLOBAL_THROTTLE["last"] = None
+            if self._min_interval > 0:
+                last = _GLOBAL_THROTTLE["last"]
+                if last is not None:
+                    wait = self._min_interval - (self._clock() - last)
+                    if wait > 0:
+                        self._sleeper(wait)
+            _GLOBAL_THROTTLE["last"] = self._clock()
+            self._last_request_at = _GLOBAL_THROTTLE["last"]
 
     def _request(self, method, url, headers=None, data=None, params=None, timeout=30):
-        """限速 + 退避重试的请求；重试耗尽后抛 ``P115Error``。"""
+        """全局串行 + 限速 + 退避重试的请求；重试耗尽后抛 ``P115Error``。
+
+        HTTP 429（限流）用更长退避（2s、5s、10s）；401/5xx 与网络
+        异常用常规退避（1s、2s、4s）；两类均最多重试 3 次。
+        """
         last_error: Exception | None = None
         last_status: int | None = None
+        rate_limited = False
         for attempt in range(len(_RETRY_BACKOFFS) + 1):
             if attempt:
-                self._sleeper(_RETRY_BACKOFFS[attempt - 1])
+                backoffs = _RATE_LIMIT_BACKOFFS if rate_limited \
+                    else _RETRY_BACKOFFS
+                self._sleeper(backoffs[attempt - 1])
             self._throttle()
             try:
-                status, resp_headers, body = self._transport(
-                    method, url, headers or {}, data=data, params=params, timeout=timeout
-                )
+                with _GLOBAL_REQUEST_LOCK:
+                    status, resp_headers, body = self._transport(
+                        method, url, headers or {}, data=data,
+                        params=params, timeout=timeout,
+                    )
             except Exception as exc:  # 网络层失败：退避重试
                 last_error = exc
                 last_status = None
+                rate_limited = False
+                continue
+            if status == 429:
+                last_status = int(status)
+                last_error = None
+                rate_limited = True
                 continue
             if status == 401 or status >= 500:
                 last_status = int(status)
                 last_error = None
+                rate_limited = False
                 continue
             return int(status), resp_headers or {}, body or b""
         if last_status is not None:
-            raise P115Error(f"115 请求失败：HTTP {last_status}（重试耗尽）")
-        raise P115Error(f"115 网络请求失败：{last_error}")
+            raise P115Error(
+                f"115 请求失败：HTTP {last_status}（重试耗尽）",
+                transient=True, http_status=last_status)
+        raise P115Error(f"115 网络请求失败：{last_error}", transient=True)
 
     def _request_json(self, method, url, headers=None, data=None, params=None, timeout=30) -> dict:
         status, _resp_headers, body = self._request(
@@ -368,6 +407,14 @@ class P115Client:
                 size = int(raw.get("s") or 0)
             except (TypeError, ValueError):
                 size = 0
+            # 修改时间：115 条目时间字段在不同接口下命名不一
+            # （te/tu/t/upt），取最大值作版本信号；皆无则 0.0。
+            modified = 0.0
+            for key in ("te", "tu", "t", "upt"):
+                try:
+                    modified = max(modified, float(raw.get(key) or 0))
+                except (TypeError, ValueError):
+                    continue
             items.append(
                 {
                     "fid": str(fid_value or ""),
@@ -377,6 +424,7 @@ class P115Client:
                     "pid": str(raw.get("pid") or ""),
                     "pickcode": str(raw.get("pc") or ""),
                     "sha1": str(raw.get("sha1") or "").upper(),
+                    "modified": modified,
                 }
             )
         return {"count": count, "items": items}
@@ -411,6 +459,98 @@ class P115Client:
         if not cid_value:
             raise P115Error("115 建目录响应缺少 cid", errno=_errno_of(payload))
         return str(cid_value)
+
+    def move_files(self, fids: list, target_cid) -> dict:
+        """把文件/目录移动到目标目录（webapi files/move）。
+
+        仅校验 state；落点由调用方列表核实（移动接口返回不带
+        逐项结果）。errno 99/911 按登录失效/安全验证分类抛错。
+        """
+        fid_list = [str(fid) for fid in (fids or []) if str(fid or "")]
+        if not fid_list:
+            raise ValueError("move_files 的 fids 不能为空")
+        form = {"pid": str(target_cid)}
+        form.update(
+            {f"fid[{index}]": fid for index, fid in enumerate(fid_list)})
+        payload = self._request_json(
+            "POST",
+            "https://webapi.115.com/files/move",
+            headers=self._headers(),
+            data=form,
+        )
+        errno = _errno_of(payload)
+        if errno == 99:
+            raise P115Error("115 登录已失效，请重新扫码登录", errno=99)
+        if errno == 911:
+            raise P115Error("115 需要安全验证，请在网页完成验证码后重试",
+                            errno=911, transient=True)
+        if not payload.get("state"):
+            raise P115Error(_msg_of(payload) or "115 移动文件失败",
+                            errno=errno)
+        return payload
+
+    def move_file(self, fid, target_cid) -> dict:
+        """单文件移动（move_files 的单元素形态）。"""
+        return self.move_files([fid], target_cid)
+
+    def rename_file(self, fid, new_name) -> dict:
+        """重命名文件/目录（webapi files/edit，file_name 为新名）。"""
+        name = str(new_name or "").strip()
+        if not name:
+            raise ValueError("rename_file 的 new_name 不能为空")
+        payload = self._request_json(
+            "POST",
+            "https://webapi.115.com/files/edit",
+            headers=self._headers(),
+            data={"fid": str(fid), "file_name": name},
+        )
+        errno = _errno_of(payload)
+        if errno == 99:
+            raise P115Error("115 登录已失效，请重新扫码登录", errno=99)
+        if errno == 911:
+            raise P115Error("115 需要安全验证，请在网页完成验证码后重试",
+                            errno=911, transient=True)
+        if not payload.get("state"):
+            raise P115Error(_msg_of(payload) or "115 重命名失败",
+                            errno=errno)
+        return payload
+
+    def download_text(self, pickcode, max_bytes: int = 65536) -> str:
+        """按 pickcode 下载小文本文件内容（云内 .strm 取源用）。
+
+        先 files/download 换直链再拉内容；只保留前 max_bytes 字节。
+        大文件直链有大小限制，本方法只用于小文本。
+        """
+        pc = str(pickcode or "").strip()
+        if not pc:
+            raise P115Error("download_text 缺少 pickcode")
+        payload = self._request_json(
+            "GET",
+            "https://webapi.115.com/files/download",
+            headers=self._headers(),
+            params={"pickcode": pc},
+        )
+        errno = _errno_of(payload)
+        if errno == 99:
+            raise P115Error("115 登录已失效，请重新扫码登录", errno=99)
+        if errno == 911:
+            raise P115Error("115 需要安全验证，请在网页完成验证码后重试",
+                            errno=911, transient=True)
+        url = ""
+        data = payload.get("data")
+        if isinstance(data, dict):
+            url = str(data.get("url") or "")
+        if not url:
+            url = str(payload.get("url") or "")
+        if not url:
+            raise P115Error(_msg_of(payload) or "115 下载地址获取失败",
+                            errno=errno)
+        status, _headers, body = self._request(
+            "GET", url, headers={"User-Agent": BROWSER_UA})
+        if status != 200:
+            raise P115Error(f"115 文本下载失败：HTTP {status}",
+                            transient=True, http_status=status)
+        return body[: int(max_bytes)].decode("utf-8", errors="replace")
 
     def delete_items(self, fids: list) -> dict:
         """批量删除（进回收站），返回服务端响应 dict。"""
@@ -509,6 +649,41 @@ class P115Client:
             count = len(files)
         return {"shareinfo": shareinfo, "files": files, "count": count}
 
+    def share_create(self, file_ids) -> dict:
+        """创建自己的分享（POST /share/send），返回 ``{share_code, receive_code}``。"""
+        if isinstance(file_ids, (int, str)):
+            ids = str(file_ids)
+        else:
+            ids = ",".join(str(i) for i in file_ids)
+        payload = self._request_json(
+            "POST",
+            "https://webapi.115.com/share/send",
+            headers=self._headers(),
+            data={"file_ids": ids, "ignore_warn": 1, "is_asc": 1, "order": "file_name"},
+        )
+        if not self._state_ok(payload):
+            raise P115Error(_msg_of(payload) or "115 创建分享失败", errno=_errno_of(payload))
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        share_code = str(data.get("share_code") or payload.get("share_code") or "")
+        if not share_code:
+            raise P115Error("115 创建分享响应缺少 share_code")
+        return {
+            "share_code": share_code,
+            "receive_code": str(data.get("receive_code") or payload.get("receive_code") or ""),
+        }
+
+    def share_cancel(self, share_code: str) -> dict:
+        """取消自己的分享（POST /share/updateshare action=cancel）。"""
+        payload = self._request_json(
+            "POST",
+            "https://webapi.115.com/share/updateshare",
+            headers=self._headers(),
+            data={"share_code": share_code, "action": "cancel"},
+        )
+        if not self._state_ok(payload):
+            raise P115Error(_msg_of(payload) or "115 取消分享失败", errno=_errno_of(payload))
+        return {"ok": True}
+
     def ensure_dir_path(self, path: str) -> str:
         """按路径定位或逐级创建目录，返回 cid。"""
         text = str(path or "").strip()
@@ -557,7 +732,7 @@ class P115Client:
         return landed
 
     def transfer_share(self, share_code: str, receive_code: str = "",
-                       target_dir: str = "MyHaven") -> dict:
+                       target_dir: str = "Tesee") -> dict:
         """分享转存：snap 枚举 -> 幂等核对 -> receive -> 列目录验证。
 
         返回 ``{ok, status, detail, target_dir, landed_names}``。
@@ -755,8 +930,16 @@ class P115Client:
             sign_val=sign_val or "",
         )
         url = "https://uplb.115.com/4.0/initupload.php?k_ec=" + quote(k_ec, safe="")
+        # 请求体为裸密文字节（与 p115client 一致）；发表单 data=base64 会被
+        # 服务端判 402（userid/filesize/target/pickcode invalid，NAS 实测）。
         status, _resp_headers, body = self._request(
-            "POST", url, headers=self._headers(ua=UA_115DISK), data={"data": data_b64}
+            "POST",
+            url,
+            headers=self._headers(
+                ua=UA_115DISK,
+                extra={"Content-Type": "application/x-www-form-urlencoded"},
+            ),
+            data=base64.b64decode(data_b64),
         )
         if status != 200:
             raise P115Error(f"115 秒传初始化失败：HTTP {status}")
@@ -841,7 +1024,7 @@ class P115Client:
         host = f"{bucket}.{_OSS_HOST_SUFFIX}"
         url = f"http://{host}/" + quote(obj, safe="/")
         if subresources:
-            url += "?" + urlencode(sorted(subresources))
+            url += "?" + _oss_subresource_query(subresources)
         return self._request(method, url, headers=headers, data=body, timeout=120)
 
     def oss_upload(self, path, init: dict, progress_cb=None) -> dict:
@@ -857,6 +1040,34 @@ class P115Client:
         size = os.path.getsize(path)
         part_size = _part_size_for(size)
         part_count = max(1, math.ceil(size / part_size)) if size else 1
+
+        callback_headers: dict = {}
+        if callback.get("callback"):
+            callback_headers["x-oss-callback"] = base64.b64encode(
+                str(callback["callback"]).encode("utf-8")
+            ).decode("ascii")
+        if callback.get("callback_var"):
+            callback_headers["x-oss-callback-var"] = base64.b64encode(
+                str(callback["callback_var"]).encode("utf-8")
+            ).decode("ascii")
+
+        if part_count == 1:
+            # 单片走简单 PUT（与 p115oss 默认一致）；分片 complete 的回调
+            # 校验在 115 侧对小文件会报「校验文件失败」（NAS 实测），简单
+            # PUT 的回调校验正常。
+            with open(path, "rb") as fh:
+                chunk = fh.read()
+            status, _headers, body = self._oss_request(
+                "PUT",
+                bucket,
+                obj,
+                [],
+                sts,
+                body=chunk,
+                content_type="application/octet-stream",
+                extra_oss_headers=callback_headers,
+            )
+            return self._oss_finish(init, status, body, "OSS 上传失败")
 
         status, _headers, body = self._oss_request(
             "POST", bucket, obj, [("uploads", "")], sts
@@ -886,9 +1097,8 @@ class P115Client:
                 )
                 if status != 200:
                     raise P115Error(f"OSS 分片 {part_number} 上传失败：HTTP {status}")
+                # ETag 保留服务端返回的原始形式（带引号），与 p115oss 一致。
                 etag = _header(resp_headers, "ETag").strip()
-                if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"':
-                    etag = etag[1:-1]
                 if not etag:
                     raise P115Error(f"OSS 分片 {part_number} 响应缺少 ETag")
                 parts.append((part_number, etag))
@@ -904,15 +1114,6 @@ class P115Client:
             )
             + b"</CompleteMultipartUpload>"
         )
-        callback_headers: dict = {}
-        if callback.get("callback"):
-            callback_headers["x-oss-callback"] = base64.b64encode(
-                str(callback["callback"]).encode("utf-8")
-            ).decode("ascii")
-        if callback.get("callback_var"):
-            callback_headers["x-oss-callback-var"] = base64.b64encode(
-                str(callback["callback_var"]).encode("utf-8")
-            ).decode("ascii")
         status, _headers, body = self._oss_request(
             "POST",
             bucket,
@@ -923,16 +1124,31 @@ class P115Client:
             content_type="text/xml",
             extra_oss_headers=callback_headers,
         )
-        if status != 200 or b"Error" in (body or b""):
-            raise P115Error(f"OSS 完成分片失败：HTTP {status}")
+        return self._oss_finish(init, status, body, "OSS 完成分片失败")
+
+    def _oss_finish(self, init: dict, status: int, body, label: str) -> dict:
+        """校验 OSS 上传的 115 回调结果并返回 pickcode。
+
+        回调 JSON ``state:false``（如校验文件失败 code 10002）必须报错，
+        不能当成功——此前只查 HTTP 与 XML Error 会把未落盘误报为已上传。
+        """
+        if status != 200 or b"<Error>" in (body or b""):
+            raise P115Error(f"{label}：HTTP {status}")
         pickcode = str((init or {}).get("pickcode") or "")
         try:
             payload = json.loads((body or b"").decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             payload = None
         if isinstance(payload, dict):
+            if payload.get("state") is False:
+                raise P115Error(
+                    f"{label}：115 回调校验失败（{_msg_of(payload) or 'state=false'}）"
+                )
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-            found = payload.get("pickcode") or data.get("pickcode")
+            found = (
+                payload.get("pickcode") or payload.get("pick_code")
+                or data.get("pickcode") or data.get("pick_code")
+            )
             if found:
                 pickcode = str(found)
         return {"pickcode": pickcode}
@@ -945,6 +1161,7 @@ class P115Client:
         allow_rapid: bool = True,
         hashed: dict | None = None,
         rapid_only: bool = False,
+        filename: str | None = None,
     ) -> dict:
         """上传文件：秒传命中直接返回，否则按需 OSS 上传。
 
@@ -954,8 +1171,11 @@ class P115Client:
         调用方可稍后自行 ``oss_upload``）而不产生上传流量。
         返回 ``{"mode", "pickcode", "sha1", "preid", "size"}``，
         mode 为 ``rapid`` / ``uploaded`` / ``need_upload``。
+
+        ``filename`` 非空时以该名落盘（同名冲突改名上传用），
+        本地文件本身不改名；缺省用本地文件名。
         """
-        filename = os.path.basename(str(path))
+        filename = str(filename or "").strip() or os.path.basename(str(path))
         info = hashed or hash_file(path)
         sha1 = str(info["sha1"]).upper()
         preid = str(info["preid"]).upper()

@@ -1,4 +1,4 @@
-"""Tesee Web 同步任务层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
+"""MyMedia Web 同步任务层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
 
 沿用 test_web.py 的 do_setup 模式；手动同步为后台线程，经 app.state.db
 轮询 list_sync_runs 等待完成。
@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.db import list_sync_runs  # noqa: E402
 from app.main import create_app  # noqa: E402
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 @pytest.fixture()

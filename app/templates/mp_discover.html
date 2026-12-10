@@ -19,10 +19,15 @@
     <a class="btn btn-sm{% if media_type == 'movie' %} btn-primary{% endif %}" href="/mp/discover?media_type=movie&board={{ board }}&source={{ source }}">电影</a>
     <a class="btn btn-sm{% if media_type == 'tv' %} btn-primary{% endif %}" href="/mp/discover?media_type=tv&board={{ board }}&source={{ source }}">剧集</a>
     <span class="discover-filter-divider" aria-hidden="true"></span>
-    {% for b in boards %}
+    {% for b in tmdb_boards %}
     <a class="btn btn-sm{% if board == b and source == 'tmdb' %} btn-primary{% endif %}" href="/mp/discover?media_type={{ media_type }}&board={{ b }}&source=tmdb">{{ board_labels[b] }}</a>
     {% endfor %}
-    <a class="btn btn-sm{% if source == 'douban' %} btn-primary{% endif %}" href="/mp/discover?media_type={{ media_type }}&source=douban">豆瓣热门</a>
+    {% if douban_enabled %}
+    <span class="discover-filter-divider" aria-hidden="true"></span>
+    {% for b in douban_boards %}
+    <a class="btn btn-sm{% if board == b and source == 'douban' %} btn-primary{% endif %}" href="/mp/discover?media_type={{ media_type }}&board={{ b }}&source=douban">{{ board_labels[b] }}</a>
+    {% endfor %}
+    {% endif %}
     <form class="discover-refresh-form" method="post" action="/mp/discover/refresh?media_type={{ media_type }}&board={{ board }}&source={{ requested_source }}">
       <button class="btn btn-sm" type="submit">刷新榜单</button>
     </form>
@@ -30,6 +35,7 @@
   <p class="hint discover-cache-meta">
     {% if discover_cache and discover_cache.fetched_at_display %}{{ discover_cache.fetched_at_display }}{% if discover_cache.stale %}（已过期）{% endif %}{% if discover_refreshing or (discover_cache and discover_cache.fresh) %} · {% endif %}{% endif %}
     {% if discover_refreshing %}后台刷新中{% elif discover_cache and discover_cache.fresh %}缓存有效{% endif %}
+    {% if items %} · 共 {{ items | length }} 条{% endif %}
   </p>
   {% if notice %}<p class="hint">{{ notice }}</p>{% endif %}
   {% if error %}<p class="hint">榜单拉取失败：{{ error }}{% if not tmdb_set %}（请先在<a href="/settings">设置页</a>填写 TMDB API Key）{% endif %}</p>{% endif %}
@@ -87,7 +93,7 @@
   {% elif not error %}
   {{ empty_state("榜单为空", "榜单数据刷新后会显示在这里，可稍后重试或手动刷新。", icon="film") }}
   {% endif %}
-  <p class="hint">榜单来源：TMDB（今日/本週热门、高分榜）与豆瓣热门；豆瓣条目建订阅时会自动按标题在 TMDB 解析。已入库按 Emby 的 TMDB ID 匹配。</p>
+  <p class="hint">榜单来源：TMDB（今日/本周热门、热门推荐、正在上映/播出、即将上映、高分榜）与豆瓣（热门、最新、高分）；榜单每 10 分钟自动更新，也可手动刷新。豆瓣条目建订阅时会自动按标题在 TMDB 解析。已入库按 Emby 的 TMDB ID 匹配。</p>
   </div>
 </div>
 <script>

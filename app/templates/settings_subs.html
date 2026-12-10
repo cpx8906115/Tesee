@@ -53,6 +53,8 @@
       <label data-search="transfer_retry_base_sec 重试退避基数（秒）">重试退避基数（秒）<input name="transfer_retry_base_sec" type="number" min="1" value="{{ s.transfer_retry_base_sec }}"></label>
     </div>
 
+    <details class="settings-advanced">
+      <summary>高级：候选评分权重</summary>
     <h3 data-search="候选评分（同集多候选按评分取优）">候选评分（同集多候选按评分取优）</h3>
     <div class="form-grid">
       <label data-search="candidate_score_weight_resolution 分辨率权重">分辨率权重<input name="candidate_score_weight_resolution" type="number" min="0" step="any" value="{{ s.candidate_score_weight_resolution }}"></label>
@@ -62,6 +64,7 @@
       <label data-search="candidate_source_priority 来源优先级（逗号分隔，越靠前越优先）">来源优先级（逗号分隔，越靠前越优先）<input name="candidate_source_priority" value="{{ s.candidate_source_priority }}" placeholder="hdhaven,jying,radar"></label>
     </div>
     <p class="hint">评分 = 分辨率/字幕/大小/来源四项加权；同集多个候选只解锁转存评分最高且覆盖缺集者。</p>
+    </details>
 
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存订阅设置</button>

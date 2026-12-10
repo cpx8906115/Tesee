@@ -102,6 +102,13 @@
     el.classList.add("search-flash");
     window.setTimeout(function () { el.classList.remove("search-flash"); }, 1700);
   }
+  function openAdvancedAncestors(el) {
+    var node = el;
+    while (node && node !== document.body) {
+      if (node.tagName === "DETAILS") node.open = true;
+      node = node.parentElement;
+    }
+  }
   function locateMatch(index) {
     if (!currentMatches.length) return;
     matchCursor = ((index % currentMatches.length) + currentMatches.length) %
@@ -109,6 +116,7 @@
     var el = currentMatches[matchCursor];
     var section = el.closest(".settings-section");
     if (section) section.classList.remove("collapsed");
+    openAdvancedAncestors(el);
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     flash(el);
     if (searchCount) {
@@ -158,7 +166,7 @@
         el.style.display = show ? "" : "none";
         var isMatch = matched.indexOf(el) !== -1;
         el.classList.toggle("search-hit", isMatch);
-        if (isMatch) currentMatches.push(el);
+        if (isMatch) { currentMatches.push(el); openAdvancedAncestors(el); }
       });
     });
     if (searchEmpty) searchEmpty.hidden = currentMatches.length > 0;

@@ -21,7 +21,7 @@
 {% set load = host.get("load") or {} %}
 {% set memory = host.get("memory") or {} %}
 {% set storage = sys.get("storage") or {} %}
-{% set data_disk = storage.get("data") or {} %}
+{% set vol1 = storage.get("vol1") or {} %}
 {% set sysdisk = storage.get("system") or {} %}
 {% set containers = sys.get("containers") or {} %}
 {% set extraction = sys.get("extraction") or {} %}
@@ -56,12 +56,12 @@
 
     <section class="sys-section level-{{ storage.get('level', 'warn') }}" data-system-section="storage" data-system-card-level="storage.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg></span>存储</h3>
-      {% if data_disk.get("available") %}
-      <div class="sys-row sys-row-main"><span class="sys-label">数据盘</span><span class="sys-value" data-system-bind="storage.data.pct_display">{{ data_disk.get("pct_display") or "—" }}</span></div>
-      <div class="meter"><div class="meter-fill level-{{ data_disk.get('level', 'ok') }}" data-system-width="storage.data.pct" data-system-meter-level="storage.data.level" style="width: {{ data_disk.get('pct') or 0 }}%"></div></div>
-      <div class="sys-row"><span class="sys-label">已用 / 总量</span><span class="sys-value"><span data-system-bind="storage.data.used_display">{{ data_disk.get("used_display") or "—" }}</span> / <span data-system-bind="storage.data.total_display">{{ data_disk.get("total_display") or "—" }}</span></span></div>
-      <div class="sys-row"><span class="sys-label">可用</span><span class="sys-value" data-system-bind="storage.data.free_display">{{ data_disk.get("free_display") or "—" }}</span></div>
-      {% else %}<p class="system-unavailable">数据盘不可用</p>{% endif %}
+      {% if vol1.get("available") %}
+      <div class="sys-row sys-row-main"><span class="sys-label">/vol1</span><span class="sys-value" data-system-bind="storage.vol1.pct_display">{{ vol1.get("pct_display") or "—" }}</span></div>
+      <div class="meter"><div class="meter-fill level-{{ vol1.get('level', 'ok') }}" data-system-width="storage.vol1.pct" data-system-meter-level="storage.vol1.level" style="width: {{ vol1.get('pct') or 0 }}%"></div></div>
+      <div class="sys-row"><span class="sys-label">已用 / 总量</span><span class="sys-value"><span data-system-bind="storage.vol1.used_display">{{ vol1.get("used_display") or "—" }}</span> / <span data-system-bind="storage.vol1.total_display">{{ vol1.get("total_display") or "—" }}</span></span></div>
+      <div class="sys-row"><span class="sys-label">可用</span><span class="sys-value" data-system-bind="storage.vol1.free_display">{{ vol1.get("free_display") or "—" }}</span></div>
+      {% else %}<p class="system-unavailable">/vol1 不可用</p>{% endif %}
       {% if sysdisk.get("available") %}
       <div class="sys-row"><span class="sys-label">系统盘</span><span class="sys-value"><span data-system-bind="storage.system.used_display">{{ sysdisk.get("used_display") or "—" }}</span> / <span data-system-bind="storage.system.total_display">{{ sysdisk.get("total_display") or "—" }}</span> · <span data-system-bind="storage.system.pct_display">{{ sysdisk.get("pct_display") or "—" }}</span></span></div>
       <div class="meter"><div class="meter-fill level-{{ sysdisk.get('level', 'ok') }}" data-system-width="storage.system.pct" data-system-meter-level="storage.system.level" style="width: {{ sysdisk.get('pct') or 0 }}%"></div></div>
@@ -123,7 +123,7 @@
     <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span>Tesee</h3>
       {# 版本号与 app/__init__.py 的 __version__ 对齐；前端以模板常量为准，避免轮询覆盖 #}
-      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.1.1">v1.1.1</span></div>
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.3.0">v1.3.0</span></div>
       <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>

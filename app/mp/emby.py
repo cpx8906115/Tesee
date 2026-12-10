@@ -4,7 +4,7 @@
 网络/HTTP 错误抛 :class:`EmbyError`，由调用方降级处理；凭据只进请求头，
 永不进日志与异常文本。
 
-缓存：单条目查询（get_item）与榜单标注用的 tmdb_index 走与播放模块
+缓存：单条目查询（get_item）与榜单标注用的 tmdb_index 走与 redia
 播放共用的 60 秒条目缓存（app.emby_item_cache，键含 item_id+fields）；
 全库扫描类 items()/series_episodes() 不缓存（扫描要新鲜数据）。
 refresh_item 后失效该条目与 tmdb_index。未注入 client 时经

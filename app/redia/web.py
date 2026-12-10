@@ -84,9 +84,9 @@ def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
     templates = request.app.state.templates
     settings = _settings(request)
     try:
-        username = settings.get("web_username", "")
+        username = settings.get("web_username", "admin") or "admin"
     except Exception:
-        username = ""
+        username = "admin"
     from ..status import ui_status_context
 
     base: dict[str, Any] = {
@@ -117,7 +117,7 @@ def _parse_mappings_text(text: str) -> tuple[list[dict], str]:
         if not line:
             continue
         if "=>" not in line:
-            return [], f"映射行格式不正确：{line}（应为「源前缀 => 网盘」，如 /media/115/ => 115）"
+            return [], f"映射行格式不正确：{line}（应为「源前缀 => 网盘」，如 /CloudNAS/115open/ => 115）"
         from_part, right = line.split("=>", 1)
         from_prefix = from_part.strip()
         right = right.strip()

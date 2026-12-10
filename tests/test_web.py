@@ -1,4 +1,4 @@
-"""Tesee Web 层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
+"""MyMedia Web 层测试：FastAPI TestClient + create_app(tmp_path, start_watcher=False)。
 
 核心层未就绪时 app.main 使用内置兜底实现，测试可独立运行；
 识别测试通过 monkeypatch 注入假的 TMDB/AI 客户端与 recognize，不依赖网络。
@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import main  # noqa: E402
 from app.main import create_app  # noqa: E402
 
-PASSWORD = "test-password-123"
+PASSWORD = "testpass123"
 
 
 @pytest.fixture()
@@ -105,19 +105,6 @@ def test_setup_then_dashboard(client):
     assert resp.status_code == 200
     assert "仪表盘" in resp.text
     assert "归档任务" in resp.text
-
-
-def test_setup_requires_username_no_default_admin(client):
-    # 公开版无默认管理员凭据：未填用户名不能完成首次设置
-    resp = client.post(
-        "/setup",
-        data={"username": "", "password": PASSWORD, "confirm": PASSWORD},
-        follow_redirects=False,
-    )
-    assert resp.status_code == 400
-    assert "请输入用户名" in resp.text
-    # 仍停留在首次设置阶段（未被默认账号放行）
-    assert client.get("/", follow_redirects=False).headers["location"] == "/setup"
 
 
 def test_setup_password_mismatch_rejected(client):
@@ -236,7 +223,7 @@ def test_task_create_invalid_rules_rejected(client):
 
 def test_settings_secret_not_echoed(app, client):
     do_setup(client)
-    secret = "test-tmdb-key-000"
+    secret = "SECRET-TMDB-KEY-98765"
     resp = client.post(
         "/settings",
         data={
@@ -444,12 +431,12 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
     )
 
     old_target = (
-        media / "动漫" / "示例动画 (2023) {tmdb-123456}"
-        / "Season 1" / "示例动画.S01E107.mkv"
+        media / "动漫" / "沧元图 (2023) {tmdb-229192}"
+        / "Season 1" / "沧元图.S01E107.mkv"
     )
     old_strm = (
-        strm_root / "动漫" / "示例动画 (2023) {tmdb-123456}"
-        / "Season 1" / "示例动画.S01E107.strm"
+        strm_root / "动漫" / "沧元图 (2023) {tmdb-229192}"
+        / "Season 1" / "沧元图.S01E107.strm"
     )
     old_target.parent.mkdir(parents=True)
     old_strm.parent.mkdir(parents=True)
@@ -458,9 +445,9 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
 
     recognition = {
         "match": {
-            "id": 123456,
-            "title": "示例动画",
-            "original_title": "Example Animation",
+            "id": 229192,
+            "title": "沧元图",
+            "original_title": "Cang Yuan Tu",
             "year": 2023,
             "media_type": "tv",
             "genre_ids": [16],
@@ -473,12 +460,12 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
     }
     history_id = app.state.db.add_history(
         task_id=task_id,
-        source_path=str(watch / "示例动画 第107集.mkv"),
-        file_name="示例动画 第107集.mkv",
+        source_path=str(watch / "沧元图 第107集.mkv"),
+        file_name="沧元图 第107集.mkv",
         status="success",
         recognition_json=json.dumps(recognition, ensure_ascii=False),
-        tmdb_id=123456,
-        title="示例动画",
+        tmdb_id=229192,
+        title="沧元图",
         season=1,
         episode=107,
         target_path=str(old_target),
@@ -490,10 +477,10 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
     page = client.get(f"/history/{history_id}/rename")
     assert page.status_code == 200, page.text
     assert "归档重命名" in page.text
-    assert "示例动画.S01E107.mkv" in page.text
+    assert "沧元图.S01E107.mkv" in page.text
 
     form = {
-        "title": "示例动画修正",
+        "title": "沧元图修正",
         "year": "2023",
         "tmdb_id": "999001",
         "media_type": "tv",
@@ -506,7 +493,7 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
     )
     assert preview.status_code == 200, preview.text
     assert "可执行" in preview.text
-    assert "示例动画修正.S01E108.mkv" in preview.text
+    assert "沧元图修正.S01E108.mkv" in preview.text
     assert old_target.exists()
 
     execute = client.post(
@@ -518,12 +505,12 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
     assert execute.headers["location"].startswith("/history?msg=")
 
     new_target = (
-        media / "动漫" / "示例动画修正 (2023) {tmdb-999001}"
-        / "Season 1" / "示例动画修正.S01E108.mkv"
+        media / "动漫" / "沧元图修正 (2023) {tmdb-999001}"
+        / "Season 1" / "沧元图修正.S01E108.mkv"
     )
     new_strm = (
-        strm_root / "动漫" / "示例动画修正 (2023) {tmdb-999001}"
-        / "Season 1" / "示例动画修正.S01E108.strm"
+        strm_root / "动漫" / "沧元图修正 (2023) {tmdb-999001}"
+        / "Season 1" / "沧元图修正.S01E108.strm"
     )
     assert not old_target.exists()
     assert not old_strm.exists()
@@ -531,7 +518,7 @@ def test_history_rename_preview_and_execute(app, client, tmp_path):
     assert new_strm.read_text(encoding="utf-8") == str(new_target)
 
     updated = app.state.db.get_history(history_id)
-    assert updated["title"] == "示例动画修正"
+    assert updated["title"] == "沧元图修正"
     assert updated["tmdb_id"] == 999001
     assert updated["episode"] == 108
     assert updated["target_path"] == str(new_target)

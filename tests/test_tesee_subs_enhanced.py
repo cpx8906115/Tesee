@@ -900,7 +900,7 @@ def test_smoke_full_flow(app, client):
     assert "不可解锁" in detail.text
     # 候选来源为聚影（限定候选表区断言：全站顶部状态栏含「资源站积分」徽标）
     candidates_html = detail.text.split("候选资源", 1)[1].split("<h2>", 1)[0]
-    assert "资源站" not in candidates_html
+    assert "积分资源站" not in candidates_html
     assert "聚影" in candidates_html
 
     # 4) 门控关闭下手动解锁被拒

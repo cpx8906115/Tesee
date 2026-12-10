@@ -430,13 +430,26 @@ class TransferEngine:
         if target_dir:
             return target_dir
         keys = []
+        # 设置键用 p115 前缀，链接 pan 为 "115"，两者都要查。
+        prefixes = [pan, "p115"] if pan in ("115", "p115") else [pan]
         if offline:
-            keys += [f"{pan}_offline_dir", "offline_dir"]
-        keys += [f"{pan}_target_dir", f"{pan}_dir", "target_dir"]
+            keys += [f"{p}_offline_dir" for p in prefixes] + ["offline_dir"]
+        for p in prefixes:
+            keys += [f"{p}_target_dir", f"{p}_dir"]
+        keys += ["target_dir"]
         for key in keys:
             val = _setting(self.settings, key, "")
             if val:
-                return str(val)
+                val = str(val)
+                # 旧版遗留默认目录名：115 根下无此目录，存量设置仍为
+                # 遗留值时映射到当前配置的目标目录，避免误建文件夹。
+                if pan in ("115", "p115") and val in ("MyHaven", "MyHaven/离线"):
+                    return _setting(self.settings, "p115_target_dir", "") \
+                        if _setting(self.settings, "p115_target_dir", "") \
+                        not in ("", "MyHaven", "MyHaven/离线") else "Tesee"
+                return val
+        if pan in ("115", "p115"):
+            return "Tesee"
         return ""
 
     def _query_transfers(self) -> list[dict]:
@@ -662,7 +675,10 @@ class TransferEngine:
         sub: Any = None,
         source: str = "manual",
         unlock_id: Any = None,
+        notify: bool = True,
     ) -> Any:
+        # notify=False 时不发引擎 TG 通知（TG 收链接机器人自带回复，
+        # 避免同一结果发两条）
         if self._license_blocked():
             raise ClientError("授权未激活或已过期，转存已锁定", kind="license")
         link = _normalize_link(link)
@@ -685,7 +701,7 @@ class TransferEngine:
                 msg = f"今日离线下载已达上限（{daily_max}）"
                 self._record_transfer(pan, url, self._target_dir(pan, target_dir, offline=True),
                                       "failed", msg, source, unlock_id)
-                await self._notify(f"⚠️ 离线下载未执行（限流）：{msg}。{title}".strip())
+                await self._notify(f"⚠️ 离线下载未执行（限流）：{msg}。{title}".strip()) if notify else None
                 return _make_result(False, "failed", msg, pan=pan, detail=msg)
         else:
             pan = normalize_pan(target_pan) if target_pan else link_pan
@@ -712,19 +728,19 @@ class TransferEngine:
             already = self._failure_already_notified(url, pan, "failed")
             self._record_transfer(pan, url, dest_dir, "failed", msg, source, unlock_id)
             if not already:
-                await self._notify(f"❌ 转存失败（未配置）：{msg}。{title}".strip())
+                await self._notify(f"❌ 转存失败（未配置）：{msg}。{title}".strip()) if notify else None
             return _make_result(False, "failed", msg, pan=pan, detail=msg, target_dir=dest_dir)
 
         ok, status, msg = await self._attempt_transfer(pan, link, dest_dir, is_offline_link)
         if ok:
             self._record_transfer(pan, url, dest_dir, status, "", msg, unlock_id)
-            await self._notify(f"✅ 已转存到{label}：{title or url[:60]}".strip())
+            await self._notify(f"✅ 已转存到{label}：{title or url[:60]}".strip()) if notify else None
             return _make_result(True, status, msg, pan=pan, detail=msg, target_dir=dest_dir)
         # 同一链接同一失败状态只通知一次（死链接不再每轮刷屏）
         already = self._failure_already_notified(url, pan, status)
         self._record_transfer(pan, url, dest_dir, status, msg, source, unlock_id)
         if not already:
-            await self._notify(f"❌ 转存失败（{STATUS_TEXT.get(status, status)}）：{title or url[:60]} {msg}".strip())
+            await self._notify(f"❌ 转存失败（{STATUS_TEXT.get(status, status)}）：{title or url[:60]} {msg}".strip()) if notify else None
         return _make_result(False, status, msg, pan=pan, detail=msg, target_dir=dest_dir)
 
     async def _attempt_transfer(
