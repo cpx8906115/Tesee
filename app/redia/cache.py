@@ -52,11 +52,18 @@ class DirectUrlCache:
         return False
 
     def get(self, drive: str, cloud_path: str, ua: str) -> str | None:
-        row = self.db.redia_cache_get(cache_key(drive, cloud_path, ua))
+        try:
+            row = self.db.redia_cache_get(cache_key(drive, cloud_path, ua))
+        except Exception:
+            # 缓存读失败（如写库高峰锁等待）按未命中处理，不拖慢播放
+            return None
         if not row:
             return None
         if float(row.get("expires_at") or 0) <= time.time():
-            self.db.redia_cache_delete(str(row["cache_key"]))
+            try:
+                self.db.redia_cache_delete(str(row["cache_key"]))
+            except Exception:
+                pass
             return None
         url = str(row.get("url") or "")
         return url or None
@@ -121,7 +128,15 @@ class DirectUrlCache:
         fetch: Callable[[], Awaitable[DirectUrl]],
     ) -> str:
         direct = await fetch()
-        self.set(drive, cloud_path, ua, direct)
+        # 写缓存不阻塞播放响应：同步 DB 写在写库高峰会锁等数十秒，
+        # 放后台线程执行且失败静默（下次播放重新取链即可）。
+        async def _store() -> None:
+            try:
+                await asyncio.to_thread(self.set, drive, cloud_path, ua, direct)
+            except Exception:
+                pass
+
+        asyncio.ensure_future(_store())
         # 正常取链写入后不再是「预热条目」（预热路径在取链完成后单独标记）
         self._prefetched.discard(cache_key(drive, cloud_path, ua))
         return direct.url

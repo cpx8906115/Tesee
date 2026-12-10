@@ -22,7 +22,16 @@ import httpx
 
 from ...tesee.clients.guangya import GuangyaClient
 from ...tesee.errors import ClientError
-from .base import DirectUrl, DriveEntry, DriveError, FileRef, split_cloud_path
+from .base import (
+    PRIORITY_BATCH,
+    PRIORITY_PLAYBACK,
+    DirectUrl,
+    DriveEntry,
+    DriveError,
+    FileRef,
+    call_with_priority,
+    split_cloud_path,
+)
 
 _KIND_MAP = {
     "auth": "auth",
@@ -79,15 +88,17 @@ class GuangyaDrive:
             return False
         return bool(access or legacy or refresh)
 
-    async def ensure_token(self) -> str:
+    async def ensure_token(self, priority: int = PRIORITY_PLAYBACK) -> str:
         try:
-            return await self.client.ensure_token()
+            return await call_with_priority(
+                self.client.ensure_token, priority=priority)
         except Exception as exc:
             raise _to_drive_error(exc) from exc
 
-    async def refresh_token(self) -> str:
+    async def refresh_token(self, priority: int = PRIORITY_PLAYBACK) -> str:
         try:
-            return await self.client.refresh_token()
+            return await call_with_priority(
+                self.client.refresh_token, priority=priority)
         except Exception as exc:
             raise _to_drive_error(exc) from exc
 
@@ -145,20 +156,23 @@ class GuangyaDrive:
         return DriveEntry(id=str(e.id), name=str(e.name),
                           is_dir=bool(e.is_dir), size=int(e.size or 0))
 
-    async def list_dir(self, parent_id: str = "") -> list[DriveEntry]:
+    async def list_dir(self, parent_id: str = "",
+                       priority: int = PRIORITY_PLAYBACK) -> list[DriveEntry]:
         parent = str(parent_id or "")
         cached = self._dir_cache.get(parent)
         if cached and time.monotonic() - cached[0] < self.DIR_CACHE_TTL:
             return list(cached[1])
         try:
-            entries = await self.client.list_dir(parent_id)
+            entries = await call_with_priority(
+                self.client.list_dir, parent_id, priority=priority)
         except Exception as exc:
             raise _to_drive_error(exc) from exc
         result = [self._to_entry(e) for e in entries]
         self._dir_cache[parent] = (time.monotonic(), result)
         return list(result)
 
-    async def _find_entry(self, parent_id: str, name: str) -> DriveEntry | None:
+    async def _find_entry(self, parent_id: str, name: str,
+                          priority: int = PRIORITY_PLAYBACK) -> DriveEntry | None:
         """在目录中按名找条目：缓存优先，未命中逐页找、命中即停。
 
         大目录（如国产剧上千条目）不再为定位一段路径拉全部分页。
@@ -172,7 +186,7 @@ class GuangyaDrive:
             return next((e for e in cached[1] if e.name == name), None)
         list_page = getattr(self.client, "list_dir_page", None)
         if not callable(list_page):
-            entries = await self.list_dir(parent_id)
+            entries = await self.list_dir(parent_id, priority)
             return next((e for e in entries if e.name == name), None)
         page = 0
         # 大目录（电影根上万子目录）按名查找：页大小拉到 1000 减少
@@ -182,7 +196,9 @@ class GuangyaDrive:
         seen = 0
         try:
             while True:
-                batch_raw, total = await list_page(parent_id, page, page_size)
+                batch_raw, total = await call_with_priority(
+                    list_page, parent_id, page, page_size,
+                    priority=priority)
                 batch = [self._to_entry(e) for e in batch_raw]
                 collected.extend(batch)
                 seen += len(batch)
@@ -202,10 +218,11 @@ class GuangyaDrive:
         return None
 
     async def list_root(self) -> list[DriveEntry]:
-        return await self.list_dir("")
+        return await self.list_dir("", priority=PRIORITY_BATCH)
 
     # -- 路径解析与直链 ------------------------------------------------------
-    async def resolve(self, cloud_path: str) -> FileRef:
+    async def resolve(self, cloud_path: str,
+                      priority: int = PRIORITY_PLAYBACK) -> FileRef:
         segments = split_cloud_path(cloud_path)
         if not segments:
             raise DriveError("云盘路径为空", kind="invalid")
@@ -216,7 +233,7 @@ class GuangyaDrive:
         parent = ""
         entry: DriveEntry | None = None
         for index, segment in enumerate(segments):
-            entry = await self._find_entry(parent, segment)
+            entry = await self._find_entry(parent, segment, priority)
             if entry is None:
                 raise DriveError(f"光鸭中未找到：{cloud_path}", kind="not_found")
             if index < len(segments) - 1:
@@ -233,9 +250,11 @@ class GuangyaDrive:
         self._ref_cache[normalized] = (time.monotonic(), ref)
         return ref
 
-    async def direct_url(self, ref: FileRef, ua: str = "") -> DirectUrl:
+    async def direct_url(self, ref: FileRef, ua: str = "",
+                         priority: int = PRIORITY_PLAYBACK) -> DirectUrl:
         try:
-            url, ttl = await self.client.direct_url(ref.file_id)
+            url, ttl = await call_with_priority(
+                self.client.direct_url, ref.file_id, priority=priority)
         except Exception as exc:
             # 取链失败可能是路径缓存指向已移动/删除的文件：清缓存自愈
             self._ref_cache.pop(str(ref.cloud_path or ""), None)

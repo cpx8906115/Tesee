@@ -2,7 +2,7 @@
 
 分组（锚点）：
 - #security     账户与安全（管理员用户名 / 改密码）
-- #pan-accounts 网盘账号（115 扫码、光鸭短信/扫码、123、积分资源站、聚影）
+- #pan-accounts 网盘账号（115 扫码、光鸭短信/扫码、123、积分资源站 积分资源站、聚影）
 - #media        媒体服务（TMDB / Emby / AI / OpenSubtitles / 字幕与发现）
 - #media-server 媒体服务端（自建）（开关/端口/媒体库/媒体用户/Emby 数据迁移）
 - #downloader   下载器（qBittorrent）
@@ -17,7 +17,7 @@
 - 门控语义不变：auto_unlock=0 或 unlock_daily_max / unlock_max_per_run 为 0 即暂停；
 - 网盘登录动作复用既有端点：115 扫码走 /p115/qr/*，光鸭/123 扫码与短信走
   /tesee/accounts/{pan}/qr/* 与 /sms/*，测试连接走 /tesee/accounts/{svc}/test，
-  HDHaven 绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
+  积分资源站 绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
 - 旧 POST /settings 与 POST /settings/password 保留兼容（旧表单/旧测试），
   语义与原主应用实现一致，保存后跳回对应分组锚点。
 """
@@ -356,10 +356,10 @@ def _subs_view(settings: Any) -> dict[str, Any]:
         "checkin_enabled": sget_bool(settings, "checkin_enabled", True),
         "guangya_target_dir": sget(settings, "guangya_target_dir", "来自：分享"),
         "guangya_offline_dir": sget(settings, "guangya_offline_dir", "来自：离线"),
-        "p115_target_dir": sget(settings, "p115_target_dir", "Tesee"),
-        "p115_offline_dir": sget(settings, "p115_offline_dir", "Tesee/离线"),
-        "p123_target_dir": sget(settings, "p123_target_dir", "Tesee"),
-        "p123_offline_dir": sget(settings, "p123_offline_dir", "Tesee/离线"),
+        "p115_target_dir": sget(settings, "p115_target_dir", "MyHaven"),
+        "p115_offline_dir": sget(settings, "p115_offline_dir", "MyHaven/离线"),
+        "p123_target_dir": sget(settings, "p123_target_dir", "MyHaven"),
+        "p123_offline_dir": sget(settings, "p123_offline_dir", "MyHaven/离线"),
         "transfer_delay_sec": sget_int(settings, "transfer_delay_sec", 0),
         "p115_offline_daily_max": sget_int(settings, "p115_offline_daily_max", 10),
         "transfer_retry_max": sget_int(settings, "transfer_retry_max", 3),
@@ -377,7 +377,7 @@ def _subs_view(settings: Any) -> dict[str, Any]:
 
 
 def _hdhaven_view(request: Request, settings: Any) -> dict[str, Any]:
-    """HDHaven 只读状态（不发网络请求；探活走「测试连接」）。"""
+    """积分资源站 只读状态（不发网络请求；探活走「测试连接」）。"""
     has_token = is_set(settings, "hdhaven_access_token") or is_set(settings, "hdhaven_token")
     has_app = bool(sget(settings, "hdhaven_app_id", "").strip())
     bound_user = sget(settings, "hdhaven_bound_user", "")
@@ -389,11 +389,11 @@ def _hdhaven_view(request: Request, settings: Any) -> dict[str, Any]:
     except Exception:
         points = None
     if has_token:
-        label, badge, message = "已绑定", "ok", "资源站访问令牌已保存"
+        label, badge, message = "已绑定", "ok", "积分资源站 访问令牌已保存"
     elif has_app:
-        label, badge, message = "待授权", "warn", "应用已填写，点「绑定资源站」完成授权"
+        label, badge, message = "待授权", "warn", "应用已填写，点「绑定 积分资源站」完成授权"
     else:
-        label, badge, message = "未配置", "muted", "尚未填写资源站应用"
+        label, badge, message = "未配置", "muted", "尚未填写 积分资源站 应用"
     return {"ok": has_token, "configured": has_token or has_app, "label": label,
             "badge": badge, "message": message, "bound_user": bound_user, "points": points}
 
@@ -1087,9 +1087,9 @@ def compute_completeness(settings: Any, pan: dict[str, Any] | None = None) -> di
         "归档 AI 识别与助手需要 AI 接口")
     add("opensubtitles", "OpenSubtitles API Key", "media", False,
         is_set(settings, "opensubtitles_api_key"), "字幕补全需要 OpenSubtitles 凭据")
-    add("hdhaven", "积分资源站绑定", "pan-accounts", False,
+    add("hdhaven", "积分资源站 积分资源站 绑定", "pan-accounts", False,
         is_set(settings, "hdhaven_access_token") or is_set(settings, "hdhaven_token"),
-        "订阅解锁与签到依赖资源站授权")
+        "订阅解锁与签到依赖 积分资源站 授权")
     add("jying", "聚影登录", "pan-accounts", False, is_set(settings, "jying_token"),
         "聚影资源解锁与签到需要登录 Token")
     tg_done = is_set(settings, "tg_bot_token") and bool(sget(settings, "tg_chat_id", "").strip())
@@ -1465,16 +1465,7 @@ async def settings_center_page(request: Request):
             if _snap else None)
     except Exception:
         settings_audit, latest_snapshot = [], None
-    # 会话列表（账户安全）/ 性能小面板 / 备份区（系统）
-    current_session_id = _current_session_id(request)
-    sessions_view: list[dict[str, Any]] = []
-    store = _session_store(request)
-    if store is not None:
-        for row in store.list_sessions():
-            sessions_view.append({
-                **row,
-                "is_current": str(row.get("id") or "") == current_session_id,
-            })
+    # 性能小面板 / 备份区（系统）
     try:
         from .perf import perf_summary
 
@@ -1495,8 +1486,6 @@ async def settings_center_page(request: Request):
         latest_snapshot=latest_snapshot,
         # 账户与安全
         current_username=_username(request),
-        sessions=sessions_view,
-        current_session_id=current_session_id,
         # 网盘账号
         pan=pan,
         hdhaven=_hdhaven_view(request, settings),
@@ -3266,14 +3255,6 @@ async def settings_security_save(request: Request, new_username: str = Form(""),
     return _set_session(request, _redirect_anchor("security", msg="账户已更新"), username)
 
 
-@router.post("/settings/security/sessions/kick-others")
-async def settings_sessions_kick_others(request: Request):
-    """踢下线其他会话：删除除当前会话外的全部会话行。"""
-    removed = _kick_other_sessions(request)
-    return _redirect_anchor(
-        "security", msg=f"已踢下线其他会话（{removed} 个）" if removed else "没有其他会话")
-
-
 @router.post("/settings/password")
 async def settings_password_compat(request: Request, current_password: str = Form(""),
                                    new_password: str = Form(""),
@@ -3746,7 +3727,7 @@ async def settings_hdhaven_save(request: Request, hdhaven_app_id: str = Form("")
         sset_secret(settings, "hdhaven_app_key", hdhaven_app_key.strip())
     if hdhaven_access_token.strip():
         sset_secret(settings, "hdhaven_access_token", hdhaven_access_token.strip())
-    return _redirect_anchor("pan-accounts", msg="资源站应用设置已保存")
+    return _redirect_anchor("pan-accounts", msg="积分资源站 应用设置已保存")
 
 
 @router.post("/settings/pan/jying/save")

@@ -1,6 +1,7 @@
-"""积分资源站（hdhaven.com）OPENAPI 客户端。
+"""积分资源站（积分资源站，hdhaven.com）OPENAPI 客户端。
 
-依据站点 OPENAPI 完整规格（2026-12-07 经站点自身客户端实测）。
+依据：~/workspace/goals/havencloud/hidden_files/research-hdhaven-api.md
+「OPENAPI 完整规格」（2026-12-07 经 站点自身客户端实测）。
 
 鉴权：OAuth2 授权码 + PKCE(S256)。每个第三方应用有 APP_ID + App Key，
 用户令牌绑定签发应用。API 请求头：
@@ -127,22 +128,22 @@ DEFAULT_BASE = "https://hdhaven.com/api/openapi/v1"
 SITE_BASE = "https://hdhaven.com"
 DEFAULT_SCOPE = ("account:read checkin:write resources:read resources:unlock "
                  "notifications:read notifications:write")
-_UA = "Tesee/1.3 (personal NAS client)"
+_UA = "MyHaven/0.1 (personal NAS client)"
 
 _AUTH_CODES = {
-    "INVALID_ACCESS_TOKEN": "资源站令牌已失效，请重新绑定资源站",
-    "TOKEN_APPLICATION_MISMATCH": "资源站令牌与当前应用不匹配，请重新绑定资源站",
-    "INSUFFICIENT_SCOPE": "资源站令牌权限不足，请重新绑定并授予全部权限",
-    "APP_REQUIRED": "资源站应用未配置（缺少 App Key）",
-    "INVALID_APP_CREDENTIAL": "资源站应用凭证无效，请检查 App ID / App Key",
-    "APP_UNAVAILABLE": "资源站应用不可用，请检查应用状态或重新绑定",
-    "INVALID_GRANT": "资源站授权已失效，请重新绑定资源站",
+    "INVALID_ACCESS_TOKEN": "积分资源站令牌已失效，请重新绑定积分资源站",
+    "TOKEN_APPLICATION_MISMATCH": "积分资源站令牌与当前应用不匹配，请重新绑定积分资源站",
+    "INSUFFICIENT_SCOPE": "积分资源站令牌权限不足，请重新绑定并授予全部权限",
+    "APP_REQUIRED": "积分资源站应用未配置（缺少 App Key）",
+    "INVALID_APP_CREDENTIAL": "积分资源站应用凭证无效，请检查 App ID / App Key",
+    "APP_UNAVAILABLE": "积分资源站应用不可用，请检查应用状态或重新绑定",
+    "INVALID_GRANT": "积分资源站授权已失效，请重新绑定积分资源站",
 }
 _MANUAL_CODES = {
-    "ACTION_BLOCKED": "资源站已阻断该操作，已停止并通知，请稍后在站点确认账号状态",
-    "APP_USER_DENIED": "资源站应用已被站点拒绝，请在站点检查应用授权",
-    "APP_IP_DENIED": "资源站拒绝了当前 IP 的应用请求",
-    "ACCOUNT_UNAVAILABLE": "资源站账号当前不可用",
+    "ACTION_BLOCKED": "积分资源站已阻断该操作，已停止并通知，请稍后在站点确认账号状态",
+    "APP_USER_DENIED": "积分资源站应用已被站点拒绝，请在站点检查应用授权",
+    "APP_IP_DENIED": "积分资源站拒绝了当前 IP 的应用请求",
+    "ACCOUNT_UNAVAILABLE": "积分资源站账号当前不可用",
     "SCRAPE_CHALLENGE_REQUIRED": "站点要求安全验证，已停止自动请求",
     "SESSION_VERIFY_REQUIRED": "站点要求会话验证，已停止自动请求",
 }
@@ -253,7 +254,7 @@ def _format_size(n: int) -> str:
 
 
 class HDHavenClient:
-    """HDHaven OPENAPI 客户端（OAuth2 + PKCE，令牌绑定应用）。"""
+    """积分资源站 OPENAPI 客户端（OAuth2 + PKCE，令牌绑定应用）。"""
 
     def __init__(self, settings: Any, client: httpx.AsyncClient | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, timeout: float = 15.0) -> None:
@@ -316,14 +317,14 @@ class HDHavenClient:
             self._call_day, self._call_count = today, 0
         self._call_count += 1
         if self._call_count > self._daily_max():
-            raise ClientError("资源站今日调用已达自设上限，已停止", kind="throttle",
+            raise ClientError("积分资源站 今日调用已达自设上限，已停止", kind="throttle",
                               retryable=False, provider=PROVIDER)
 
     # -- OAuth --------------------------------------------------------------
     def start_oauth(self, redirect_uri: str) -> str:
         """生成 PKCE 授权 URL；state/verifier 暂存设置（verifier 加密）。"""
         if not self._app_id:
-            raise ClientError("未配置资源站 App ID，请先在站点 /me#openapi 注册应用并填入设置",
+            raise ClientError("未配置积分资源站 App ID，请先在站点 /me#openapi 注册应用并填入设置",
                               kind="not_configured", retryable=False, provider=PROVIDER)
         verifier = secrets.token_urlsafe(64)[:128]
         challenge = base64.urlsafe_b64encode(
@@ -345,10 +346,10 @@ class HDHavenClient:
         verifier = _sget(self.settings, "hdhaven_oauth_verifier", "", secret=True)
         redirect_uri = redirect_uri or _sget(self.settings, "hdhaven_oauth_redirect", "")
         if not expected_state or not secrets.compare_digest(expected_state, state or ""):
-            raise ClientError("资源站绑定状态校验失败（state 不匹配），请重新绑定",
+            raise ClientError("积分资源站绑定状态校验失败（state 不匹配），请重新绑定",
                               kind="invalid", retryable=False, provider=PROVIDER)
         if not verifier:
-            raise ClientError("资源站绑定会话已过期，请重新绑定", kind="invalid",
+            raise ClientError("积分资源站绑定会话已过期，请重新绑定", kind="invalid",
                               retryable=False, provider=PROVIDER)
         payload = await self._raw_request(
             "POST", f"{SITE_BASE}/api/openapi/oauth/token",
@@ -359,7 +360,7 @@ class HDHavenClient:
         data = data if isinstance(data, dict) else {}
         token = str(_first(data, "access_token", "token"))
         if not token:
-            raise ClientError("资源站换令牌响应未返回 access_token", kind="invalid",
+            raise ClientError("积分资源站换令牌响应未返回 access_token", kind="invalid",
                               retryable=False, provider=PROVIDER)
         _sset(self.settings, "hdhaven_access_token", token, secret=True)
         refresh = str(_first(data, "refresh_token"))
@@ -388,25 +389,25 @@ class HDHavenClient:
             raise ClientError(_AUTH_CODES[code], kind="auth", retryable=False,
                               status_code=status_code, provider_code=code, provider=PROVIDER)
         if code in _THROTTLE_CODES:
-            raise ClientError(message or "资源站限流，已暂停请求", kind="throttle",
+            raise ClientError(message or "积分资源站限流，已暂停请求", kind="throttle",
                               retryable=True, status_code=status_code,
                               provider_code=code, provider=PROVIDER)
         if code in _INVALID_CODES:
             raise ClientError(_INVALID_CODES[code], kind="invalid", retryable=False,
                               status_code=status_code, provider_code=code, provider=PROVIDER)
         if status_code == 401 or "请先登录" in message:
-            raise ClientError("资源站令牌已失效，请重新绑定资源站", kind="auth", retryable=False,
+            raise ClientError("积分资源站令牌已失效，请重新绑定积分资源站", kind="auth", retryable=False,
                               status_code=status_code, provider_code=code or "401", provider=PROVIDER)
         if status_code == 429:
-            raise ClientError(message or "资源站请求过于频繁", kind="throttle", retryable=True,
+            raise ClientError(message or "积分资源站请求过于频繁", kind="throttle", retryable=True,
                               status_code=status_code, provider_code=code, provider=PROVIDER)
         if status_code >= 400:
             kind = "invalid" if status_code in (400, 404, 422) else "network"
-            raise ClientError(message or f"资源站请求失败（HTTP {status_code}）", kind=kind,
+            raise ClientError(message or f"积分资源站请求失败（HTTP {status_code}）", kind=kind,
                               retryable=status_code >= 500, status_code=status_code,
                               provider_code=code, provider=PROVIDER)
         if code and code not in ("0", "200", "OK", "SUCCESS"):
-            raise ClientError(message or f"资源站返回错误（{code}）", kind="invalid",
+            raise ClientError(message or f"积分资源站返回错误（{code}）", kind="invalid",
                               retryable=False, status_code=status_code,
                               provider_code=code, provider=PROVIDER)
 
@@ -414,7 +415,7 @@ class HDHavenClient:
                            json_body: dict | None = None, auth: bool = True,
                            count: bool = True, unlock: bool = False) -> Any:
         if auth and not self._configured():
-            raise ClientError("资源站未绑定（缺少 App Key 或访问令牌），请在设置页绑定资源站",
+            raise ClientError("积分资源站未绑定（缺少 App Key 或访问令牌），请在设置页绑定积分资源站",
                               kind="not_configured", retryable=False, provider=PROVIDER)
         if count:
             self._count_call()
@@ -429,7 +430,7 @@ class HDHavenClient:
                 if attempt < 2:
                     await asyncio.sleep(1.0 * (attempt + 1))
                     continue
-                raise ClientError(f"资源站网络错误：{type(exc).__name__}", kind="network",
+                raise ClientError(f"积分资源站网络错误：{type(exc).__name__}", kind="network",
                                   retryable=True, provider=PROVIDER)
             try:
                 payload = resp.json()
@@ -441,7 +442,7 @@ class HDHavenClient:
                 continue
             self._raise_for_payload(resp.status_code, payload)
             return payload
-        raise ClientError(f"资源站网络错误：{type(last_exc).__name__ if last_exc else 'unknown'}",
+        raise ClientError(f"积分资源站网络错误：{type(last_exc).__name__ if last_exc else 'unknown'}",
                           kind="network", retryable=True, provider=PROVIDER)
 
     async def _request(self, method: str, path: str, *, params: dict | None = None,
@@ -617,7 +618,7 @@ class HDHavenClient:
     async def unlock(self, candidate: Any, max_points: int | None = None) -> UnlockResult:
         slug = str(getattr(candidate, "slug", "") or getattr(candidate, "resource_id", "") or "")
         if not slug:
-            raise ClientError("资源站候选缺少 slug，无法解锁", kind="invalid",
+            raise ClientError("积分资源站 候选缺少 slug，无法解锁", kind="invalid",
                               retryable=False, provider=PROVIDER)
         if max_points is None:
             price = _to_int(getattr(candidate, "points", 0), 0)
@@ -635,7 +636,7 @@ class HDHavenClient:
         code = str(_first(data, "access_code", "code"))
         already = bool(data.get("already_owned"))
         if not url:
-            raise ClientError("资源站解锁响应未返回链接", kind="invalid", retryable=False,
+            raise ClientError("积分资源站解锁响应未返回链接", kind="invalid", retryable=False,
                               provider=PROVIDER)
         lines = [ln.strip() for ln in url.splitlines() if ln.strip()]
         pan = normalize_pan(getattr(candidate, "pan_type", ""), lines[0] if lines else url)
@@ -685,11 +686,11 @@ class HDHavenClient:
     async def status(self) -> AccountStatus:
         if not self._app_key:
             return AccountStatus(ok=False, configured=False,
-                                 message="未配置资源站 App Key，请先在站点 /me#openapi 注册应用",
+                                 message="未配置积分资源站 App Key，请先在站点 /me#openapi 注册应用",
                                  needs_login=True, needs_manual=False)
         if not self._token:
             return AccountStatus(ok=False, configured=False,
-                                 message="未绑定资源站，请点击「绑定资源站」完成授权",
+                                 message="未绑定积分资源站，请点击「绑定积分资源站」完成授权",
                                  needs_login=True, needs_manual=False)
         try:
             prof = await self.profile()

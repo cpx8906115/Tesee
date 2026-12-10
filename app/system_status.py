@@ -33,8 +33,18 @@ CPU_LIMIT_CONSTRAINT_PCT = 29.0
 DEFAULT_PROC_ROOT = "/proc"
 DEFAULT_HOSTVOL1 = "/hostvol1"
 DEFAULT_DOCKER_SOCKET = "/var/run/docker.sock"
-DEFAULT_METRICS_URL = "http://172.17.0.1:20241/metrics"
 LEVEL_ORDER = {"ok": 0, "running": 1, "warn": 2, "error": 3}
+# 已知停止容器：有意停用保留回滚的旧服务，停止不算异常。
+# 名单由 settings `system_known_stopped_containers`（逗号分隔）配置，默认空。
+KNOWN_STOPPED_CONTAINERS: set[str] = set()
+
+
+def _known_stopped_from_settings(settings: Any) -> set[str]:
+    try:
+        raw = str(settings.get("system_known_stopped_containers") or "")
+    except Exception:
+        return set()
+    return {part.strip() for part in raw.split(",") if part.strip()}
 _PROCESS_STARTED_MONOTONIC = time.monotonic()
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 
@@ -388,55 +398,8 @@ def build_extraction_status(hostvol1: str | Path = DEFAULT_HOSTVOL1) -> dict[str
     }
 
 
-def parse_ha_connections(metrics_text: str) -> int | None:
-    total = 0.0
-    found = False
-    for line in str(metrics_text or "").splitlines():
-        if line.startswith("#"):
-            continue
-        match = re.match(r"^cloudflared_tunnel_ha_connections(?:\{[^}]*\})?\s+([0-9.]+)", line)
-        if match:
-            found = True
-            total += float(match.group(1))
-    return int(total) if found else None
-
-
-async def fetch_tunnel_status(
-    metrics_url: str | None = DEFAULT_METRICS_URL,
-    *,
-    client: httpx.AsyncClient | None = None,
-    timeout: float = 2.0,
-) -> dict[str, Any]:
-    if not metrics_url:
-        return {"available": False, "level": "warn", "ha_connections": None,
-                "ha_display": "不可用", "metrics_url": ""}
-    try:
-        if client is not None:
-            resp = await client.get(metrics_url)
-        else:
-            # 共享连接池复用连接（指标端点为本机 HTTP，keep-alive 省握手）
-            from .http_pool import get_shared_client
-
-            own = get_shared_client(
-                "system-metrics", timeout=timeout, trust_env=False)
-            resp = await own.get(metrics_url, timeout=timeout)
-        resp.raise_for_status()
-        ha = parse_ha_connections(resp.text)
-        if ha is None:
-            raise ValueError("指标中无 ha_connections")
-        return {
-            "available": True,
-            "level": "ok" if ha > 0 else "error",
-            "ha_connections": ha,
-            "ha_display": str(ha),
-            "metrics_url": metrics_url,
-        }
-    except Exception:
-        return {"available": False, "level": "warn", "ha_connections": None,
-                "ha_display": "不可用", "metrics_url": metrics_url}
-
-
-def _container_view(summary: dict[str, Any], inspect: dict[str, Any] | None, cores: int) -> dict[str, Any]:
+def _container_view(summary: dict[str, Any], inspect: dict[str, Any] | None, cores: int,
+                    known_stopped: set[str] | None = None) -> dict[str, Any]:
     inspect = inspect or {}
     names = summary.get("Names") or []
     raw_name = str((names[0] if names else "") or inspect.get("Name") or summary.get("Id") or "")
@@ -456,7 +419,8 @@ def _container_view(summary: dict[str, Any], inspect: dict[str, Any] | None, cor
         level = "ok" if health in ("", "healthy") else "warn"
     elif state in ("exited", "dead"):
         status_label = state
-        level = "error"
+        # 已知停止（有意停用保留回滚的旧服务）不算异常
+        level = "ok" if name in (known_stopped or KNOWN_STOPPED_CONTAINERS) else "error"
     elif state:
         status_label = state
         level = "warn"
@@ -493,13 +457,14 @@ async def fetch_containers_status(
     client: httpx.AsyncClient | None = None,
     cores: int = 6,
     timeout: float = 10.0,
+    known_stopped: set[str] | None = None,
 ) -> dict[str, Any]:
     """Docker 容器状态（30 秒 TTL 缓存：inspect 逐容器请求较贵）。
 
     缓存键含 client 对象本身（强引用防 id 复用）：生产路径
     client=None（自建连接）键稳定；测试注入不同 client 时互不串扰。
     """
-    key = (str(socket_path), client, int(cores))
+    key = (str(socket_path), client, int(cores), frozenset(known_stopped or ()) )
     payload = _cache_get(_docker_store, key)
     if payload is not None:
         return payload
@@ -508,7 +473,7 @@ async def fetch_containers_status(
         if payload is None:
             payload = await _fetch_containers_status_uncached(
                 socket_path=socket_path, client=client, cores=cores,
-                timeout=timeout)
+                timeout=timeout, known_stopped=known_stopped)
             # 不可用结果不缓存，socket 恢复后可立即重查
             if payload.get("available"):
                 _cache_put(_docker_store, key, payload, DOCKER_CACHE_TTL)
@@ -521,6 +486,7 @@ async def _fetch_containers_status_uncached(
     client: httpx.AsyncClient | None = None,
     cores: int = 6,
     timeout: float = 10.0,
+    known_stopped: set[str] | None = None,
 ) -> dict[str, Any]:
     try:
         if client is None:
@@ -551,11 +517,13 @@ async def _fetch_containers_status_uncached(
         )
         valid_summaries = [item for item in summaries if isinstance(item, dict)]
         items = [
-            _container_view(summary, inspect, cores)
+            _container_view(summary, inspect, cores, known_stopped)
             for summary, inspect in zip(valid_summaries, inspected)
         ]
         items.sort(key=lambda item: item["name"].lower())
-        total_cores = sum(float(item["cpu_limit_cores"] or 0) for item in items)
+        total_cores = sum(
+            float(item["cpu_limit_cores"] or 0)
+            for item in items if item["state"] == "running")
         total_pct = total_cores / cores * 100 if cores else None
         levels = [item["level"] for item in items]
         if total_pct is not None and total_pct > CPU_LIMIT_CONSTRAINT_PCT:
@@ -808,9 +776,7 @@ async def build_system_status(
     proc_root: str | Path = DEFAULT_PROC_ROOT,
     hostvol1: str | Path = DEFAULT_HOSTVOL1,
     docker_socket: str | Path = DEFAULT_DOCKER_SOCKET,
-    metrics_url: str | None = DEFAULT_METRICS_URL,
     docker_client: httpx.AsyncClient | None = None,
-    metrics_client: httpx.AsyncClient | None = None,
     cpu_count: int | None = None,
     started_monotonic: float | None = None,
     started_at: datetime | None = None,
@@ -822,17 +788,14 @@ async def build_system_status(
 ) -> dict[str, Any]:
     # 同步文件 IO（/proc 读取、statvfs、progress.json）与同步 DB 查询
     # 放线程池执行，不阻塞事件循环；Docker/指标抓取本就是异步 httpx。
-    host, storage, extraction = await asyncio.gather(
+    host, storage = await asyncio.gather(
         asyncio.to_thread(build_host_status, proc_root, cpu_count=cpu_count),
         asyncio.to_thread(build_storage_status, hostvol1,
                           statvfs_func=statvfs_func),
-        asyncio.to_thread(build_extraction_status, hostvol1),
     )
-    containers, tunnel = await asyncio.gather(
-        fetch_containers_status(
-            socket_path=docker_socket, client=docker_client, cores=host["cores"]
-        ),
-        fetch_tunnel_status(metrics_url, client=metrics_client),
+    containers = await fetch_containers_status(
+        socket_path=docker_socket, client=docker_client, cores=host["cores"],
+        known_stopped=_known_stopped_from_settings(settings)
     )
     # 容器实时资源：stats 单独 15 秒缓存合并（无 docker.sock 时降级隐藏）
     if containers.get("available"):
@@ -855,7 +818,7 @@ async def build_system_status(
     )
     level = _worst_level([
         host["level"], storage["level"], containers["level"],
-        extraction["level"], tunnel["level"], app_status["level"],
+        app_status["level"],
     ])
     # 性能观测：近 1 小时慢请求数（落表）+ 请求数/平均耗时（内存计数器）
     from .perf import slow_count_1h
@@ -876,8 +839,6 @@ async def build_system_status(
         "host": host,
         "storage": storage,
         "containers": containers,
-        "extraction": extraction,
-        "tunnel": tunnel,
         "app": app_status,
         "perf": perf_section,
         "slow_1h": perf_section["slow_1h"],
@@ -890,15 +851,13 @@ async def system_status_from_request(request: Request) -> dict[str, Any]:
     proc_root = getattr(state, "system_status_proc_root", DEFAULT_PROC_ROOT)
     hostvol1 = getattr(state, "system_status_hostvol1", DEFAULT_HOSTVOL1)
     docker_socket = getattr(state, "system_status_docker_socket", DEFAULT_DOCKER_SOCKET)
-    metrics_url = getattr(state, "system_status_metrics_url", DEFAULT_METRICS_URL)
     docker_client = getattr(state, "system_status_docker_client", None)
-    metrics_client = getattr(state, "system_status_metrics_client", None)
     # 15 秒 TTL 缓存：仪表盘首屏与 /api/system-status 轮询共用同一结果，
     # 并发未命中经锁防击穿。键含数据源标识，避免多 app（测试）串数据。
     # 用对象本身作键（而非 id()），避免对象回收后 id 复用误命中旧缓存
     key = (
         getattr(state, "db", None), str(proc_root), str(hostvol1),
-        str(docker_socket), str(metrics_url), docker_client, metrics_client,
+        str(docker_socket), docker_client,
     )
     payload = _cache_get(_system_store, key)
     if payload is not None:
@@ -912,9 +871,7 @@ async def system_status_from_request(request: Request) -> dict[str, Any]:
                 proc_root=proc_root,
                 hostvol1=hostvol1,
                 docker_socket=docker_socket,
-                metrics_url=metrics_url,
                 docker_client=docker_client,
-                metrics_client=metrics_client,
                 started_monotonic=getattr(state, "started_monotonic", None),
                 started_at=getattr(state, "started_at", None),
                 tesee_runtime=getattr(state, "tesee", None),
@@ -939,8 +896,6 @@ async def api_system_status(request: Request):
             "host": {"available": False, "level": "warn"},
             "storage": {"available": False, "level": "warn"},
             "containers": {"available": False, "level": "warn", "items": []},
-            "extraction": {"available": False, "level": "warn"},
-            "tunnel": {"available": False, "level": "warn"},
             "app": {"available": False, "level": "warn"},
             "perf": {"slow_1h": 0, "requests_1h": 0, "avg_ms": None},
             "slow_1h": 0,

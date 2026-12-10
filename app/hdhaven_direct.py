@@ -1,4 +1,4 @@
-"""HDHaven 直达转存：帖子链接/文本 -> 解锁 -> 网盘转存 -> 触发归档。
+"""积分资源站 直达转存：帖子链接/文本 -> 解锁 -> 网盘转存 -> 触发归档。
 
 流程（与订阅解锁链路共用客户端与台账）：
 - 目标识别见 ``app.tesee.engine.links.parse_hdhaven_targets``；
@@ -8,7 +8,7 @@
   解锁上限。资源积分 <= 上限直接解锁；超过则返回 ``needs_confirm``
   （带积分与余额），调用方确认后以 ``confirm=True`` 重新调用；
 - 解锁写 ``tesee_unlock_log``（source=hdhaven_direct），转存走
-  TransferEngine（光鸭 -> 来自：分享，115 -> 目标目录，沿用引擎默认
+  TransferEngine（光鸭 -> 来自：分享，115 -> Tesee，沿用引擎默认
   目标目录），转存记录 detail 补记 slug 与积分消耗；
 - 已有成功解锁记录的 slug 直接复用其链接，不重复解锁扣分。
 """
@@ -125,7 +125,7 @@ class DirectResult:
 
 
 def candidate_from_item(item: Any) -> DirectCandidate | None:
-    """把 HDHaven 资源 dict / ResourceCandidate 归一为 DirectCandidate。"""
+    """把 积分资源站 资源 dict / ResourceCandidate 归一为 DirectCandidate。"""
     if item is None:
         return None
     slug = str(_g(item, "slug", "resource_id", "id", default="") or "")
@@ -196,7 +196,7 @@ def select_candidate(
 
 
 class HDHavenDirectService:
-    """HDHaven 直达解锁转存服务（TG 机器人与网页转存页共用）。"""
+    """积分资源站 直达解锁转存服务（TG 机器人与网页转存页共用）。"""
 
     def __init__(self, db: Any, settings: Any, hdhaven_client: Any = None,
                  transfer_engine: Any = None) -> None:
@@ -223,7 +223,7 @@ class HDHavenDirectService:
                 share_url=share_url, target_dir="", status=status,
                 error=error, detail=detail)
         except Exception:
-            logger.exception("HDHaven 直达转存记录写入失败")
+            logger.exception("积分资源站 直达转存记录写入失败")
             return None
 
     def _annotate_transfer(self, unlock_id: Any, detail: str) -> Any:
@@ -244,7 +244,7 @@ class HDHavenDirectService:
             models.update_transfer(self.db, int(row["id"]), detail=merged[:500])
             return row["id"]
         except Exception:
-            logger.exception("HDHaven 直达转存记录补记失败")
+            logger.exception("积分资源站 直达转存记录补记失败")
             return None
 
     def _find_ok_unlock(self, slug: str) -> dict | None:
@@ -259,7 +259,7 @@ class HDHavenDirectService:
             data = row.to_dict() if hasattr(row, "to_dict") else dict(row)
             return data if str(data.get("link") or "") else None
         except Exception:
-            logger.exception("HDHaven 已解锁记录查询失败")
+            logger.exception("积分资源站 已解锁记录查询失败")
             return None
 
     def _record_unlock(self, cand: DirectCandidate, link: str,
@@ -278,7 +278,7 @@ class HDHavenDirectService:
                 link=link, size_text=cand.size_text, res=cand.res,
                 status=status, error=error)
         except Exception:
-            logger.exception("资源站解锁记录写入失败")
+            logger.exception("积分资源站 解锁记录写入失败")
             return None
 
     # -- 资源解析 ----------------------------------------------------------
@@ -350,7 +350,7 @@ class HDHavenDirectService:
                       source: str = SOURCE, notify: bool = True) -> DirectResult:
         title_hint = target.title_hint or ""
         if self.hdhaven is None:
-            msg = "资源站未配置，请先在设置中心绑定资源站"
+            msg = "积分资源站 未配置，请先在设置中心绑定 积分资源站"
             self._record_transfer(target.pan_pref or "hdhaven", target.raw[:300],
                                   "failed", msg, f"hdhaven slug={target.slug} tmdb={target.tmdb_id}")
             return DirectResult("failed", msg, title=title_hint, slug=target.slug)
@@ -360,12 +360,12 @@ class HDHavenDirectService:
         try:
             cand = await self.resolve(target)
         except Exception as exc:  # noqa: BLE001
-            msg = f"资源站资源查询失败：{str(getattr(exc, 'message', '') or exc)[:200]}"
+            msg = f"积分资源站 资源查询失败：{str(getattr(exc, 'message', '') or exc)[:200]}"
             self._record_transfer(target.pan_pref or "hdhaven", target.raw[:300],
                                   "failed", msg, f"hdhaven slug={target.slug} tmdb={target.tmdb_id}")
             return DirectResult("failed", msg, title=title_hint, slug=target.slug)
         if cand is None:
-            msg = "资源站上没有可转存的资源（仅电驴/磁力或无此资源）"
+            msg = "积分资源站 上没有可转存的资源（仅电驴/磁力或无此资源）"
             self._record_transfer(
                 normalize_direct_pan(target.pan_pref) or "hdhaven",
                 target.raw[:300], "failed", msg,
@@ -405,7 +405,7 @@ class HDHavenDirectService:
                 unlocked = await self.hdhaven.unlock(
                     _unlock_candidate(cand), max_points=max(cand.points, cap))
             except Exception as exc:  # noqa: BLE001
-                msg = f"资源站解锁失败：{str(getattr(exc, 'message', '') or exc)[:200]}"
+                msg = f"积分资源站 解锁失败：{str(getattr(exc, 'message', '') or exc)[:200]}"
                 self._record_unlock(cand, "", None, None, status="failed", error=msg)
                 self._record_transfer(cand.pan, target.raw[:300], "failed", msg,
                                       f"hdhaven slug={cand.slug} 解锁失败")
@@ -421,7 +421,7 @@ class HDHavenDirectService:
                 points_cost = 0 if str(_g(unlocked, "status", default="") or "") == "already_owned" else cand.points
             unlock_id = self._record_unlock(cand, link, before, after)
             if not link:
-                msg = "资源站解锁未返回链接"
+                msg = "积分资源站 解锁未返回链接"
                 self._record_transfer(cand.pan, target.raw[:300], "failed", msg,
                                       f"hdhaven slug={cand.slug} 解锁无链接", unlock_id)
                 return DirectResult("failed", msg, title=cand.title or title_hint,
@@ -511,7 +511,7 @@ async def trigger_archive_for_pan(db: Any, coordinator: Any, pan: str,
             outcome = await coordinator.trigger(int(task.get("id") or 0), source=source, wait=True)
             results = list(outcome.get("results") or [])
     except Exception as exc:  # noqa: BLE001
-        logger.exception("HDHaven 直达触发归档失败")
+        logger.exception("积分资源站 直达触发归档失败")
         return f"归档触发失败：{exc}"
     if not results:
         return "已转存，归档将在下一轮轮询处理（文件稳定性确认中）。"

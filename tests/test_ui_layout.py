@@ -225,9 +225,9 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     # 系统数据统一到一张卡：单卡标记唯一、六个分区齐全、头部徽标与更新时间
     assert html.count("data-system-single-card") == 1
     assert html.count('class="card system-single"') == 1
-    for section in ("host", "storage", "containers", "extraction", "tunnel", "app"):
+    for section in ("host", "storage", "containers", "app"):
         assert f'data-system-section="{section}"' in html, section
-    for title in ("主机", "存储", "容器", "Emby 提取", "隧道", "Tesee"):
+    for title in ("主机", "存储", "容器", "Tesee"):
         # 分区标题带小图标（sys-section-icon），标题文本仍在 h3 内
         assert f">{title}</h3>" in html, title
         assert "sys-section-icon" in html

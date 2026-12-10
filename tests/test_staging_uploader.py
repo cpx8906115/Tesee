@@ -34,7 +34,7 @@ GB = 1024 ** 3
 # ---------------------------------------------------------------------------
 
 class FakeStagingClient:
-    """内存目标目录：upload_file 按 land 开关决定是否落盘。"""
+    """内存 Tesee：upload_file 按 land 开关决定是否落盘。"""
 
     def __init__(self):
         self.entries: list[FileEntry] = []
@@ -44,18 +44,17 @@ class FakeStagingClient:
         self.fail_upload = False
         self.mode = "rapid"
         self._counter = 0
-        self.dir_names: list[str] = []
 
     def add_cloud(self, name: str, size: int, sha1: str = ""):
         self._counter += 1
         self.entries.append(FileEntry(
             id=f"f{self._counter}", name=name, size=size, is_dir=False,
-            parent_id="cid-target",
+            parent_id="cid-Tesee",
             raw={"sha1": sha1} if sha1 else {}))
 
     async def get_dir_id(self, name: str) -> str:
-        self.dir_names.append(name)
-        return "cid-target"
+        assert name == "Tesee"
+        return "cid-Tesee"
 
     async def list_dir(self, cid: str = "0") -> list[FileEntry]:
         self.list_calls += 1
@@ -345,7 +344,7 @@ def test_settings_staging_section_and_save(app, client):
         data={
             "staging_enabled": "1",
             "staging_dir": "/data/staging",
-            "staging_target_dir": "incoming",
+            "staging_target_dir": "Tesee",
             "staging_interval_sec": "90",
             "staging_stable_sec": "180",
             "staging_min_free_gb": "8",
@@ -360,7 +359,7 @@ def test_settings_staging_section_and_save(app, client):
         "/settings/staging/save",
         data={
             "staging_dir": "relative/path",
-            "staging_target_dir": "incoming",
+            "staging_target_dir": "Tesee",
             "staging_interval_sec": "60",
             "staging_stable_sec": "120",
             "staging_min_free_gb": "5",

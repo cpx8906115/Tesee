@@ -46,7 +46,7 @@ HELP_TEXT = (
     "<b>Tesee 收链接转存</b>\n"
     "把 115 / 光鸭 / 123 的分享链接发给我（可带提取码，一条消息"
     "可多条），我会自动转存并触发归档，完成后回复结果。\n"
-    "资源站帖子链接或帖子文本也可以直接发：我会解锁并转存"
+    "积分资源站 帖子链接或帖子文本也可以直接发：我会解锁并转存"
     "（需积分时会先请你回复「确认」）。\n"
     "其他命令：/status 运行状态、/subs 订阅列表、/help 帮助。"
 )
@@ -252,7 +252,7 @@ class TgLinkBotService:
             return False
 
         chat_id = chat.get("id")
-        # HDHaven 待确认解锁：管理员回复「确认」后执行
+        # 积分资源站 待确认解锁：管理员回复「确认」后执行
         if stripped.lower() in _HD_CONFIRM_WORDS:
             pending = self._pop_hd_pending(user_id)
             if pending is not None:
@@ -280,7 +280,7 @@ class TgLinkBotService:
             await self._process_hdhaven(target, chat_id, reply, user_id=user_id)
         return True
 
-    # -- HDHaven 直达 ------------------------------------------------------
+    # -- 积分资源站 直达 ------------------------------------------------------
     def _hd_pending_store(self) -> dict:
         try:
             raw = self._get("tg_hdhaven_pending", "{}")
@@ -335,16 +335,16 @@ class TgLinkBotService:
                                user_id: int = 0) -> None:
         service = self.hdhaven_direct
         if service is None:
-            await reply(chat_id, "资源站直达转存未就绪，请稍后再试。")
+            await reply(chat_id, "积分资源站 直达转存未就绪，请稍后再试。")
             return
-        await reply(chat_id, "收到资源站资源，处理中…")
+        await reply(chat_id, "收到 积分资源站 资源，处理中…")
         try:
             result = await service.execute(
                 target, confirm=confirm, source="tg_hdhaven_direct",
                 notify=False)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("TG 资源站直达失败")
-            text = f"❌ 资源站：{humanize_failure('', str(exc))}"
+            logger.exception("TG 积分资源站 直达失败")
+            text = f"❌ 积分资源站：{humanize_failure('', str(exc))}"
             await reply(chat_id, text)
             self._record_recent("hdhaven", "failed", text)
             return
@@ -368,18 +368,18 @@ class TgLinkBotService:
             archive_text = await self._trigger_archive(pan)
             cost = int(getattr(result, "points_cost", 0) or 0)
             size_text = str(getattr(result, "size_text", "") or "")
-            head = f"✅ 资源站《{escape_html(title)}》已转存到{label}"
+            head = f"✅ 积分资源站《{escape_html(title)}》已转存到{label}"
             if size_text:
                 head += f"（{escape_html(size_text)}）"
             head += f"，积分消耗 {cost}。"
             if status == "exists":
-                head = f"♻️ 资源站《{escape_html(title)}》已转存过，不重复转存。"
+                head = f"♻️ 积分资源站《{escape_html(title)}》已转存过，不重复转存。"
             text = f"{head}\n{archive_text}"
             await reply(chat_id, text)
             self._record_recent(pan or "hdhaven", status, text)
             return
         message = str(getattr(result, "message", "") or "")
-        text = f"❌ 资源站：{humanize_failure(status, message)}"
+        text = f"❌ 积分资源站：{humanize_failure(status, message)}"
         await reply(chat_id, text)
         self._record_recent(pan or "hdhaven", status or "failed", text)
 

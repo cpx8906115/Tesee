@@ -182,6 +182,12 @@ async def test_guangya_second_stream_within_ttl_zero_calls(
     third = await ms_runtime.resolve_stream(ep1, "TestUA")
     assert third.kind == "redirect"
     assert len(drive.direct_calls) == 2
+    # 直链缓存写入已改异步（不阻塞播放）：轮询等落盘可见
+    for _ in range(50):
+        if cache.get("guangya", "media/剧集/测试剧/Season 1/E01.mkv",
+                     "TestUA") is not None:
+            break
+        time.sleep(0.05)
     assert cache.get("guangya", "media/剧集/测试剧/Season 1/E01.mkv",
                      "TestUA") is not None
 

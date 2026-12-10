@@ -30,7 +30,7 @@ READ_TOOLS = {
     "get_subs_status": "查询订阅状态（可按标题过滤）",
     "get_missing_episodes": "查询全库缺集扫描结果（可按剧名过滤）",
     "get_play_records": "查询最近播放记录",
-    "get_points": "查询资源站积分",
+    "get_points": "查询积分资源站（积分资源站）/聚影积分",
     "get_archive_history": "查询最近归档历史",
 }
 WRITE_TOOLS = {
@@ -160,7 +160,7 @@ def _tool_get_play_records(ctx: AssistantContext, args: dict) -> dict:
 
 def _tool_get_points(ctx: AssistantContext, args: dict) -> dict:
     points: dict[str, Any] = {}
-    for site, label in (("hdhaven", "积分资源站"), ("jying", "聚影")):
+    for site, label in (("hdhaven", "积分资源站 积分资源站"), ("jying", "聚影")):
         try:
             total = tesee_models.latest_checkin_total(ctx.db, site)
         except Exception:

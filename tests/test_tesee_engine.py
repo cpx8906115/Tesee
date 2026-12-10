@@ -268,7 +268,7 @@ def test_candidate_is_new_movie():
 
 # ---------------------------------------------------------------------------
 def test_p115_target_dir_legacy_mapping():
-    """115 转存目标：遗留目录名映射到默认目标，未配置默认 Tesee。"""
+    """115 转存目标：遗留 MyHaven 映射 Tesee，未配置默认 Tesee。"""
     from app.tesee.engine.transfer import TransferEngine
 
     class FakeSettings:
@@ -627,7 +627,7 @@ def test_checkin_engine_end_to_end():
         async def checkin(self):
             from app.tesee.errors import ClientError
 
-            raise ClientError("HDHaven 接口待映射", kind="not_implemented")
+            raise ClientError("积分资源站 接口待映射", kind="not_implemented")
 
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
@@ -642,7 +642,7 @@ def test_checkin_engine_end_to_end():
             assert summary["hdhaven"]["message"] == "待接口映射"
             rows = models.list_checkins(db)
             assert len(rows) == 2
-            # 第二轮：聚影已签到跳过，HDHaven 待映射不重复记
+            # 第二轮：聚影已签到跳过，积分资源站 待映射不重复记
             summary2 = await engine.run_once()
             assert summary2["jying"]["skipped"] is True
             assert len(models.list_checkins(db)) == 2

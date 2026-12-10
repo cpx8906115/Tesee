@@ -400,7 +400,7 @@ def p115_transport(state: dict):
         if path == "/files":
             cid = params.get("cid", "0")
             if cid == "0":
-                items = [{"cid": "100", "n": "Tesee", "fc": 0}]
+                items = [{"cid": "100", "n": "MyHaven", "fc": 0}]
             elif state.get("received"):
                 items = [{"fid": "n1", "n": "movie.mkv", "s": 100, "fc": 1, "sha1": "abc"}]
             else:
@@ -450,12 +450,12 @@ def test_p115_qr_cookie_and_share_receive():
 
         # 适配层目录/快照接口（同步客户端归一后转 FileEntry）
         entries = await client.list_dir("0")
-        assert [e.name for e in entries] == ["Tesee"]
+        assert [e.name for e in entries] == ["MyHaven"]
         assert entries[0].is_dir and entries[0].id == "100"
         snap = await client.share_snap("swnd82q3zx1", "ua89")
         assert snap["count"] == 1
         assert snap["files"][0].name == "movie.mkv" and snap["files"][0].id == "f1"
-        ensured = await client.ensure_dir("Tesee")
+        ensured = await client.ensure_dir("MyHaven")
         assert ensured.id == "100" and ensured.is_dir
 
         result = await client.transfer_share("https://115.com/s/swnd82q3zx1?password=ua89")
@@ -676,7 +676,7 @@ def test_p123_set_token_strips_bearer():
 
 
 # ----------------------------------------------------------------------
-# TMDB / HDHaven
+# TMDB / 积分资源站
 # ----------------------------------------------------------------------
 def tmdb_handler(state: dict):
     def handler(request: httpx.Request) -> httpx.Response:

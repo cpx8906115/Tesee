@@ -2355,7 +2355,7 @@ class SubsEngine:
                 elif isinstance(item, str) and item.strip():
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(), "enabled": True})
         if not channels:
-            channels = [{"name": "hdhavenpd", "label": "hdhavenpd", "enabled": True}]
+            channels = [{"name": "resourcepd", "label": "resourcepd", "enabled": True}]
         return [c for c in channels if c.get("enabled", True)]
 
     def _radar_last_id(self, channel: str) -> int:

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import Database
 from app.main import create_app
-from app.system_status import build_system_status, parse_ha_connections
+from app.system_status import build_system_status
 
 PASSWORD = "testpass123"
 
@@ -71,85 +71,6 @@ def _docker_client() -> httpx.AsyncClient:
     )
 
 
-def _metrics_client() -> httpx.AsyncClient:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            text="# HELP x\ncloudflared_tunnel_ha_connections 4\n",
-        )
-
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-
-async def test_build_system_status_assembly(tmp_path):
-    proc = tmp_path / "proc"
-    hostvol1 = tmp_path / "hostvol1"
-    _write_proc(proc)
-    _write_progress(hostvol1)
-    db = Database(tmp_path / "test.db")
-    db.add_redia_play_record(
-        server_id=1, item_id="1", item_name="电影甲",
-        result="redirect", drive="115", duration_ms=10,
-    )
-    payload = await build_system_status(
-        db,
-        {},
-        proc_root=proc,
-        hostvol1=hostvol1,
-        docker_client=_docker_client(),
-        metrics_client=_metrics_client(),
-        cpu_count=6,
-        statvfs_func=_fake_statvfs,
-    )
-    assert payload["host"]["load"]["pct1"] == 50.0
-    assert payload["host"]["memory"]["pct"] == 75.0
-    assert payload["host"]["uptime_display"].startswith("1 天")
-    assert payload["storage"]["vol1"]["pct"] == 80.0
-    assert payload["storage"]["vol1"]["level"] == "warn"
-    assert payload["storage"]["system"]["pct"] == 25.0
-    assert payload["containers"]["running_count"] == 3
-    assert payload["containers"]["cpu_limit_total_cores"] == 1.0
-    assert payload["containers"]["cpu_limit_pct"] == 16.7
-    by_name = {item["name"]: item for item in payload["containers"]["items"]}
-    assert by_name["Tesee"]["status_label"] == "unhealthy"
-    assert by_name["Tesee"]["level"] == "error"
-    assert by_name["tgto123"]["level"] == "error"
-    assert payload["extraction"]["fingerprint"]["pct"] == 12.5
-    assert payload["extraction"]["fingerprint"]["eta_display"] == "2027-01-20 04:31"
-    assert payload["tunnel"]["ha_connections"] == 4
-    assert payload["app"]["playback"]["today_total"] == 1
-    assert payload["app"]["playback"]["hit_rate_display"] == "100%"
-
-
-async def test_build_system_status_degrades_missing_sources(tmp_path):
-    db = Database(tmp_path / "test.db")
-
-    def fail_metrics(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, text="down")
-
-    payload = await build_system_status(
-        db,
-        {},
-        proc_root=tmp_path / "missing-proc",
-        hostvol1=tmp_path / "missing-hostvol1",
-        docker_socket=tmp_path / "missing.sock",
-        metrics_client=httpx.AsyncClient(transport=httpx.MockTransport(fail_metrics)),
-        statvfs_func=lambda _path: (_ for _ in ()).throw(OSError("no fs")),
-    )
-    assert payload["ok"] is True
-    assert payload["host"]["available"] is False
-    assert payload["storage"]["available"] is False
-    assert payload["containers"]["available"] is False
-    assert payload["extraction"]["available"] is False
-    assert payload["tunnel"]["available"] is False
-    assert payload["app"]["available"] is True
-
-
-def test_parse_ha_connections():
-    assert parse_ha_connections("cloudflared_tunnel_ha_connections{conn=0} 2\ncloudflared_tunnel_ha_connections{conn=1} 2\n") == 4
-    assert parse_ha_connections("other_metric 1\n") is None
-
-
 def test_system_status_endpoint_and_dashboard(tmp_path):
     proc = tmp_path / "proc"
     hostvol1 = tmp_path / "hostvol1"
@@ -159,7 +80,6 @@ def test_system_status_endpoint_and_dashboard(tmp_path):
     app.state.system_status_proc_root = proc
     app.state.system_status_hostvol1 = hostvol1
     app.state.system_status_docker_client = _docker_client()
-    app.state.system_status_metrics_client = _metrics_client()
     with TestClient(app) as client:
         resp = client.post(
             "/setup",
@@ -170,13 +90,14 @@ def test_system_status_endpoint_and_dashboard(tmp_path):
         api = client.get("/api/system-status")
         assert api.status_code == 200
         payload = api.json()
-        for key in ("host", "storage", "containers", "extraction", "tunnel", "app"):
+        for key in ("host", "storage", "containers", "app"):
             assert key in payload
         assert payload["containers"]["cpu_limit_constraint_pct"] == 29
         page = client.get("/")
         assert page.status_code == 200
         assert "当前系统情况" in page.text
         assert "embyserver" in page.text
-        assert "2027-01-20 04:31" in page.text
+        assert "Emby 提取" not in page.text
+        assert "data-system-section=\"tunnel\"" not in page.text
         assert page.text.count("data-system-single-card") == 1
         assert page.text.index("当前系统情况") < page.text.index("业务概览")

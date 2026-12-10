@@ -50,8 +50,11 @@ logger = logging.getLogger("mymedia.mediaserver.guangya_scan")
 SNAPSHOT_MAX_AGE_SEC = 30 * 24 * 3600
 
 #: 无版本信号（utime=0）目录的快照复用 TTL（秒）：签名一致且
-#: 年龄在此之内才复用，与 115 无信号兜底对齐（防深层变化漏检）。
-SNAPSHOT_NOVERSION_TTL_SEC = 3600
+#: 年龄在此之内才复用。光鸭目录 utime 恒 0、深层变化无法由父
+#: 签名感知，靠 TTL 兜底；取 24 小时与每日节奏对齐（6 小时
+#: 定时扫描多数轮次零请求复用，深层新增最迟 24 小时内发现；
+#: 根级变化由每轮新鲜列根即时发现）。
+SNAPSHOT_NOVERSION_TTL_SEC = 24 * 3600
 
 
 def _entry_to_dict(entry: Any) -> dict:
@@ -308,6 +311,10 @@ class ApiListing:
         该目录自愈，避免快照长期掩盖变化。
         """
         meta = self.file_meta.get(path) or {}
+        # 视频文件映射的 .strm 条目：源路径已合成，无需下载
+        synthesized = str(meta.get("source") or "")
+        if synthesized:
+            return synthesized
         file_id = str(meta.get("file_id") or "")
         if not file_id or self._client is None:
             return ""
@@ -573,6 +580,7 @@ async def list_guangya_library(
         media_files: list[str] = []
         subtitles: dict[str, list[str]] = {}
         file_meta: dict[str, dict] = {}
+        seen_logical: set[str] = set()
         dir_id_by_path: dict[str, str] = {lib_root: root_id}
         # (dir_id, dir_utime, logical_dir, 预列条目或 None, dir_sig)
         stack: list[tuple[str, float, str, list[FileEntry] | None, str]] = [
@@ -602,16 +610,39 @@ async def list_guangya_library(
                         float(getattr(entry, "modified", 0.0) or 0.0),
                         logical, None, _entry_sig(entry)))
                     continue
-                file_meta[logical] = {
-                    "file_id": str(entry.id),
-                    "size": int(entry.size or 0),
-                    "mtime": float(getattr(entry, "modified", 0.0) or 0.0),
-                }
                 ext = Path(name).suffix.lower()
                 if ext in VIDEO_EXTS:
-                    media_files.append(logical)
+                    # 与 115 口径一致：视频文件映射为同 stem 的 .strm
+                    # 逻辑路径（与本地 STRM 树/导入条目同键，避免重复条目），
+                    # file_meta 以 .strm 路径登记视频 file_id。
+                    if ext == ".strm":
+                        logical_file = logical
+                    else:
+                        logical_file = f"{logical_dir}/{Path(name).stem}.strm"
+                    if logical_file in seen_logical:
+                        stats.collisions = getattr(stats, "collisions", 0) + 1
+                        continue
+                    seen_logical.add(logical_file)
+                    media_files.append(logical_file)
+                    meta = {
+                        "file_id": str(entry.id),
+                        "size": int(entry.size or 0),
+                        "mtime": float(getattr(entry, "modified", 0.0) or 0.0),
+                    }
+                    if ext != ".strm":
+                        rel = logical[len(lib_root) + 1:] \
+                            if logical.startswith(lib_root + "/") else name
+                        api_rel = "/".join(
+                            part for part in (base, rel_root, rel) if part)
+                        meta["source"] = f"/CloudNAS/光鸭云盘/{api_rel}"
+                    file_meta[logical_file] = meta
                 elif ext in SUBTITLE_EXTS:
                     subtitles.setdefault(logical_dir, []).append(logical)
+                    file_meta[logical] = {
+                        "file_id": str(entry.id),
+                        "size": int(entry.size or 0),
+                        "mtime": float(getattr(entry, "modified", 0.0) or 0.0),
+                    }
             # 逆序入栈保持与排序一致的深度优先处理顺序
             stack.extend(reversed(subdirs))
     finally:

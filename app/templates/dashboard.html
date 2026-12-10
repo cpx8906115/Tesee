@@ -25,7 +25,6 @@
 {% set sysdisk = storage.get("system") or {} %}
 {% set containers = sys.get("containers") or {} %}
 {% set extraction = sys.get("extraction") or {} %}
-{% set tunnel = sys.get("tunnel") or {} %}
 {% set appst = sys.get("app") or {} %}
 <section class="card system-single" data-system-panel data-system-single-card data-skeleton-host data-skeleton-wait="system" aria-label="当前系统情况" aria-busy="true">
   <div class="system-panel-head">
@@ -103,27 +102,10 @@
       </details>
     </section>
 
-    <section class="sys-section level-{{ extraction.get('level', 'warn') }}" data-system-section="extraction" data-system-card-level="extraction.level">
-      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/></svg></span>Emby 提取</h3>
-      {% if extraction.get("available") %}
-      <div class="sys-row"><span class="sys-label">媒体信息</span><span class="sys-value" data-system-bind="extraction.mediainfo.pct_display">{{ (extraction.get("mediainfo") or {}).get("pct_display") or "—" }}</span></div>
-      <div class="sys-row sys-row-main"><span class="sys-label">指纹</span><span class="sys-value" data-system-bind="extraction.fingerprint.pct_display">{{ (extraction.get("fingerprint") or {}).get("pct_display") or "—" }}</span></div>
-      <div class="meter"><div class="meter-fill" data-system-width="extraction.fingerprint.pct" style="width: {{ (extraction.get('fingerprint') or {}).get('pct') or 0 }}%"></div></div>
-      <div class="sys-row"><span class="sys-label">指纹 ETA</span><span class="sys-value" data-system-bind="extraction.fingerprint.eta_display">{{ (extraction.get("fingerprint") or {}).get("eta_display") or "—" }}</span></div>
-      <div class="sys-row"><span class="sys-label">守卫模式</span><span class="sys-value" data-system-bind="extraction.guard_mode_display">{{ extraction.get("guard_mode_display") or "—" }}</span></div>
-      {% else %}<p class="system-unavailable">不可用</p>{% endif %}
-    </section>
-
-    <section class="sys-section level-{{ tunnel.get('level', 'warn') }}" data-system-section="tunnel" data-system-card-level="tunnel.level">
-      <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg></span>隧道</h3>
-      <div class="sys-row sys-row-main"><span class="sys-label">连接数</span><span class="sys-value" data-system-bind="tunnel.ha_display">{{ tunnel.get("ha_display") or "不可用" }}</span></div>
-      <div class="sys-row"><span class="sys-label">状态</span><span class="sys-value">{{ level_labels.get(tunnel.get("level", "warn"), "需注意") if tunnel.get("available") else "不可用" }}</span></div>
-    </section>
-
     <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span>Tesee</h3>
       {# 版本号与 app/__init__.py 的 __version__ 对齐；前端以模板常量为准，避免轮询覆盖 #}
-      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.3.0">v1.3.0</span></div>
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.3.1">v1.3.1</span></div>
       <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>
@@ -162,7 +144,7 @@
       <span class="biz-item-head">{{ gdot("tesee", "追更") }}<span class="biz-name">追更</span></span>
       <span class="biz-num"><span data-status-bind="tesee.subs_enabled">{{ tesee_stats.subs_enabled }}</span><span class="stat-sub"> / {{ tesee_stats.subs_total }}</span></span>
       <span class="biz-sub">追更订阅 · 今日解锁 {{ tesee_stats.unlocks_today }} · 待转存 <span data-status-bind="tesee.transfers_pending">{{ tesee_stats.transfers_pending }}</span></span>
-      <span class="biz-sub">资源站积分余额：{{ tesee_stats.points_display }}</span>
+      <span class="biz-sub">积分资源站 积分余额：{{ tesee_stats.points_display }}</span>
     </a>
     <a class="biz-item" href="/playback">
       <span class="biz-item-head">{{ gdot("playback", "播放") }}<span class="biz-name">播放</span></span>

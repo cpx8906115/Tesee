@@ -107,7 +107,7 @@ def test_settings_center_pan_login_entries(client):
     for element_id in ("p123-sms-phone", "p123-sms-code", "p123-sms-send",
                        "p123-sms-login", "p123-password-login"):
         assert f'id="{element_id}"' in html, f"缺少 123 登录元素 {element_id}"
-    # 光鸭 / 123 扫码与资源站绑定、聚影登录
+    # 光鸭 / 123 扫码与 积分资源站 绑定、聚影登录
     assert 'data-qr-box="guangya"' in html
     assert 'data-qr-box="p123"' in html
     assert 'href="/oauth/hdhaven/start"' in html

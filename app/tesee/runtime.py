@@ -1,6 +1,6 @@
 """Tesee 融入运行时：装配客户端/引擎/调度，并以独立线程跑 asyncio 循环。
 
-主进程是同步线程模型（watcher/sync/rapid 调度线程），Tesee 引擎
+MyMedia 主进程是同步线程模型（watcher/sync/rapid 调度线程），Tesee 引擎
 是 asyncio 风格。本模块起一个专属线程跑事件循环：
 
 - ``TeseeRuntime(db, settings)`` 构造全部客户端与引擎；

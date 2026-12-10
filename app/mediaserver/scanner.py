@@ -412,12 +412,28 @@ async def _upsert_root_files(
             except Exception:
                 logger.debug("扫描进度回调失败", exc_info=True)
 
+    def _meta_for(path: str) -> dict:
+        # file_meta 键：115 按 .strm 逻辑路径登记，光鸭按视频文件路径登记；
+        # 条目 path 是 .strm 时按同 stem 视频扩展名回落查找。
+        meta = file_meta.get(path)
+        if meta is not None:
+            return meta
+        if path.lower().endswith(".strm"):
+            stem = path[:-len(".strm")]
+            for ext in VIDEO_EXTS:
+                if ext == ".strm":
+                    continue
+                meta = file_meta.get(stem + ext)
+                if meta is not None:
+                    return meta
+        return {}
+
     async def _resolve_source(path: str) -> str:
         if file_listing is None:
             return _source_path_for(path)
         if not path.lower().endswith(".strm"):
             return path
-        meta = file_meta.get(path) or {}
+        meta = _meta_for(path)
         existing = ctx.existing_index.get(path) or {}
         stored_source = str(existing.get("source_path") or "")
         stored_size = existing.get("file_size")
@@ -433,7 +449,7 @@ async def _upsert_root_files(
     def _cloud_fields(path: str) -> dict:
         if file_listing is None:
             return {}
-        meta = file_meta.get(path) or {}
+        meta = _meta_for(path)
         return {
             "cloud_file_id": str(meta.get("file_id") or ""),
             "file_size": int(meta.get("size") or 0),

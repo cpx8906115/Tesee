@@ -4,7 +4,7 @@
 - 识别：watch_dir 位于 115 前缀（/CloudNAS/115open 或
   /media/115open）之下且设置 archive_api_115 开启时走 API 模式。
 - 路径：115 API 根无「115open」文件夹，/CloudNAS/115open 即
-  API 根（转存目标目录在根级、媒体树在 媒体/ 下）；/media/115open
+  API 根（Tesee 在根级、媒体树在 媒体/ 下）；/media/115open
   对应基底「媒体」。映射见 mediaserver/p115_scan.py。
 - 计划：与挂载模式共用 archiver.plan_archive_target，目标路径
   一致（双跑对照据此断言）。

@@ -2,7 +2,7 @@
 
 融入主应用：复用主应用的登录守卫（AuthMiddleware）、会话与
 Jinja2 模板环境；运行时句柄取 ``app.state.tesee``（TeseeRuntime），
-数据访问走 ``app.tesee.models``。HDHaven OAuth 回调注册在根路径
+数据访问走 ``app.tesee.models``。积分资源站 OAuth 回调注册在根路径
 ``/oauth/hdhaven/callback``（见 oauth_router），与站点应用注册的
 回调地址保持一致。
 
@@ -1076,17 +1076,17 @@ async def transfers_page(request: Request):
 
 async def _do_hdhaven_direct(request: Request, raw_input: str,
                              confirm: bool = False) -> tuple[str, str, dict | None]:
-    """HDHaven 直达转存；返回 (status, message, confirm_ctx)。"""
+    """积分资源站 直达转存；返回 (status, message, confirm_ctx)。"""
     from ..hdhaven_direct import trigger_archive_for_pan
     from .engine.links import parse_hdhaven_targets
 
     targets = parse_hdhaven_targets(raw_input)
     if not targets:
-        return "failed", "未识别到资源站资源", None
+        return "failed", "未识别到 积分资源站 资源", None
     rt = _runtime(request)
     service = getattr(rt, "hdhaven_direct", None) if rt is not None else None
     if service is None:
-        return "failed", "资源站直达转存未就绪", None
+        return "failed", "积分资源站 直达转存未就绪", None
     result = await _call(request, service.execute(
         targets[0], confirm=confirm, source="web_hdhaven_direct",
         notify=True), timeout=300.0)
@@ -1154,7 +1154,7 @@ async def transfers_manual(request: Request, url: str = Form(""),
     pan = PAN_ALIASES.get((pan or "guangya").lower(), "guangya")
     if not url:
         return _redirect("/tesee/transfers", err="请填写分享链接")
-    # HDHaven 链接/帖子文本走直达解锁转存
+    # 积分资源站 链接/帖子文本走直达解锁转存
     from .engine.links import parse_hdhaven_targets, parse_share_links
 
     if parse_hdhaven_targets(url) and not parse_share_links(url):
@@ -1172,7 +1172,7 @@ async def transfers_manual(request: Request, url: str = Form(""),
                            retry_queue=[], retry_max=retry_max,
                            hdhaven_confirm=ctx)
         ok = status in ("ok", "exists")
-        _log_event(request, "INFO" if ok else "ERROR", f"HDHaven 直达转存：{msg}")
+        _log_event(request, "INFO" if ok else "ERROR", f"积分资源站 直达转存：{msg}")
         return _redirect("/tesee/transfers", msg=msg) if ok else _redirect("/tesee/transfers", err=msg)
     try:
         ok, msg = await _do_transfer(request, url, pan, (target_dir or "").strip())
@@ -1272,7 +1272,7 @@ def _parse_channels(settings: Any) -> list[dict[str, Any]]:
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(),
                                      "enabled": True})
     if not channels:
-        channels = [{"name": "hdhavenpd", "label": "hdhavenpd", "enabled": True}]
+        channels = [{"name": "resourcepd", "label": "resourcepd", "enabled": True}]
     return channels
 
 
@@ -1642,7 +1642,7 @@ async def hdhaven_save(request: Request, hdhaven_app_id: str = Form(""),
         _sset_secret(settings, "hdhaven_app_key", hdhaven_app_key.strip())
     if hdhaven_access_token.strip():
         _sset_secret(settings, "hdhaven_access_token", hdhaven_access_token.strip())
-    return _redirect("/tesee/accounts", msg="资源站应用设置已保存")
+    return _redirect("/tesee/accounts", msg="积分资源站 应用设置已保存")
 
 
 @router.post("/accounts/jying/save")
@@ -1671,14 +1671,14 @@ async def jying_login(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# HDHaven OAuth（根路径回调）
+# 积分资源站 OAuth（根路径回调）
 # ---------------------------------------------------------------------------
 
 @oauth_router.get("/oauth/hdhaven/start")
 async def hdhaven_oauth_start(request: Request):
     client = _client(request, "hdhaven")
     if client is None or not callable(getattr(client, "start_oauth", None)):
-        return _redirect("/tesee/accounts", err="资源站客户端不可用")
+        return _redirect("/tesee/accounts", err="积分资源站 客户端不可用")
     redirect_uri = str(request.base_url).rstrip("/") + "/oauth/hdhaven/callback"
     try:
         url = client.start_oauth(redirect_uri)
@@ -1693,20 +1693,20 @@ async def hdhaven_oauth_start(request: Request):
 async def hdhaven_oauth_callback(request: Request, code: str = "", state: str = "",
                                  error: str = ""):
     if error:
-        return _redirect("/tesee/accounts", err=f"资源站授权被拒绝：{error[:120]}")
+        return _redirect("/tesee/accounts", err=f"积分资源站 授权被拒绝：{error[:120]}")
     client = _client(request, "hdhaven")
     if client is None or not callable(getattr(client, "complete_oauth", None)):
-        return _redirect("/tesee/accounts", err="资源站客户端不可用")
+        return _redirect("/tesee/accounts", err="积分资源站 客户端不可用")
     redirect_uri = str(request.base_url).rstrip("/") + "/oauth/hdhaven/callback"
     try:
         prof = await _call(request, client.complete_oauth(code, state, redirect_uri), timeout=30.0)
     except Exception as exc:
-        return _redirect("/tesee/accounts", err=f"资源站绑定失败：{str(exc)[:200]}")
-    _log_event(request, "INFO", "HDHaven 已绑定")
+        return _redirect("/tesee/accounts", err=f"积分资源站 绑定失败：{str(exc)[:200]}")
+    _log_event(request, "INFO", "积分资源站 已绑定")
     name = ""
     if isinstance(prof, dict):
         name = str(prof.get("nickname") or prof.get("id") or "")
-    return _redirect("/tesee/accounts", msg=f"资源站绑定成功{('（' + name + '）') if name else ''}")
+    return _redirect("/tesee/accounts", msg=f"积分资源站 绑定成功{('（' + name + '）') if name else ''}")
 
 
 # ---------------------------------------------------------------------------
@@ -1738,10 +1738,10 @@ def _settings_view(request: Request) -> dict[str, Any]:
         "tesee_scheduler_enabled": _sget_bool(settings, "tesee_scheduler_enabled", True),
         "guangya_target_dir": _sget(settings, "guangya_target_dir", "来自：分享"),
         "guangya_offline_dir": _sget(settings, "guangya_offline_dir", "来自：离线"),
-        "p115_target_dir": _sget(settings, "p115_target_dir", "Tesee"),
-        "p115_offline_dir": _sget(settings, "p115_offline_dir", "Tesee/离线"),
-        "p123_target_dir": _sget(settings, "p123_target_dir", "Tesee"),
-        "p123_offline_dir": _sget(settings, "p123_offline_dir", "Tesee/离线"),
+        "p115_target_dir": _sget(settings, "p115_target_dir", "MyHaven"),
+        "p115_offline_dir": _sget(settings, "p115_offline_dir", "MyHaven/离线"),
+        "p123_target_dir": _sget(settings, "p123_target_dir", "MyHaven"),
+        "p123_offline_dir": _sget(settings, "p123_offline_dir", "MyHaven/离线"),
         "transfer_delay_sec": _sget_int(settings, "transfer_delay_sec", 0),
         "p115_offline_daily_max": _sget_int(settings, "p115_offline_daily_max", 10),
         "transfer_retry_max": _sget_int(settings, "transfer_retry_max", 3),

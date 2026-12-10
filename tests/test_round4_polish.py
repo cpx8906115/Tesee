@@ -206,5 +206,5 @@ def test_login_and_license_branding():
 
 def test_dashboard_system_card_icons():
     dash = (TEMPLATES / "dashboard.html").read_text(encoding="utf-8")
-    assert dash.count("sys-section-icon") == 6
+    assert dash.count("sys-section-icon") == 4
     assert "badge badge-lg" in dash

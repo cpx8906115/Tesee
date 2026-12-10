@@ -43,6 +43,7 @@ from typing import Any
 import uvicorn
 
 from ..db import Database, now_iso
+from ..redia.drives.base import PRIORITY_BATCH, PRIORITY_PLAYBACK
 from ..redia.playback import effective_ua, mappings_json_for_db, resolve_source_direct_url
 from ..redia.strm import is_http_url, is_strm_path, read_strm_source
 from . import scanner as scanner_mod
@@ -1112,7 +1113,8 @@ class MediaServerRuntime:
             return read_strm_source(path) or source
         return source or path
 
-    async def resolve_stream(self, item: dict, client_ua: str = "") -> StreamDecision:
+    async def resolve_stream(self, item: dict, client_ua: str = "",
+                             priority: int = PRIORITY_PLAYBACK) -> StreamDecision:
         """统一播放解析（Emby stream 与网页 stream 共用）。
 
         本地文件 -> file（Range 直出）；STRM http 源 -> 302；
@@ -1139,7 +1141,8 @@ class MediaServerRuntime:
                 effective_ua(self.settings, client_ua),
                 item_name=str(item.get("name") or ""),
                 cache=cache, drives=drives,
-                cloud_file_id=str(item.get("cloud_file_id") or ""))
+                cloud_file_id=str(item.get("cloud_file_id") or ""),
+                priority=priority)
             if decision.action == "redirect":
                 return StreamDecision(
                     kind="redirect", url=decision.url,
@@ -1215,18 +1218,21 @@ class MediaServerRuntime:
     async def _prefetch(self, item: dict, client_ua: str) -> None:
         item_id = int(item.get("id") or 0)
         try:
-            await self._prefetch_one(item, client_ua)
+            # 本集预解析走播放通道（与 stream 同键 single-flight 合并）；
+            # 下一集预取走批处理通道，不抢本集起播。
+            await self._prefetch_one(item, client_ua, PRIORITY_PLAYBACK)
             if self._prefetch_next_enabled():
                 nxt = self.next_episode_item(item)
                 if nxt is not None:
-                    await self._prefetch_one(nxt, client_ua)
+                    await self._prefetch_one(nxt, client_ua, PRIORITY_BATCH)
         except Exception:
             logger.debug("直链预解析失败：条目 %d", item_id, exc_info=True)
         finally:
             self._prefetching.discard(item_id)
 
-    async def _prefetch_one(self, item: dict, client_ua: str) -> None:
-        decision = await self.resolve_stream(item, client_ua)
+    async def _prefetch_one(self, item: dict, client_ua: str,
+                            priority: int = PRIORITY_PLAYBACK) -> None:
+        decision = await self.resolve_stream(item, client_ua, priority)
         if decision.kind != "redirect" or not decision.drive \
                 or decision.drive == "http":
             return
@@ -1407,7 +1413,8 @@ class MediaServerRuntime:
                 effective_ua(self.settings, ""),
                 item_name=str(item.get("name") or ""),
                 cache=cache, drives=drives,
-                cloud_file_id=str(item.get("cloud_file_id") or ""))
+                cloud_file_id=str(item.get("cloud_file_id") or ""),
+                priority=PRIORITY_BATCH)
             if decision.action == "redirect":
                 return decision.url
         return ""

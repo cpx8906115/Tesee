@@ -1,4 +1,4 @@
-"""播放直链缓存：命中/过期/TTL 取小/并发合并/错误传播（旧版移植）。"""
+"""播放直链缓存：命中/过期/TTL 取小/并发合并/错误传播（MyRedia 移植）。"""
 
 from __future__ import annotations
 

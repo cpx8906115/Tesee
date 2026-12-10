@@ -15,27 +15,4 @@
       <button class="btn btn-primary" type="submit">保存账户设置</button>
     </div>
   </form>
-
-  <h3 data-search="会话 登录设备 踢下线 session">登录会话</h3>
-  <p class="hint">会话保存在服务器端；修改密码会自动踢下线其他会话。登录失败 5 次将锁定该 IP 10 分钟。</p>
-  {% if sessions %}
-  <ul class="audit-list">
-    {% for s in sessions %}
-    <li>
-      {% if s.is_current %}<span class="badge badge-ok">当前会话</span>{% endif %}
-      <span class="muted small">{{ s.created_at }}</span>
-      <span>{{ s.ip or "未知 IP" }}</span>
-      <span class="muted small">{{ s.ua or "未知设备" }}</span>
-      <span class="muted small">最近活跃 {{ s.last_seen }}</span>
-    </li>
-    {% endfor %}
-  </ul>
-  {% else %}
-  {{ empty_state("暂无会话记录", "登录会话会显示在这里，可随时吊销异常会话。", icon="list", small=true) }}
-  {% endif %}
-  <form method="post" action="/settings/security/sessions/kick-others">
-    <div class="btn-row">
-      <button class="btn" type="submit">踢下线其他会话</button>
-    </div>
-  </form>
 </section>

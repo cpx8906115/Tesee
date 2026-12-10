@@ -441,12 +441,12 @@ class TransferEngine:
             val = _setting(self.settings, key, "")
             if val:
                 val = str(val)
-                # 旧版遗留默认目录名：115 根下无此目录，存量设置仍为
-                # 遗留值时映射到当前配置的目标目录，避免误建文件夹。
+                # 115 遗留默认值 MyHaven：115 根下无此目录（CD2 的
+                # /CloudNAS/115open 即 115 根），归档 watch 的 API 路径是
+                # 根级 Tesee。存量设置仍为遗留值时映射到 Tesee，
+                # 避免在 115 根下新建 MyHaven/115open 文件夹。
                 if pan in ("115", "p115") and val in ("MyHaven", "MyHaven/离线"):
-                    return _setting(self.settings, "p115_target_dir", "") \
-                        if _setting(self.settings, "p115_target_dir", "") \
-                        not in ("", "MyHaven", "MyHaven/离线") else "Tesee"
+                    return "Tesee"
                 return val
         if pan in ("115", "p115"):
             return "Tesee"

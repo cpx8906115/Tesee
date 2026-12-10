@@ -63,7 +63,8 @@ def test_login_lockout_after_five_failures(tmp_path):
     app = _make_app(tmp_path)
     with TestClient(app) as client:
         _setup(client)
-    fresh = TestClient(app)
+    # 对端设为回环，模拟本机代理转发，XFF 才被采信（公网直连伪造头会被忽略）
+    fresh = TestClient(app, client=("127.0.0.1", 50000))
     for attempt in range(4):
         resp = _login(fresh, password="wrong-password")
         assert resp.status_code == 401
@@ -106,7 +107,7 @@ def test_login_success_resets_failure_count(tmp_path):
 # 会话管理
 # ---------------------------------------------------------------------------
 
-def test_session_kick_others_and_password_change(tmp_path):
+def test_password_change_kicks_other_sessions(tmp_path):
     app = _make_app(tmp_path)
     client_a = TestClient(app)
     with client_a:
@@ -114,18 +115,12 @@ def test_session_kick_others_and_password_change(tmp_path):
         client_b = TestClient(app)
         assert _login(client_b).status_code == 303
         assert client_b.get("/", follow_redirects=False).status_code == 200
-        # 设置页显示会话列表与当前会话标记
+        # 设置页不再显示会话记录栏
         page = client_a.get("/settings")
         assert page.status_code == 200
-        assert "登录会话" in page.text and "当前会话" in page.text
-        assert "踢下线其他会话" in page.text
-        # 踢下线其他会话后 B 失效，A 不受影响
-        resp = client_a.post("/settings/security/sessions/kick-others",
-                             follow_redirects=False)
-        assert resp.status_code == 303
-        assert client_b.get("/", follow_redirects=False).status_code == 303
-        assert client_a.get("/", follow_redirects=False).status_code == 200
-        # 改密码同样踢掉其他会话
+        assert "登录会话" not in page.text
+        assert "踢下线其他会话" not in page.text
+        # 改密码踢掉其他会话
         assert _login(client_b).status_code == 303
         resp = client_a.post(
             "/settings/security",
@@ -212,7 +207,7 @@ async def test_system_status_includes_slow_1h_and_last_backup(tmp_path):
     payload = await build_system_status(
         database, {"last_backup_at": "2026-12-08T03:30:00+00:00"},
         proc_root=tmp_path / "no-proc", hostvol1=tmp_path / "no-vol",
-        docker_socket=tmp_path / "no.sock", metrics_url=None)
+        docker_socket=tmp_path / "no.sock")
     assert payload["slow_1h"] == 1
     assert payload["perf"]["slow_1h"] == 1
     assert payload["last_backup_at"] == "2026-12-08T03:30:00+00:00"
@@ -270,7 +265,7 @@ async def test_container_stats_merge_and_mem_alert(tmp_path):
         payload = await build_system_status(
             database, {}, proc_root=tmp_path / "no-proc",
             hostvol1=tmp_path / "no-vol", docker_client=client,
-            metrics_url=None, cpu_count=6)
+            cpu_count=6)
     finally:
         await client.aclose()
     item = payload["containers"]["items"][0]
@@ -291,7 +286,7 @@ async def test_container_stats_degrades_without_socket(tmp_path):
     payload = await build_system_status(
         database, {}, proc_root=tmp_path / "no-proc",
         hostvol1=tmp_path / "no-vol", docker_socket=tmp_path / "missing.sock",
-        metrics_url=None)
+        )
     assert payload["containers"]["available"] is False
     database.close()
 

@@ -1,6 +1,6 @@
 """115 客户端（Tesee 融入适配层）。
 
-与秒传模块共用同一 115 账号会话：cookie 只存一份
+与 MyMedia 秒传模块共用同一 115 账号会话：cookie 只存一份
 （settings ``p115_cookie``），底层走合并后的同步客户端
 ``app.clients.p115.P115Client``（秒传 + 分享转存 + 离线）。
 本层只做异步接口适配（``asyncio.to_thread``），不维护第二份登录态，
@@ -19,6 +19,7 @@ import re
 import time
 from typing import Any
 
+from ...clients.p115 import PRIORITY_BATCH, PRIORITY_PLAYBACK
 from ...clients.p115 import P115Client as _SyncP115Client
 from ...clients.p115 import P115Error, qr_login, qr_status, qr_token
 from ..errors import ClientError
@@ -162,13 +163,20 @@ class P115Client:
         self._qr_sessions: dict[str, dict] = {}
 
     # -- 基础 -------------------------------------------------------------
-    def _sync_client(self) -> _SyncP115Client:
+    def _sync_client(self, priority: int = PRIORITY_BATCH) -> _SyncP115Client:
         cookie = _sget(self.settings, "p115_cookie", "", secret=True).strip()
         try:
             min_interval = float(_sget(self.settings, "p115_min_interval_sec", "0.35") or 0.35)
         except ValueError:
             min_interval = 0.35
-        return _SyncP115Client(cookie, transport=self._transport, min_interval=min_interval)
+        try:
+            playback_interval = float(
+                _sget(self.settings, "p115_playback_min_interval_sec", "0.15") or 0.15)
+        except ValueError:
+            playback_interval = 0.15
+        return _SyncP115Client(
+            cookie, transport=self._transport, min_interval=min_interval,
+            playback_min_interval=playback_interval, priority=priority)
 
     def _cookie(self) -> str:
         return _sget(self.settings, "p115_cookie", "", secret=True).strip()
@@ -245,26 +253,29 @@ class P115Client:
                          status="waiting", message="等待扫码")
 
     # -- 目录 -------------------------------------------------------------
-    async def list_dir(self, cid: str = "0") -> list[FileEntry]:
+    async def list_dir(self, cid: str = "0",
+                       priority: int = PRIORITY_BATCH) -> list[FileEntry]:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             items = await asyncio.to_thread(client.list_all, str(cid or "0"))
         except P115Error as exc:
             raise _wrap_error(exc) from exc
         return [_to_entry(item, str(cid or "0")) for item in items]
 
-    async def get_dir_id(self, name: str) -> str:
+    async def get_dir_id(self, name: str,
+                         priority: int = PRIORITY_BATCH) -> str:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             return await asyncio.to_thread(client.get_dir_id_path, str(name or ""))
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
-    async def ensure_dir(self, name: str) -> FileEntry:
+    async def ensure_dir(self, name: str,
+                         priority: int = PRIORITY_BATCH) -> FileEntry:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             cid = await asyncio.to_thread(client.ensure_dir_path, str(name or ""))
         except P115Error as exc:
@@ -272,13 +283,15 @@ class P115Client:
         segments = [s for s in str(name or "").split("/") if s]
         return FileEntry(id=cid, name=segments[-1] if segments else "", is_dir=True)
 
-    async def ensure_dir_path(self, path: str) -> str:
+    async def ensure_dir_path(self, path: str,
+                              priority: int = PRIORITY_BATCH) -> str:
         """确保 API 目录路径存在，返回其 cid（归档建目标目录用）。"""
-        entry = await self.ensure_dir(path)
+        entry = await self.ensure_dir(path, priority)
         return entry.id
 
     async def upload_file(self, path: str, pid: str,
-                          filename: str | None = None) -> dict:
+                          filename: str | None = None,
+                          priority: int = PRIORITY_BATCH) -> dict:
         """秒传/真实上传本地文件到目录 ``pid``（暂存上云用）。
 
         返回同步客户端的 ``{"mode", "pickcode", "sha1", "preid",
@@ -287,43 +300,47 @@ class P115Client:
         OSS 数据传输不受节流影响。
         """
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             return await asyncio.to_thread(
                 client.upload_file, str(path), str(pid), filename=filename)
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
-    async def move_file(self, file_id: str, target_cid: str) -> None:
+    async def move_file(self, file_id: str, target_cid: str,
+                        priority: int = PRIORITY_BATCH) -> None:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             await asyncio.to_thread(
                 client.move_file, str(file_id or ""), str(target_cid or "0"))
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
-    async def rename_file(self, file_id: str, new_name: str) -> None:
+    async def rename_file(self, file_id: str, new_name: str,
+                          priority: int = PRIORITY_BATCH) -> None:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             await asyncio.to_thread(
                 client.rename_file, str(file_id or ""), str(new_name or ""))
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
-    async def delete_file(self, file_id: str) -> None:
+    async def delete_file(self, file_id: str,
+                          priority: int = PRIORITY_BATCH) -> None:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             await asyncio.to_thread(client.delete_items, [str(file_id or "")])
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
     async def download_text(self, pickcode: str,
-                            max_bytes: int = 65536) -> str:
+                            max_bytes: int = 65536,
+                            priority: int = PRIORITY_BATCH) -> str:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             return await asyncio.to_thread(
                 client.download_text, str(pickcode or ""), int(max_bytes))
@@ -332,9 +349,10 @@ class P115Client:
 
     # -- 分享转存 -----------------------------------------------------------
     async def share_snap(self, share_code: str, receive_code: str = "",
-                         cid: str = "") -> dict:
+                         cid: str = "",
+                         priority: int = PRIORITY_BATCH) -> dict:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             snap = await asyncio.to_thread(client.share_snap, share_code, receive_code, cid)
         except P115Error as exc:
@@ -345,11 +363,12 @@ class P115Client:
             "count": snap["count"],
         }
 
-    async def transfer_share(self, link: Any, target_dir: str = "") -> TransferResult:
+    async def transfer_share(self, link: Any, target_dir: str = "",
+                             priority: int = PRIORITY_BATCH) -> TransferResult:
         self._require_cookie()
         share_code, receive_code = parse_115_link(link)
-        client = self._sync_client()
-        dest = str(target_dir or "").strip() or _sget(self.settings, "p115_target_dir", "Tesee")
+        client = self._sync_client(priority)
+        dest = str(target_dir or "").strip() or _sget(self.settings, "p115_target_dir", "MyHaven")
         try:
             result = await asyncio.to_thread(
                 client.transfer_share, share_code, receive_code, dest)
@@ -366,29 +385,31 @@ class P115Client:
 
     # -- 离线下载 -----------------------------------------------------------
     async def offline_add(self, url: str, save_dir_cid: str = "",
-                          target_dir: str | None = None) -> dict:
+                          target_dir: str | None = None,
+                          priority: int = PRIORITY_BATCH) -> dict:
         self._require_cookie()
         dest = str(target_dir if target_dir is not None else save_dir_cid or "")
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             return await asyncio.to_thread(client.offline_add, str(url or ""), dest)
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
-    async def offline_list(self, page: int = 1) -> list[dict]:
+    async def offline_list(self, page: int = 1,
+                           priority: int = PRIORITY_BATCH) -> list[dict]:
         self._require_cookie()
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             return await asyncio.to_thread(client.offline_list, int(page))
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
     # -- 状态 -------------------------------------------------------------
-    async def status(self) -> AccountStatus:
+    async def status(self, priority: int = PRIORITY_PLAYBACK) -> AccountStatus:
         if not self._cookie():
             return AccountStatus(ok=False, configured=False, message="115 未登录",
                                  needs_login=True)
-        client = self._sync_client()
+        client = self._sync_client(priority)
         try:
             info = await asyncio.to_thread(client.status_dict)
         except P115Error as exc:

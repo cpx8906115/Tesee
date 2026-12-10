@@ -1,6 +1,6 @@
-"""播放 Web 层：登录守卫/服务器 CRUD/播放设置/缓存/记录（旧版 test_web 移植）。
+"""播放 Web 层：登录守卫/服务器 CRUD/播放设置/缓存/记录（MyRedia test_web 移植）。
 
-路由适配：旧版的 /servers、/drives、/settings、/records、/cache
+路由适配：MyRedia 的 /servers、/drives、/settings、/records、/cache
 合并为 Tesee 的 /playback、/playback/settings、/playback/records、
 /playback/cache；115 登录入口在主应用 /p115，本页只验状态显示与不回显。
 """

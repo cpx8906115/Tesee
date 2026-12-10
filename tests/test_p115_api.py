@@ -754,7 +754,7 @@ async def test_archive_dry_run_no_mutation(tmp_path, p115_settings):
 
 async def test_archive_plan_parity(tmp_path, p115_settings):
     """归档计划与挂载模式一致（同输入同 target）。"""
-    watch = tmp_path / "incoming"
+    watch = tmp_path / "Tesee"
     watch.mkdir(parents=True)
     (watch / "新片.2024.mkv").write_bytes(b"x")
     task = p115_task(tmp_path)

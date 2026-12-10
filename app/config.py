@@ -68,12 +68,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 网盘目标目录
     "guangya_target_dir": "来自：分享",
     "guangya_offline_dir": "来自：离线",
+    # 115 根下无 115open 文件夹（CD2 /CloudNAS/115open 即 115 根），
+    # 归档 watch 的 API 路径是根级 Tesee。
     "p115_target_dir": "Tesee",
     "p115_offline_dir": "Tesee/离线",
     "p123_target_dir": "Tesee",
     "p123_offline_dir": "Tesee/离线",
     # 解锁预算（门控语义与 Tesee 一致：auto_unlock 关或单轮/每日上限为 0 即暂停；
-    # 单条积分上限 0 = 不限）。默认值取安全状态：自动解锁关闭、每日上限 0。
+    # 单条积分上限 0 = 不限）。默认值取生产状态：自动解锁关闭、每日上限 0。
     "auto_unlock": "0",
     "unlock_max_per_run": "3",
     "unlock_daily_max": "0",
@@ -97,7 +99,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "daily_briefing_time": "09:00",
     # 雷达频道（逗号或换行分隔）
     "radar_channels": "",
-    # Telegram（通知与命令共用一份设置）
+    # Telegram（与 MyMedia 现有 TG 设置共用一份；迁移时以 Tesee 机器人配置为准）
     "tg_allowed_user_ids": "",
     "tg_notify_enabled": "1",
     # 追更新增分事件开关（默认开；判定仍走 tg_event_enabled 的回落逻辑）
@@ -132,8 +134,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "log_retention_days": "90",
     "maintenance_last_run": "",
     "maintenance_last_summary": "",
-    # ---- 播放反代 ----
-    # 直链缓存（秒）
+    # ---- MyRedia 融入：播放反代 ----
+    # 直链缓存（秒）；与 Redia 的 url_cache_expire=1800 对应
     "url_cache_expire": "1800",
     # 直链 UA 策略：client=用播放客户端 UA 取直链；fixed=用固定 UA。
     # 115 直链通常绑定取链 UA，默认 client 最稳妥（见播放设计说明）
@@ -209,8 +211,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "image_stats_cache": "",
     "image_webp_progress": "",
     "image_webp_stop": "0",
-    # ---- 归档触发（CloudDrive2 webhook 接管触发链）----
-    # cd2_webhook_forward_url：双跑期把 CD2 通知原样转发给既有归档工具的
+    # ---- 归档触发（CloudDrive2 webhook 接管 既有归档工具 触发链）----
+    # cd2_webhook_forward_url：双跑期把 CD2 通知原样转发给 既有归档工具 的
     # 地址（空=不转发）；cd2_webhook_token：校验 CD2 的 authorization
     # 头（空=不校验，敏感键加密落库）；cd2_path_prefix_map：CD2 路径
     # 前缀 -> Tesee 本地路径前缀的 JSON 映射（部署时以实测路径为准）。
@@ -257,8 +259,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "p115_archive_compare_last_at": "",
     "p115_archive_compare_last_result": "",
     # ---- CD2 替代三期：下载暂存上云 ----
-    # 下载整理工具把文件整理到本地暂存目录后，Tesee 监视暂存并秒传
-    # 到 115 目标目录，核实落盘后删本地文件，随后归档链路照常。
+    # 下载整理工具 整理目标改本地暂存目录，Tesee 监视暂存并秒传
+    # 到 115 Tesee，核实落盘后删本地文件，随后归档链路照常。
     # staging_min_free_gb：暂存所在文件系统剩余空间低于此值
     # 时暂停上传并 TG 告警一次（恢复自动继续）。
     "staging_enabled": "1",

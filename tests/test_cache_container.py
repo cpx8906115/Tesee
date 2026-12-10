@@ -396,7 +396,7 @@ def test_sqlite_pragmas_and_connection_reuse(tmp_path):
 
         assert pragma("journal_mode") == "wal"
         assert pragma("synchronous") == 1  # NORMAL
-        assert pragma("busy_timeout") == 5000
+        assert pragma("busy_timeout") == 30000  # 2026-12-10 起播锁修复：5s→30s
         assert pragma("cache_size") == -8000
         assert pragma("foreign_keys") == 1
         assert pragma("temp_store") == 2  # MEMORY

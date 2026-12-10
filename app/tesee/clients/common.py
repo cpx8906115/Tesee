@@ -123,6 +123,166 @@ class AccountStatus:
 # ----------------------------------------------------------------------
 # 限速
 # ----------------------------------------------------------------------
+#: 请求优先级：播放通道（直链解析/登录校验等起播路径）优先于批处理
+#: 通道（扫描/归档/回填）。数值越小越优先。
+PRIORITY_PLAYBACK = 0
+PRIORITY_BATCH = 1
+
+
+class PrioritySerialGate:
+    """串行 + 双通道优先级的请求门（播放插队、批处理不饿死、总量封顶）。
+
+    语义：
+    - 同一时刻至多一个请求在执行（串行，风控口径与旧串行锁一致）；
+    - 等待者按优先级放行：播放通道优先于批处理通道，同通道 FIFO；
+    - 防饿死：批处理等待 ≥ ``batch_max_wait`` 秒、或其等待期间播放
+      通道已被放行 ≥ ``batch_max_burst`` 次时，该批处理请求升级为
+      最高优先（老化），保证批处理持续有进展；
+    - 间隔：请求开始时刻与上次开始时刻的间距按本请求通道取
+      （播放 ``playback_interval``、批处理 ``batch_interval``）；
+    - 总量封顶：任意 ``window`` 秒窗口内请求开始数 ≤
+      ``ceil(window / batch_interval) + burst``，播放插队只改变顺序、
+      不突破批处理口径的总请求率（仅允许小额突发额度）。
+
+    事件循环感知：同一实例被不同事件循环共用时自动重建同步状态
+    （与 RateLimiter / 光鸭客户端锁的既有处理一致）。
+    """
+
+    def __init__(
+        self,
+        batch_interval: float = 0.35,
+        playback_interval: float = 0.1,
+        *,
+        batch_max_wait: float = 2.0,
+        batch_max_burst: int = 4,
+        window: float = 10.0,
+        burst: int = 4,
+    ) -> None:
+        self.batch_interval = max(0.0, float(batch_interval))
+        self.playback_interval = max(0.0, float(playback_interval))
+        self.batch_max_wait = max(0.0, float(batch_max_wait))
+        self.batch_max_burst = max(1, int(batch_max_burst))
+        self.window = max(0.0, float(window))
+        self.burst = max(0, int(burst))
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._cond: asyncio.Condition | None = None
+        self._busy = False
+        self._seq = 0
+        # 等待票据：(priority, seq, enqueued_at, playback_grants_at_enqueue)
+        self._waiters: list[tuple[int, int, float, int]] = []
+        self._playback_grants = 0
+        self._last_start = 0.0
+        self._starts: list[float] = []
+
+    # -- 内部 -------------------------------------------------------------
+    def _ensure_loop(self) -> asyncio.Condition:
+        loop = asyncio.get_running_loop()
+        if self._cond is None or self._loop is not loop:
+            self._loop = loop
+            self._cond = asyncio.Condition()
+            self._busy = False
+            self._waiters = []
+        return self._cond
+
+    def _window_cap(self) -> int:
+        if self.window <= 0 or self.batch_interval <= 0:
+            return 0  # 0 = 不封顶
+        import math
+
+        return math.ceil(self.window / self.batch_interval) + self.burst
+
+    def _spacing_wait(self, priority: int, now: float) -> float:
+        """距可开始执行的等待秒数（间隔 + 窗口封顶取大）。"""
+        interval = (self.playback_interval if priority == PRIORITY_PLAYBACK
+                    else self.batch_interval)
+        wait = 0.0
+        if self._last_start > 0 and interval > 0:
+            wait = max(wait, self._last_start + interval - now)
+        cap = self._window_cap()
+        if cap > 0:
+            cutoff = now - self.window
+            recent = [t for t in self._starts if t > cutoff]
+            self._starts = recent
+            if len(recent) >= cap:
+                wait = max(wait, recent[0] + self.window - now)
+        return wait
+
+    def _chosen(self, now: float) -> tuple[int, int, float, int] | None:
+        """选下一个放行的票据：老化批处理 > 播放 > 批处理（各 FIFO）。"""
+        if not self._waiters:
+            return None
+        boosted = [
+            w for w in self._waiters
+            if w[0] == PRIORITY_BATCH and (
+                now - w[2] >= self.batch_max_wait
+                or self._playback_grants - w[3] >= self.batch_max_burst
+            )
+        ]
+        if boosted:
+            return min(boosted, key=lambda w: w[1])
+        playback = [w for w in self._waiters if w[0] == PRIORITY_PLAYBACK]
+        if playback:
+            return min(playback, key=lambda w: w[1])
+        return min(self._waiters, key=lambda w: w[1])
+
+    async def acquire(self, priority: int = PRIORITY_BATCH) -> None:
+        """等待放行并占用执行槽（含间隔等待）；须与 release 配对。"""
+        cond = self._ensure_loop()
+        priority = (PRIORITY_PLAYBACK if int(priority) == PRIORITY_PLAYBACK
+                    else PRIORITY_BATCH)
+        async with cond:
+            self._seq += 1
+            ticket = (priority, self._seq, time.monotonic(),
+                      self._playback_grants)
+            self._waiters.append(ticket)
+            try:
+                while True:
+                    now = time.monotonic()
+                    if not self._busy and self._chosen(now) is ticket:
+                        wait = self._spacing_wait(priority, now)
+                        if wait <= 1e-6:
+                            break
+                        # 间隔未到：释放条件锁睡一小段再复查（期间
+                        # 更高优先票据可改选，但间隔按本票据通道计，
+                        # 复查时重新选票保证播放仍可插队）。
+                        try:
+                            await asyncio.wait_for(
+                                cond.wait(), timeout=min(wait, 0.05))
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        pass
+            except BaseException:
+                if ticket in self._waiters:
+                    self._waiters.remove(ticket)
+                cond.notify_all()
+                raise
+            self._waiters.remove(ticket)
+            self._busy = True
+            if priority == PRIORITY_PLAYBACK:
+                self._playback_grants += 1
+            now = time.monotonic()
+            self._last_start = now
+            self._starts.append(now)
+
+    async def release(self) -> None:
+        cond = self._ensure_loop()
+        async with cond:
+            self._busy = False
+            cond.notify_all()
+
+    async def run(self, coro_factory, priority: int = PRIORITY_BATCH):
+        """占用执行槽运行 ``coro_factory()`` 并返回其结果。"""
+        await self.acquire(priority)
+        try:
+            return await coro_factory()
+        finally:
+            await self.release()
+
+
 class RateLimiter:
     """异步最小间隔限速器：两次 ``acquire`` 之间至少间隔 ``min_interval`` 秒。
 

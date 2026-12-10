@@ -50,9 +50,53 @@ except Exception:  # pragma: no cover
 
 
 try:
-    from .common import AccountStatus, FileEntry, QRSession, RateLimiter, TransferResult  # type: ignore
+    from .common import (  # type: ignore
+        PRIORITY_BATCH,
+        PRIORITY_PLAYBACK,
+        AccountStatus,
+        FileEntry,
+        PrioritySerialGate,
+        QRSession,
+        RateLimiter,
+        TransferResult,
+    )
 except Exception:  # pragma: no cover - 核心层未就绪时的兜底（字段与契约一致）
     from dataclasses import dataclass, field
+
+    PRIORITY_PLAYBACK = 0
+    PRIORITY_BATCH = 1
+
+    class PrioritySerialGate:  # type: ignore[no-redef]
+        """兜底实现：退化为串行锁 + 间隔（无优先级）。"""
+
+        def __init__(self, batch_interval: float = 0.35,
+                     playback_interval: float = 0.1, **_kw: Any) -> None:
+            self.batch_interval = max(0.0, float(batch_interval))
+            self._last = 0.0
+            self._lock: asyncio.Lock | None = None
+            self._lock_loop: Any = None
+
+        async def acquire(self, priority: int = PRIORITY_BATCH) -> None:
+            loop = asyncio.get_running_loop()
+            if self._lock is None or self._lock_loop is not loop:
+                self._lock = asyncio.Lock()
+                self._lock_loop = loop
+            await self._lock.acquire()
+            wait = self._last + self.batch_interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last = time.monotonic()
+
+        async def release(self) -> None:
+            if self._lock is not None and self._lock.locked():
+                self._lock.release()
+
+        async def run(self, coro_factory, priority: int = PRIORITY_BATCH):
+            await self.acquire(priority)
+            try:
+                return await coro_factory()
+            finally:
+                await self.release()
 
     @dataclass
     class FileEntry:  # type: ignore[no-redef]
@@ -356,6 +400,13 @@ class GuangyaClient:
         # 与 Tesee 专属线程循环（转存/订阅）共用，asyncio.Lock 跨循环
         # 竞争会抛 "bound to a different event loop"。
         self._locks: dict[str, tuple[Any, asyncio.Lock]] = {}
+        # 请求门：串行 + 双通道优先级。播放直链解析插队于扫描列举
+        # 之前；批处理防饿死与总量封顶见 PrioritySerialGate。
+        self._gate = PrioritySerialGate(
+            batch_interval=_sget_float(settings, "guangya_min_interval_sec", 0.35),
+            playback_interval=_sget_float(
+                settings, "guangya_playback_min_interval_sec", 0.1),
+        )
         self._limiter = RateLimiter(_sget_float(settings, "guangya_min_interval_sec", 0.35))
         # access_token 内存缓存：避免每次请求都读设置（解密）；
         # 最长缓存 60 秒，外部改写令牌后至多 60 秒内生效，
@@ -509,10 +560,15 @@ class GuangyaClient:
 
     # -- HTTP 基础 --------------------------------------------------------
     async def _raw_request(self, method: str, url: str, *, json_body: dict | None = None,
-                           headers: dict | None = None) -> httpx.Response:
-        """全局串行 + 节流；仅 ConnectError 退避重试（0.5/1/2 秒，共 4 次）。"""
-        async with self._serial_lock:
-            await self._limiter.acquire()
+                           headers: dict | None = None,
+                           priority: int = PRIORITY_BATCH) -> httpx.Response:
+        """经优先级门串行执行；仅 ConnectError 退避重试（0.5/1/2 秒，共 4 次）。
+
+        播放路径（direct_url 等）传 PRIORITY_PLAYBACK 插队于扫描
+        列举之前；重试退避在门内等待（与旧串行锁语义一致）。
+        """
+        await self._gate.acquire(priority)
+        try:
             last_exc: Exception | None = None
             for attempt in range(4):
                 try:
@@ -526,6 +582,8 @@ class GuangyaClient:
                 except httpx.HTTPError:
                     raise _err("network", "光鸭网络请求失败")
             raise _err("network", "光鸭连接失败（已重试）") from last_exc
+        finally:
+            await self._gate.release()
 
     @staticmethod
     def _retry_after(response: httpx.Response) -> str:
@@ -533,17 +591,20 @@ class GuangyaClient:
         return f"，Retry-After: {value} 秒" if value else ""
 
     async def _api_post(self, path: str, body: dict, *, auth: bool = True, anonymous: bool = False,
-                        allow_codes: set[int] | None = None, retry_auth: bool = True) -> dict:
+                        allow_codes: set[int] | None = None, retry_auth: bool = True,
+                        priority: int = PRIORITY_BATCH) -> dict:
         url = f"{API_HOST}{path}"
         response = await self._raw_request("POST", url, json_body=body,
-                                           headers=self._file_headers(auth=auth, anonymous=anonymous))
+                                           headers=self._file_headers(auth=auth, anonymous=anonymous),
+                                           priority=priority)
         if response.status_code == 429:
             raise _err("throttle", f"光鸭请求过于频繁（429）{self._retry_after(response)}",
                        status_code=429)
         if response.status_code in (401, 403) and auth and not anonymous and retry_auth:
-            await self.refresh_token()
+            await self.refresh_token(priority)
             return await self._api_post(path, body, auth=auth, anonymous=anonymous,
-                                        allow_codes=allow_codes, retry_auth=False)
+                                        allow_codes=allow_codes, retry_auth=False,
+                                        priority=priority)
         if response.status_code >= 500:
             raise _err("network", f"光鸭服务异常（HTTP {response.status_code}）",
                        status_code=response.status_code)
@@ -569,12 +630,13 @@ class GuangyaClient:
         return payload
 
     async def _account_post(self, path: str, body: dict, sdk_version: str = "9.1.3",
-                            extra_headers: dict | None = None) -> tuple[int, dict]:
+                            extra_headers: dict | None = None,
+                            priority: int = PRIORITY_BATCH) -> tuple[int, dict]:
         headers = self._account_headers(sdk_version)
         if extra_headers:
             headers.update(extra_headers)
         response = await self._raw_request("POST", f"{ACCOUNT_HOST}{path}", json_body=body,
-                                           headers=headers)
+                                           headers=headers, priority=priority)
         if response.status_code == 429:
             raise _err("throttle", f"光鸭账号接口限流（429）{self._retry_after(response)}",
                        status_code=429)
@@ -733,7 +795,7 @@ class GuangyaClient:
         self._sms_sessions.pop(str(session_id), None)
         return {"ok": True, "message": "光鸭短信登录成功"}
 
-    async def refresh_token(self) -> str:
+    async def refresh_token(self, priority: int = PRIORITY_BATCH) -> str:
         """单飞刷新 access_token；轮换的 refresh_token 非空时覆盖保存。"""
         async with self._refresh_lock:
             refresh = self._refresh_token_value()
@@ -742,7 +804,7 @@ class GuangyaClient:
             status_code, payload = await self._account_post(
                 "/v1/auth/token",
                 {"client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh},
-                sdk_version="9.0.2")
+                sdk_version="9.0.2", priority=priority)
             access_token = str(payload.get("access_token") or "")
             if status_code == 200 and access_token:
                 rotated = str(payload.get("refresh_token") or "")
@@ -753,7 +815,7 @@ class GuangyaClient:
                 raise _err("auth", "光鸭登录已失效，请重新扫码登录", status_code=status_code)
             raise _err("network", "光鸭令牌刷新失败，请稍后重试", status_code=status_code)
 
-    async def ensure_token(self) -> str:
+    async def ensure_token(self, priority: int = PRIORITY_BATCH) -> str:
         """确保 access_token 可用：过期前 5 分钟主动刷新。
 
         令牌有效时走内存缓存快路径（60 秒内不重读设置）；刷新
@@ -764,10 +826,10 @@ class GuangyaClient:
             expires_at = self._token_expires_at()
             if not expires_at or expires_at - time.time() > 300:
                 return access
-            return await self.refresh_token()
+            return await self.refresh_token(priority)
         if not self._refresh_token_value():
             raise _err("not_configured", "光鸭尚未登录，请先扫码登录")
-        return await self.refresh_token()
+        return await self.refresh_token(priority)
 
     # -- 分享（匿名） -------------------------------------------------------
     async def _share_summary(self, share_id: str) -> bool:
@@ -842,26 +904,30 @@ class GuangyaClient:
 
     async def list_dir_page(
         self, parent_id: str = "", page: int = 0, page_size: int = 100,
+        priority: int = PRIORITY_BATCH,
     ) -> tuple[list[FileEntry], int]:
         """列个人盘目录单页：返回 (条目, 总数)。供按名查找时早停分页。"""
-        await self.ensure_token()
+        await self.ensure_token(priority)
         parent = self._normalize_parent(parent_id)
         payload = await self._api_post(
             "/userres/v1/file/get_file_list",
             {"parentId": parent, "page": int(page), "pageSize": int(page_size),
-             "orderBy": 3, "sortType": 1, "clientId": CLIENT_ID})
+             "orderBy": 3, "sortType": 1, "clientId": CLIENT_ID},
+            priority=priority)
         items = _extract_list(payload)
         entries = [_entry_from_own(item, parent) for item in items]
         total = _as_int(_first(payload.get("data") or {}, "total", default=0), 0)
         return entries, total
 
-    async def list_dir(self, parent_id: str = "") -> list[FileEntry]:
+    async def list_dir(self, parent_id: str = "",
+                       priority: int = PRIORITY_BATCH) -> list[FileEntry]:
         """列个人盘目录（page 从 0 起，聚合全部分页）。"""
         entries: list[FileEntry] = []
         page = 0
         page_size = 100
         while True:
-            batch, total = await self.list_dir_page(parent_id, page, page_size)
+            batch, total = await self.list_dir_page(
+                parent_id, page, page_size, priority)
             entries.extend(batch)
             if len(batch) < page_size or (total and len(entries) >= total):
                 break
@@ -870,7 +936,8 @@ class GuangyaClient:
                 break
         return entries
 
-    async def direct_url(self, file_id: str) -> tuple[str, float | None]:
+    async def direct_url(self, file_id: str,
+                         priority: int = PRIORITY_PLAYBACK) -> tuple[str, float | None]:
         """取文件下载直链（播放 302 用）：返回 (url, 建议缓存秒数)。
 
         ``POST /nd.bizuserres.s/v1/get_res_download_url``，直链在
@@ -878,9 +945,10 @@ class GuangyaClient:
         ``data.urlDuration`` 秒，缓存取其减 300 秒安全余量。
         令牌经 ensure_token 统一刷新（与转存共用同一会话）。
         """
-        await self.ensure_token()
+        await self.ensure_token(priority)
         payload = await self._api_post(
-            "/nd.bizuserres.s/v1/get_res_download_url", {"fileId": str(file_id or "")})
+            "/nd.bizuserres.s/v1/get_res_download_url", {"fileId": str(file_id or "")},
+            priority=priority)
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         url = str(_first(data, "signedURL", "downloadURL", "url", default="") or "")
         if not url.startswith(("http://", "https://")):
@@ -979,7 +1047,7 @@ class GuangyaClient:
     async def download_text(self, file_id: str,
                             max_bytes: int = 65536) -> str:
         """下载小文本文件内容（STRM 等）：取直链后 GET，截断到 max_bytes。"""
-        url, _ttl = await self.direct_url(file_id)
+        url, _ttl = await self.direct_url(file_id, priority=PRIORITY_BATCH)
         response = await self._raw_request("GET", url)
         if response.status_code >= 400:
             raise _err("network",

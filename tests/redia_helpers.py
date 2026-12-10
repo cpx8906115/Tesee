@@ -1,6 +1,6 @@
 """播放（redia）测试共享 fixtures：临时 DB/设置、假网盘、假 Emby。
 
-由旧版播放服务测试移植：构造方式适配 Tesee 的
+由 MyRedia tests/conftest.py 移植：构造方式适配 Tesee 的
 Database/SettingsStore 与 app.redia 子包路径。
 """
 

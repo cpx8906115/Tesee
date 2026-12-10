@@ -1,4 +1,4 @@
-"""媒体服务端网页端与设置中心集成测试（v1.3.0）。
+"""媒体服务端网页端与设置中心集成测试（v1.3.1）。
 
 覆盖：设置中心「媒体服务端（自建）」分组保存、媒体库/媒体用户 CRUD、
 扫描触发、Emby 数据迁移预检/导入报告、/media 首页/库/详情/播放页、
@@ -383,7 +383,9 @@ def test_settings_api_key_lifecycle(app, client):
     assert resp.status_code == 303
     assert app.state.db.ms_api_key_valid(raw_key) is None
     html3 = client.get("/settings").text
-    assert "已吊销" in html3
+    # 吊销即删除：列表不再展示已吊销 Key
+    assert "已吊销" not in html3
+    assert app.state.db.ms_list_api_keys() == []
 
 
 # ---------------------------------------------------------------------------
@@ -640,4 +642,4 @@ def test_sidebar_media_entries_and_static_version(client):
     assert "媒体库" in html and "媒体服务端设置" in html
     assert f"/static/app.css?v={STATIC_VERSION}" in html
     assert f"/static/app.js?v={STATIC_VERSION}" in html
-    assert 'data-app-version="1.3.0"' in html
+    assert 'data-app-version="1.3.1"' in html

@@ -866,8 +866,10 @@ def test_rate_limit_sleeps_between_requests():
     )
     client.check_login()
     client.check_login()
+    # check_login 走播放通道：间隔为 playback_min_interval（0.15），
+    # 批处理通道间隔（min_interval=0.3）见 test_playback_priority。
     assert len(clock.sleeps) == 1
-    assert clock.sleeps[0] == pytest.approx(0.3)
+    assert clock.sleeps[0] == pytest.approx(0.15)
 
 
 def test_retry_on_401_then_success():

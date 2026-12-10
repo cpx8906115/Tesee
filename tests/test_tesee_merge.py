@@ -58,7 +58,7 @@ def env(tmp_path):
 # 解锁门控语义
 # ----------------------------------------------------------------------
 class FakeHDHaven:
-    """命中一条需解锁候选的假 HDHaven 客户端（积分 100，解锁扣 5）。"""
+    """命中一条需解锁候选的假 积分资源站 客户端（积分 100，解锁扣 5）。"""
 
     def __init__(self):
         self.unlocks = 0
@@ -95,7 +95,7 @@ class FakeGuangya:
 
 
 def _gating_run(db, settings, **gates):
-    """建一条订阅并跑一轮 SubsEngine（假 HDHaven 命中候选）。"""
+    """建一条订阅并跑一轮 SubsEngine（假 积分资源站 命中候选）。"""
     for key, value in gates.items():
         settings.set(key, value)
     rule_id = models.create_rule(
@@ -209,7 +209,7 @@ def _p115_transport(state: dict):
         if path == "/files":
             cid = params.get("cid", "0")
             if cid == "0":
-                items = [{"cid": "100", "n": "Tesee", "fc": 0}]
+                items = [{"cid": "100", "n": "MyHaven", "fc": 0}]
             elif state.get("received"):
                 items = [{"fid": "n1", "n": "movie.mkv", "s": 100, "fc": 1, "sha1": "abc"}]
             else:
@@ -265,7 +265,7 @@ def test_p115_adapter_and_sync_client_share_one_session(env):
     assert sso_calls and sso_calls[-1]["headers"].get("Cookie") == cookie
 
     # 同一会话下同步客户端转存幂等命中（适配层已转存的文件可见）
-    again = sync.transfer_share("swnd82q3zx1", "ua89", "Tesee")
+    again = sync.transfer_share("swnd82q3zx1", "ua89", "MyHaven")
     assert again["ok"] is True and again["status"] == "exists"
     sync_cookies = {
         c["headers"].get("Cookie") for c in state["calls"]

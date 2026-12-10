@@ -368,7 +368,7 @@ async def test_poll_unprocessed_states_trigger(at_db, at_settings, tmp_path):
 
 
 async def test_poll_api_signature_115(at_db, at_settings, tmp_path, monkeypatch):
-    """CD2 撤除后 115 任务轮询签名走 API 列举 incoming（挂载目录不存在）。"""
+    """CD2 撤除后 115 任务轮询签名走 API 列举 Tesee（挂载目录不存在）。"""
     from app.tesee.clients import p115 as p115_mod
     from app.tesee.clients.common import FileEntry
 
@@ -392,7 +392,7 @@ async def test_poll_api_signature_115(at_db, at_settings, tmp_path, monkeypatch)
         watch_dir="/CloudNAS/115open/incoming", interval=5)
     runner = FakeRunner()
     coord = ArchiveTriggerCoordinator(at_db, at_settings, runner=runner)
-    # incoming 为空：只记基线
+    # Tesee 为空：只记基线
     assert await coord.poll_tick() == []
     # API 列举出现新文件：触发
     entries.append(FileEntry(

@@ -60,24 +60,44 @@ class DriveEntry:
     pickcode: str = ""
 
 
+from ...tesee.clients.common import (
+    PRIORITY_BATCH,
+    PRIORITY_PLAYBACK,
+    PrioritySerialGate,
+)
+
+__all__ = [
+    "PRIORITY_BATCH",
+    "PRIORITY_PLAYBACK",
+    "DirectUrl",
+    "DriveClient",
+    "DriveEntry",
+    "DriveError",
+    "FileRef",
+    "SerialThrottle",
+    "split_cloud_path",
+]
+
+
 class SerialThrottle:
-    """串行 + 最小间隔：所有网盘请求排队执行，相邻请求至少间隔 N 秒。"""
+    """串行 + 双通道优先级：播放请求插队、批处理防饿死、总量封顶。
 
-    def __init__(self, min_interval: float = 0.35) -> None:
+    旧签名 ``run(factory)`` 兼容（默认批处理通道）；播放路径传
+    ``priority=PRIORITY_PLAYBACK`` 走播放通道（间隔更短、优先放行）。
+    机制见 :class:`PrioritySerialGate`。
+    """
+
+    def __init__(self, min_interval: float = 0.35,
+                 playback_interval: float = 0.15) -> None:
         self.min_interval = max(0.0, float(min_interval))
-        self._lock = asyncio.Lock()
-        self._last = 0.0
+        self.playback_interval = max(0.0, float(playback_interval))
+        self._gate = PrioritySerialGate(
+            batch_interval=self.min_interval,
+            playback_interval=self.playback_interval,
+        )
 
-    async def run(self, coro_factory):
-        async with self._lock:
-            now = time.monotonic()
-            wait = self._last + self.min_interval - now
-            if wait > 0:
-                await asyncio.sleep(wait)
-            try:
-                return await coro_factory()
-            finally:
-                self._last = time.monotonic()
+    async def run(self, coro_factory, priority: int = PRIORITY_BATCH):
+        return await self._gate.run(coro_factory, priority)
 
 
 class DriveClient(Protocol):
@@ -85,10 +105,42 @@ class DriveClient(Protocol):
 
     async def check_login(self) -> dict: ...
     async def list_root(self) -> list[DriveEntry]: ...
-    async def resolve(self, cloud_path: str) -> FileRef: ...
-    async def direct_url(self, ref: FileRef, ua: str = "") -> DirectUrl: ...
+    async def resolve(self, cloud_path: str,
+                      priority: int = PRIORITY_PLAYBACK) -> FileRef: ...
+    async def direct_url(self, ref: FileRef, ua: str = "",
+                         priority: int = PRIORITY_PLAYBACK) -> DirectUrl: ...
 
 
 def split_cloud_path(cloud_path: str) -> list[str]:
     """云盘路径切段：去掉首尾斜杠与空段。"""
     return [seg for seg in str(cloud_path or "").replace("\\", "/").split("/") if seg]
+
+
+_priority_support_cache: dict[int, bool] = {}
+
+
+def accepts_priority(fn: Any) -> bool:
+    """目标可调用对象是否接受 ``priority`` 关键字（测试替身兼容）。"""
+    key = id(fn)
+    cached = _priority_support_cache.get(key)
+    if cached is not None:
+        return cached
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+        ok = "priority" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        ok = False
+    _priority_support_cache[key] = ok
+    return ok
+
+
+async def call_with_priority(fn: Any, *args: Any,
+                             priority: int = PRIORITY_PLAYBACK,
+                             **kwargs: Any) -> Any:
+    """调用异步函数：其签名支持 priority 时透传，否则不传（替身兼容）。"""
+    if accepts_priority(fn):
+        return await fn(*args, priority=priority, **kwargs)
+    return await fn(*args, **kwargs)

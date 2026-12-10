@@ -8,6 +8,64 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.1] - 2026-12-10
+
+### Fixed / 修复
+
+- **Playback cold-start latency.** Drive requests now go through a
+  playback priority lane: stream resolution preempts batch work
+  (scans, backfills) while overall request rates stay capped, so a
+  cold start no longer queues behind library scans. Guangya scan
+  results now map video files to their `.strm` logical paths and
+  record direct-link file IDs, so Guangya playback resolves in one
+  request instead of walking directories per play; duplicate
+  entries from the old mapping are merged. The Guangya directory
+  snapshot reuse window for entries without version signals is now
+  24 hours (was 1 hour, shorter than the scan interval, which
+  forced full relists every round).
+- **Database lock stalls.** SQLite `busy_timeout` raised from 5s to
+  30s, and direct-link cache writes are now asynchronous and
+  non-blocking (a failed cache read is treated as a miss), so batch
+  writers can no longer stall playback resolution.
+- **Client IP trust boundary.** Forwarding headers
+  (`CF-Connecting-IP`, `X-Forwarded-For`) are now trusted only when
+  the direct peer is loopback or a private-network proxy. With
+  direct public exposure, spoofed forwarding headers previously
+  let callers rotate their apparent IP and bypass the login
+  lockout.
+- **Settings and dashboard cleanup.** The login-session section is
+  removed from the settings centre (changing the password still
+  signs out other sessions); revoking an API key now deletes the
+  record instead of leaving revoked rows in the list; the obsolete
+  Emby extraction card and the tunnel status card are removed from
+  the dashboard, and intentionally stopped containers listed in
+  `system_known_stopped_containers` no longer count as anomalies
+  (the CPU-cap total now sums running containers only).
+- **CI test stability.** A timing-sensitive discover-to-subscribe
+  test now polls with a wider window, removing an intermittent CI
+  failure.
+
+- **播放冷起播延迟。** 网盘请求新增播放优先级通道：播放取链
+  优先于扫描、回填等批处理，总量请求率仍封顶，冷起播不再排在
+  媒体库扫描后面。光鸭扫描结果现在把视频文件映射为同名 `.strm`
+  逻辑路径并记录直链文件 ID，光鸭播放一次请求即可取链，不再
+  逐段翻目录；旧映射产生的重复条目已合并。光鸭目录快照对无
+  版本信号条目的复用窗口由 1 小时改为 24 小时（原窗口短于扫描
+  间隔，导致每轮全量重列）。
+- **数据库锁阻塞。** SQLite `busy_timeout` 由 5 秒提高到 30 秒，
+  直链缓存写入改为异步非阻塞（缓存读失败按未命中处理），批处理
+  写库不再拖慢播放解析。
+- **客户端 IP 信任边界。** 转发头（`CF-Connecting-IP`、
+  `X-Forwarded-For`）现在仅当直连对端为回环或内网代理时才
+  采信。公网直连时伪造转发头此前可轮换表观 IP、绕过登录锁定。
+- **设置与仪表盘清理。** 设置中心删除登录会话栏（改密码仍自动
+  踢下线其他会话）；吊销 API Key 改为直接删除记录，不再在列表
+  留下已吊销行；仪表盘删除已过时的 Emby 提取卡与隧道状态卡，
+  `system_known_stopped_containers` 中有意停用的容器不再计入
+  异常（CPU 上限合计只统计运行中的容器）。
+- **CI 测试稳定性。** 一个时序敏感的发现页订阅测试放宽轮询
+  窗口，消除 CI 偶发失败。
+
 ## [1.3.0] - 2026-12-10
 
 ### Added / 新增

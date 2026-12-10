@@ -313,7 +313,7 @@ async def test_snapshot_zero_utime_new_dir_discovered(tmp_path):
 
 
 async def test_snapshot_zero_utime_ttl_relist(tmp_path):
-    """utime=0：快照超 1 小时短 TTL 后全部重列；TTL 内签名复用。"""
+    """utime=0：快照超 24 小时 TTL 后全部重列；TTL 内签名复用。"""
     client = ZeroUtimeFakeGuangyaClient(gy_spec())
     store = make_store(tmp_path)
     library = {"id": 1, "name": "电影", "path": "/media/光鸭云盘/电影"}
@@ -327,7 +327,7 @@ async def test_snapshot_zero_utime_ttl_relist(tmp_path):
     assert within.cache_hits == 3
     expired = await list_guangya_library(
         client, library, "/media/光鸭云盘", snapshot_store=store,
-        now=t0 + 3601)
+        now=t0 + 24 * 3600 + 1)
     # resolve 缓存仍在（30 天）：根 1 + 3 片目录重列
     assert expired.request_count == 4
     assert expired.cache_hits == 0
@@ -458,6 +458,32 @@ async def test_pipeline_mount_root_upserted_before_gy_listing(
     assert pipe_db.ms_count_items(lib_id) == 4
     status = runtime.scan_status()["libraries"][str(lib_id)]
     assert status["status"] == "done"
+
+
+async def test_pipeline_gy_video_files_map_to_strm_with_cloud_id(
+        pipe_db, pipe_settings, tmp_path):
+    """光鸭云端是视频文件：映射为同 stem .strm 逻辑路径入库，
+    cloud_file_id 填视频 file_id、source 合成为 CloudNAS 路径。"""
+    rootgy = "/media/光鸭云盘/电影"
+    lib_id = pipe_db.ms_create_library({
+        "name": "电影", "root_paths": [rootgy], "lib_type": "movies"})
+    runtime = MediaServerRuntime(
+        pipe_db, pipe_settings, tmp_path / "data",
+        download_images=False)
+    client = UtimeFakeGuangyaClient({"media": {"电影": {
+        "片V {tmdb-301}": {"片V {tmdb-301}.mkv": ("f-v", 5000, "")},
+    }}})
+    runtime._guangya_client = lambda: client  # noqa: SLF001
+    report = await runtime._scan_coro(lib_id)
+    assert report["status"] == "done"
+    rows = pipe_db.query_all(
+        "SELECT path, source_path, cloud_file_id FROM ms_items "
+        "WHERE library_id=?", (lib_id,))
+    assert len(rows) == 1
+    assert rows[0]["path"] == f"{rootgy}/片V {{tmdb-301}}/片V {{tmdb-301}}.strm"
+    assert rows[0]["cloud_file_id"] == "f-v"
+    assert rows[0]["source_path"] == \
+        "/CloudNAS/光鸭云盘/media/电影/片V {tmdb-301}/片V {tmdb-301}.mkv"
 
 
 async def test_pipeline_gy_failure_isolated(pipe_db, pipe_settings,

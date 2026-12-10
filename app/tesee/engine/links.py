@@ -358,7 +358,7 @@ def parse_share_links(text: str | None, hrefs: list[str] | None = None) -> list[
 
 
 # ----------------------------------------------------------------------
-# 积分资源站直达目标识别
+# 积分资源站（OPENAPI）直达目标识别
 # ----------------------------------------------------------------------
 _SLUG_UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -376,7 +376,7 @@ _HD_HAVEN_HOST_RE = re.compile(r"(?:^|\.)hdhaven\.com$", re.IGNORECASE)
 
 @dataclass
 class HDHavenTarget:
-    """一个 HDHaven 直达转存目标（slug 直达或 TMDB 帖子文本）。"""
+    """一个 积分资源站 直达转存目标（slug 直达或 TMDB 帖子文本）。"""
 
     slug: str = ""
     tmdb_id: str = ""
@@ -400,7 +400,7 @@ def _slug_from_text(fragment: str) -> str:
 
 
 def _slug_from_hdhaven_url(url: str) -> str:
-    """从 HDHaven URL 的路径/查询中宽容提取 slug 候选。"""
+    """从 积分资源站 URL 的路径/查询中宽容提取 slug 候选。"""
     try:
         parts = urlsplit(url if "://" in url else f"https://{url}")
     except ValueError:
@@ -467,10 +467,10 @@ def _quality_hints_from_text(text: str) -> tuple[str, ...]:
 def parse_hdhaven_targets(
     text: str | None, hrefs: list[str] | None = None
 ) -> list[HDHavenTarget]:
-    """识别 HDHaven 资源页 URL / 裸 slug / 帖子文本，产出直达目标。
+    """识别 积分资源站 资源页 URL / 裸 slug / 帖子文本，产出直达目标。
 
     与 :func:`parse_share_links` 并列使用：直达分享链接仍走原解析，
-    本函数只认 HDHaven 目标（slug 或 TMDB 帖子）。
+    本函数只认 积分资源站 目标（slug 或 TMDB 帖子）。
     """
     body = "" if text is None else str(text)
     results: dict[tuple[str, str], HDHavenTarget] = {}
@@ -494,7 +494,7 @@ def parse_hdhaven_targets(
     quality = _quality_hints_from_text(body)
     title_hint = _title_hint_from_text(body)
 
-    # a. HDHaven 资源页 URL（正文与 href）
+    # a. 积分资源站 资源页 URL（正文与 href）
     urls: list[str] = [m.group(0) for m in _HTTP_TOKEN_RE.finditer(body)]
     urls += [str(h) for h in (hrefs or []) if h]
     for raw_url in urls:

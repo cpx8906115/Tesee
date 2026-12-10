@@ -22,7 +22,7 @@
         <select name="media_auto_scan_hours">
           {% for h in ms_auto_scan_choices %}<option value="{{ h }}" {% if ms_auto_scan_hours == h %}selected{% endif %}>{% if h == 0 %}关闭{% else %}每 {{ h }} 小时{% endif %}</option>{% endfor %}
         </select>
-        <span class="hint">定时增量扫描全部媒体库（系统负载过高时自动跳过本轮）。上次自动扫描：{{ ms_auto_scan_last }}{% if ms_auto_scan_next_at %}；下次：{{ ms_auto_scan_next_at }}{% endif %}。外部系统也可通过下方 API Key 调用刷新通知即时触发扫描。</span>
+        <span class="hint">定时增量扫描全部媒体库（系统负载过高时自动跳过本轮）。上次自动扫描：{{ ms_auto_scan_last }}{% if ms_auto_scan_next_at %}；下次：{{ ms_auto_scan_next_at }}{% endif %}。外部系统（下载整理工具/既有归档工具）也可通过下方 API Key 调用刷新通知即时触发扫描。</span>
       </label>
       <label data-search="media_image_size_mode 图片尺寸 缩图 海报 剧照 原图 省空间">图片尺寸模式
         <select name="media_image_size_mode">
@@ -226,8 +226,8 @@
     <div class="btn-row"><button class="btn btn-primary" type="submit">添加媒体用户</button></div>
   </form>
 
-  <h3 data-search="API Key api_key 刷新通知">API Key</h3>
-  <p class="muted small">供外部系统调用本服务端的刷新通知接口（<code>POST /Library/Refresh</code>、<code>POST /Library/Media/Updated</code>）触发自动扫描。生成时明文只显示一次，库中只存哈希；吊销后立即失效。</p>
+  <h3 data-search="API Key api_key 刷新通知 下载整理工具 既有归档工具">API Key</h3>
+  <p class="muted small">供外部系统（下载整理工具、既有归档工具 等）调用本服务端的刷新通知接口（<code>POST /Library/Refresh</code>、<code>POST /Library/Media/Updated</code>）触发自动扫描。生成时明文只显示一次，库中只存哈希；吊销后立即失效。</p>
   {% if ms_new_api_key %}
   <div class="flash flash-ok" role="status">API Key「{{ ms_new_api_key.name }}」已生成，明文仅此一次显示，请立即复制保存：<br><code>{{ ms_new_api_key.key }}</code></div>
   {% endif %}
@@ -249,11 +249,11 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">尚无 API Key。生成后在外部系统的媒体服务器配置中填入即可。</p>
+  <p class="muted">尚无 API Key。生成后在 下载整理工具/既有归档工具 的媒体服务器配置中填入即可。</p>
   {% endif %}
   <form method="post" action="/settings/media-server/api-keys" class="form">
     <div class="form-grid">
-      <label data-search="新 API Key 名称">名称<input name="name" placeholder="如：外部工具" required></label>
+      <label data-search="新 API Key 名称">名称<input name="name" placeholder="如：下载整理工具" required></label>
     </div>
     <div class="btn-row"><button class="btn btn-primary" type="submit">生成 API Key</button></div>
   </form>

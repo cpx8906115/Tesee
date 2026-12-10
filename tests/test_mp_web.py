@@ -40,7 +40,8 @@ def client(app):
 
 
 def _wait_discover(client, query: str):
-    for _ in range(60):
+    # CI 机器较慢，后台刷新可能超过 3 秒：轮询预算放宽到约 20 秒
+    for _ in range(400):
         resp = client.get(f"/mp/discover/status?{query}")
         assert resp.status_code == 200
         if resp.json().get("ready"):

@@ -601,8 +601,8 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
     assert resp.status_code == 200
     assert "追更订阅" in resp.text
     assert "今日解锁" in resp.text
-    assert "资源站积分余额" in resp.text
-    assert "312" in resp.text  # 假 HDHaven profile 积分
+    assert "积分资源站 积分余额" in resp.text
+    assert "312" in resp.text  # 假 积分资源站 profile 积分
     assert "待转存" in resp.text
     assert "Tesee" in resp.text
     assert "MyMedia" not in resp.text
@@ -610,9 +610,9 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
 
 def test_dashboard_points_dash_when_unavailable(client, fake):
     do_setup(client)
-    # 未绑定 HDHaven：积分显示 —
+    # 未绑定 积分资源站：积分显示 —
     fake.clients["hdhaven"] = SimpleNamespace(
         status=lambda: _status(ok=False, configured=False, message="未绑定"))
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "资源站积分余额" in resp.text
+    assert "积分资源站 积分余额" in resp.text

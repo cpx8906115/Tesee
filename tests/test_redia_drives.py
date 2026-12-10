@@ -1,4 +1,4 @@
-"""播放网盘驱动：115 与光鸭的 mock 协议测试（无真实账号，旧版移植）。"""
+"""播放网盘驱动：115 与光鸭的 mock 协议测试（无真实账号，MyRedia 移植）。"""
 
 from __future__ import annotations
 

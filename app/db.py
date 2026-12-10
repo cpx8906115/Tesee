@@ -1,6 +1,6 @@
 """SQLite 存储层：settings / tasks / history / file_states。
 
-设计：
+设计（沿用 MyHaven 的模式）：
 - WAL 模式、外键开启、行以 dict 返回。
 - 复用单条长连接并用一把锁串行化，保证调度循环 + Web 请求多线程下安全；
   连接调优：cache_size=-8000（8MB 页缓存）、synchronous=NORMAL、
@@ -206,7 +206,7 @@ CREATE TABLE IF NOT EXISTS clean_runs (
     message             TEXT
 );
 
--- 播放反代相关表（字段与旧版播放服务原表逐列对齐，便于迁移脚本逐行搬运）
+-- MyRedia 融入：播放反代相关表（字段与 MyRedia 原表逐列对齐，便于迁移脚本逐行搬运）
 CREATE TABLE IF NOT EXISTS redia_servers (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT,
@@ -1265,10 +1265,10 @@ class Database:
 
     # -- 连接 ----------------------------------------------------------
     def _new_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False)
+        conn = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=30000")
         # 页缓存 8MB（负数=KB）：状态聚合数十次查询的热点页常驻内存；
         # 临时表/B-TREE 放内存，减少 /tmp 落盘（容器 /tmp 为 tmpfs 亦受益）。
         conn.execute("PRAGMA cache_size=-8000")
@@ -2254,7 +2254,7 @@ class Database:
             "DELETE FROM ms_tokens WHERE token_hash=?",
             (self._ms_token_hash(raw_token),)) > 0
 
-    # -- ms_api_keys（供外部系统调用刷新接口） ------
+    # -- ms_api_keys（供 下载整理工具/既有归档工具 等外部系统调用刷新接口） ------
     def ms_create_api_key(self, name: str) -> tuple[int, str]:
         """生成 API Key：返回 (id, 明文)；库中只存 sha256 哈希，明文仅此一次。"""
         import secrets
@@ -2267,15 +2267,19 @@ class Database:
         return int(key_id), raw
 
     def ms_list_api_keys(self) -> list[dict]:
-        """API Key 列表（不含哈希与明文）。"""
+        """API Key 列表（不含哈希与明文；只列有效 Key，已吊销不展示）。"""
         return self.query_all(
             "SELECT id, name, created_at, last_used_at, revoked "
-            "FROM ms_api_keys ORDER BY id")
+            "FROM ms_api_keys WHERE revoked=0 ORDER BY id")
 
     def ms_revoke_api_key(self, key_id: int) -> bool:
+        # 吊销即删除记录，避免已吊销 Key 在设置页堆积。
         return self.execute(
-            "UPDATE ms_api_keys SET revoked=1 WHERE id=? AND revoked=0",
+            "DELETE FROM ms_api_keys WHERE id=?",
             (int(key_id),)) > 0
+
+    def ms_purge_revoked_api_keys(self) -> int:
+        return self.execute("DELETE FROM ms_api_keys WHERE revoked=1")
 
     def ms_api_key_valid(self, raw_key: str) -> dict | None:
         """校验 API Key：命中未吊销 key 时更新 last_used_at 并返回该行。"""

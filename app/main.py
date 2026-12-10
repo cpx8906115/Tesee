@@ -3927,7 +3927,7 @@ async def tasks_delete(request: Request, task_id: int):
 
 @router.post("/api/v1/webhook/clouddrive2/file_notify")
 async def clouddrive2_file_notify(request: Request):
-    """CloudDrive2 file_notify 接收端（与既有归档工具同路径，CD2 只改 base_url）。
+    """CloudDrive2 file_notify 接收端（与 既有归档工具 同路径，CD2 只改 base_url）。
 
     无会话鉴权（AuthMiddleware 放行此路径），靠 cd2_webhook_token
     校验 authorization 头；命中任务后防抖触发归档，双跑期可转发。

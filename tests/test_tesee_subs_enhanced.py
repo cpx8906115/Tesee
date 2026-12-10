@@ -164,7 +164,7 @@ def test_candidate_scoring_prefers_better():
     assert breakdown["resolution"] == 1.0 and breakdown["subtitle"] == 1.0
     ordered = sort_by_score([(bad, "jying"), (good, "hdhaven")])
     assert ordered[0][0].slug == "good"
-    # 权重可配：来源权重拉满时资源站优先
+    # 权重可配：来源权重拉满时积分资源站优先
     ordered = sort_by_score(
         [(bad, "hdhaven"), (good, "radar")],
         weights={"resolution": 0, "subtitle": 0, "size": 0, "source": 100},

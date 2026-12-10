@@ -173,20 +173,20 @@ def test_keyboard_shortcuts(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_version_footer_and_system_card(tmp_path):
-    assert __version__ == "1.3.0"
+    assert __version__ == "1.3.1"
     init = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
-    assert '__version__ = "1.3.0"' in init
+    assert '__version__ = "1.3.1"' in init
     _app, client = _client(tmp_path)
     html = client.get("/").text
-    assert '<span class="app-version" data-app-version="1.3.0">Tesee v1.3.0</span>' in html
+    assert '<span class="app-version" data-app-version="1.3.1">Tesee v1.3.1</span>' in html
     assert 'class="site-footer"' in html
     # 系统卡 Tesee 分区版本与 __version__ 对齐（模板常量，轮询不覆盖）
-    assert '<span class="sys-value" data-app-version="1.3.0">v1.3.0</span>' in html
+    assert '<span class="sys-value" data-app-version="1.3.1">v1.3.1</span>' in html
     assert 'data-system-bind="app.version"' not in html
     # 独立页面同样显示版本
     client.post("/logout", follow_redirects=False)
     login = client.get("/login").text
-    assert "Tesee v1.3.0" in login
+    assert "Tesee v1.3.1" in login
 
 
 def test_static_version_bumped_everywhere():
@@ -287,7 +287,7 @@ def test_readmes_have_image_pull_section():
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "## 镜像拉取" in text, name
         assert "docker pull ghcr.io/cpx8906115/tesee:latest" in text, name
-        assert "docker pull ghcr.io/cpx8906115/tesee:v1.3.0" in text, name
+        assert "docker pull ghcr.io/cpx8906115/tesee:v1.3.1" in text, name
         assert "image: ghcr.io/cpx8906115/tesee:latest" in text, name
         assert "linux/amd64" in text and "linux/arm64" in text, name
-        assert "v1.3.0" in text, name
+        assert "v1.3.1" in text, name

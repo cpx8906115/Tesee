@@ -434,7 +434,7 @@ def test_landing_page_web_url_override_and_license_lock(ms_runtime):
     resp = client.get("/")
     assert resp.status_code == 200
     assert "https://example.com/media" in resp.text
-    assert "打开媒体库" in resp.text
+    assert "http://nas.example.com:8120/media" not in resp.text
 
     class DeniedLicense:
         def feature_allowed(self, feature):
@@ -450,7 +450,7 @@ def test_landing_page_web_url_override_and_license_lock(ms_runtime):
 
 
 def test_virtual_folders_endpoints(emby):
-    """外部客户端枚举媒体库用：VirtualFolders / SelectableMediaFolders。"""
+    """下载整理工具 枚举媒体库用：VirtualFolders / SelectableMediaFolders。"""
     client, runtime, admin, viewer = emby
     token = _auth(client)["AccessToken"]
     resp = client.get("/Library/VirtualFolders", headers=_headers(token))
@@ -465,7 +465,7 @@ def test_virtual_folders_endpoints(emby):
     assert resp.status_code == 200, resp.text
     selectable = resp.json()
     assert [s["Id"] for s in selectable] == [f["ItemId"] for f in folders]
-    # API Key 鉴权同样可用（外部工具走 apikey）
+    # API Key 鉴权同样可用（下载整理工具 走 apikey）
     _kid, raw = runtime.db.ms_create_api_key("mp-test")
     resp = client.get("/Library/SelectableMediaFolders",
                       headers=_headers(raw))
@@ -475,7 +475,7 @@ def test_virtual_folders_endpoints(emby):
 
 
 def test_users_query_and_items_counts(emby):
-    """外部系统同步用：Users/Query 与 Items/Counts。"""
+    """下载整理工具 同步用：Users/Query 与 Items/Counts。"""
     client, runtime, admin, viewer = emby
     token = _auth(client)["AccessToken"]
     resp = client.get("/Users/Query", headers=_headers(token))

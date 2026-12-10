@@ -22,7 +22,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .cache import DirectUrlCache
-from .drives.base import DriveClient, DriveError
+from .drives.base import (
+    PRIORITY_BATCH,
+    PRIORITY_PLAYBACK,
+    DriveClient,
+    DriveError,
+    call_with_priority,
+)
 from .drives.p115_drive import BROWSER_UA
 from .emby import EmbyClient, EmbyError, item_display_name, pick_media_source
 from .strm import (
@@ -91,6 +97,7 @@ async def resolve_source_direct_url(
     drives: dict[str, DriveClient],
     cloud_file_id: str = "",
     timeout: float | None = None,
+    priority: int = PRIORITY_PLAYBACK,
 ) -> PlayDecision:
     """共享直链解析：STRM 源路径 -> http 直出 / 网盘直链（走直链缓存）。
 
@@ -150,7 +157,9 @@ async def resolve_source_direct_url(
                                   cloud_path=mapped_cloud_path,
                                   pickcode=str(cloud_file_id),
                                   name=item_name)
-                    return await _client.direct_url(ref, effective)
+                    return await call_with_priority(
+                        _client.direct_url, ref, effective,
+                        priority=priority)
 
                 fetch = _fetch_by_pc
             else:
@@ -160,7 +169,9 @@ async def resolve_source_direct_url(
                     ref = FileRef(drive="guangya", cloud_path=source,
                                   file_id=str(cloud_file_id),
                                   name=item_name)
-                    return await _client.direct_url(ref, effective)
+                    return await call_with_priority(
+                        _client.direct_url, ref, effective,
+                        priority=priority)
 
                 fetch = _fetch_by_id
             try:
@@ -197,8 +208,10 @@ async def resolve_source_direct_url(
                             error=f"网盘 {mapped.drive} 未配置")
 
     async def _fetch():
-        ref = await drive_client.resolve(mapped.cloud_path)
-        return await drive_client.direct_url(ref, effective)
+        ref = await call_with_priority(
+            drive_client.resolve, mapped.cloud_path, priority=priority)
+        return await call_with_priority(
+            drive_client.direct_url, ref, effective, priority=priority)
 
     try:
         url, cache_hit = await cache.get_or_fetch(
@@ -284,7 +297,8 @@ class PlaybackResolver:
             next_item = await get_next(item)
             if not isinstance(next_item, dict) or not next_item:
                 return False
-            decision = await self._resolve_item(server, next_item, "", client_ua)
+            decision = await self._resolve_item(
+                server, next_item, "", client_ua, priority=PRIORITY_BATCH)
             if decision.action != "redirect" or not decision.drive \
                     or decision.drive == "http" or decision.cache_hit:
                 return False
@@ -305,7 +319,8 @@ class PlaybackResolver:
         return await self._resolve_item(server, item, media_source_id, client_ua)
 
     async def _resolve_item(self, server: dict, item: dict, media_source_id: str,
-                            client_ua: str) -> PlayDecision:
+                            client_ua: str,
+                            priority: int = PRIORITY_PLAYBACK) -> PlayDecision:
         item_name = item_display_name(item)
         source = pick_media_source(item, media_source_id)
         source_path = ""
@@ -330,4 +345,5 @@ class PlaybackResolver:
             item_name=item_name,
             cache=self.cache,
             drives=self.drives,
+            priority=priority,
         )

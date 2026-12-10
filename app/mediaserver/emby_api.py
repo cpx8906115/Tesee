@@ -4,7 +4,7 @@
 鉴权三方式：``X-Emby-Authorization``（MediaBrowser ... Token="..."）、
 ``X-Emby-Token`` / ``X-MediaBrowser-Token`` 头、``api_key`` 查询参数；
 令牌可为媒体用户令牌或 API Key（ms_api_keys，设置中心生成，供
-外部系统使用；API Key 按管理员用户上下文放行）。
+下载整理工具/既有归档工具 等外部系统使用；API Key 按管理员用户上下文放行）。
 公开端点仅 System/Info/Public、Users/Public、AuthenticateByName
 （及兼容探活的 System/Ping、Branding/Configuration、System/Endpoint）；
 其余未授权返回 401 JSON。授权位 ``media`` 未开通时全部请求 403。
@@ -482,7 +482,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
     @router.get("/Users/Query")
     async def users_query(request: Request) -> Any:
-        """Emby Users/Query：{Items, TotalRecordCount}（外部系统同步用）。"""
+        """Emby Users/Query：{Items, TotalRecordCount}（下载整理工具 同步用）。"""
         user = require_user(request)
         if isinstance(user, JSONResponse):
             return user
@@ -493,7 +493,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
     @router.get("/Items/Counts")
     async def items_counts(request: Request) -> Any:
-        """Emby Items/Counts：各类型条目计数（外部系统同步用）。"""
+        """Emby Items/Counts：各类型条目计数（下载整理工具 同步用）。"""
         user = require_user(request)
         if isinstance(user, JSONResponse):
             return user
@@ -534,7 +534,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         return {"Items": views, "TotalRecordCount": len(views),
                 "StartIndex": 0}
 
-    # -- Library folders (外部客户端枚举媒体库用) ----------------
+    # -- Library folders (下载整理工具 等客户端枚举媒体库用) ----------------
     def _virtual_folders() -> list[dict]:
         folders = []
         for library in db().ms_list_libraries():
@@ -1045,7 +1045,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
     # -- Library 刷新通知（自动扫描触发） -------------------------------------
     @router.post("/Library/Refresh")
     async def library_refresh(request: Request) -> Any:
-        """全库增量扫描（异步执行，立即 204；外部系统通知入口）。"""
+        """全库增量扫描（异步执行，立即 204；下载整理工具/既有归档工具 通知入口）。"""
         auth_error = require_refresh_auth(request)
         if auth_error is not None:
             return auth_error
@@ -1191,7 +1191,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
   <span class="status {status_class}">{status}</span>
   <p>这是 Tesee 媒体服务端（Emby 协议兼容）。请在 SenPlayer、Infuse
   或 Emby 客户端中添加此服务器地址，填入本页的域名即可登录浏览与播放。</p>
-{web_link}
+  {web_link}
 </div>
 </body>
 </html>"""

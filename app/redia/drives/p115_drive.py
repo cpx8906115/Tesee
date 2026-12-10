@@ -26,7 +26,17 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from .base import DirectUrl, DriveEntry, DriveError, FileRef, SerialThrottle, split_cloud_path
+from .base import (
+    PRIORITY_BATCH,
+    PRIORITY_PLAYBACK,
+    DirectUrl,
+    DriveEntry,
+    DriveError,
+    FileRef,
+    SerialThrottle,
+    call_with_priority,
+    split_cloud_path,
+)
 from .m115cipher import m115_decrypt, m115_encrypt
 
 BROWSER_UA = (
@@ -113,11 +123,17 @@ class P115Drive:
         self._timeout = timeout
         self._client: httpx.Client | None = None
         interval = 0.35
+        playback_interval = 0.15
         try:
             interval = max(0.3, float(settings.get("drive_min_interval_sec", "0.35")))
         except Exception:
             pass
-        self._throttle = SerialThrottle(interval)
+        try:
+            playback_interval = max(
+                0.05, float(settings.get("drive_playback_min_interval_sec", "0.15")))
+        except Exception:
+            pass
+        self._throttle = SerialThrottle(interval, playback_interval)
         self._dir_cache: dict[str, tuple[float, list[DriveEntry]]] = {}
         self._entry_cache: dict[tuple[str, str], tuple[float, DriveEntry]] = {}
         self._ref_cache: dict[str, tuple[float, FileRef]] = {}
@@ -185,10 +201,12 @@ class P115Drive:
 
     async def _request_json(self, method: str, url: str, ua: str = "",
                             params: dict | None = None,
-                            form: dict | None = None) -> dict:
+                            form: dict | None = None,
+                            priority: int = PRIORITY_PLAYBACK) -> dict:
         return await self._throttle.run(
             lambda: asyncio.to_thread(
-                self._request_json_sync, method, url, ua, params, form)
+                self._request_json_sync, method, url, ua, params, form),
+            priority,
         )
 
     # -- 账号 ----------------------------------------------------------
@@ -229,9 +247,10 @@ class P115Drive:
                 "message": _msg_of(payload) or "115 登录状态异常"}
 
     # -- 目录 ----------------------------------------------------------
-    async def _list_dir_page(self, cid: str, offset: int, limit: int) -> dict:
+    async def _list_dir_page(self, cid: str, offset: int, limit: int,
+                             priority: int = PRIORITY_PLAYBACK) -> dict:
         payload = await self._request_json(
-            "GET", _FILES_URL,
+            "GET", _FILES_URL, priority=priority,
             params={"aid": 1, "cid": str(cid), "show_dir": 1,
                     "offset": int(offset), "limit": int(limit),
                     "o": "file_name", "asc": 1, "cur": 1},
@@ -269,7 +288,8 @@ class P115Drive:
             ))
         return {"count": count, "items": items}
 
-    async def list_dir(self, cid: str) -> list[DriveEntry]:
+    async def list_dir(self, cid: str,
+                       priority: int = PRIORITY_PLAYBACK) -> list[DriveEntry]:
         key = str(cid or "0")
         cached = self._dir_cache.get(key)
         if cached and time.monotonic() - cached[0] < self.DIR_CACHE_TTL:
@@ -277,7 +297,8 @@ class P115Drive:
         items: list[DriveEntry] = []
         offset = 0
         while True:
-            page = await self._list_dir_page(cid, offset, 1000)
+            page = await call_with_priority(
+                self._list_dir_page, cid, offset, 1000, priority=priority)
             batch = page["items"]
             if not batch:
                 break
@@ -288,7 +309,8 @@ class P115Drive:
         self._dir_cache[key] = (time.monotonic(), items)
         return list(items)
 
-    async def _find_entry(self, cid: str, name: str) -> DriveEntry | None:
+    async def _find_entry(self, cid: str, name: str,
+                          priority: int = PRIORITY_PLAYBACK) -> DriveEntry | None:
         """在目录中按名找条目：缓存优先，未命中逐页找、命中即停。"""
         key = str(cid or "0")
         hit = self._entry_cache.get((key, name))
@@ -300,7 +322,8 @@ class P115Drive:
         items: list[DriveEntry] = []
         offset = 0
         while True:
-            page = await self._list_dir_page(cid, offset, 1000)
+            page = await call_with_priority(
+                self._list_dir_page, cid, offset, 1000, priority=priority)
             batch = page["items"]
             if not batch:
                 break
@@ -316,10 +339,11 @@ class P115Drive:
         return None
 
     async def list_root(self) -> list[DriveEntry]:
-        return await self.list_dir("0")
+        return await self.list_dir("0", priority=PRIORITY_BATCH)
 
     # -- 路径解析与直链 --------------------------------------------------
-    async def resolve(self, cloud_path: str) -> FileRef:
+    async def resolve(self, cloud_path: str,
+                      priority: int = PRIORITY_PLAYBACK) -> FileRef:
         segments = split_cloud_path(cloud_path)
         if not segments:
             raise DriveError("云盘路径为空", kind="invalid")
@@ -330,7 +354,7 @@ class P115Drive:
         cid = "0"
         entry: DriveEntry | None = None
         for index, segment in enumerate(segments):
-            entry = await self._find_entry(cid, segment)
+            entry = await self._find_entry(cid, segment, priority)
             if entry is None:
                 raise DriveError(f"115 中未找到：{cloud_path}", kind="not_found")
             if index < len(segments) - 1:
@@ -348,24 +372,26 @@ class P115Drive:
         self._ref_cache[normalized] = (time.monotonic(), ref)
         return ref
 
-    async def direct_url(self, ref: FileRef, ua: str = "") -> DirectUrl:
+    async def direct_url(self, ref: FileRef, ua: str = "",
+                         priority: int = PRIORITY_PLAYBACK) -> DirectUrl:
         """取直链：主走 chrome/downurl（M115），失败时降级 webapi files/download。"""
         try:
-            return await self._direct_url_downurl(ref, ua)
+            return await self._direct_url_downurl(ref, ua, priority)
         except DriveError as primary_exc:
             if primary_exc.kind in ("auth", "throttle"):
                 raise
             try:
-                return await self._direct_url_webapi(ref, ua)
+                return await self._direct_url_webapi(ref, ua, priority)
             except DriveError:
                 # 双路皆败可能是路径缓存 pickcode 已失效：清缓存自愈
                 self._ref_cache.pop(str(ref.cloud_path or ""), None)
                 raise
 
-    async def _direct_url_downurl(self, ref: FileRef, ua: str) -> DirectUrl:
+    async def _direct_url_downurl(self, ref: FileRef, ua: str,
+                                   priority: int = PRIORITY_PLAYBACK) -> DirectUrl:
         body = json.dumps({"pickcode": ref.pickcode}, separators=(",", ":")).encode()
         payload = await self._request_json(
-            "POST", _DOWNURL_URL, ua=ua,
+            "POST", _DOWNURL_URL, ua=ua, priority=priority,
             params={"t": int(time.time() * 1000)},
             form={"data": m115_encrypt(body).decode("ascii")},
         )
@@ -396,9 +422,11 @@ class P115Drive:
             raise DriveError("115 直链响应缺少下载地址", kind="invalid")
         return DirectUrl(url=url, ttl_seconds=ttl_from_url(url))
 
-    async def _direct_url_webapi(self, ref: FileRef, ua: str) -> DirectUrl:
+    async def _direct_url_webapi(self, ref: FileRef, ua: str,
+                                 priority: int = PRIORITY_PLAYBACK) -> DirectUrl:
         payload = await self._request_json(
-            "GET", _DOWNLOAD_URL, ua=ua, params={"pickcode": ref.pickcode}
+            "GET", _DOWNLOAD_URL, ua=ua, params={"pickcode": ref.pickcode},
+            priority=priority,
         )
         if not payload.get("state", True):
             errno = _errno_of(payload)

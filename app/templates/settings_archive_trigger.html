@@ -1,17 +1,17 @@
-<section class="card settings-section" id="archive-trigger" data-search="归档触发 CloudDrive2 webhook file_notify 转发 轮询 interval cd2">
+<section class="card settings-section" id="archive-trigger" data-search="归档触发 CloudDrive2 webhook file_notify 既有归档工具 转发 轮询 interval cd2">
   <h2>归档触发（CloudDrive2 通知 / 轮询）</h2>
-  <p class="muted">归档任务的触发入口：CloudDrive2 的 file_notify 通知（把 CD2 的 webhook base_url 改指本机即可，路径与既有归档工具相同）、每任务定时轮询、任务页手动运行，三者共用互斥与补跑合并。归档产生新 STRM 后会自动触发媒体服务端扫描入库。</p>
+  <p class="muted">归档任务的触发入口：CloudDrive2 的 file_notify 通知（把 CD2 的 webhook base_url 改指本机即可，路径与 既有归档工具 相同）、每任务定时轮询、任务页手动运行，三者共用互斥与补跑合并。归档产生新 STRM 后会自动触发媒体服务端扫描入库。</p>
   <p class="muted small">CD2 通知地址：<code>/api/v1/webhook/clouddrive2/file_notify</code>（base_url 填本机地址即可）。最近接收：{{ cd2_webhook_last_at or "尚未收到" }}{% if cd2_webhook_last_tasks %} · 命中任务：{{ cd2_webhook_last_tasks | join("、") }}{% endif %}。转发：{% if cd2_forward_enabled %}已开启（→ {{ cd2_forward_url }}）{% else %}未开启{% endif %}。</p>
 
   <form method="post" action="/settings/archive-trigger/save" class="form">
     <div class="form-grid">
-      <label data-search="cd2_webhook_forward_url 转发 双跑">通知转发地址（双跑兼容）
+      <label data-search="cd2_webhook_forward_url 转发 既有归档工具 双跑">通知转发地址（双跑兼容）
         <input name="cd2_webhook_forward_url" value="{{ cd2_forward_url }}" placeholder="http://127.0.0.1:8095/api/v1/webhook/clouddrive2/file_notify">
-        <span class="hint">非空时把 CD2 通知原样转发到该地址（如既有归档工具），双跑期两者都能收到；切换完成后清空即停转。</span>
+        <span class="hint">非空时把 CD2 通知原样转发到该地址（如 既有归档工具），Tesee 与 既有归档工具 双跑期两者都能收到；切换完成后清空即停转。</span>
       </label>
       <label data-search="cd2_webhook_token authorization 校验">通知校验 Token
         <input name="cd2_webhook_token" type="password" autocomplete="new-password" placeholder="{% if cd2_token_set %}已设置（留空不改）{% else %}未设置（不校验）{% endif %}">
-        <span class="hint">与 CD2 发出的 authorization 头比对；转发场景下填对方的同一 token。加密保存，页面不回显。</span>
+        <span class="hint">与 CD2 发出的 authorization 头比对；转发场景下填 既有归档工具 的同一 token。加密保存，页面不回显。</span>
       </label>
       <label class="check" data-search="cd2_webhook_token_clear 清除 token"><input type="checkbox" name="cd2_webhook_token_clear" value="1">清除已设置的 Token（改为不校验）</label>
     </div>
@@ -22,7 +22,7 @@
     <input type="hidden" name="archive_api_guangya_present" value="1">
     <label class="check" data-search="archive_api_guangya 光鸭 API 归档 CD2 替代"><input type="checkbox" name="archive_api_guangya" value="1" {% if archive_api_guangya %}checked{% endif %}> 光鸭归档走光鸭 API（列表/移动/重命名经 API，关=回退挂载文件操作；STRM 仍经挂载写入）</label>
     <input type="hidden" name="archive_api_115_present" value="1">
-    <label class="check" data-search="archive_api_115 115 API 归档"><input type="checkbox" name="archive_api_115" value="1" {% if archive_api_115 %}checked{% endif %}> 115 归档走 115 API（监控目录列表/移动/重命名经 API，关=回退挂载文件操作；STRM 写本地 /media/115open 树）</label>
+    <label class="check" data-search="archive_api_115 115 API 归档 CD2 替代"><input type="checkbox" name="archive_api_115" value="1" {% if archive_api_115 %}checked{% endif %}> 115 归档走 115 API（Tesee 列表/移动/重命名经 API，关=回退挂载文件操作；STRM 写本地 /media/115open 树）</label>
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存归档触发设置</button>
     </div>

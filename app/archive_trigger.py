@@ -1,11 +1,11 @@
 """归档触发协调：CloudDrive2 webhook / 定时轮询 / 手动运行的统一入口。
 
-触发链（接管云盘挂载工具的 CD2 file_notify 触发链）：
+触发链（接管 既有归档工具 的 CD2 file_notify 触发链）：
 
 - CD2 把 file_notify POST 到 ``/api/v1/webhook/clouddrive2/file_notify``
-  （与既有归档工具同路径，CD2 只需改 base_url 指到 Tesee）；按路径前缀
+  （与 既有归档工具 同路径，CD2 只需改 base_url 指到 Tesee）；按路径前缀
   映射（``cd2_path_prefix_map``）匹配归档任务 watch_dir 后防抖触发；
-  双跑期可经 ``cd2_webhook_forward_url`` 原样转发给既有归档工具。
+  双跑期可经 ``cd2_webhook_forward_url`` 原样转发给 既有归档工具。
 - 每任务 ``interval_minutes`` 定时轮询兜底：到期先做廉价签名检查
   （watch_dir 顶层变化或存在未处理文件状态），有变化才跑完整归档。
 - 手动运行（任务页「立即扫描」/历史重试）走同一协调器等待结果。
@@ -179,7 +179,7 @@ async def forward_webhook(
     raw_body: bytes, authorization: str, url: str,
     client: Any = None, timeout: float = 10.0,
 ) -> bool:
-    """把 CD2 原始通知转发给既有归档工具（双跑兼容）；失败只记日志。"""
+    """把 CD2 原始通知转发给 既有归档工具（双跑兼容）；失败只记日志。"""
     target = str(url or "").strip()
     if not target:
         return False

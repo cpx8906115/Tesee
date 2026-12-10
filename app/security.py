@@ -123,28 +123,55 @@ class SecurityHeadersMiddleware:
 # 客户端 IP / UA
 # ---------------------------------------------------------------------------
 
-def client_ip(request: Any) -> str:
-    """取客户端 IP：CF-Connecting-IP > X-Forwarded-For 首跳 > 直连地址。
+def _peer_is_trusted_proxy(host: str) -> bool:
+    """直连对端是否为可信转发者（本机或内网代理）。
 
-    部署形态为 Cloudflare Tunnel 在前（本机 cloudflared 转发），直连
-    地址恒为 127.0.0.1，故优先取隧道注入的真实 IP 头；无代理头时
-    回落直连地址。
+    只有对端是回环/内网地址时才相信其注入的 CF-Connecting-IP /
+    X-Forwarded-For；公网直连时这些头可被任意伪造（登录限流按 IP
+    计数，伪造即绕过锁定），必须忽略。
     """
-    headers = getattr(request, "headers", {}) or {}
+    import ipaddress
+
     try:
-        cf_ip = str(headers.get("cf-connecting-ip") or "").strip()
-    except Exception:
-        cf_ip = ""
-    if cf_ip:
-        return cf_ip[:64]
-    try:
-        forwarded = str(headers.get("x-forwarded-for") or "").strip()
-    except Exception:
-        forwarded = ""
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()[:64]
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    # 只认 RFC1918 内网段（含 Docker 网桥 172.17/16）；不用 is_private，
+    # 它会把 TEST-NET 等文档保留段也算作私有。
+    trusted_nets = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("fc00::/7"),
+    )
+    return any(addr in net for net in trusted_nets)
+
+
+def client_ip(request: Any) -> str:
+    """取客户端 IP。
+
+    对端为可信转发者（本机 cloudflared / 内网反代）时：
+    CF-Connecting-IP > X-Forwarded-For 首跳 > 直连地址。
+    公网直连时忽略一切转发头，只用直连地址，防伪造绕过登录限流。
+    """
     client = getattr(request, "client", None)
     host = str(getattr(client, "host", "") or "") if client is not None else ""
+    if _peer_is_trusted_proxy(host):
+        headers = getattr(request, "headers", {}) or {}
+        try:
+            cf_ip = str(headers.get("cf-connecting-ip") or "").strip()
+        except Exception:
+            cf_ip = ""
+        if cf_ip:
+            return cf_ip[:64]
+        try:
+            forwarded = str(headers.get("x-forwarded-for") or "").strip()
+        except Exception:
+            forwarded = ""
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()[:64]
     return host[:64] or "unknown"
 
 

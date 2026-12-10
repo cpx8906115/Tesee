@@ -48,9 +48,87 @@ _RATE_LIMIT_BACKOFFS = (2, 5, 10)
 # 全局串行节流：115 请求跨实例共享同一把锁与上次请求时刻，避免
 # 异步适配层每次新建同步客户端时节流状态清零。clock 对象变化
 # （测试注入假时钟）时重置 last，避免跨时钟污染。
+#
+# 双通道优先级：播放通道（直链解析/登录校验等起播路径）插队于
+# 批处理通道（扫描/归档/上传）之前；批处理防饿死（等待 ≥2s 或
+# 等待期间播放已放行 ≥4 次则升级）；任意 10s 窗口内请求开始数
+# ≤ ceil(10/批处理间隔)+4，插队只改顺序不突破总量（风控口径）。
+PRIORITY_PLAYBACK = 0
+PRIORITY_BATCH = 1
+_BATCH_MAX_WAIT = 2.0
+_BATCH_MAX_BURST = 4
+_WINDOW_SEC = 10.0
+_WINDOW_BURST = 4
+
 _GLOBAL_REQUEST_LOCK = threading.Lock()
 _GLOBAL_THROTTLE_LOCK = threading.Lock()
-_GLOBAL_THROTTLE: dict = {"clock": None, "last": None}
+_GLOBAL_THROTTLE: dict = {"clock": None, "last": None, "starts": []}
+_GLOBAL_PRIORITY_LOCK = threading.Lock()
+_GLOBAL_PRIORITY: dict = {
+    "playback_waiting": 0,
+    "playback_grants": 0,
+    "batch_starved": 0,
+}
+
+
+def _priority_acquire(priority: int, clock, sleeper) -> None:
+    """占用全局请求槽：播放插队、批处理防饿死（见模块注释）。
+
+    双向轮询（不用阻塞 acquire，避免已阻塞的播放线程抢在老化
+    批处理之前）：批处理老化后置位 batch_starved，播放线程见
+    标志即让行；批处理未老化时见播放等待即让行。
+    """
+    if priority == PRIORITY_PLAYBACK:
+        with _GLOBAL_PRIORITY_LOCK:
+            _GLOBAL_PRIORITY["playback_waiting"] += 1
+        try:
+            while True:
+                with _GLOBAL_PRIORITY_LOCK:
+                    starved = _GLOBAL_PRIORITY["batch_starved"]
+                if starved == 0 and _GLOBAL_REQUEST_LOCK.acquire(
+                        blocking=False):
+                    return
+                sleeper(0.005)
+        finally:
+            with _GLOBAL_PRIORITY_LOCK:
+                _GLOBAL_PRIORITY["playback_waiting"] -= 1
+                _GLOBAL_PRIORITY["playback_grants"] += 1
+    wait_start = clock()
+    with _GLOBAL_PRIORITY_LOCK:
+        grants_at_start = _GLOBAL_PRIORITY["playback_grants"]
+    flagged = False
+    try:
+        while True:
+            with _GLOBAL_PRIORITY_LOCK:
+                waiting = _GLOBAL_PRIORITY["playback_waiting"]
+                grants = _GLOBAL_PRIORITY["playback_grants"]
+            starved = (
+                clock() - wait_start >= _BATCH_MAX_WAIT
+                or grants - grants_at_start >= _BATCH_MAX_BURST
+            )
+            if starved and not flagged:
+                with _GLOBAL_PRIORITY_LOCK:
+                    _GLOBAL_PRIORITY["batch_starved"] += 1
+                flagged = True
+            if waiting == 0 or starved:
+                if _GLOBAL_REQUEST_LOCK.acquire(blocking=False):
+                    # 取得槽后复查：期间有播放请求到达则让行（防饿死除外）
+                    with _GLOBAL_PRIORITY_LOCK:
+                        waiting_now = _GLOBAL_PRIORITY["playback_waiting"]
+                    if waiting_now > 0 and not starved:
+                        _GLOBAL_REQUEST_LOCK.release()
+                        sleeper(0.005)
+                        continue
+                    return
+            sleeper(0.001 if flagged else 0.005)
+    finally:
+        if flagged:
+            with _GLOBAL_PRIORITY_LOCK:
+                _GLOBAL_PRIORITY["batch_starved"] -= 1
+
+
+def _priority_release() -> None:
+    _GLOBAL_REQUEST_LOCK.release()
 _OSS_HOST_SUFFIX = "oss-cn-shenzhen.aliyuncs.com"
 _STS_CACHE_SECONDS = 3600
 _PART_SIZE_TARGET = 10 * 1024 * 1024
@@ -226,10 +304,16 @@ class P115Client:
         min_interval: float = 0.3,
         sleeper=time.sleep,
         clock=time.time,
+        playback_min_interval: float = 0.15,
+        priority: int = PRIORITY_BATCH,
     ) -> None:
         self.cookie = str(cookie or "")
         self._transport = transport or httpx_transport
         self._min_interval = float(min_interval)
+        self._playback_min_interval = float(playback_min_interval)
+        self._priority = (PRIORITY_PLAYBACK
+                          if int(priority) == PRIORITY_PLAYBACK
+                          else PRIORITY_BATCH)
         self._sleeper = sleeper
         self._clock = clock
         self._last_request_at: float | None = None
@@ -254,27 +338,54 @@ class P115Client:
             headers.update(extra)
         return headers
 
-    def _throttle(self) -> None:
-        """全局串行节流：跨实例共享上次请求时刻（见模块级状态）。"""
+    def _throttle(self, priority: int = PRIORITY_BATCH) -> None:
+        """全局串行节流：跨实例共享上次请求时刻（见模块级状态）。
+
+        间隔按通道取（播放 ``playback_min_interval``、批处理
+        ``min_interval``）；任意 10s 窗口开始数封顶为
+        ``ceil(10/min_interval)+4``，插队不突破总量。
+        """
+        interval = (self._playback_min_interval
+                    if priority == PRIORITY_PLAYBACK else self._min_interval)
         with _GLOBAL_THROTTLE_LOCK:
             if _GLOBAL_THROTTLE["clock"] is not self._clock:
                 _GLOBAL_THROTTLE["clock"] = self._clock
                 _GLOBAL_THROTTLE["last"] = None
-            if self._min_interval > 0:
-                last = _GLOBAL_THROTTLE["last"]
-                if last is not None:
-                    wait = self._min_interval - (self._clock() - last)
-                    if wait > 0:
-                        self._sleeper(wait)
+                _GLOBAL_THROTTLE["starts"] = []
+            while True:
+                now = self._clock()
+                wait = 0.0
+                if interval > 0:
+                    last = _GLOBAL_THROTTLE["last"]
+                    if last is not None:
+                        wait = max(wait, interval - (now - last))
+                if self._min_interval > 0:
+                    cap = math.ceil(_WINDOW_SEC / self._min_interval) \
+                        + _WINDOW_BURST
+                    starts = [t for t in _GLOBAL_THROTTLE["starts"]
+                              if t > now - _WINDOW_SEC]
+                    _GLOBAL_THROTTLE["starts"] = starts
+                    if len(starts) >= cap:
+                        wait = max(wait, starts[0] + _WINDOW_SEC - now)
+                if wait <= 1e-9:
+                    break
+                self._sleeper(wait)
             _GLOBAL_THROTTLE["last"] = self._clock()
+            _GLOBAL_THROTTLE["starts"].append(_GLOBAL_THROTTLE["last"])
             self._last_request_at = _GLOBAL_THROTTLE["last"]
 
-    def _request(self, method, url, headers=None, data=None, params=None, timeout=30):
+    def _request(self, method, url, headers=None, data=None, params=None, timeout=30,
+                 priority: int | None = None):
         """全局串行 + 限速 + 退避重试的请求；重试耗尽后抛 ``P115Error``。
 
         HTTP 429（限流）用更长退避（2s、5s、10s）；401/5xx 与网络
         异常用常规退避（1s、2s、4s）；两类均最多重试 3 次。
+        ``priority`` 缺省用实例优先级（批处理）；播放路径传
+        PRIORITY_PLAYBACK 插队。
         """
+        effective_priority = self._priority if priority is None else (
+            PRIORITY_PLAYBACK if int(priority) == PRIORITY_PLAYBACK
+            else PRIORITY_BATCH)
         last_error: Exception | None = None
         last_status: int | None = None
         rate_limited = False
@@ -283,18 +394,20 @@ class P115Client:
                 backoffs = _RATE_LIMIT_BACKOFFS if rate_limited \
                     else _RETRY_BACKOFFS
                 self._sleeper(backoffs[attempt - 1])
-            self._throttle()
+            _priority_acquire(effective_priority, self._clock, self._sleeper)
             try:
-                with _GLOBAL_REQUEST_LOCK:
-                    status, resp_headers, body = self._transport(
-                        method, url, headers or {}, data=data,
-                        params=params, timeout=timeout,
-                    )
+                self._throttle(effective_priority)
+                status, resp_headers, body = self._transport(
+                    method, url, headers or {}, data=data,
+                    params=params, timeout=timeout,
+                )
             except Exception as exc:  # 网络层失败：退避重试
                 last_error = exc
                 last_status = None
                 rate_limited = False
                 continue
+            finally:
+                _priority_release()
             if status == 429:
                 last_status = int(status)
                 last_error = None
@@ -312,9 +425,11 @@ class P115Client:
                 transient=True, http_status=last_status)
         raise P115Error(f"115 网络请求失败：{last_error}", transient=True)
 
-    def _request_json(self, method, url, headers=None, data=None, params=None, timeout=30) -> dict:
+    def _request_json(self, method, url, headers=None, data=None, params=None, timeout=30,
+                      priority: int | None = None) -> dict:
         status, _resp_headers, body = self._request(
-            method, url, headers=headers, data=data, params=params, timeout=timeout
+            method, url, headers=headers, data=data, params=params, timeout=timeout,
+            priority=priority,
         )
         if status != 200:
             raise P115Error(f"115 请求失败：HTTP {status}")
@@ -327,7 +442,7 @@ class P115Client:
         return payload
 
     # -- 登录与目录 ---------------------------------------------------------
-    def check_login(self) -> dict:
+    def check_login(self, priority: int = PRIORITY_PLAYBACK) -> dict:
         """检查登录态（``ok=False`` 不抛异常）。
 
         判定：errno 99 → 登录过期；data 带 user_id/userid → 登录有效
@@ -338,6 +453,7 @@ class P115Client:
             "GET",
             "https://passportapi.115.com/app/1.0/web/1.0/check/sso",
             headers=self._headers(),
+            priority=priority,
         )
         errno = _errno_of(payload)
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -732,7 +848,7 @@ class P115Client:
         return landed
 
     def transfer_share(self, share_code: str, receive_code: str = "",
-                       target_dir: str = "Tesee") -> dict:
+                       target_dir: str = "MyHaven") -> dict:
         """分享转存：snap 枚举 -> 幂等核对 -> receive -> 列目录验证。
 
         返回 ``{ok, status, detail, target_dir, landed_names}``。
