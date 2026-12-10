@@ -743,6 +743,12 @@ CREATE INDEX IF NOT EXISTS idx_ms_items_emby ON ms_items(emby_id);
 CREATE INDEX IF NOT EXISTS idx_ms_items_lib_parent_sort
     ON ms_items(library_id, parent_id, sort_name);
 CREATE INDEX IF NOT EXISTS idx_ms_items_type_added ON ms_items(type, added_at);
+CREATE INDEX IF NOT EXISTS idx_ms_items_lib_type_sort
+    ON ms_items(library_id, type, sort_name);
+CREATE INDEX IF NOT EXISTS idx_ms_items_parent_type_ep
+    ON ms_items(parent_id, type, season_no, episode_no);
+CREATE INDEX IF NOT EXISTS idx_ms_items_people_fetch
+    ON ms_items(type, tmdb_id, people_fetched_at);
 CREATE TABLE IF NOT EXISTS ms_users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     name          TEXT NOT NULL UNIQUE,
@@ -758,6 +764,8 @@ CREATE TABLE IF NOT EXISTS ms_tokens (
     last_seen  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ms_tokens_user ON ms_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_ms_tokens_user_seen
+    ON ms_tokens(user_id, last_seen);
 CREATE TABLE IF NOT EXISTS ms_playstate (
     user_id        INTEGER NOT NULL,
     item_id        INTEGER NOT NULL,
@@ -770,6 +778,8 @@ CREATE TABLE IF NOT EXISTS ms_playstate (
 );
 CREATE INDEX IF NOT EXISTS idx_ms_playstate_item ON ms_playstate(item_id);
 CREATE INDEX IF NOT EXISTS idx_ms_playstate_user_played ON ms_playstate(user_id, played);
+CREATE INDEX IF NOT EXISTS idx_ms_playstate_last_played
+    ON ms_playstate(last_played_at);
 CREATE TABLE IF NOT EXISTS ms_subtitles (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id  INTEGER NOT NULL,
@@ -1964,21 +1974,88 @@ class Database:
         return report
 
     def ms_library_root_coverage(self, library_id: int) -> dict:
-        """库内条目落在全部 roots 之外的计数（设置页警告用）。"""
+        """库内条目落在全部 roots 之外的计数（设置页/面板警告用）。
+
+        SQL 前缀区间计数（走 (library_id, path) 索引），不把全库
+        路径拉进内存逐条比对（大库 3 万行时旧实现明显拖慢面板）。
+        """
         library = self.ms_get_library(int(library_id))
         roots = self.ms_library_roots(library)
-        rows = self.query_all(
-            "SELECT path FROM ms_items WHERE library_id=?",
+        total_row = self.query_one(
+            "SELECT COUNT(*) AS c FROM ms_items WHERE library_id=?",
             (int(library_id),))
-        uncovered = [
-            str(r.get("path") or "") for r in rows
-            if str(r.get("path") or "").startswith("/")
-            and not self._path_under_roots(str(r.get("path") or ""), roots)]
+        total = int((total_row or {}).get("c") or 0)
+        if not roots:
+            uncovered = total
+            samples = [
+                str(r.get("path") or "") for r in self.query_all(
+                    "SELECT path FROM ms_items WHERE library_id=? "
+                    "AND path LIKE '/%' ORDER BY id LIMIT 5",
+                    (int(library_id),))]
+            return {"roots": roots, "total": total,
+                    "uncovered": uncovered, "uncovered_samples": samples}
+        # path 落在某根之下 <=> path=root 或 root+'/' <= path < root+'0'
+        # 根互不重叠时按根区间计数求和（各区间走 (library_id,path)
+        # 索引）；重叠时回落 NOT 形式避免重复计数。
+        def _overlaps(a: str, b: str) -> bool:
+            return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+        overlapped = any(
+            _overlaps(roots[i], roots[j])
+            for i in range(len(roots)) for j in range(i + 1, len(roots)))
+        if not overlapped:
+            slash_row = self.query_one(
+                "SELECT COUNT(*) AS c FROM ms_items "
+                "WHERE library_id=? AND path>='/' AND path<'0'",
+                (int(library_id),))
+            slash_total = int((slash_row or {}).get("c") or 0)
+            covered = 0
+            for root in roots:
+                row = self.query_one(
+                    "SELECT COUNT(*) AS c FROM ms_items "
+                    "WHERE library_id=? AND (path=? "
+                    "OR (path>=? AND path<?))",
+                    (int(library_id), root, root + "/", root + "0"))
+                covered += int((row or {}).get("c") or 0)
+            uncovered = max(slash_total - covered, 0)
+            samples = []
+            if uncovered:
+                conditions = []
+                params = [int(library_id)]
+                for root in roots:
+                    conditions.append("(path=? OR (path>=? AND path<?))")
+                    params.extend([root, root + "/", root + "0"])
+                samples = [
+                    str(r.get("path") or "") for r in self.query_all(
+                        "SELECT path FROM ms_items WHERE library_id=? "
+                        "AND path LIKE '/%' AND NOT ("
+                        + " OR ".join(conditions)
+                        + ") ORDER BY id LIMIT 5", tuple(params))]
+            return {"roots": roots, "total": total,
+                    "uncovered": uncovered, "uncovered_samples": samples}
+        conditions = []
+        params: list[Any] = [int(library_id)]
+        for root in roots:
+            conditions.append(
+                "(path=? OR (path>=? AND path<?))")
+            params.extend([root, root + "/", root + "0"])
+        where = ("library_id=? AND path LIKE '/%' AND NOT ("
+                 + " OR ".join(conditions) + ")")
+        row = self.query_one(
+            f"SELECT COUNT(*) AS c FROM ms_items WHERE {where}",
+            tuple(params))
+        uncovered = int((row or {}).get("c") or 0)
+        samples = []
+        if uncovered:
+            samples = [
+                str(r.get("path") or "") for r in self.query_all(
+                    f"SELECT path FROM ms_items WHERE {where} "
+                    "ORDER BY id LIMIT 5", tuple(params))]
         return {
             "roots": roots,
-            "total": len(rows),
-            "uncovered": len(uncovered),
-            "uncovered_samples": uncovered[:5],
+            "total": total,
+            "uncovered": uncovered,
+            "uncovered_samples": samples,
         }
 
     def ms_find_series(
@@ -2085,9 +2162,11 @@ class Database:
         values["updated_at"] = now_iso()
         cols = ", ".join(values.keys())
         marks = ", ".join("?" for _ in values)
-        return self.execute(
+        new_id = self.execute(
             f"INSERT INTO ms_libraries ({cols}) VALUES ({marks})",
             tuple(values.values()))
+        self._ms_bump_generation()
+        return new_id
 
     def ms_update_library(
         self, library_id: int, data: dict | None = None, **kwargs: Any
@@ -2099,9 +2178,12 @@ class Database:
             return False
         values["updated_at"] = now_iso()
         assignments = ", ".join(f"{k}=?" for k in values)
-        return self.execute(
+        ok = self.execute(
             f"UPDATE ms_libraries SET {assignments} WHERE id=?",
             (*values.values(), int(library_id))) > 0
+        if ok:
+            self._ms_bump_generation()
+        return ok
 
     def ms_delete_library(self, library_id: int) -> bool:
         library_id = int(library_id)
@@ -2120,7 +2202,10 @@ class Database:
                 "DELETE FROM ms_items WHERE library_id=?", (library_id,))
             cur = conn.execute(
                 "DELETE FROM ms_libraries WHERE id=?", (library_id,))
-            return int(cur.rowcount) > 0
+            deleted = int(cur.rowcount) > 0
+        if deleted:
+            self._ms_bump_generation()
+        return deleted
 
     # -- ms_users / ms_tokens ---------------------------------------------
     def ms_list_users(self) -> list[dict]:
@@ -2349,13 +2434,57 @@ class Database:
             values["sort_name"] = values["name"]
         return values
 
+    # -- 条目变更代际与计数缓存（列表/面板性能优化） --------------------
+    # 代际分两域：items（条目/播放状态写，失效列表与计数缓存）与
+    # people（演职员写，只失效演职员统计）——回填逐条标记若冲掉
+    # 列表缓存，海报墙缓存将永不命中。
+    def ms_items_generation(self) -> int:
+        """条目数据代际号：条目/播放状态写操作递增，供缓存失效判定。"""
+        return int(getattr(self, "_ms_items_generation", 0))
+
+    def ms_people_generation(self) -> int:
+        return int(getattr(self, "_ms_people_generation", 0))
+
+    def _ms_bump_generation(self, scope: str = "items") -> None:
+        if scope == "people":
+            self._ms_people_generation = self.ms_people_generation() + 1
+        else:
+            self._ms_items_generation = self.ms_items_generation() + 1
+        cache = getattr(self, "_ms_count_cache", None)
+        if isinstance(cache, dict):
+            for key in [k for k in cache if k[0] == scope]:
+                cache.pop(key, None)
+
+    def _ms_count_cached(self, key: Any, compute: Any,
+                         scope: str = "items") -> Any:
+        """30 秒计数缓存：对应域代际变化即失效（写操作会清缓存）。"""
+        import time as _time
+
+        cache = getattr(self, "_ms_count_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._ms_count_cache = cache
+        full_key = (scope, key)
+        now = _time.monotonic()
+        hit = cache.get(full_key)
+        if hit is not None and now - hit[0] < 30.0:
+            return hit[1]
+        value = compute()
+        if len(cache) > 256:
+            cache.clear()
+        cache[full_key] = (now, value)
+        return value
+
     def ms_item_counts(self) -> dict[str, int]:
         """按 type 统计媒体条目数（Emby Items/Counts 用）。"""
-        with self.connection() as conn:
-            rows = conn.execute(
-                "SELECT type, COUNT(*) AS n FROM ms_items GROUP BY type"
-            ).fetchall()
-        return {str(r["type"]): int(r["n"]) for r in rows}
+        def _compute() -> dict[str, int]:
+            with self.connection() as conn:
+                rows = conn.execute(
+                    "SELECT type, COUNT(*) AS n FROM ms_items GROUP BY type"
+                ).fetchall()
+            return {str(r["type"]): int(r["n"]) for r in rows}
+
+        return dict(self._ms_count_cached("item_counts", _compute))
 
     def ms_get_item(self, item_id: int) -> dict | None:
         return self.query_one(
@@ -2402,9 +2531,11 @@ class Database:
             values["updated_at"] = now_iso()
             cols = ", ".join(values.keys())
             marks = ", ".join("?" for _ in values)
-            return self.execute(
+            new_id = self.execute(
                 f"INSERT INTO ms_items ({cols}) VALUES ({marks})",
                 tuple(values.values()))
+            self._ms_bump_generation()
+            return new_id
         item_id = int(existing["id"])
         updates = {k: v for k, v in values.items()
                    if k not in ("library_id", "path")}
@@ -2414,6 +2545,7 @@ class Database:
             self.execute(
                 f"UPDATE ms_items SET {assignments} WHERE id=?",
                 (*updates.values(), item_id))
+            self._ms_bump_generation()
         return item_id
 
     def ms_upsert_items_batch(self, items: list[dict]) -> list[int]:
@@ -2505,6 +2637,8 @@ class Database:
                     tuple(tmdb_changed_ids))
             for alias_idx, first_idx in aliases.items():
                 result[alias_idx] = result[first_idx]
+        if inserts or updates:
+            self._ms_bump_generation()
         return result
 
     def ms_update_item(
@@ -2517,9 +2651,12 @@ class Database:
             return False
         values["updated_at"] = now_iso()
         assignments = ", ".join(f"{k}=?" for k in values)
-        return self.execute(
+        ok = self.execute(
             f"UPDATE ms_items SET {assignments} WHERE id=?",
             (*values.values(), int(item_id))) > 0
+        if ok:
+            self._ms_bump_generation()
+        return ok
 
     def ms_update_item_runtime(
         self, item_id: int, runtime_ticks: int, probed_at: str | None = None
@@ -2550,7 +2687,7 @@ class Database:
                 "ORDER BY id LIMIT 1", (tmdb_id,))
         now = now_iso()
         if existing is None:
-            return self.execute(
+            new_id = self.execute(
                 "INSERT INTO ms_items (library_id, parent_id, type, name, "
                 "sort_name, tmdb_id, overview, poster_path, path, "
                 "added_at, updated_at) VALUES (NULL, NULL, 'person', "
@@ -2558,6 +2695,8 @@ class Database:
                 (str(name or ""), str(name or ""), tmdb_id or None,
                  str(overview or ""), str(poster_path or ""),
                  f"tmdb-person-{tmdb_id}" if tmdb_id else "", now, now))
+            self._ms_bump_generation("people")
+            return new_id
         person_id = int(existing["id"])
         updates: dict[str, Any] = {"updated_at": now}
         if name and str(existing.get("name") or "") != str(name):
@@ -2573,6 +2712,7 @@ class Database:
             self.execute(
                 f"UPDATE ms_items SET {assignments} WHERE id=?",
                 (*updates.values(), person_id))
+            self._ms_bump_generation("people")
         return person_id
 
     def ms_set_item_people(
@@ -2608,6 +2748,7 @@ class Database:
                     "INSERT OR IGNORE INTO ms_item_people "
                     "(item_id, person_id, role, kind, sort_order) "
                     "VALUES (?, ?, ?, ?, ?)", rows)
+        self._ms_bump_generation("people")
         return len(rows)
 
     def ms_get_item_people(self, item_id: int) -> list[dict]:
@@ -2625,23 +2766,24 @@ class Database:
     def ms_get_item_people_effective(self, item_id: int) -> list[dict]:
         """条目有效演职员：单集/季无自身链接时继承所属剧集。
 
-        继承链 episode -> season -> series，逐级向上找首个有
-        链接的祖先（剧集人物挂在 series 条目上）。
+        继承链 episode -> season -> series。递归 CTE 一次求出
+        祖先链，再取最近一个有链接的祖先的人物（共 2 次查询，
+        旧实现逐级查人物+父级最多 8 次）。
         """
-        current: int | None = int(item_id)
-        hops = 0
-        while current and hops < 4:
-            people = self.ms_get_item_people(current)
-            if people:
-                return people
-            row = self.query_one(
-                "SELECT parent_id FROM ms_items WHERE id=?", (current,))
-            if row is None:
-                break
-            parent = row.get("parent_id")
-            current = int(parent) if parent else None
-            hops += 1
-        return []
+        row = self.query_one(
+            "WITH RECURSIVE chain(id, parent_id, depth) AS ("
+            "SELECT id, parent_id, 0 FROM ms_items WHERE id=? "
+            "UNION ALL SELECT i.id, i.parent_id, c.depth+1 "
+            "FROM ms_items i JOIN chain c ON i.id=c.parent_id "
+            "WHERE c.depth < 3) "
+            "SELECT c.id AS owner_id FROM chain c "
+            "WHERE EXISTS (SELECT 1 FROM ms_item_people l "
+            "WHERE l.item_id=c.id) "
+            "ORDER BY c.depth LIMIT 1",
+            (int(item_id),))
+        if row is None:
+            return []
+        return self.ms_get_item_people(int(row["owner_id"]))
 
     def ms_query_people(
         self, search: str | None = None, start: int = 0,
@@ -2691,47 +2833,64 @@ class Database:
     def ms_mark_people_fetched(
         self, item_id: int, fetched_at: str | None = None
     ) -> bool:
-        return self.execute(
+        ok = self.execute(
             "UPDATE ms_items SET people_fetched_at=?, updated_at=? "
             "WHERE id=?",
             (fetched_at or now_iso(), now_iso(), int(item_id))) > 0
+        if ok:
+            self._ms_bump_generation("people")
+        return ok
 
     def ms_people_stats(self) -> dict[str, int]:
-        """演职员回填进度统计：作品总数/已拉取/待拉取/人物数/链接数。"""
-        row = self.query_one(
-            "SELECT "
-            "SUM(CASE WHEN type IN ('movie','series') AND tmdb_id > 0 "
-            "THEN 1 ELSE 0 END) AS works, "
-            "SUM(CASE WHEN type IN ('movie','series') AND tmdb_id > 0 "
-            "AND people_fetched_at IS NOT NULL AND people_fetched_at != '' "
-            "THEN 1 ELSE 0 END) AS fetched, "
-            "SUM(CASE WHEN type='person' THEN 1 ELSE 0 END) AS people "
-            "FROM ms_items") or {}
-        links_row = self.query_one(
-            "SELECT COUNT(*) AS c FROM ms_item_people") or {}
-        works = int(row.get("works") or 0)
-        fetched = int(row.get("fetched") or 0)
+        """演职员回填进度统计：作品总数/已拉取/待拉取/人物数/链接数。
+
+        30 秒缓存：面板轮询与状态接口高频调用，全表 SUM 只算一次。
+        """
+        # 30 秒缓存随 people 代际失效：分项 COUNT 走索引，
+        # 回填期间每轮轮询至多重算一次（毫秒级）。
+        return dict(self._ms_count_cached(
+            "people_stats", self._ms_people_stats_compute,
+            scope="people"))
+
+    def _ms_people_stats_compute(self) -> dict[str, int]:
+        # 分项 COUNT 走 type/tmdb 索引，避免全表 SUM(CASE) 扫描
+        def _count(sql: str) -> int:
+            row = self.query_one(sql) or {}
+            return int(row.get("c") or 0)
+
+        works = _count(
+            "SELECT COUNT(*) AS c FROM ms_items "
+            "WHERE type IN ('movie','series') AND tmdb_id > 0")
+        fetched = _count(
+            "SELECT COUNT(*) AS c FROM ms_items "
+            "WHERE type IN ('movie','series') AND tmdb_id > 0 "
+            "AND people_fetched_at IS NOT NULL AND people_fetched_at != ''")
         return {
             "works": works,
             "fetched": fetched,
             "pending": max(works - fetched, 0),
-            "people": int(row.get("people") or 0),
-            "links": int(links_row.get("c") or 0),
+            "people": _count(
+                "SELECT COUNT(*) AS c FROM ms_items WHERE type='person'"),
+            "links": _count("SELECT COUNT(*) AS c FROM ms_item_people"),
         }
 
     def ms_count_items(
         self, library_id: int | None = None, item_type: str | None = None
     ) -> int:
-        sql = "SELECT COUNT(*) AS c FROM ms_items WHERE 1=1"
-        params: list[Any] = []
-        if library_id is not None:
-            sql += " AND library_id=?"
-            params.append(int(library_id))
-        if item_type:
-            sql += " AND type=?"
-            params.append(str(item_type))
-        row = self.query_one(sql, tuple(params))
-        return int((row or {}).get("c") or 0)
+        def _compute() -> int:
+            sql = "SELECT COUNT(*) AS c FROM ms_items WHERE 1=1"
+            params: list[Any] = []
+            if library_id is not None:
+                sql += " AND library_id=?"
+                params.append(int(library_id))
+            if item_type:
+                sql += " AND type=?"
+                params.append(str(item_type))
+            row = self.query_one(sql, tuple(params))
+            return int((row or {}).get("c") or 0)
+
+        return int(self._ms_count_cached(
+            ("count_items", library_id, item_type), _compute))
 
     _MS_ITEM_SELECT = (
         "SELECT i.*, "
@@ -2881,8 +3040,14 @@ class Database:
             "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
             + where_sql)
         count_params = [int(user_id) if user_id is not None else -1, *params]
-        total_row = self.query_one(count_sql, tuple(count_params))
-        total = int((total_row or {}).get("c") or 0)
+        # 总数 30 秒缓存（键含完整过滤条件）：翻页/重复列表请求
+        # 不再每次 COUNT 全表；条目写操作 bump 代际即失效。
+        # played/favorite/resumable 依赖播放状态，播放进度写也会
+        # bump 代际，故缓存口径安全。
+        total = int(self._ms_count_cached(
+            ("query_total", count_sql, tuple(count_params)),
+            lambda: int((self.query_one(
+                count_sql, tuple(count_params)) or {}).get("c") or 0)))
         page_limit = 10000 if limit is None else max(0, int(limit))
         page_start = max(0, int(start or 0))
         # 两阶段分页：先只查 id 页（走索引排序+LIMIT），再对页内 id
@@ -2919,6 +3084,40 @@ class Database:
             str(r.get("sort_name") or "")))
         return rows
 
+    def ms_children_batch(
+        self, parent_ids: Sequence[int], user_id: int | None = None
+    ) -> dict[int, list[dict]]:
+        """多个父条目的直接子级一次查回（剧集详情季集组装用）。
+
+        返回 {parent_id: [child...]}，子级按季/集号排序；无子级
+        的父条目对应空列表。旧路径逐季 ms_children 是 N+1 查询。
+        """
+        clean = [int(p) for p in parent_ids if p]
+        result: dict[int, list[dict]] = {p: [] for p in clean}
+        if not clean:
+            return result
+        marks = ", ".join("?" for _ in clean)
+        if user_id is not None:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT_WITH_PS
+                + f"WHERE i.parent_id IN ({marks}) AND i.type != 'person'",
+                tuple([int(user_id), *clean]))
+        else:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT
+                + f"WHERE i.parent_id IN ({marks}) AND i.type != 'person'",
+                tuple(clean))
+        for row in rows:
+            pid = row.get("parent_id")
+            if pid is not None and int(pid) in result:
+                result[int(pid)].append(row)
+        for children in result.values():
+            children.sort(key=lambda r: (
+                int(r.get("season_no") or 0),
+                int(r.get("episode_no") or 0),
+                str(r.get("sort_name") or "")))
+        return result
+
     def _ms_delete_item_ids(self, conn: sqlite3.Connection,
                             item_ids: list[int]) -> int:
         deleted = 0
@@ -2948,7 +3147,10 @@ class Database:
             ids = [int(r[0]) for r in rows]
             if not ids:
                 return False
-            return self._ms_delete_item_ids(conn, ids) > 0
+            deleted = self._ms_delete_item_ids(conn, ids) > 0
+        if deleted:
+            self._ms_bump_generation()
+        return deleted
 
     def ms_delete_items_not_seen(
         self, library_id: int, seen_paths: Sequence[str],
@@ -2977,7 +3179,9 @@ class Database:
             deleted = self._ms_delete_item_ids(conn, stale)
             deleted += self._ms_delete_empty_shells(conn, library_id,
                                                     scope_roots)
-            return deleted
+        if deleted:
+            self._ms_bump_generation()
+        return deleted
 
     def _ms_delete_empty_shells(
         self, conn: Any, library_id: int,
@@ -3063,7 +3267,9 @@ class Database:
             if deleted:
                 deleted += self._ms_delete_empty_shells(
                     conn, library_id, scope_roots)
-            return deleted, pending
+        if deleted:
+            self._ms_bump_generation()
+        return deleted, pending
 
     def ms_recent(
         self, limit: int = 20, user_id: int | None = None,
@@ -3189,11 +3395,58 @@ class Database:
                     f"UPDATE ms_playstate SET {assignments} "
                     "WHERE user_id=? AND item_id=?",
                     (*updates.values(), user_id, item_id))
+        self._ms_bump_generation()
         return self.ms_get_playstate(user_id, item_id) or {
             "user_id": user_id, "item_id": item_id, "position_ticks": 0,
             "play_count": 0, "played": 0, "favorite": 0,
             "last_played_at": None,
         }
+
+    def ms_playback_activity(self, limit: int = 20) -> list[dict]:
+        """最近播放活动（面板用）：按 last_played_at 倒序取最近 N 条。"""
+        return self.query_all(
+            "SELECT ps.user_id AS user_id, u.name AS user_name, "
+            "ps.item_id AS item_id, i.name AS item_name, "
+            "i.type AS item_type, i.runtime_ticks AS runtime_ticks, "
+            "ps.position_ticks AS position_ticks, "
+            "ps.play_count AS play_count, ps.played AS played, "
+            "ps.favorite AS favorite, ps.last_played_at AS last_played_at "
+            "FROM ms_playstate ps "
+            "JOIN ms_items i ON i.id=ps.item_id "
+            "LEFT JOIN ms_users u ON u.id=ps.user_id "
+            "WHERE ps.last_played_at IS NOT NULL AND ps.last_played_at != '' "
+            "ORDER BY ps.last_played_at DESC, ps.item_id DESC LIMIT ?",
+            (max(1, int(limit or 20)),))
+
+    def ms_playback_stats(self) -> dict[str, int]:
+        """播放概览计数（30 秒缓存）：继续观看/已播/收藏/总记录。"""
+
+        def _compute() -> dict[str, int]:
+            row = self.query_one(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN position_ticks>0 AND played=0 "
+                "THEN 1 ELSE 0 END) AS resumable, "
+                "SUM(CASE WHEN played=1 THEN 1 ELSE 0 END) AS played, "
+                "SUM(CASE WHEN favorite=1 THEN 1 ELSE 0 END) AS favorite "
+                "FROM ms_playstate") or {}
+            return {
+                "total": int(row.get("total") or 0),
+                "resumable": int(row.get("resumable") or 0),
+                "played": int(row.get("played") or 0),
+                "favorite": int(row.get("favorite") or 0),
+            }
+
+        return dict(self._ms_count_cached("playback_stats", _compute))
+
+    def ms_users_with_activity(self) -> list[dict]:
+        """媒体用户列表 + 最近登录（token last_seen 最大值）与播放计数。"""
+        return self.query_all(
+            "SELECT u.*, "
+            "(SELECT MAX(t.last_seen) FROM ms_tokens t "
+            "WHERE t.user_id=u.id) AS last_seen, "
+            "(SELECT COUNT(*) FROM ms_playstate p "
+            "WHERE p.user_id=u.id) AS playstate_count "
+            "FROM ms_users u ORDER BY u.id")
 
     # -- ms_subtitles ------------------------------------------------------
     def ms_list_subtitles(self, item_id: int) -> list[dict]:

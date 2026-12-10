@@ -1,0 +1,244 @@
+{% extends "base.html" %}
+{% block title %}媒体服务端 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">媒体服务端</h1>
+  <div class="btn-row">
+    <a class="btn" href="/media">打开海报墙</a>
+    <a class="btn" href="/settings#media-server">服务端设置</a>
+    <form method="post" action="/media-server/scan-all" class="inline-form"><button class="btn btn-primary" type="submit">扫描全部库</button></form>
+  </div>
+</div>
+
+{% if not runtime_ready %}
+<div class="flash flash-warn">媒体服务端运行时未就绪：请确认已在设置中心启用并重启 Tesee。</div>
+{% endif %}
+
+<section class="cards" aria-label="媒体概览">
+  <div class="card"><div class="stat-num" data-ms-count="movie">{{ counts.movie }}</div><div class="stat-label">电影</div></div>
+  <div class="card"><div class="stat-num" data-ms-count="series">{{ counts.series }}</div><div class="stat-label">剧集</div></div>
+  <div class="card"><div class="stat-num" data-ms-count="episode">{{ counts.episode }}</div><div class="stat-label">单集</div></div>
+  <div class="card"><div class="stat-num" data-ms-count="person">{{ counts.person }}</div><div class="stat-label">人物</div></div>
+  <div class="card"><div class="stat-num">{{ libraries | length }}</div><div class="stat-label">媒体库</div></div>
+</section>
+
+<section class="card" aria-label="服务状态">
+  <h2>服务状态</h2>
+  <p class="muted small">
+    监听端口：<strong data-ms-port>{{ status.port or "—" }}</strong> ·
+    状态：<strong data-ms-listening>{{ "监听中" if status.listening else "未监听" }}</strong> ·
+    自动扫描：上次 <span data-ms-auto-last>{{ status.auto_scan.get("last_at") or "—" }}</span>
+    {% if status.auto_scan.get("last_result") %}（{{ status.auto_scan.get("last_result") }}）{% endif %}
+    · 下次 <span data-ms-auto-next>{{ status.auto_scan.get("next_at") or "—" }}</span>
+  </p>
+</section>
+
+<section class="card" id="libraries" aria-label="媒体库管理">
+  <h2>媒体库</h2>
+  {% for lib in libraries %}
+  <div class="ms-lib-card" data-ms-library="{{ lib.id }}">
+    <p class="small"><strong>{{ lib.name }}</strong>（{{ lib.lib_type }}）· 条目 <span data-ms-lib-count>{{ lib.item_count }}</span>
+      · 扫描状态：<span data-ms-lib-scan>{{ lib.scan_status }}{% if lib.scan_pending %}（已排队补跑）{% endif %}</span>
+      {% if lib.scan_finished_at %}· 上次完成 {{ lib.scan_finished_at }}{% endif %}
+      {% if lib.uncovered %}· <span class="flash-err">{{ lib.uncovered }} 条不在根目录之下</span>{% endif %}
+    </p>
+    <p class="muted small" data-ms-lib-progress>
+      {% if lib.scan_status == "running" and lib.progress %}
+      正在扫描：{{ lib.progress.get("root") or "" }} {{ lib.progress.get("phase") or "" }}
+      · 目录 {{ lib.progress.get("dirs_done") or 0 }}
+      · 根 {{ lib.progress.get("roots_done") or 0 }}/{{ lib.progress.get("roots_total") or 0 }}
+      {% elif lib.scan_error %}<span class="flash-err">{{ lib.scan_error }}</span>{% endif %}
+    </p>
+    <form method="post" action="/media-server/libraries/{{ lib.id }}/roots" class="form">
+      <label>根目录（每行一个，可多根）
+        <textarea name="root_paths" rows="2" class="mono" spellcheck="false" required>{{ lib.roots_text }}</textarea>
+      </label>
+      <div class="btn-row"><button class="btn btn-sm" type="submit">保存根目录</button></div>
+    </form>
+    <div class="btn-row">
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan"><button class="btn btn-sm btn-primary" type="submit">立即扫描</button></form>
+      <a class="btn btn-sm" href="/media/libraries/{{ lib.id }}">浏览海报墙</a>
+    </div>
+  </div>
+  {% else %}
+  <p class="muted">尚无媒体库，请在<a href="/settings#media-server">设置中心</a>添加。</p>
+  {% endfor %}
+</section>
+
+<section class="card" id="people" aria-label="演职员回填">
+  <h2>演职员回填</h2>
+  {% set p = status.people %}
+  <p class="muted small">
+    作品 <span data-ms-people="works">{{ p.get("works") or 0 }}</span> 部 ·
+    已拉取 <span data-ms-people="fetched">{{ p.get("fetched") or 0 }}</span> ·
+    待拉取 <span data-ms-people="pending">{{ p.get("pending") or 0 }}</span> ·
+    人物 <span data-ms-people="people">{{ p.get("people") or 0 }}</span> ·
+    链接 <span data-ms-people="links">{{ p.get("links") or 0 }}</span>
+    · 状态：<span data-ms-people="running">{{ "运行中" if p.get("running") else "空闲" }}</span>
+    {% if p.get("last_run_at") %}· 上轮 {{ p.get("last_run_at") }}{% endif %}
+  </p>
+  <div class="media-progress" aria-hidden="true"><span class="media-progress-fill" data-ms-people-bar style="width: {{ (100 * (p.get("fetched") or 0) / (p.get("works") or 1)) | round(1) }}%"></span></div>
+  <form method="post" action="/media-server/people-backfill" class="inline-form">
+    <button class="btn btn-sm" type="submit">启动演职员回填</button>
+  </form>
+</section>
+
+<section class="card" id="activity" aria-label="播放活动">
+  <h2>播放活动</h2>
+  <p class="muted small">继续观看 <span data-ms-playback="resumable">{{ activity.stats.resumable }}</span> · 已播 <span data-ms-playback="played">{{ activity.stats.played }}</span> · 收藏 <span data-ms-playback="favorite">{{ activity.stats.favorite }}</span> · 记录共 <span data-ms-playback="total">{{ activity.stats.total }}</span></p>
+  {% if activity.recent %}
+  <div class="table-wrap"><table class="table">
+    <thead><tr><th>条目</th><th>用户</th><th>进度</th><th>状态</th><th>最近播放</th></tr></thead>
+    <tbody>
+    {% for row in activity.recent %}
+      <tr>
+        <td data-label="条目"><a href="/media/items/{{ row.item_id }}">{{ row.item_name }}</a></td>
+        <td data-label="用户">{{ row.user_name }}</td>
+        <td data-label="进度">{{ row.progress_pct }}%</td>
+        <td data-label="状态">{{ "已播" if row.played else "进行中" }}{% if row.play_count %} · {{ row.play_count }} 次{% endif %}</td>
+        <td data-label="最近播放">{{ row.last_played_at }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="muted">暂无播放记录。</p>
+  {% endif %}
+</section>
+
+<section class="card" id="users" aria-label="用户与 API Key">
+  <h2>媒体用户</h2>
+  {% if users %}
+  <div class="ms-user-list">
+    {% for user in users %}
+    <div class="ms-user-row">
+      <span class="ms-user-name">{{ user.name }}{% if user.is_admin %} <span class="badge badge-info">管理员</span>{% endif %}{% if not user.has_password %} <span class="badge badge-warn">未设密码</span>{% endif %}
+        <span class="muted small">创建 {{ user.created_at or "—" }} · 最近登录 {{ user.last_seen or "—" }} · 播放记录 {{ user.playstate_count }}</span>
+      </span>
+      <form method="post" action="/media-server/users/{{ user.id }}/password" class="ms-user-pw-form">
+        <input name="password" type="password" autocomplete="new-password" placeholder="新密码（至少 4 位）" aria-label="为 {{ user.name }} 设置新密码">
+        <button class="btn btn-sm" type="submit">改密</button>
+      </form>
+      <form method="post" action="/media-server/users/{{ user.id }}/delete" data-confirm="删除媒体用户「{{ user.name }}」？其播放进度将一并移除。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">尚无媒体用户。</p>
+  {% endif %}
+  <form method="post" action="/media-server/users" class="form">
+    <div class="form-grid">
+      <label>新用户名<input name="name" required></label>
+      <label>密码<input name="password" type="password" autocomplete="new-password" placeholder="至少 4 位" required></label>
+    </div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">添加用户</button></div>
+  </form>
+
+  <h3>API Key</h3>
+  {% if new_api_key %}
+  <div class="flash flash-warn" role="alert">新 API Key「{{ new_api_key.name }}」明文（仅显示一次）：<code>{{ new_api_key.key }}</code></div>
+  {% endif %}
+  {% if api_keys %}
+  <div class="table-wrap"><table class="table">
+    <thead><tr><th>名称</th><th>创建时间</th><th>最近使用</th><th>操作</th></tr></thead>
+    <tbody>
+    {% for key in api_keys %}
+      <tr><td data-label="名称">{{ key.name }}</td><td data-label="创建时间">{{ key.created_at or "—" }}</td><td data-label="最近使用">{{ key.last_used_at or "—" }}</td>
+      <td data-label="操作"><form method="post" action="/media-server/api-keys/{{ key.id }}/revoke" data-confirm="吊销 API Key「{{ key.name }}」？"><button class="btn btn-sm btn-danger" type="submit">吊销</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="muted">暂无 API Key。</p>
+  {% endif %}
+  <form method="post" action="/media-server/api-keys" class="form">
+    <div class="form-grid"><label>新 Key 名称<input name="name" placeholder="如：moviepilot" required></label></div>
+    <div class="btn-row"><button class="btn btn-primary" type="submit">生成 API Key</button></div>
+  </form>
+</section>
+
+<section class="card" id="images" aria-label="图片维护">
+  <h2>图片维护</h2>
+  <p class="muted small">图片目录：<span data-ms-image-dir>{{ status.image_dir.files }} 个文件 · {{ status.image_dir.bytes_text }}</span>（60 秒缓存统计）</p>
+  {% if image_stats %}
+  <p class="muted small">统计：共 {{ image_stats.total_files }} 张（{{ image_stats_bytes_text }}），被引用 {{ image_stats.referenced_files }} 张，孤儿 {{ image_stats.orphan_files }} 张（{{ image_orphan_bytes_text }}）。上次扫描：{{ image_stats.scanned_at }}</p>
+  {% else %}
+  <p class="muted small">尚无孤儿统计，点「扫描孤儿图片」生成。</p>
+  {% endif %}
+  <p class="hint">删除为直接删除、不可恢复；删除前自动把清单落盘为 data/media-images-orphan-manifest-*.json 备查。</p>
+  <div class="btn-row">
+    <form method="post" action="/media-server/images/scan" class="inline-form"><button class="btn btn-sm" type="submit">扫描孤儿图片</button></form>
+    <form method="post" action="/media-server/images/delete-orphans" class="inline-form" data-confirm="直接删除全部孤儿图片？删除不可恢复（清单会先落盘备查）。"><button class="btn btn-sm btn-danger" type="submit">直接删除孤儿图片</button></form>
+  </div>
+  <h3>存量图片转 WebP</h3>
+  {% if not webp_supported %}
+  <p class="muted small">当前环境 Pillow 无 WebP 支持，批量转换不可用。</p>
+  {% else %}
+  <p class="muted small">{% if webp_running %}转换运行中…{% elif webp_progress.get("finished_at") %}上次完成：{{ webp_progress.get("finished_at") }}{% endif %}
+  {% if webp_progress.get("converted") is defined %}已转 {{ webp_progress.get("converted") }} 张（跳过 {{ webp_progress.get("skipped") or 0 }}、失败 {{ webp_progress.get("failed") or 0 }}），回收 {{ webp_reclaimed_text }}。{% endif %}</p>
+  <div class="btn-row">
+    <form method="post" action="/media-server/images/webp/start" class="inline-form"><button class="btn btn-sm btn-primary" type="submit" {% if webp_running %}disabled{% endif %}>启动批量转 WebP</button></form>
+    <form method="post" action="/media-server/images/webp/stop" class="inline-form"><button class="btn btn-sm" type="submit" {% if not webp_running %}disabled{% endif %}>停止转换</button></form>
+  </div>
+  {% endif %}
+</section>
+
+<script>
+(function () {
+  function setText(sel, value) {
+    document.querySelectorAll(sel).forEach(function (el) { el.textContent = value; });
+  }
+  function poll() {
+    fetch("/media-server/api/status", {headers: {"Accept": "application/json"}})
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        var running = !!data.scan_running;
+        Object.keys(data.counts || {}).forEach(function (k) {
+          setText('[data-ms-count="' + k + '"]', data.counts[k]);
+        });
+        setText("[data-ms-port]", data.port || "—");
+        setText("[data-ms-listening]", data.listening ? "监听中" : "未监听");
+        var auto = data.auto_scan || {};
+        setText("[data-ms-auto-last]", auto.last_at || "—");
+        setText("[data-ms-auto-next]", auto.next_at || "—");
+        (data.libraries || []).forEach(function (lib) {
+          var card = document.querySelector('[data-ms-library="' + lib.id + '"]');
+          if (!card) return;
+          var c = card.querySelector("[data-ms-lib-count]");
+          if (c) c.textContent = lib.item_count;
+          var s = card.querySelector("[data-ms-lib-scan]");
+          if (s) s.textContent = lib.scan_status + (lib.scan_pending ? "（已排队补跑）" : "");
+          var p = card.querySelector("[data-ms-lib-progress]");
+          if (p) {
+            if (lib.scan_status === "running" && lib.progress) {
+              p.textContent = "正在扫描：" + (lib.progress.root || "") + " " + (lib.progress.phase || "") +
+                " · 目录 " + (lib.progress.dirs_done || 0) +
+                " · 根 " + (lib.progress.roots_done || 0) + "/" + (lib.progress.roots_total || 0);
+            } else if (lib.scan_error) {
+              p.textContent = lib.scan_error;
+            } else {
+              p.textContent = "";
+            }
+          }
+        });
+        var people = data.people || {};
+        ["works", "fetched", "pending", "people", "links"].forEach(function (k) {
+          setText('[data-ms-people="' + k + '"]', people[k] || 0);
+        });
+        setText('[data-ms-people="running"]', people.running ? "运行中" : "空闲");
+        var bar = document.querySelector("[data-ms-people-bar]");
+        if (bar && people.works) bar.style.width = (100 * (people.fetched || 0) / people.works).toFixed(1) + "%";
+        var pb = data.playback || {};
+        ["resumable", "played", "favorite", "total"].forEach(function (k) {
+          setText('[data-ms-playback="' + k + '"]', pb[k] || 0);
+        });
+        var img = data.image_dir || {};
+        setText("[data-ms-image-dir]", (img.files || 0) + " 个文件 · " + (img.bytes_text || ""));
+        setTimeout(poll, running ? 3000 : 5000);
+      })
+      .catch(function () { setTimeout(poll, 8000); });
+  }
+  setTimeout(poll, 5000);
+})();
+</script>
+{% endblock %}

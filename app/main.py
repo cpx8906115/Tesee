@@ -3260,15 +3260,38 @@ def _ms_children(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _ms_seasons(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
-    """剧集/季详情的季集结构：[{number, label, episodes:[view...]}]。"""
+    """剧集/季详情的季集结构：[{number, label, episodes:[view...]}]。
+
+    季的集数一次批量查回（ms_children_batch），避免逐季 N+1 查询。
+    """
     children = _ms_children(db, item)
+    adapter = _ms_adapter()
     seasons: list[dict[str, Any]] = []
     season_items = [c for c in children if c["is_season"]]
     episodes = [c for c in children if c["is_episode"]]
     if season_items:
+        batch = getattr(db, "ms_children_batch", None)
+        episodes_by_season: dict[Any, list[dict[str, Any]]] = {}
+        if callable(batch):
+            try:
+                # 带默认媒体用户播放状态（与 ms_children 口径一致）
+                user_id = None
+                default_user = getattr(adapter, "_ms_default_user_id", None)
+                if callable(default_user):
+                    user_id = default_user(db)
+                raw_map = batch(
+                    [_ms_id(s["id"]) for s in season_items],
+                    user_id=_ms_id(user_id) if user_id is not None else None)
+                episodes_by_season = {
+                    str(k): [_ms_item_view(r) for r in v]
+                    for k, v in (raw_map or {}).items()}
+            except Exception:
+                episodes_by_season = {}
         for season in sorted(season_items,
                              key=lambda s: (s["season_number"] or 0, str(s["id"]))):
-            eps = _ms_children(db, season)
+            eps = episodes_by_season.get(str(season["id"]))
+            if eps is None:
+                eps = _ms_children(db, season)
             eps = [e for e in eps if e["is_episode"]] or eps
             seasons.append({
                 "number": season["season_number"],
@@ -5708,9 +5731,11 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
         logger.exception("播放/账号/状态路由加载失败")
     # 媒体服务端 Web API（/media/api/*、/media/stream/*；页面路由在主 router）
     try:
+        from .mediaserver.panel import router as _ms_panel_router
         from .mediaserver.web import router as _mediaserver_router
 
         app.include_router(_mediaserver_router)
+        app.include_router(_ms_panel_router)
     except Exception:
         logger.exception("媒体服务端 Web 路由加载失败")
     # MP（发现/字幕/下载/缺集/助手，/mp/*）

@@ -14,16 +14,63 @@ POST /media/api/items/{id}/progress。
 from __future__ import annotations
 
 import logging
+import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from .dto import image_media_type, parse_genres, user_data
 
 logger = logging.getLogger("mymedia.mediaserver.web")
 
 router = APIRouter()
+
+# 列表响应短时缓存：键含端点参数与条目代际（db.ms_items_generation），
+# 扫描/条目写操作 bump 代际即失效；TTL 30 秒兜底。
+_LIST_CACHE_TTL = 30.0
+_list_cache: dict[tuple, tuple[float, Any]] = {}
+
+
+def _list_cache_get(key: tuple) -> Any | None:
+    hit = _list_cache.get(key)
+    if hit is None:
+        return None
+    if time.monotonic() - hit[0] > _LIST_CACHE_TTL:
+        _list_cache.pop(key, None)
+        return None
+    return hit[1]
+
+
+def _list_cache_put(key: tuple, payload: Any) -> None:
+    if len(_list_cache) > 128:
+        _list_cache.clear()
+    _list_cache[key] = (time.monotonic(), payload)
+
+
+def _cached_json(payload: Any, hit: bool) -> JSONResponse:
+    return JSONResponse(payload, headers={
+        "Cache-Control": "private, max-age=30",
+        "X-Cache": "HIT" if hit else "MISS",
+    })
+
+
+def _image_response(request: Request, path: Path) -> Any:
+    """图片响应：ETag（mtime+size）+ 7 天长缓存，条件请求回 304。"""
+    try:
+        stat = path.stat()
+    except OSError:
+        return _error(404, "image_not_found", "无此图片")
+    etag = f'"{stat.st_mtime_ns}-{stat.st_size}"'
+    headers = {
+        "Cache-Control": "public, max-age=604800",
+        "ETag": etag,
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(
+        path, media_type=image_media_type(path), headers=headers)
 
 
 def _runtime(request: Request) -> Any:
@@ -108,6 +155,10 @@ async def media_home(request: Request) -> Any:
     runtime = _runtime(request)
     db = runtime.db
     user_id = _default_user_id(runtime)
+    cache_key = ("home", user_id, db.ms_items_generation())
+    cached = _list_cache_get(cache_key)
+    if cached is not None:
+        return _cached_json(cached, hit=True)
     libraries = []
     for library in db.ms_list_libraries():
         lid = int(library["id"])
@@ -126,7 +177,9 @@ async def media_home(request: Request) -> Any:
         if user_id else [])
     recent = [
         _web_item(item) for item in db.ms_recent(limit=20, user_id=user_id)]
-    return {"libraries": libraries, "resume": resume, "recent": recent}
+    payload = {"libraries": libraries, "resume": resume, "recent": recent}
+    _list_cache_put(cache_key, payload)
+    return _cached_json(payload, hit=False)
 
 
 @router.get("/media/api/libraries/{library_id}/image")
@@ -135,7 +188,7 @@ async def media_library_image(request: Request, library_id: int) -> Any:
     path = runtime.library_image_file(library_id)
     if path is None:
         return _error(404, "image_not_found", "无此图片")
-    return FileResponse(path, media_type=image_media_type(path))
+    return _image_response(request, Path(path))
 
 
 @router.get("/media/api/libraries/{library_id}")
@@ -165,11 +218,18 @@ async def media_library_items(request: Request, library_id: int) -> Any:
     type_filter = query.get("type") or ""
     types = [type_filter] if type_filter in (
         "movie", "series", "season", "episode") else None
+    user_id = _default_user_id(runtime)
+    cache_key = (
+        "library", library_id, start, limit, sort, search or "",
+        type_filter, user_id, db.ms_items_generation())
+    cached = _list_cache_get(cache_key)
+    if cached is not None:
+        return _cached_json(cached, hit=True)
     items, total = db.ms_query_items(
         library_id=library_id, recursive=bool(search), types=types,
         search=search, sort=sort, start=start, limit=limit,
-        user_id=_default_user_id(runtime))
-    return {
+        user_id=user_id)
+    payload = {
         "library": {
             "id": int(library["id"]),
             "name": str(library.get("name") or ""),
@@ -181,6 +241,8 @@ async def media_library_items(request: Request, library_id: int) -> Any:
         "start": start,
         "limit": limit,
     }
+    _list_cache_put(cache_key, payload)
+    return _cached_json(payload, hit=False)
 
 
 @router.get("/media/api/items/{item_id}")
@@ -209,13 +271,18 @@ async def media_item_detail(request: Request, item_id: int) -> Any:
             for p in db.ms_get_item_people_effective(item_id)
         ]
     if item_type == "series":
+        # 季+集两级子级各一次批量查询（旧实现逐季查询，N+1）
+        season_rows = [
+            s for s in db.ms_children(item_id, user_id=user_id)
+            if str(s.get("type")) == "season"]
+        episodes_by_season = db.ms_children_batch(
+            [int(s["id"]) for s in season_rows], user_id=user_id)
         seasons = []
-        for season in db.ms_children(item_id, user_id=user_id):
-            if str(season.get("type")) != "season":
-                continue
-            episodes = db.ms_children(int(season["id"]), user_id=user_id)
+        for season in season_rows:
             season_dict = _web_item(season)
-            season_dict["episodes"] = [_web_item(ep) for ep in episodes]
+            season_dict["episodes"] = [
+                _web_item(ep)
+                for ep in episodes_by_season.get(int(season["id"]), [])]
             seasons.append(season_dict)
         seasons.sort(key=lambda s: int(s.get("season_no") or 0))
         result["seasons"] = seasons
@@ -285,9 +352,7 @@ async def media_item_image(
     path = runtime.image_file(rows[0], image_type)
     if path is None:
         return _error(404, "image_not_found", "无此图片")
-    return FileResponse(
-        path, media_type=image_media_type(path),
-        headers={"Cache-Control": "public, max-age=86400"})
+    return _image_response(request, Path(path))
 
 
 @router.get("/media/api/items/{item_id}/subtitles/{index}")

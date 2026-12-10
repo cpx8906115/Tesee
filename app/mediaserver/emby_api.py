@@ -850,7 +850,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 return _error(404, "image_not_found", "无此图片")
             return FileResponse(
                 path, media_type=image_media_type(path),
-                headers={"Cache-Control": "public, max-age=86400"})
+                headers={"Cache-Control": "public, max-age=604800"})
         item = get_item_or_404(item_id)
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
@@ -862,7 +862,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
             return Response(status_code=304)
         return FileResponse(
             path, media_type=image_media_type(path),
-            headers={"Cache-Control": "public, max-age=86400",
+            headers={"Cache-Control": "public, max-age=604800",
                      "ETag": etag})
 
     @router.get("/Items/{item_id}/Images/{image_type}/{image_index}")
@@ -1147,12 +1147,6 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
         name = _html.escape(runtime.server_name())
         web_url = _html.escape(_media_web_url(), quote=True)
-        if runtime.license_allowed():
-            status = "媒体服务端运行中"
-            status_class = "ok"
-        else:
-            status = "媒体服务端已锁定：Tesee 尚未激活或授权已过期"
-            status_class = "warn"
         if web_url:
             web_link = ('<p>网页端媒体库在管理端打开：</p>'
                         f'<a class="btn" href="{web_url}">打开媒体库</a>')
@@ -1160,6 +1154,12 @@ def make_emby_app(runtime: Any) -> FastAPI:
             web_link = ('<p>网页端媒体库在管理端打开（管理端地址的 '
                         '<code>/media</code> 路径；可在设置中心「媒体服务端」'
                         '填写媒体库网址后在此显示入口）。</p>')
+        if runtime.license_allowed():
+            status = "媒体服务端运行中"
+            status_class = "ok"
+        else:
+            status = "媒体服务端已锁定：Tesee 尚未激活或授权已过期"
+            status_class = "warn"
         return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>

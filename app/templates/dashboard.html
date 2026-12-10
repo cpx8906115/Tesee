@@ -105,7 +105,7 @@
     <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span>Tesee</h3>
       {# 版本号与 app/__init__.py 的 __version__ 对齐；前端以模板常量为准，避免轮询覆盖 #}
-      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.3.1">v1.3.1</span></div>
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.4.0">v1.4.0</span></div>
       <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>

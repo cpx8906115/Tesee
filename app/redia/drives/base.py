@@ -116,15 +116,20 @@ def split_cloud_path(cloud_path: str) -> list[str]:
     return [seg for seg in str(cloud_path or "").replace("\\", "/").split("/") if seg]
 
 
-_priority_support_cache: dict[int, bool] = {}
+_priority_support_cache: dict[int, tuple[Any, bool]] = {}
 
 
 def accepts_priority(fn: Any) -> bool:
-    """目标可调用对象是否接受 ``priority`` 关键字（测试替身兼容）。"""
-    key = id(fn)
+    """目标可调用对象是否接受 ``priority`` 关键字（测试替身兼容）。
+
+    缓存以底层函数对象为键并强引用之：绑定方法每次属性访问都
+    新建对象，只按 id 缓存会在对象回收后 id 复用而误判。
+    """
+    target = getattr(fn, "__func__", fn)
+    key = id(target)
     cached = _priority_support_cache.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is target:
+        return cached[1]
     import inspect
 
     try:
@@ -133,7 +138,7 @@ def accepts_priority(fn: Any) -> bool:
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     except (TypeError, ValueError):
         ok = False
-    _priority_support_cache[key] = ok
+    _priority_support_cache[key] = (target, ok)
     return ok
 
 

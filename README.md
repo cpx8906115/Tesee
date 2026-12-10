@@ -71,6 +71,7 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 - Scraping fills title, synopsis, year, rating, genres, poster/backdrop (stored at display sizes), and cast/crew from TMDB: top-billed cast plus directors, writers, creators, and producers. Item details expose Emby-style `People`, episodes inherit their series' people, and person pages list filmographies. Existing libraries backfill in the background.
 - Scanning and archiving run over the 115 and Guangya APIs with per-directory snapshot caches, so no FUSE mount is required: unchanged subtrees are skipped with zero requests, downloads organised into a local staging folder are rapid-uploaded automatically, and archive triggering polls the drive APIs. Scheduled incremental scans run every 6 hours by default.
 - Archive completion notifications are grouped per series/season or film and sent as a poster photo with a rich caption over Telegram, falling back to plain text if needed. Image maintenance (orphan cleanup, WebP conversion, compact size tier) and log/data cleanup live in the Settings Center.
+- The media server has a dedicated admin panel (sidebar "Media server", path `/media-server`): library root editing and one-click scans (per library or all, with live progress), cast backfill progress, playback activity (recent plays, resume), media user and API key management, and image maintenance entry points on one page. Configuration stays in the Settings Center's media-server section, with links both ways. Poster-wall and home responses carry a 30-second cache, detail queries are batched, and images use 7-day cache headers with 304 revalidation, so large libraries browse more responsively.
 
 ### 2.9 Themes, global search, and keyboard shortcuts
 
@@ -157,7 +158,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.3.1
+docker pull ghcr.io/cpx8906115/tesee:v1.4.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -177,7 +178,7 @@ services:
       - /srv/media:/media
 ```
 
-The current version is v1.3.1 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+The current version is v1.4.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
 ## 5. Configuration: the Settings Center
 

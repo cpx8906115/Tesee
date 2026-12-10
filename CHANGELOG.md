@@ -8,6 +8,65 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-12-10
+
+### Added / 新增
+
+- **Dedicated media-server panel.** A new admin page
+  (`/media-server`, sidebar "Media server") gathers media-server
+  operations on one screen: library root-path editing with coverage
+  warnings, one-click scans (per library or all) with live progress,
+  cast/crew backfill progress with a manual trigger, playback
+  activity (recent plays, resume/played/favourite counts), media
+  user management (create, change password, delete with last-user
+  protection), API key management (plaintext shown once, revoke
+  deletes), and image maintenance entry points (directory stats,
+  orphan cleanup with manifest, WebP batch conversion). The
+  Settings Center media-server section keeps the configuration
+  options and links to the panel.
+- **媒体服务端单独面板。** 新增管理页（`/media-server`，侧边栏
+  「媒体服务端」）：媒体库根目录编辑与覆盖警告、一键扫描
+  （单库/全部，带实时进度）、演职员回填进度与手动触发、
+  播放活动（最近播放、继续观看/已播/收藏计数）、媒体用户
+  管理（新建/改密/删除，删最后一个用户被拦截）、API Key
+  管理（明文只显示一次、吊销即删）、图片维护入口（目录
+  统计、孤儿清理+manifest、WebP 批量转换）。设置中心
+  「媒体服务端」一节保留配置项并与面板互通链接。
+
+### Performance / 性能
+
+- **Poster wall and detail speed.** Poster-wall list and home JSON
+  responses carry a 30-second in-memory cache keyed by item
+  generation (writes invalidate immediately; cast backfill marks
+  use a separate generation so they no longer flush list caches).
+  Series detail assembly now batches season/episode queries
+  (`ms_children_batch`) and cast inheritance resolves through a
+  recursive CTE — a representative detail dropped from 67 queries
+  to 5. Pagination totals and panel counters are cached for
+  30 seconds, new indexes cover library/type/sort, parent/episode,
+  people-fetch and play-state lookups, and library root-coverage
+  counting runs as SQL range counts over the path index instead of
+  loading every path into memory.
+- **Image caching.** Image endpoints (web API and Emby API) now
+  send `Cache-Control: public, max-age=604800` with ETag
+  revalidation (304), so players and browsers stop refetching
+  posters on every view. Scan-status polling reads in-memory state
+  plus cached counters, and image-directory statistics refresh in
+  a background thread instead of blocking panel requests.
+- **海报墙与详情提速。** 海报墙列表与首页 JSON 增加 30 秒
+  内存缓存（键含条目代际，写操作立即失效；演职员回填标记
+  走独立代际，不再冲掉列表缓存）。剧集详情季集组装改
+  批量查询（`ms_children_batch`），演职员继承改递归 CTE，
+  代表性详情查询数 67→5。分页总数与面板计数 30 秒缓存，
+  补齐库/类型/排序、父级/集号、人物回填与播放状态索引，
+  库根覆盖统计改 SQL 区间计数（走路径索引），不再把全库
+  路径拉进内存。
+- **图片缓存。** 图片端点（网页 API 与 Emby API）统一
+  `Cache-Control: public, max-age=604800` + ETag 条件请求
+  （304），播放器与浏览器不再每次回源海报。扫描状态轮询
+  只读内存状态与缓存计数，图片目录统计后台线程刷新，
+  面板请求不阻塞。
+
 ## [1.3.1] - 2026-12-10
 
 ### Fixed / 修复
