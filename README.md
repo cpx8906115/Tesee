@@ -158,7 +158,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.4.0
+docker pull ghcr.io/cpx8906115/tesee:v1.4.1
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -178,7 +178,7 @@ services:
       - /srv/media:/media
 ```
 
-The current version is v1.4.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+The current version is v1.4.1 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
 ## 5. Configuration: the Settings Center
 

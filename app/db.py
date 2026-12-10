@@ -1561,6 +1561,12 @@ class Database:
     def get_history(self, history_id: int) -> dict | None:
         return get_history(self, history_id)
 
+    def delete_history(self, history_id: int) -> bool:
+        return delete_history(self, history_id)
+
+    def clear_history(self) -> int:
+        return clear_history(self)
+
     # -- sync_tasks / sync_runs CRUD（方法版，委托模块级函数） -----------
     def list_sync_tasks(self) -> list[dict]:
         return list_sync_tasks(self)
@@ -1787,6 +1793,23 @@ class Database:
         else:
             row = self.query_one("SELECT COUNT(*) AS c FROM redia_play_records")
         return int((row or {}).get("c") or 0)
+
+    def delete_redia_play_record(self, record_id: int) -> bool:
+        """删除单条播放记录（只删记录）；不存在返回 False。"""
+        if self.query_one("SELECT id FROM redia_play_records WHERE id=?",
+                          (int(record_id),)) is None:
+            return False
+        self.execute("DELETE FROM redia_play_records WHERE id=?", (int(record_id),))
+        return True
+
+    def clear_redia_play_records(self, result: str | None = None) -> int:
+        """清空播放记录（可按 result 过滤）；返回删除条数。"""
+        count = self.count_redia_play_records(result=result)
+        if result:
+            self.execute("DELETE FROM redia_play_records WHERE result=?", (str(result),))
+        else:
+            self.execute("DELETE FROM redia_play_records")
+        return count
 
     def list_tesee_unlock_logs(
         self, limit: int = 50, offset: int = 0
@@ -3649,6 +3672,21 @@ def count_history(db: Database, task_id: int | None = None) -> int:
 def get_history(db: Database, history_id: int) -> dict | None:
     """按 id 取历史记录，不存在返回 None。"""
     return db.query_one("SELECT * FROM history WHERE id=?", (int(history_id),))
+
+
+def delete_history(db: Database, history_id: int) -> bool:
+    """删除一条历史记录（只删记录，不动已归档文件）；返回是否删到。"""
+    if get_history(db, history_id) is None:
+        return False
+    db.execute("DELETE FROM history WHERE id=?", (int(history_id),))
+    return True
+
+
+def clear_history(db: Database) -> int:
+    """清空全部历史记录（只删记录，不动已归档文件）；返回删除条数。"""
+    count = count_history(db)
+    db.execute("DELETE FROM history")
+    return count
 
 
 # ---------------------------------------------------------------------------

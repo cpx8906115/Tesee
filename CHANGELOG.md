@@ -8,6 +8,40 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.1] - 2026-12-11
+
+### Added / 新增
+
+- **One-click delete for archive history and playback records.**
+  Each row gains a delete button and the page header a "clear all"
+  action (record-only deletion with confirmation; playback-record
+  clearing respects the active result filter).
+- **归档历史与播放记录一键删除。** 每行新增删除按钮，页头新增
+  「一键清空」（只删记录、带确认；播放记录清空按当前结果筛选）。
+
+### Changed / 变更
+
+- **Dashboard poster wall.** The "recent activity" card is replaced
+  by a media poster wall showing the 12 most recently added movies
+  and series, linking into the media library.
+- **首页海报墙。** 「最近活动」卡片替换为媒体库海报墙，展示最近
+  入库的 12 部电影与剧集，点击进入媒体库详情。
+- **Collapsible drawers.** The dashboard's three cards (system
+  status, business overview, media library) and the sidebar
+  navigation groups (Overview, Archive, Sync, Rapid upload,
+  Subscriptions, Playback, Media, Settings) collapse and expand
+  by clicking their headers; open state persists across visits,
+  and the group containing the current page opens automatically.
+- **抽屉式折叠。** 首页三块卡片（系统情况、业务概览、媒体库）
+  与侧边栏目录分组（概览、归档、同步、115 秒传、追更、播放、
+  媒体、设置）可点击标题折叠/展开，开合状态跨访问保留，当前
+  页面所在分组自动展开。
+- **Tighter mobile lists.** Archive history, playback records,
+  cleanup/rapid history, sync runs, direct-link cache and code
+  lists use compact cards on narrow screens.
+- **移动端列表收紧。** 归档历史、播放记录、清理/秒传历史、
+  同步记录、直链缓存与秒传码列表在窄屏下改用紧凑卡片。
+
 ## [1.4.0] - 2026-12-10
 
 ### Added / 新增

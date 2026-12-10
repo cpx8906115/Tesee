@@ -322,6 +322,26 @@ async def records_page(request: Request):
                    has_prev=page > 1, has_next=page < total_pages)
 
 
+@router.post("/records/clear")
+async def records_clear(request: Request):
+    form = await request.form()
+    result = str(form.get("result") or "") or None
+    deleted = _db(request).clear_redia_play_records(result=result)
+    target = "/playback/records" + (f"?result={result}" if result else "")
+    return _redirect(target, msg=f"已清空 {deleted} 条播放记录")
+
+
+@router.post("/records/{record_id}/delete")
+async def record_delete(request: Request, record_id: int):
+    form = await request.form()
+    result = str(form.get("result") or "") or None
+    ok = _db(request).delete_redia_play_record(record_id)
+    target = "/playback/records" + (f"?result={result}" if result else "")
+    if ok:
+        return _redirect(target, msg="已删除该条播放记录")
+    return _redirect(target, err="记录不存在或已删除")
+
+
 @router.get("/cache")
 async def cache_page(request: Request):
     db = _db(request)

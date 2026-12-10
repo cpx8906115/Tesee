@@ -81,7 +81,7 @@
      <span class="muted small">{{ last_import.ts }}</span></p>
   {% if last_import.rows %}
   <div class="table-wrap">
-    <table class="table">
+    <table class="table table-compact">
       <thead><tr><th>文件</th><th>结果</th><th>秒传码</th><th>错误</th></tr></thead>
       <tbody>
         {% for item in last_import.rows %}

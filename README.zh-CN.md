@@ -158,7 +158,7 @@ MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 812
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # 或拉取指定版本
-docker pull ghcr.io/cpx8906115/tesee:v1.4.0
+docker pull ghcr.io/cpx8906115/tesee:v1.4.1
 ```
 
 用 Compose 时把 `build: .` 换成镜像引用即可（其余端口、卷、环境变量不变）：
@@ -178,7 +178,7 @@ services:
       - /srv/media:/media
 ```
 
-当前版本 v1.4.0（页脚与仪表盘系统卡均显示版本号，变更记录见 [CHANGELOG.md](CHANGELOG.md)）。
+当前版本 v1.4.1（页脚与仪表盘系统卡均显示版本号，变更记录见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 5. 配置说明：设置中心
 

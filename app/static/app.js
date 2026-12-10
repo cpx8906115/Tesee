@@ -247,7 +247,7 @@
   window.setTimeout(markSystemSkeletonReady, 4000); // 系统数据迟迟未到也放行服务端渲染内容
 
   // ---------- PWA：service worker 注册（版本与静态版本号同源，协调者 bump 时同步 SW_VERSION） ----------
-  var SW_VERSION = "20261210-8"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
+  var SW_VERSION = "20261210-10"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION, { scope: "/" })
@@ -862,4 +862,38 @@
       if (!document.hidden) pollStatus();
     });
   }
+
+  // ---------- 侧边栏分组抽屉（概览/归档/…可折叠，localStorage 持久化） ----------
+  document.querySelectorAll("[data-nav-group]").forEach(function (block) {
+    var gid = block.getAttribute("data-nav-group");
+    var toggle = block.querySelector("[data-nav-toggle]");
+    var key = "tesee-nav-group:" + gid;
+    function apply(collapsed) {
+      block.classList.toggle("is-collapsed", collapsed);
+      if (toggle) toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    }
+    var hasActive = !!block.querySelector("a.active");
+    try {
+      var saved = localStorage.getItem(key);
+      apply(hasActive ? false : saved === "0");
+    } catch (e) { apply(false); }
+    if (toggle) toggle.addEventListener("click", function () {
+      var collapsed = !block.classList.contains("is-collapsed");
+      apply(collapsed);
+      try { localStorage.setItem(key, collapsed ? "0" : "1"); } catch (e) { /* 忽略 */ }
+    });
+  });
+
+  // ---------- 抽屉折叠（首页卡片，localStorage 持久化开合状态） ----------
+  document.querySelectorAll("details.drawer[data-drawer]").forEach(function (drawer) {
+    var key = "tesee-drawer:" + drawer.getAttribute("data-drawer");
+    try {
+      var saved = localStorage.getItem(key);
+      if (saved === "0") drawer.removeAttribute("open");
+      else if (saved === "1") drawer.setAttribute("open", "");
+    } catch (e) { /* 隐私模式忽略 */ }
+    drawer.addEventListener("toggle", function () {
+      try { localStorage.setItem(key, drawer.open ? "1" : "0"); } catch (e) { /* 忽略 */ }
+    });
+  });
 })();

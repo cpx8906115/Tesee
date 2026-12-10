@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_empty_state.html" import empty_state %}
+{% from "media_card.html" import media_card %}
 {% block title %}仪表盘 · Tesee{% endblock %}
 {% block content %}
 {% set st = ui_status if ui_status is defined and ui_status else {} %}
@@ -26,12 +27,14 @@
 {% set containers = sys.get("containers") or {} %}
 {% set extraction = sys.get("extraction") or {} %}
 {% set appst = sys.get("app") or {} %}
-<section class="card system-single" data-system-panel data-system-single-card data-skeleton-host data-skeleton-wait="system" aria-label="当前系统情况" aria-busy="true">
-  <div class="system-panel-head">
+<details class="card system-single drawer" data-drawer="system" open data-system-panel data-system-single-card data-skeleton-host data-skeleton-wait="system" aria-label="当前系统情况" aria-busy="true">
+  <summary class="system-panel-head drawer-head">
     <h2>当前系统情况</h2>
     <span class="badge badge-lg badge-{{ 'err' if sys.get('level') == 'error' else ('warn' if sys.get('level') == 'warn' else 'ok') }}" data-system-overall>{{ level_labels.get(sys.get("level", "ok"), "正常") }}</span>
     <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at") or "—" }}</span></span>
-  </div>
+    <span class="drawer-chevron" aria-hidden="true"></span>
+  </summary>
+  <div class="drawer-body">
   <div class="skeleton-block" data-skeleton="dashboard-system" aria-hidden="true">
     <span class="sr-only">系统数据加载中…</span>
     <div class="skeleton-cards"><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div></div>
@@ -105,19 +108,22 @@
     <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span>Tesee</h3>
       {# 版本号与 app/__init__.py 的 __version__ 对齐；前端以模板常量为准，避免轮询覆盖 #}
-      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.4.0">v1.4.0</span></div>
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.4.1">v1.4.1</span></div>
       <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>
     </section>
   </div>
-</section>
+  </div>
+</details>
 
-<section class="card biz-panel" data-biz-panel data-skeleton-host aria-label="业务概览" aria-busy="true">
-  <div class="biz-panel-head">
+<details class="card biz-panel drawer" data-drawer="biz" open data-biz-panel data-skeleton-host aria-label="业务概览" aria-busy="true">
+  <summary class="biz-panel-head drawer-head">
     <h2>业务概览</h2>
     <span class="biz-panel-note">守卫状态：{% if watcher_enabled %}已开启{% else %}已关闭{% endif %} · 轮询 {{ poll_interval }} 秒{% if last_poll.ts %} · 上次运行 {{ last_poll.ts }}{% endif %}</span>
-  </div>
+    <span class="drawer-chevron" aria-hidden="true"></span>
+  </summary>
+  <div class="drawer-body">
   <div class="skeleton-block" data-skeleton="dashboard-biz" aria-hidden="true">
     <span class="sr-only">业务数据加载中…</span>
     <div class="skeleton-cards"><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div></div>
@@ -162,34 +168,28 @@
     <form method="post" action="/tesee/jobs/checkin/run" class="js-scan biz-chip-form"><button class="biz-chip" type="submit">立即签到</button></form>
   </div>
   </div>
-</section>
+  </div>
+</details>
 
-<section class="card" aria-label="最近活动">
-  <h2>最近活动</h2>
-  {% if timeline %}
-  <ul class="timeline" data-timeline-limit="8">
-    {% for item in timeline[:8] %}
-    <li class="tl-item">
-      <span class="tl-icon" aria-hidden="true">
-        {% if item.type == "archive" %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>
-        {% elif item.type == "unlock" %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg>
-        {% elif item.type == "play" %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5z"/></svg>
-        {% else %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg>{% endif %}
-      </span>
-      <div class="tl-main">
-        <div class="tl-title" title="{{ item.detail }}">{{ item.title }}</div>
-        <div class="tl-meta">
-          <span class="tl-time">{{ item.ts }}</span>
-          <span class="badge badge-muted">{{ item.type_label }}</span>
-          <span class="badge {% if item.result in ("success", "ok", "done", "redirect", "exists") %}badge-ok{% elif item.result in ("failed", "error") %}badge-err{% elif item.result in ("pending", "needs_login", "needs_manual") %}badge-warn{% else %}badge-muted{% endif %}">{{ item.result_label }}</span>
-          {% if item.detail %}<span class="ellipsis">{{ item.detail }}</span>{% endif %}
-        </div>
-      </div>
-    </li>
+<details class="card drawer" data-drawer="media" open aria-label="媒体库海报墙">
+  <summary class="section-head drawer-head">
+    <h2>媒体库</h2>
+    <span class="drawer-chevron" aria-hidden="true"></span>
+  </summary>
+  <div class="drawer-body">
+  <div class="section-head">
+    <a class="btn btn-sm" href="/media">打开海报墙</a>
+    <a class="btn btn-sm" href="/media-server">媒体服务端面板</a>
+  </div>
+  {% if poster_wall %}
+  <div class="media-grid poster-wall-grid">
+    {% for item in poster_wall %}
+    {{ media_card(item) }}
     {% endfor %}
-  </ul>
+  </div>
   {% else %}
-  {{ empty_state("暂无活动记录", "归档、解锁、播放与转存的最近动态会合并显示在这里。", icon="clock", small=true) }}
+  {{ empty_state("媒体库暂无海报", "扫描媒体库后，最近入库的电影与剧集海报会展示在这里。", action_href="/media-server", action_label="去扫描", icon="clock", small=true) }}
   {% endif %}
-</section>
+  </div>
+</details>
 {% endblock %}

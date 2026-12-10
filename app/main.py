@@ -3722,6 +3722,15 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
         timeline = recent_timeline(db, limit=10)
     except Exception:
         logger.exception("播放仪表盘统计失败（不影响页面）")
+    poster_wall: list[dict[str, Any]] = []
+    try:
+        rows = db.query_all(
+            "SELECT * FROM ms_items WHERE type IN ('movie','series') "
+            "AND poster_path IS NOT NULL AND poster_path <> '' "
+            "ORDER BY added_at DESC, id DESC LIMIT 12")
+        poster_wall = [_ms_item_view(dict(r)) for r in rows]
+    except Exception:
+        logger.exception("仪表盘海报墙查询失败（不影响页面）")
     return {
         "tasks": tasks,
         "sync_tasks": sync_tasks,
@@ -3730,6 +3739,7 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
         "p115_state": p115_state,
         "redia_stats": redia_stats,
         "timeline": timeline,
+        "poster_wall": poster_wall,
         "today_success": _today_success_count(db),
     }
 
@@ -3792,6 +3802,7 @@ async def dashboard(request: Request):
         tesee_stats=tesee_stats,
         redia_stats=redia_stats,
         timeline=timeline,
+        poster_wall=sync_data.get("poster_wall") or [],
         system_status=system_status,
     )
 
@@ -4852,6 +4863,35 @@ async def history_retry(request: Request, history_id: int):
         logger.exception("重试 process_task 失败")
         return _redirect("/history", err=f"重试失败：{str(exc)[:200]}")
     return _redirect("/history", msg=f"已重试「{hist.get('file_name') or history_id}」：{_summarize_results(results)}")
+
+
+@router.post("/history/{history_id:int}/delete")
+async def history_delete(request: Request, history_id: int):
+    db = _db(request)
+    hist = _get_history(db, history_id)
+    if hist is None:
+        return _redirect("/history", err="历史记录不存在")
+    delete_fn = getattr(db, "delete_history", None)
+    if callable(delete_fn):
+        ok = bool(delete_fn(history_id))
+    else:
+        ok = _execute_rc(db, "DELETE FROM history WHERE id=?", (history_id,)) not in (None, 0)
+    if not ok:
+        return _redirect("/history", err="删除失败")
+    return _redirect("/history", msg=f"已删除记录「{hist.get('file_name') or history_id}」（只删记录，不动已归档文件）")
+
+
+@router.post("/history/clear")
+async def history_clear(request: Request):
+    db = _db(request)
+    clear_fn = getattr(db, "clear_history", None)
+    if callable(clear_fn):
+        count = int(clear_fn() or 0)
+    else:
+        count = _history_total(db) or 0
+        if _execute_rc(db, "DELETE FROM history") is None:
+            return _redirect("/history", err="清空失败")
+    return _redirect("/history", msg=f"已清空 {count} 条归档历史（只删记录，不动已归档文件）")
 
 
 def _rename_context(

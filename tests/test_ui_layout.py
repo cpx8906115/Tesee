@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261210-8"
+STATIC_VERSION = "20261210-10"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -224,7 +224,7 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     html = client.get("/").text
     # 系统数据统一到一张卡：单卡标记唯一、六个分区齐全、头部徽标与更新时间
     assert html.count("data-system-single-card") == 1
-    assert html.count('class="card system-single"') == 1
+    assert html.count('class="card system-single drawer"') == 1
     for section in ("host", "storage", "containers", "app"):
         assert f'data-system-section="{section}"' in html, section
     for title in ("主机", "存储", "容器", "Tesee"):
@@ -241,8 +241,15 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
         assert f'<span class="biz-name">{title}</span>' in html, title
     for href in ("/mp/discover", "/mp/subtitles", "/mp/downloads"):
         assert f'href="{href}"' in html, href
-    # 层级：系统卡 → 业务概览 → 最近活动
-    assert html.index("当前系统情况") < html.index("业务概览") < html.index("最近活动")
+    # 层级：系统卡 → 业务概览 → 媒体库海报墙（最近活动已替换）
+    assert html.index("当前系统情况") < html.index("业务概览") < html.index("媒体库海报墙")
+    assert "最近活动" not in html
+    # 三大区块为可折叠抽屉，侧边栏分组亦可折叠
+    for drawer in ("system", "biz", "media"):
+        assert f'data-drawer="{drawer}"' in html, drawer
+    for group in ("overview", "archive", "sync", "rapid", "tesee", "playback", "media", "settings"):
+        assert f'data-nav-group="{group}"' in html, group
+    assert "nav-group-toggle" in html
     # 旧区块已移除：状态总览、五组大卡、小卡、快捷操作、最近归档
     for gone in ("状态总览", "group-card", "mini-card", "overview-item",
                  "快捷操作", "最近归档"):
@@ -250,31 +257,38 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     assert "异常" in html  # 系统总体/归档 error 文案
 
 
-def test_dashboard_timeline_capped_at_eight(tmp_path):
+def test_dashboard_poster_wall_caps_at_twelve(tmp_path):
     app, client = _client(tmp_path)
     _seed_status_data(app)
     db = app.state.db
-    for i in range(8):  # 追加活动使总数超过 8 条
-        db.add_history(task_id=1, file_name=f"extra{i}.mkv", status="success",
-                       title=f"额外片{i}", created=_iso(0.1 + i * 0.01))
+    lib_id = db.ms_create_library(name="电影", lib_type="movie",
+                                  root_paths=["/media/电影"])
+    for i in range(15):
+        db.execute(
+            "INSERT INTO ms_items (library_id, type, name, poster_path, path, added_at) "
+            "VALUES (?, 'movie', ?, 'p.jpg', ?, ?)",
+            (lib_id, f"海报片{i}", f"/media/电影/{i}.strm", f"2026-12-10T00:{i:02d}:00"))
     html = client.get("/").text
-    assert 'data-timeline-limit="8"' in html
-    assert len(re.findall(r'class="tl-item"', html)) == 8
+    assert len(re.findall(r'class="media-card"', html)) == 12
+    assert "海报片14" in html  # 最新入库优先
 
 
-def test_dashboard_timeline_rendering(tmp_path):
+def test_dashboard_poster_wall_rendering(tmp_path):
     app, client = _client(tmp_path)
     _seed_status_data(app)
+    db = app.state.db
+    lib_id = db.ms_create_library(name="电影", lib_type="movie",
+                                  root_paths=["/media/电影"])
+    db.execute(
+        "INSERT INTO ms_items (library_id, type, name, year, poster_path, path, added_at) "
+        "VALUES (?, 'movie', '海报墙电影', 2026, 'p.jpg', '/media/电影/a.strm', '2026-12-10T00:00:00')",
+        (lib_id,))
     html = client.get("/").text
-    assert "最近活动" in html
-    items = re.findall(r'class="tl-item"', html)
-    assert len(items) >= 4, items
-    for label in ("归档", "解锁", "播放", "转存"):
-        assert label in html, label
-    for title in ("电影甲", "解锁剧", "待转存片"):
-        assert title in html, title
-    assert "302 直链" in html
-    assert "tl-icon" in html and "tl-time" in html
+    assert "媒体库海报墙" in html
+    assert "海报墙电影" in html
+    assert "/media/api/items/" in html and "/image/Primary" in html
+    assert 'href="/media"' in html and 'href="/media-server"' in html
+    assert "最近活动" not in html
 
 
 # ---------------------------------------------------------------------------

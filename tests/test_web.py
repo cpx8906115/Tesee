@@ -107,6 +107,28 @@ def test_setup_then_dashboard(client):
     assert "归档任务" in resp.text
 
 
+def test_dashboard_poster_wall_replaces_recent_activity(app, client):
+    do_setup(client)
+    db = app.state.db
+    lib_id = db.ms_create_library(name="电影", lib_type="movie",
+                                  root_paths=["/media/电影"])
+    db.execute(
+        "INSERT INTO ms_items (library_id, type, name, year, poster_path, path, added_at) "
+        "VALUES (?, 'movie', '海报墙测试片', 2026, 'p.jpg', '/media/电影/a.strm', '2026-12-10T00:00:00')",
+        (lib_id,))
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "媒体库海报墙" in resp.text
+    assert "海报墙测试片" in resp.text
+    assert "/media/api/items/" in resp.text
+    assert "最近活动" not in resp.text
+    # 首页三大区块为可折叠抽屉
+    assert 'data-drawer="system"' in resp.text
+    assert 'data-drawer="biz"' in resp.text
+    assert 'data-drawer="media"' in resp.text
+    assert "drawer-chevron" in resp.text
+
+
 def test_setup_password_mismatch_rejected(client):
     resp = client.post(
         "/setup",
@@ -413,6 +435,27 @@ def test_scan_creates_history_and_retry(client, tmp_path, monkeypatch):
         assert retry.status_code == 303, retry.text
         history2 = client.get("/history")
         assert "Unknown.Movie.2020.1080p.mkv" in history2.text
+
+
+def test_history_delete_and_clear(app, client):
+    do_setup(client)
+    db = app.state.db
+    hid1 = db.add_history(file_name="a.mkv", status="success", title="A")
+    hid2 = db.add_history(file_name="b.mkv", status="failed", title="B")
+    page = client.get("/history")
+    assert page.status_code == 200
+    assert "一键清空" in page.text
+    assert f"/history/{hid1}/delete" in page.text
+    resp = client.post(f"/history/{hid1}/delete", follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    assert db.get_history(hid1) is None
+    assert db.get_history(hid2) is not None
+    resp = client.post("/history/clear", follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    assert db.count_history() == 0
+    resp = client.post(f"/history/{hid2}/delete", follow_redirects=False)
+    assert resp.status_code == 303
+    assert "err=" in resp.headers["location"]
 
 
 def test_history_rename_preview_and_execute(app, client, tmp_path):

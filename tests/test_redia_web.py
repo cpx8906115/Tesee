@@ -142,3 +142,21 @@ def test_records_page(authed):
     assert "302 直链" in resp.text
     resp = authed.get("/playback/records?result=failed")
     assert "测试电影" not in resp.text
+
+
+def test_records_delete_and_clear(authed):
+    db = authed.app.state.db
+    rid = db.add_redia_play_record(server_id=1, item_id="1", item_name="待删片",
+                                   result="redirect", drive="115")
+    db.add_redia_play_record(server_id=1, item_id="2", item_name="错误片",
+                             result="error", drive="115")
+    resp = authed.post(f"/playback/records/{rid}/delete", follow_redirects=False)
+    assert resp.status_code == 303
+    assert db.count_redia_play_records() == 1
+    resp = authed.post("/playback/records/clear", data={"result": "error"},
+                       follow_redirects=False)
+    assert resp.status_code == 303
+    assert db.count_redia_play_records() == 0
+    resp = authed.post("/playback/records/999999/delete", follow_redirects=False)
+    assert resp.status_code == 303
+    assert "err=" in resp.headers["location"]

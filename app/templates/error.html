@@ -13,7 +13,7 @@
 <link rel="icon" type="image/png" href="/static/icon-180.png">
 <title>{{ status_code or 500 }} · Tesee</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261210-8">
+<link rel="stylesheet" href="/static/app.css?v=20261210-10">
 <style>
   .error-code { text-align: center; font-size: 72px; line-height: 1.05; font-weight: 800; letter-spacing: 2px; margin: 6px 0 2px; background: linear-gradient(90deg, var(--accent-2), var(--accent-strong)); -webkit-background-clip: text; background-clip: text; color: transparent; }
   .error-title { text-align: center; font-size: 19px; font-weight: 700; margin: 8px 0 8px; color: var(--text); }
@@ -55,7 +55,7 @@
     <a class="btn btn-ghost btn-block" href="/login">前往登录</a>
     <button class="btn btn-ghost btn-block" type="button" onclick="if (window.history.length > 1) { window.history.back(); } else { window.location.href = '/'; }">返回上一页</button>
   </div>
-  <p class="auth-version" data-app-version="1.4.0">Tesee v1.4.0</p>
+  <p class="auth-version" data-app-version="1.4.1">Tesee v1.4.1</p>
 </div>
 </body>
 </html>

@@ -1,4 +1,4 @@
-"""媒体服务端网页端与设置中心集成测试（v1.4.0）。
+"""媒体服务端网页端与设置中心集成测试（v1.4.1）。
 
 覆盖：设置中心「媒体服务端（自建）」分组保存、媒体库/媒体用户 CRUD、
 扫描触发、Emby 数据迁移预检/导入报告、/media 首页/库/详情/播放页、
@@ -26,7 +26,7 @@ from app.main import create_app  # noqa: E402
 from app.settings_center import verify_password  # noqa: E402
 
 PASSWORD = "password123"
-STATIC_VERSION = "20261210-8"
+STATIC_VERSION = "20261210-10"
 TICKS = 10_000_000
 
 
@@ -642,4 +642,4 @@ def test_sidebar_media_entries_and_static_version(client):
     assert "媒体库" in html and "媒体服务端设置" in html
     assert f"/static/app.css?v={STATIC_VERSION}" in html
     assert f"/static/app.js?v={STATIC_VERSION}" in html
-    assert 'data-app-version="1.4.0"' in html
+    assert 'data-app-version="1.4.1"' in html
