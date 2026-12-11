@@ -381,7 +381,8 @@ def test_gate_settings_persist_auto_unlock_zero(app, client, fake):
     settings_page = client.get("/settings")
     assert 'name="tg_bot_token"' in settings_page.text
     assert 'name="tmdb_api_key"' in settings_page.text
-    assert "设置中心" in settings_page.text
+    assert "设置" in settings_page.text
+    assert "设置中心" not in settings_page.text
 
     resp = client.post("/tesee/settings", data={
         "auto_unlock": "1", "unlock_daily_max": "20", "unlock_max_per_run": "3",
