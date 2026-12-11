@@ -1,6 +1,6 @@
 # Tesee
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [使用教程](https://cpx8906115.github.io/Tesee/) · [用户手册](docs/USER_GUIDE.zh-CN.md) · [架构文档](DESIGN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [用户手册](docs/USER_GUIDE.zh-CN.md) · [架构文档](DESIGN.md)
 
 ## 1. 项目简介
 
@@ -359,7 +359,6 @@ CI（GitHub Actions）在 push/PR 时以 Python 3.12 运行全量 pytest 并校�
 
 ## 12. 文档
 
-- [使用教程（在线）](https://cpx8906115.github.io/Tesee/)——从安装到一条龙自动化的分步教程：部署、绑账号、订阅、PT、归档、媒体服务端与播放器连接、签到、通知、备份与常见问题。
 - [用户手册（简体中文）](docs/USER_GUIDE.zh-CN.md)——部署细节、反向代理与 HTTPS、备份升级、故障排查、设置导入导出与安全建议。
 - [User Guide (English)](docs/USER_GUIDE.md)——同一手册的英文版。
 - [架构文档（DESIGN.md）](DESIGN.md)——模块设计、数据流、安全模型与缓存设计。
