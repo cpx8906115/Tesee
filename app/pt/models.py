@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS pt_subs (
     missing_eps_json TEXT NOT NULL DEFAULT '[]',
     owned_eps_json TEXT NOT NULL DEFAULT '[]',
     last_check TEXT NOT NULL DEFAULT '',
+    search_backoff_streak INTEGER NOT NULL DEFAULT 0,
+    next_search_at TEXT NOT NULL DEFAULT '',
+    last_search_sig TEXT NOT NULL DEFAULT '',
+    last_search_at TEXT NOT NULL DEFAULT '',
+    tmdb_checked_at TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL DEFAULT ''
 );
@@ -81,6 +86,7 @@ CREATE TABLE IF NOT EXISTS pt_checkins (
     streak_days INTEGER,
     message TEXT NOT NULL DEFAULT '',
     checked_at TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL DEFAULT '',
     UNIQUE(site_id, date)
@@ -90,15 +96,38 @@ CREATE INDEX IF NOT EXISTS idx_pt_checkins_site_date ON pt_checkins(site_id, dat
 
 
 def ensure_tables(db: Any) -> None:
-    """幂等建表（IF NOT EXISTS）。"""
+    """幂等建表（IF NOT EXISTS）+ 旧库退避列幂等补列。"""
     fn = getattr(db, "executescript", None)
     if callable(fn):
         fn(SCHEMA)
-        return
-    for stmt in SCHEMA.split(";"):
-        stmt = stmt.strip()
-        if stmt:
-            db.execute(stmt)
+    else:
+        for stmt in SCHEMA.split(";"):
+            stmt = stmt.strip()
+            if stmt:
+                db.execute(stmt)
+    # 签到重试计数列（旧库补列，幂等）
+    try:
+        checkin_cols = {str(r["name"]) for r in
+                        db.query_all("PRAGMA table_info(pt_checkins)")}
+        if checkin_cols and "attempts" not in checkin_cols:
+            db.execute("ALTER TABLE pt_checkins ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+    # 订阅请求量治理列（旧库补列，幂等）
+    try:
+        existing = {str(r["name"]) for r in
+                    db.query_all("PRAGMA table_info(pt_subs)")}
+        for column, ddl in {
+            "search_backoff_streak": "INTEGER NOT NULL DEFAULT 0",
+            "next_search_at": "TEXT NOT NULL DEFAULT ''",
+            "last_search_sig": "TEXT NOT NULL DEFAULT ''",
+            "last_search_at": "TEXT NOT NULL DEFAULT ''",
+            "tmdb_checked_at": "TEXT NOT NULL DEFAULT ''",
+        }.items():
+            if existing and column not in existing:
+                db.execute(f"ALTER TABLE pt_subs ADD COLUMN {column} {ddl}")
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +307,8 @@ def update_sub(db: Any, sub_id: int, fields: dict) -> None:
         "title", "media_type", "tmdb_id", "year", "season", "total_eps", "keywords",
         "target_res", "min_seeders", "site_ids", "enabled", "state", "state_reason",
         "missing_eps_json", "owned_eps_json", "last_check",
+        "search_backoff_streak", "next_search_at", "last_search_sig",
+        "last_search_at", "tmdb_checked_at",
     }
     sets = {k: v for k, v in (fields or {}).items() if k in allowed}
     if not sets:
@@ -431,16 +462,18 @@ def record_checkin(
         bonus_value, streak_days, str(message or "")[:300], now, now,
     )
     if existing:
+        attempts = int(existing.get("attempts") or 0) + 1
         db.execute(
             "UPDATE pt_checkins SET status=?, bonus=?, bonus_value=?, streak_days=?, "
-            "message=?, checked_at=?, updated=? WHERE id=?",
-            (*values, int(existing["id"])),
+            "message=?, checked_at=?, updated=?, attempts=? WHERE id=?",
+            (*values, attempts, int(existing["id"])),
         )
         return int(existing["id"])
     return int(db.insert("pt_checkins", {
         "site_id": int(site_id), "date": day, "status": values[0],
         "bonus": values[1], "bonus_value": values[2], "streak_days": values[3],
-        "message": values[4], "checked_at": now, "created": now, "updated": now,
+        "message": values[4], "checked_at": now, "attempts": 1,
+        "created": now, "updated": now,
     }))
 
 

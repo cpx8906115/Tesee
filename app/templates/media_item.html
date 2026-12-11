@@ -10,7 +10,7 @@
     <div class="media-detail-head">
       <span class="media-detail-poster-wrap">
         <span class="media-poster-fallback" aria-hidden="true">{{ item.title[:1] }}</span>
-        <img class="media-detail-poster" src="{{ item.poster_url }}" alt="{{ item.title }} 海报" fetchpriority="high" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
+        <img class="media-detail-poster" src="{{ item.poster_url }}?w=342" srcset="{{ item.poster_url }}?w=342 342w, {{ item.poster_url }} 500w" sizes="(max-width: 860px) 40vw, 260px" alt="{{ item.title }} 海报" fetchpriority="high" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
       </span>
       <div class="media-detail-main">
         <h1 class="page-title media-detail-title">{{ item.title }}</h1>

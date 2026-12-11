@@ -285,7 +285,7 @@
       var np = document.querySelector('input[name="new_password"]');
       if (np && np.value !== value) return "两次输入的新密码不一致";
     }
-    if ((name === "checkin_time" || name === "daily_briefing_time") && value &&
+    if ((name === "checkin_time" || name === "pt_checkin_time" || name === "daily_briefing_time") && value &&
         !/^([01]?\d|2[0-3]):[0-5]\d$/.test(value)) return "时刻格式应为 HH:MM";
     return "";
   }

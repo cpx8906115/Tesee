@@ -379,6 +379,11 @@ button.nav-group-toggle:hover { color: var(--text); }
 .sub-poster { width: 48px; height: 72px; object-fit: cover; border-radius: 8px; flex: 0 0 auto; background: var(--muted-bg); }
 .log-list { display: flex; flex-direction: column; gap: 8px; }
 .log-row { background: var(--card-2); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 14px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.checkin-auto { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.checkin-auto p { margin: 6px 0 0; }
+.time-inline-form { display: flex; gap: 8px; align-items: stretch; margin-top: 8px; max-width: 360px; }
+.time-inline-form input[type="time"] { flex: 1 1 auto; min-width: 0; width: auto; margin-top: 0; }
+.time-inline-form .btn { flex: 0 0 auto; }
 .detail-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; margin: 0; }
 .detail-meta dt { color: var(--muted); font-weight: 600; font-size: 12px; }
 .detail-meta dd { margin: 2px 0 0; min-width: 0; overflow-wrap: anywhere; }

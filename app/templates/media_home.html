@@ -102,7 +102,11 @@
     wrap.appendChild(fallback);
     var img = document.createElement("img");
     img.className = "media-poster";
-    img.src = item.poster_url || "";
+    img.src = (item.poster_url || "") + "?w=342";
+    if (item.poster_url) {
+      img.srcset = item.poster_url + "?w=185 185w, " + item.poster_url + "?w=342 342w, " + item.poster_url + " 500w";
+      img.sizes = "(max-width: 860px) 25vw, 180px";
+    }
     img.alt = (item.name || "") + " 海报";
     img.loading = "lazy";
     img.decoding = "async";

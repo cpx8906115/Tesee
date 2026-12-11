@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime
 from typing import Any
 
 from ..mp.common import sget, sget_bool, sget_int, tg_notify
@@ -133,6 +134,73 @@ class PtSubsEngine:
         key = "pt_savepath_movie" if media_type == "movie" else "pt_savepath_tv"
         return sget(self.settings, key, "") or sget(self.settings, "qb_download_dir", "")
 
+    # -- 请求量治理（搜索退避 / 同轮去重 / TMDB 节流） -------------------------
+    def _backoff_cfg(self) -> tuple[bool, int, int]:
+        enabled = sget_bool(self.settings, "pt_search_backoff_enabled",
+                            sget_bool(self.settings, "subs_search_backoff_enabled", True))
+        base = sget_int(self.settings, "pt_search_backoff_base_sec", 0) or \
+            sget_int(self.settings, "subs_search_backoff_base_sec", 1800)
+        cap = sget_int(self.settings, "pt_search_backoff_max_sec", 0) or \
+            sget_int(self.settings, "subs_search_backoff_max_sec", 21600)
+        base = max(60, int(base))
+        return enabled, base, max(base, int(cap))
+
+    @staticmethod
+    def _missing_sig(sub: dict, missing: set[int], total: int) -> str:
+        import hashlib
+
+        raw = json.dumps({
+            "mt": str(sub.get("media_type") or ""),
+            "missing": sorted(int(e) for e in (missing or set())),
+            "total": int(total or 0),
+            "terms": [str(sub.get("title") or ""),
+                      str(sub.get("keywords") or "")],
+        }, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _should_skip_search(self, sub: dict, sig: str, force: bool) -> bool:
+        if force:
+            return False
+        enabled, _base, _cap = self._backoff_cfg()
+        if not enabled:
+            return False
+        if not str(sub.get("last_search_at") or ""):
+            return False  # 新订阅立即搜索
+        if int(sub.get("search_backoff_streak") or 0) < 1:
+            return False  # streak=0（上轮有候选）下轮照常搜索
+        if sig != str(sub.get("last_search_sig") or ""):
+            return False  # 缺集变化立即恢复
+        from ..tesee.engine.subs import _ts_epoch
+
+        import time as _time
+
+        return _ts_epoch(sub.get("next_search_at")) > _time.time()
+
+    def _record_search_outcome(self, sub: dict, sig_before: str,
+                               sig_after: str, found_any: bool,
+                               had_error: bool) -> None:
+        from ..tesee.engine.subs import _iso_at, search_backoff_delay
+
+        import time as _time
+
+        enabled, base, cap = self._backoff_cfg()
+        streak = int(sub.get("search_backoff_streak") or 0)
+        if enabled and not found_any and not had_error \
+                and sig_after == sig_before:
+            streak += 1
+        else:
+            streak = 0
+        delay = search_backoff_delay(streak, base, cap) if enabled else base
+        now_epoch = _time.time()
+        fields = {
+            "search_backoff_streak": streak,
+            "next_search_at": _iso_at(now_epoch + delay),
+            "last_search_sig": sig_after,
+            "last_search_at": _iso_at(now_epoch),
+        }
+        models.update_sub(self.db, int(sub["id"]), fields)
+        sub.update(fields)
+
     # -- TMDB 总集数 ------------------------------------------------------------
     async def _backfill_total(self, sub: dict) -> int:
         total = int(sub.get("total_eps") or 0)
@@ -142,13 +210,39 @@ class PtSubsEngine:
         details = getattr(self._tmdb_client, "details", None)
         if not callable(details):
             return total
-        try:
-            detail = await details(tmdb_id, "tv")
-        except Exception:
-            log.exception("PT TMDB 总集数查询失败 sub=%s", sub.get("id"))
-            return total
+        # 节流：查过且未超间隔则不重查（新订阅 tmdb_checked_at 空立即查）
+        interval = sget_int(self.settings, "pt_tmdb_backfill_interval_sec", 0) or \
+            sget_int(self.settings, "subs_tmdb_backfill_interval_sec", 21600)
+        if interval > 0 and str(sub.get("tmdb_checked_at") or ""):
+            from ..tesee.engine.subs import _ts_epoch
+
+            import time as _time
+
+            if _time.time() - _ts_epoch(sub.get("tmdb_checked_at")) < interval:
+                return total
+        # 同轮同 tmdb_id 去重
+        cache = getattr(self, "_round_tmdb_cache", None)
+        if cache is None:
+            cache = self._round_tmdb_cache = {}
+        if tmdb_id in cache:
+            detail = cache[tmdb_id]
+            self._round_dedup_hits = getattr(self, "_round_dedup_hits", 0) + 1
+        else:
+            try:
+                detail = await details(tmdb_id, "tv")
+            except Exception:
+                log.exception("PT TMDB 总集数查询失败 sub=%s", sub.get("id"))
+                cache[tmdb_id] = None
+                return total
+            cache[tmdb_id] = detail
+            self._round_tmdb_requests = getattr(self, "_round_tmdb_requests", 0) + 1
         if not isinstance(detail, dict):
             return total
+        from ..db import now_iso as _now_iso
+
+        models.update_sub(self.db, int(sub["id"]),
+                          {"tmdb_checked_at": _now_iso()})
+        sub["tmdb_checked_at"] = _now_iso()
         season = int(sub.get("season") or 1)
         new_total = 0
         seasons = detail.get("seasons") or []
@@ -190,14 +284,32 @@ class PtSubsEngine:
             cat = str(site.get("cat_movie") if sub.get("media_type") == "movie"
                       else site.get("cat_tv") or "")
             for term in self._search_terms(sub):
-                try:
-                    results = await client.search(term, cat=cat)
-                except PTError as exc:
-                    log.warning("PT 搜索失败 site=%s：%s", site.get("name"), exc)
-                    continue
-                except Exception:
-                    log.exception("PT 搜索异常 site=%s", site.get("name"))
-                    continue
+                # 同轮相同查询去重：同站同词同分类只请求一次
+                cache_key = (int(site["id"]), term, cat)
+                search_cache = getattr(self, "_round_search_cache", None)
+                if search_cache is None:
+                    search_cache = self._round_search_cache = {}
+                if cache_key in search_cache:
+                    results = search_cache[cache_key]
+                    self._round_dedup_hits = \
+                        getattr(self, "_round_dedup_hits", 0) + 1
+                else:
+                    try:
+                        results = await client.search(term, cat=cat)
+                    except PTError as exc:
+                        log.warning("PT 搜索失败 site=%s：%s", site.get("name"), exc)
+                        self._round_search_error = True
+                        continue
+                    except Exception:
+                        log.exception("PT 搜索异常 site=%s", site.get("name"))
+                        self._round_search_error = True
+                        continue
+                    search_cache[cache_key] = results
+                    stats = getattr(self, "_round_search_stats", None)
+                    if stats is None:
+                        stats = self._round_search_stats = {}
+                    sname = str(site.get("name") or site["id"])
+                    stats[sname] = stats.get(sname, 0) + 1
                 for torrent in results:
                     if int(torrent.get("seeders") or 0) < min_seeders:
                         continue
@@ -306,8 +418,12 @@ class PtSubsEngine:
         return {"ok": True}
 
     # -- 主流程 -------------------------------------------------------------------
-    async def run_sub(self, sub: dict) -> dict:
-        """单个 PT 订阅一轮：算缺集 → 搜索 → 选种 → 推送。"""
+    async def run_sub(self, sub: dict, force: bool = False) -> dict:
+        """单个 PT 订阅一轮：算缺集 → 搜索 → 选种 → 推送。
+
+        force=True（手动触发/指定单个）不受搜索退避影响；退避期
+        内的无变化订阅跳过站点搜索（缺集仍照常重算落盘）。
+        """
         from ..db import now_iso
 
         sub_id = int(sub["id"])
@@ -340,6 +456,12 @@ class PtSubsEngine:
             })
             result["done"] = True
             return result
+
+        sig_before = self._missing_sig(sub, missing, total)
+        if self._should_skip_search(sub, sig_before, force):
+            result["skipped_backoff"] = True
+            return result
+        self._round_search_error = False
 
         site_ids = sub.get("site_id_list") or []
         sites = models.list_sites(self.db, self.settings, enabled_only=True)
@@ -383,30 +505,53 @@ class PtSubsEngine:
                              else f"还缺 {len(still_missing - {0})} 集" if total
                              else "追更中（总集数未知）"),
         })
+        self._record_search_outcome(
+            sub, sig_before, self._missing_sig(sub, still_missing, total),
+            found_any=bool(candidates),
+            had_error=bool(getattr(self, "_round_search_error", False)))
         result["missing"] = sorted(still_missing - {0})
         result["done"] = not still_missing
         return result
 
-    async def run_once(self, sub_id: int | None = None) -> dict:
-        """全部启用 PT 订阅一轮（或指定单个）。"""
+    async def run_once(self, sub_id: int | None = None,
+                       force: bool = False) -> dict:
+        """全部启用 PT 订阅一轮（或指定单个）。
+
+        指定单个（sub_id）与 force=True 均为手动触发，不受搜索
+        退避影响。summary 含按站实际搜索次数与退避跳过数。
+        """
         if not sget_bool(self.settings, "pt_enabled", True):
             return {"skipped": True, "reason": "PT 模块未开启", "errors": []}
         subs = models.list_subs(self.db, enabled_only=True)
         if sub_id is not None:
             subs = [s for s in subs if int(s["id"]) == int(sub_id)]
+            force = True
+        self._round_search_cache = {}
+        self._round_tmdb_cache = {}
+        self._round_search_stats = {}
+        self._round_dedup_hits = 0
+        self._round_tmdb_requests = 0
+        self._round_search_error = False
         summary: dict[str, Any] = {"checked": len(subs), "pushed": 0, "failed": 0,
-                                   "errors": [], "details": []}
+                                   "errors": [], "details": [],
+                                   "searches": {}, "search_skipped_backoff": 0,
+                                   "search_dedup_hits": 0, "tmdb_requests": 0}
         for sub in subs:
             try:
-                outcome = await self.run_sub(sub)
+                outcome = await self.run_sub(sub, force=force)
             except Exception as exc:
                 log.exception("PT 订阅运行失败 sub=%s", sub.get("id"))
                 outcome = {"sub_id": sub.get("id"), "pushed": 0, "failed": 1,
                            "errors": [str(exc)[:200]]}
             summary["pushed"] += int(outcome.get("pushed") or 0)
             summary["failed"] += int(outcome.get("failed") or 0)
+            if outcome.get("skipped_backoff"):
+                summary["search_skipped_backoff"] += 1
             summary["errors"].extend(outcome.get("errors") or [])
             summary["details"].append(outcome)
+        summary["searches"] = dict(self._round_search_stats)
+        summary["search_dedup_hits"] = self._round_dedup_hits
+        summary["tmdb_requests"] = self._round_tmdb_requests
         return summary
 
 
@@ -435,13 +580,30 @@ async def push_manual_download(
 # ---------------------------------------------------------------------------
 
 CHECKIN_OK_STATUSES = ("ok", "already")
+# 当日幂等（与主签到引擎同口径）：成功即停（含手动 force），
+# 真失败当日最多 3 轮、间隔 ≥30 分钟，次日重置。
+CHECKIN_MAX_ATTEMPTS_PER_DAY = 3
+CHECKIN_RETRY_MIN_INTERVAL_SEC = 30 * 60
+
+
+def _checkin_elapsed_sec(checked_at: Any) -> float | None:
+    text = str(checked_at or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    now = datetime.now(parsed.tzinfo) if parsed.tzinfo else datetime.now()
+    return (now - parsed).total_seconds()
 
 
 class PtCheckinEngine:
-    """PT 站点每日签到：逐站 attendance，失败重试一次，结果落 pt_checkins。
+    """PT 站点每日签到：逐站 attendance，结果落 pt_checkins（site+date 唯一）。
 
-    今日已有 ok/already 记录时跳过（不重复请求站点）；force 可重跑。
-    成功不通知（克制风格），失败/登录失效才 TG 通知（事件 pt_checkin）。
+    今日已有 ok/already 记录时跳过（不重复请求站点，force 亦然）；
+    失败当日最多 3 轮、间隔 ≥30 分钟。成功不通知（克制风格），
+    失败/登录失效才 TG 通知（事件 pt_checkin），被闸门跳过的轮次不重复通知。
     """
 
     def __init__(
@@ -491,21 +653,33 @@ class PtCheckinEngine:
         return result
 
     async def checkin_site(self, site: dict, *, force: bool = False) -> dict:
-        """单个站点签到一轮。返回 {site_id, site_name, status, skipped, ...}。"""
+        """单个站点签到一轮。返回 {site_id, site_name, status, skipped, ...}。
+
+        force 仅保留接口兼容：当日成功即停、失败上限/间隔对所有触发一律生效。
+        """
         site_id = int(site["id"])
         today = models.get_checkin(self.db, site_id)
-        if today and not force and str(today.get("status")) in CHECKIN_OK_STATUSES:
+        if today and str(today.get("status")) in CHECKIN_OK_STATUSES:
             return {"site_id": site_id, "site_name": site.get("name", ""),
                     "status": str(today.get("status")), "skipped": True,
                     "bonus": today.get("bonus", ""), "streak_days": today.get("streak_days"),
                     "message": "今日已签到"}
+        if today:
+            attempts = int(today.get("attempts") or 0)
+            if attempts >= CHECKIN_MAX_ATTEMPTS_PER_DAY:
+                return {"site_id": site_id, "site_name": site.get("name", ""),
+                        "status": str(today.get("status") or "failed"), "skipped": True,
+                        "bonus": today.get("bonus", ""),
+                        "streak_days": today.get("streak_days"),
+                        "message": f"今日签到已失败 {attempts} 次，明日再试"}
+            elapsed = _checkin_elapsed_sec(today.get("checked_at"))
+            if elapsed is not None and elapsed < CHECKIN_RETRY_MIN_INTERVAL_SEC:
+                return {"site_id": site_id, "site_name": site.get("name", ""),
+                        "status": str(today.get("status") or "failed"), "skipped": True,
+                        "bonus": today.get("bonus", ""),
+                        "streak_days": today.get("streak_days"),
+                        "message": "签到失败，30 分钟后重试"}
         result = await self._attempt(site)
-        if result.get("status") == "failed":
-            # 失败重试一次（登录失效不重试，Cookie 不会自愈）
-            if self._retry_delay:
-                await asyncio.sleep(float(self._retry_delay))
-            retry = await self._attempt(site)
-            result = retry
         status = str(result.get("status") or "failed")
         if status not in ("ok", "already", "failed", "needs_login"):
             status = "failed"
@@ -552,7 +726,9 @@ class PtCheckinEngine:
                 summary["failed"] += 1
                 reason = ("登录态失效，请更新 Cookie" if status == "needs_login"
                           else str(outcome.get("message") or "签到失败"))
-                failures.append(f"· {outcome.get('site_name') or site.get('name')}：{reason}")
+                if not outcome.get("skipped"):
+                    # 被当日闸门（上限/间隔）跳过的轮次不重复 TG 通知
+                    failures.append(f"· {outcome.get('site_name') or site.get('name')}：{reason}")
                 summary["errors"].append(
                     f"{outcome.get('site_name') or site.get('name')}：{reason}")
             await self._sleep_interval()

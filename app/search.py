@@ -148,7 +148,7 @@ def _search_settings(q: str) -> list[dict[str, Any]]:
 def _search_play_records(db: Any, pattern: str) -> list[dict[str, Any]]:
     rows = _query(
         db,
-        "SELECT id, item_name, result, created FROM redia_play_records "
+        "SELECT id, item_name, result, created FROM play_records "
         "WHERE item_name LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
         (pattern, GROUP_LIMIT))
     items = []

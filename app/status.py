@@ -23,7 +23,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from .accounts import drive_account_statuses, drives_level
-from .redia.runtime import today_play_stats
+from .playback.runtime import today_play_stats
 
 logger = logging.getLogger("mymedia.status")
 
@@ -225,7 +225,7 @@ def recent_timeline(db: Any, limit: int = 20, per_source: int = 20) -> list[dict
             row.get("status"), row.get("error") or row.get("source")))
     for row in _rows(
             "SELECT created, item_name, result, drive, error "
-            "FROM redia_play_records ORDER BY id DESC LIMIT ?", (per_source,)):
+            "FROM play_records ORDER BY id DESC LIMIT ?", (per_source,)):
         items.append(_timeline_item(
             row.get("created"), "play", row.get("item_name"),
             row.get("result"), row.get("error") or row.get("drive")))
@@ -413,7 +413,7 @@ def _tesee_status(db: Any, settings: Any, tesee_runtime: Any,
     }
 
 
-def _playback_status(db: Any, redia_runtime: Any,
+def _playback_status(db: Any, playback_runtime: Any,
                      proxies_enabled: bool = True) -> dict[str, Any]:
     """播放状态：今日播放计数与直链命中（反代监听已删除，无监听项）。"""
     stats = today_play_stats(db)
@@ -432,7 +432,7 @@ def _playback_status(db: Any, redia_runtime: Any,
     }
 
 def build_status(db: Any, settings: Any, *, watcher_enabled: bool = False,
-                 tesee_runtime: Any = None, redia_runtime: Any = None,
+                 tesee_runtime: Any = None, playback_runtime: Any = None,
                  proxies_enabled: bool = True,
                  timeline_limit: int = 10,
                  background_started: bool = True) -> dict[str, Any]:
@@ -443,7 +443,7 @@ def build_status(db: Any, settings: Any, *, watcher_enabled: bool = False,
     rapid = _rapid_status(db, accounts)
     tesee = _tesee_status(db, settings, tesee_runtime,
                           background_started=background_started)
-    playback = _playback_status(db, redia_runtime, proxies_enabled=proxies_enabled)
+    playback = _playback_status(db, playback_runtime, proxies_enabled=proxies_enabled)
     drives = {"level": drives_level(accounts), "accounts": accounts}
     pending = {
         "archive_failed_24h": archive["recent_failed_24h"],
@@ -480,16 +480,37 @@ def _status_cache_key(state: Any, timeline_limit: int) -> tuple[Any, int, bool]:
             bool(getattr(state, "background_started", True)))
 
 
-def _build_status_for_state(state: Any, timeline_limit: int) -> dict[str, Any]:
+def _build_status_for_state(state: Any, timeline_limit: int,
+                            background_started: bool | None = None) -> dict[str, Any]:
     return build_status(
         state.db, state.settings,
         watcher_enabled=bool(getattr(state, "watcher_enabled", False)),
         tesee_runtime=getattr(state, "tesee", None),
-        redia_runtime=getattr(state, "redia", None),
+        playback_runtime=getattr(state, "playback", None),
         proxies_enabled=bool(getattr(state, "proxies_enabled", True)),
         timeline_limit=timeline_limit,
-        background_started=bool(getattr(state, "background_started", True)),
+        background_started=(bool(getattr(state, "background_started", True))
+                            if background_started is None
+                            else bool(background_started)),
     )
+
+
+def warm_status_cache(state: Any,
+                      variants: tuple[bool, ...] = (False, True)) -> bool:
+    """启动预热：预跑一次状态聚合热身 DB 页缓存（同步，调用方放线程池）。
+
+    只预跑不填缓存：状态缓存无代际失效，预填会让启动后 10 秒
+    TTL 窗口内的状态变化（归档失败、转存待处理等）不可见；
+    预跑后首渲现算只剩热页查询成本（冷建的大头是页缺失）。
+    variants 保留兼容调用方（预跑口径与变体无关，聚合本身
+    覆盖全部查询）。失败返回 False（不影响服务）。
+    """
+    try:
+        _build_status_for_state(state, 10)
+        return True
+    except Exception:
+        logger.exception("状态缓存预热失败（不影响服务）")
+        return False
 
 
 def ui_status_context(request: Request) -> dict[str, Any] | None:

@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import RedirectResponse
 
+from ..config import format_pt_checkin_hhmm, parse_hhmm
 from ..mp.common import sget, sget_bool, sget_int, sset, truthy
 from ..mp.qbittorrent import QBittorrentClient
 from . import models
@@ -124,7 +125,7 @@ def pt_settings_view(request: Request, settings: Any) -> dict:
         "pt_savepath_tv": sget(settings, "pt_savepath_tv", "/downloads/tv"),
         "pt_savepath_movie": sget(settings, "pt_savepath_movie", "/downloads/movies"),
         "pt_checkin_enabled": sget_bool(settings, "pt_checkin_enabled", True),
-        "pt_checkin_time": sget(settings, "pt_checkin_time", ""),
+        "pt_checkin_time": format_pt_checkin_hhmm(settings),
     }
 
 
@@ -174,11 +175,13 @@ async def pt_settings_save(request: Request):
     sset(settings, "pt_checkin_enabled", "1" if truthy(form.get("pt_checkin_enabled")) else "0")
     checkin_time = str(form.get("pt_checkin_time") or "").strip()
     if checkin_time:
-        try:
-            hh, mm = checkin_time.split(":")[:2]
-            checkin_time = f"{int(hh) % 24:02d}:{int(mm) % 60:02d}"
-        except (ValueError, IndexError):
-            return _redirect_settings(err="签到时间格式应为 HH:MM（留空为早上 7 点随机分钟）")
+        parsed = parse_hhmm(checkin_time)
+        if parsed is None:
+            return _redirect_settings(err="PT 签到时间格式应为 HH:MM（00:00–23:59）")
+        checkin_time = f"{parsed[0]:02d}:{parsed[1]:02d}"
+    else:
+        # 留空保持当前有效值（明确时刻语义，不再随机）
+        checkin_time = format_pt_checkin_hhmm(settings)
     sset(settings, "pt_checkin_time", checkin_time)
     return _redirect_settings(msg="PT 设置已保存")
 
@@ -459,7 +462,8 @@ async def pt_subs_run_one(request: Request, sub_id: int):
 @router.post("/pt/run")
 async def pt_run_all(request: Request):
     try:
-        summary = await _engine(request).run_once()
+        # 手动触发不受搜索退避影响
+        summary = await _engine(request).run_once(force=True)
     except Exception as exc:
         return _redirect("/pt/subs", err=f"运行失败：{str(exc)[:200]}")
     if summary.get("skipped"):

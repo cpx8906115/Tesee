@@ -21,7 +21,7 @@ from typing import Any, Callable
 import httpx
 from fastapi import APIRouter, Request
 
-from .redia.runtime import today_play_stats
+from .playback.runtime import today_play_stats
 from .status import etag_json_response
 
 logger = logging.getLogger("mymedia.system_status")
@@ -917,6 +917,39 @@ async def system_status_from_request(request: Request) -> dict[str, Any]:
         if payload is None:
             payload = await _rebuild()
     return payload
+
+
+async def warm_system_status_cache(state: Any) -> None:
+    """启动预热：后台先构建一次系统状态填充 stale 缓存，
+    使重启后首个仪表盘请求走 stale 先行而非同步冷建（约 1.7 秒）。"""
+    proc_root = getattr(state, "system_status_proc_root", DEFAULT_PROC_ROOT)
+    hostvol1 = getattr(state, "system_status_hostvol1", DEFAULT_HOSTVOL1)
+    docker_socket = getattr(
+        state, "system_status_docker_socket", DEFAULT_DOCKER_SOCKET)
+    docker_client = getattr(state, "system_status_docker_client", None)
+    key = (
+        getattr(state, "db", None), str(proc_root), str(hostvol1),
+        str(docker_socket), docker_client,
+    )
+    if _cache_get(_system_store, key) is not None:
+        return
+    built = await build_system_status(
+        state.db,
+        state.settings,
+        proc_root=proc_root,
+        hostvol1=hostvol1,
+        docker_socket=docker_socket,
+        docker_client=docker_client,
+        started_monotonic=getattr(state, "started_monotonic", None),
+        started_at=getattr(state, "started_at", None),
+        tesee_runtime=getattr(state, "tesee", None),
+        watcher_enabled=bool(getattr(state, "watcher_enabled", False)),
+        proxies_enabled=bool(getattr(state, "proxies_enabled", True)),
+        perf_metrics=getattr(state, "perf_metrics", None),
+    )
+    _cache_put(_system_store, key, built, SYSTEM_STATUS_CACHE_TTL)
+    with _store_lock:
+        _system_stale_store[key] = copy.deepcopy(built)
 
 
 @router.get("/api/system-status")

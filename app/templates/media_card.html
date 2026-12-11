@@ -6,7 +6,7 @@
   <a class="media-card-link" href="/media/items/{{ item.id }}" aria-label="{{ item.title }}">
     <span class="media-poster-wrap">
       <span class="media-poster-fallback" aria-hidden="true">{{ item.title[:1] }}</span>
-      <img class="media-poster" src="{{ item.poster_url }}" alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
+      <img class="media-poster" src="{{ item.poster_url }}?w=342" srcset="{{ item.poster_url }}?w=185 185w, {{ item.poster_url }}?w=342 342w, {{ item.poster_url }} 500w" sizes="(max-width: 860px) 25vw, 180px" alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
       {% if item.played %}<span class="badge badge-ok media-played-badge">已播</span>{% endif %}
       {% if item.progress_pct %}<span class="media-progress" aria-hidden="true"><span class="media-progress-fill" style="width:{{ item.progress_pct }}%"></span></span>{% endif %}
     </span>

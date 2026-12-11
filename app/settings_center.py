@@ -39,7 +39,8 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .accounts import drive_account_statuses
-from .config import DEFAULT_SETTINGS, audit_source_var, is_sensitive_key
+from .config import (DEFAULT_SETTINGS, audit_source_var, effective_checkin_hhmm,
+                     format_checkin_hhmm, is_sensitive_key)
 from .notify import TG_EVENT_KEYS, tg_event_enabled, tg_send
 
 logger = logging.getLogger("mymedia.settings_center")
@@ -386,7 +387,7 @@ def _subs_view(settings: Any) -> dict[str, Any]:
             settings, "subs_poll_interval_sec", "subs_interval_sec", default_sec=1800),
         "radar_interval_minutes": _interval_minutes(
             settings, "radar_poll_interval_sec", "radar_interval_sec", default_sec=1200),
-        "checkin_time": f"{sget_int(settings, 'checkin_hour', 6):02d}:{sget_int(settings, 'checkin_minute', 13):02d}",
+        "checkin_time": format_checkin_hhmm(settings),
         "checkin_enabled": sget_bool(settings, "checkin_enabled", True),
         "p115_checkin_enabled": sget_bool(settings, "p115_checkin_enabled", True),
         "re0_checkin_enabled": sget_bool(settings, "re0_checkin_enabled", True),
@@ -1220,7 +1221,7 @@ _BOOL_KEYS = frozenset({
     "tg_notify_enabled", "subtitle_auto_enabled", "mp_discover_douban_enabled",
     "qb_archive_enabled", "prefetch_next_episode",
 } | set(TG_EVENT_KEYS.values()))
-_TIME_KEYS = {"daily_briefing_time", "checkin_time"}
+_TIME_KEYS = {"daily_briefing_time", "checkin_time", "pt_checkin_time"}
 
 
 def validate_import_value(key: str, value: Any) -> tuple[bool, str, str]:
@@ -1303,6 +1304,11 @@ def build_export(settings: Any, passphrase: str | None = None) -> dict[str, Any]
                 plain[key] = ""
         else:
             plain[key] = sget(settings, key, "")
+    # 签到时间三键以有效值为准导出，保证导入往返不漂移
+    _ch, _cm = effective_checkin_hhmm(settings)
+    plain["checkin_time"] = f"{_ch:02d}:{_cm:02d}"
+    plain["checkin_hour"] = str(_ch)
+    plain["checkin_minute"] = str(_cm)
     doc: dict[str, Any] = {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
@@ -1370,6 +1376,7 @@ def apply_import(settings: Any, db: Any, values: dict[str, Any],
     """应用导入：先快照，再逐项校验写入。返回逐项报告（不含敏感值）。"""
     snapshot_id = create_settings_snapshot(db, settings, source)
     report: list[dict[str, Any]] = []
+    applied_values: dict[str, str] = {}
     for key in sorted(values):
         value = values[key]
         if key not in EXPORTABLE_KEYS:
@@ -1386,7 +1393,25 @@ def apply_import(settings: Any, db: Any, values: dict[str, Any],
             sset_secret(settings, key, normalized)
         else:
             sset(settings, key, normalized)
+        applied_values[key] = normalized
         report.append({"key": key, "status": "applied", "reason": ""})
+    # 签到时间三键同步：导入任一键后以导入值为准对齐 checkin_time 与
+    # 历史键 checkin_hour/minute，避免调度/展示口径漂移。
+    if {"checkin_time", "checkin_hour", "checkin_minute"} & set(applied_values):
+        from .config import parse_hhmm
+
+        parsed = parse_hhmm(applied_values.get("checkin_time"))
+        if parsed is None:
+            cur_hour, cur_minute = effective_checkin_hhmm(settings)
+            hour = int(applied_values["checkin_hour"]) \
+                if "checkin_hour" in applied_values else cur_hour
+            minute = int(applied_values["checkin_minute"]) \
+                if "checkin_minute" in applied_values else cur_minute
+            parsed = (hour, minute)
+        hour, minute = parsed
+        sset(settings, "checkin_time", f"{hour:02d}:{minute:02d}")
+        sset(settings, "checkin_hour", str(hour))
+        sset(settings, "checkin_minute", str(minute))
     counts = {"applied": 0, "skipped": 0, "failed": 0}
     for entry in report:
         counts[entry["status"]] += 1
@@ -1501,7 +1526,7 @@ def _settings_page_context(request: Request) -> dict[str, Any]:
     # 光鸭粘贴 access_token 历史写入 guangya_token 键：任一已设置即视为已设置
     secret_set["guangya_access_token"] = (
         secret_set["guangya_access_token"] or is_set(settings, "guangya_token"))
-    redia_runtime = getattr(request.app.state, "redia", None)
+    playback_runtime = getattr(request.app.state, "playback", None)
     try:
         from .db import latest_settings_snapshot, list_settings_audit
 
@@ -1587,10 +1612,10 @@ def _settings_page_context(request: Request) -> dict[str, Any]:
         # 播放
         ua_strategy=sget(settings, "ua_strategy", "client"),
         ua_fixed=sget(settings, "ua_fixed", ""),
-        url_cache_expire=sget(settings, "url_cache_expire", "1800"),
+        url_cache_expire=sget(settings, "url_cache_expire", "86400"),
         drive_min_interval_sec=sget(settings, "drive_min_interval_sec", "0.35"),
         prefetch_next_episode=sget_bool(settings, "prefetch_next_episode", True),
-        redia_ready=redia_runtime is not None,
+        playback_ready=playback_runtime is not None,
         # 授权
         license_status=_license_status_view(request),
         feature_labels=_license_feature_labels(),
@@ -2208,7 +2233,7 @@ async def settings_system_cleanup(request: Request):
     labels = {
         "log_files": "日志文件", "history": "归档历史",
         "transfers": "转存记录", "staging": "暂存记录",
-        "discover_cache": "发现页缓存", "redia_cache": "直链缓存",
+        "discover_cache": "发现页缓存", "url_cache": "直链缓存",
         "orphan_manifests": "孤儿删除清单",
     }
     parts = []
@@ -3394,13 +3419,13 @@ async def settings_notify_tg_test(request: Request):
 # ---------------------------------------------------------------------------
 
 @router.post("/settings/playback")
-async def settings_playback_save(request: Request, url_cache_expire: str = Form("1800"),
+async def settings_playback_save(request: Request, url_cache_expire: str = Form("86400"),
                                  ua_strategy: str = Form("client"), ua_fixed: str = Form(""),
                                  drive_min_interval_sec: str = Form("0.35"),
                                  prefetch_next_episode: str | None = Form(None)):
     settings = _settings(request)
     try:
-        expire = max(0, int(float(url_cache_expire or 1800)))
+        expire = max(0, int(float(url_cache_expire or 86400)))
     except (TypeError, ValueError):
         return _redirect_anchor("playback", err="直链缓存秒数格式不正确")
     try:
@@ -3412,7 +3437,7 @@ async def settings_playback_save(request: Request, url_cache_expire: str = Form(
     sset(settings, "ua_fixed", (ua_fixed or "").strip())
     sset(settings, "drive_min_interval_sec", str(max(0.3, interval)))
     sset(settings, "prefetch_next_episode", "1" if prefetch_next_episode else "0")
-    runtime = getattr(request.app.state, "redia", None)
+    runtime = getattr(request.app.state, "playback", None)
     if runtime is not None:
         try:
             runtime.url_cache.default_expire = float(expire)
