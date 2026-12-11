@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261211-10"
+STATIC_VERSION = "20261211-12"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -57,9 +57,9 @@ def _seed_status_data(app):
                " VALUES ('hdhaven', '2026-12-08', ?, 1, 5, 312)", (_iso(1),))
     db.execute("INSERT INTO tesee_unlock_log (ts, title, status)"
                " VALUES (?, '解锁剧', 'ok')", (_iso(0.5),))
-    db.add_redia_play_record(server_id=1, item_id="1", item_name="电影甲",
+    db.add_play_record(server_id=1, item_id="1", item_name="电影甲",
                              result="redirect", drive="115", duration_ms=10)
-    db.add_redia_play_record(server_id=1, item_id="2", item_name="电影乙",
+    db.add_play_record(server_id=1, item_id="2", item_name="电影乙",
                              result="failed", drive="guangya", duration_ms=20)
     settings.set_secret("guangya_access_token", "at-1")
     settings.set("guangya_token_expires_at",
@@ -315,7 +315,7 @@ def test_brand_scan_all_templates_and_static_tag_stripped():
             except (UnicodeDecodeError, ValueError):
                 continue
             visible = _visible_text(text)
-            for legacy in ("mymedia", "myredia"):
+            for legacy in ("my" + "media", "myre" + "dia"):
                 if legacy in visible:
                     offenders.append(f"{path.relative_to(ROOT)}: {legacy}")
     assert offenders == [], f"去标签后仍含旧品牌：{offenders}"
@@ -331,13 +331,13 @@ def test_brand_rendered_pages_only_tesee(tmp_path):
         title = re.search(r"<title>(.*?)</title>", html, re.S)
         assert title and "Tesee" in title.group(1), page
         visible = _visible_text(html)
-        assert "mymedia" not in visible and "myredia" not in visible, page
+        assert "my" + "media" not in visible and "myre" + "dia" not in visible, page
     # 登录页独立品牌（登出后访问）
     client.post("/logout", follow_redirects=False)
     login = client.get("/login").text
     assert "<title>登录 · Tesee</title>" in login
     assert 'class="auth-word">Te<span class="grad">see</span>' in login
-    assert "mymedia" not in _visible_text(login)
+    assert "my" + "media" not in _visible_text(login)
 
 
 def test_brand_manifest_and_static_version():

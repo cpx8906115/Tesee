@@ -84,11 +84,11 @@ def test_play_records_pagination_with_result_filter(tmp_path):
     app, client = _client(tmp_path)
     db = app.state.db
     for i in range(1, 61):
-        db.add_redia_play_record(server_id=1, item_id=str(i),
+        db.add_play_record(server_id=1, item_id=str(i),
                                  item_name=f"播放片{i:03d}", result="redirect",
                                  drive="115", duration_ms=10)
     for i in range(61, 64):
-        db.add_redia_play_record(server_id=1, item_id=str(i),
+        db.add_play_record(server_id=1, item_id=str(i),
                                  item_name=f"失败片{i}", result="failed",
                                  drive="115", duration_ms=10)
     page1 = client.get("/playback/records").text
@@ -131,7 +131,7 @@ def test_db_pagination_query_methods(tmp_path):
     for i in range(1, 8):
         db.add_history(task_id=1, file_name=f"f{i}.mkv", status="success",
                        title=f"片{i}", created=_iso(1))
-        db.add_redia_play_record(server_id=1, item_id=str(i),
+        db.add_play_record(server_id=1, item_id=str(i),
                                  item_name=f"播{i}", result="redirect",
                                  drive="115", duration_ms=1)
         db.execute(
@@ -139,10 +139,10 @@ def test_db_pagination_query_methods(tmp_path):
             (_iso(1), f"解{i}"))
     assert db.count_history() == 7
     assert [r["title"] for r in db.list_history(limit=3, offset=3)] == ["片4", "片3", "片2"]
-    assert db.count_redia_play_records() == 7
-    assert db.count_redia_play_records(result="failed") == 0
+    assert db.count_play_records() == 7
+    assert db.count_play_records(result="failed") == 0
     assert [r["item_name"] for r in
-            db.list_redia_play_records(limit=2, offset=5)] == ["播2", "播1"]
+            db.list_play_records(limit=2, offset=5)] == ["播2", "播1"]
     assert db.count_tesee_unlock_logs() == 7
     assert [r["title"] for r in db.list_tesee_unlock_logs(limit=3, offset=4)] == ["解3", "解2", "解1"]
 
@@ -358,8 +358,8 @@ def test_service_worker_route_and_registration(tmp_path):
     js = _js()
     assert 'navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION' in js
     assert '{ scope: "/" }' in js
-    assert 'var SW_VERSION = "20261211-10"' in js  # 占位常量与静态版本同源
-    assert 'const SW_VERSION = "20261211-10"' in sw
+    assert 'var SW_VERSION = "20261211-12"' in js  # 占位常量与静态版本同源
+    assert 'const SW_VERSION = "20261211-12"' in sw
 
 
 def test_offline_page_and_manifest(tmp_path):
