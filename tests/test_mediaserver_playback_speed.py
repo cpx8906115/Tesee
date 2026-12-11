@@ -208,10 +208,10 @@ def test_playback_info_not_blocked_by_slow_probe(ms_runtime, tmp_path):
 
     ms_runtime._ffprobe_duration_ticks = slow_probe
     admin = ms_runtime.db.ms_create_user({
-        "name": "davide", "password": "secret123", "is_admin": 1})
+        "name": "alice", "password": "secret123", "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         auth = client.post("/Users/AuthenticateByName",
-                           json={"Username": "davide", "Pw": "secret123"})
+                           json={"Username": "alice", "Pw": "secret123"})
         token = auth.json()["AccessToken"]
         start = time.monotonic()
         resp = client.post(f"/Items/{ep_id}/PlaybackInfo", json={},

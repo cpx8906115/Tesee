@@ -98,7 +98,7 @@
     </div>
   </form>
 
-  <h3 data-search="积分资源站（OPENAPI）">积分资源站（OPENAPI） <span class="badge badge-{{ hdhaven.badge }}">{{ hdhaven.label }}</span></h3>
+  <h3 data-search="积分资源站">积分资源站 <span class="badge badge-{{ hdhaven.badge }}">{{ hdhaven.label }}</span></h3>
   <p class="pan-status"><span class="muted">{{ hdhaven.message }}{% if hdhaven.bound_user %} · 已绑定账号：{{ hdhaven.bound_user }}{% endif %}{% if hdhaven.points is not none %} · 积分 {{ hdhaven.points }}{% endif %}</span>
   <button class="btn btn-sm" type="button" data-test-service="hdhaven">测试连接</button>
   <span class="muted small" data-test-result="hdhaven"></span></p>

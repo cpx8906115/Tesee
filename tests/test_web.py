@@ -574,3 +574,17 @@ def test_dashboard_shows_watcher_state(client):
     assert resp.status_code == 200
     assert "守卫状态" in resp.text
     assert "已关闭" in resp.text  # 测试以 start_watcher=False 启动
+
+
+def test_history_page_compact_cards(app, client):
+    do_setup(client)
+    db = app.state.db
+    task_id = db.create_task({"name": "t", "watch_dir": "/w", "target_root": "/t",
+                              "strm_root": "/s", "enabled": 1})
+    db.add_history(task_id=task_id, file_name="a.mkv", status="success",
+                   title="测试片", season=1, episode=2,
+                   target_path="/CloudNAS/媒体/测试片 (2026)/Season 1/a.mkv")
+    page = client.get("/history")
+    assert page.status_code == 200
+    assert 'class="rec-list"' in page.text
+    assert "测试片 · S01E02" in page.text or "S01E02" in page.text

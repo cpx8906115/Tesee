@@ -135,7 +135,7 @@ def test_playback_settings_p115_status(authed):
 def test_records_page(authed):
     db = authed.app.state.db
     db.add_redia_play_record(server_id=1, item_id="42", item_name="测试电影",
-                             user_name="tester", client="Infuse", result="redirect",
+                             user_name="alice", client="Infuse", result="redirect",
                              drive="115", cloud_path="媒体/x.mkv", duration_ms=120)
     resp = authed.get("/playback/records")
     assert "测试电影" in resp.text
@@ -160,3 +160,15 @@ def test_records_delete_and_clear(authed):
     resp = authed.post("/playback/records/999999/delete", follow_redirects=False)
     assert resp.status_code == 303
     assert "err=" in resp.headers["location"]
+
+
+def test_records_page_compact_cards_and_local_time(authed):
+    client = authed
+    db = client.app.state.db
+    db.add_redia_play_record(
+        item_id="x1", item_name="测试片 S01E01", user_name="u1",
+        drive="guangya", result="redirect", duration_ms=900)
+    page = client.get("/playback/records")
+    assert page.status_code == 200
+    assert 'class="rec-list"' in page.text
+    assert "T" not in page.text.split("rec-item-time")[1][:40]  # 非 ISO 原样输出

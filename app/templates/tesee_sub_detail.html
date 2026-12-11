@@ -10,7 +10,7 @@
     <form method="post" action="/tesee/subs/{{ sub.id }}/delete" data-confirm="确定删除该订阅吗？"><button class="btn btn-danger-ghost" type="submit">删除</button></form>
   </div>
 </div>
-{% include "tesee_nav.html" %}
+{% include "subs_tabs.html" %}
 <p><a href="/tesee/subs">← 返回订阅列表</a></p>
 
 <div class="card">
@@ -63,7 +63,7 @@
 
 
 {% if not gate.open %}
-<div class="flash flash-warn">解锁门控关闭（{{ gate.reason }}）：当前不可解锁新候选，手动解锁也会被拒绝。请在<a href="/settings#subs">追更设置</a>开启自动解锁并设置解锁上限。</div>
+<div class="flash flash-warn">解锁门控关闭（{{ gate.reason }}）：当前不可解锁新候选，手动解锁也会被拒绝。请在<a href="/tesee/subs/settings">追更设置</a>开启自动解锁并设置解锁上限。</div>
 {% endif %}
 
 <div class="card">

@@ -17,7 +17,7 @@ from app.main import create_app
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 TEMPLATES = ROOT / "app" / "templates"
-STATIC_VERSION = "20261210-10"
+STATIC_VERSION = "20261211-9"
 
 
 def _client(tmp_path):
@@ -173,20 +173,25 @@ def test_keyboard_shortcuts(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_version_footer_and_system_card(tmp_path):
-    assert __version__ == "1.4.1"
+    assert __version__ == "1.5.0"
     init = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
-    assert '__version__ = "1.4.1"' in init
+    assert f'__version__ = "{__version__}"' in init
     _app, client = _client(tmp_path)
     html = client.get("/").text
-    assert '<span class="app-version" data-app-version="1.4.1">Tesee v1.4.1</span>' in html
+    assert f'<span class="app-version" data-app-version="{__version__}">Tesee v{__version__}</span>' in html
     assert 'class="site-footer"' in html
-    # 系统卡 Tesee 分区版本与 __version__ 对齐（模板常量，轮询不覆盖）
-    assert '<span class="sys-value" data-app-version="1.4.1">v1.4.1</span>' in html
+    # 系统卡 Tesee 分区版本与 __version__ 对齐（模板变量注入，轮询不覆盖）
+    assert f'<span class="sys-value" data-app-version="{__version__}">v{__version__}</span>' in html
     assert 'data-system-bind="app.version"' not in html
+    # 模板不得硬编码版本号
+    for name in ("base.html", "dashboard.html", "error.html", "login.html", "setup.html"):
+        tpl = (ROOT / "app" / "templates" / name).read_text(encoding="utf-8")
+        assert "{{ app_version }}" in tpl, name
+        assert __version__ not in tpl, name
     # 独立页面同样显示版本
     client.post("/logout", follow_redirects=False)
     login = client.get("/login").text
-    assert "Tesee v1.4.1" in login
+    assert f"Tesee v{__version__}" in login
 
 
 def test_static_version_bumped_everywhere():
@@ -287,7 +292,7 @@ def test_readmes_have_image_pull_section():
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "## 镜像拉取" in text, name
         assert "docker pull ghcr.io/cpx8906115/tesee:latest" in text, name
-        assert "docker pull ghcr.io/cpx8906115/tesee:v1.4.1" in text, name
+        assert "docker pull ghcr.io/cpx8906115/tesee:v1.5.0" in text, name
         assert "image: ghcr.io/cpx8906115/tesee:latest" in text, name
         assert "linux/amd64" in text and "linux/arm64" in text, name
-        assert "v1.4.1" in text, name
+        assert "v1.5.0" in text, name

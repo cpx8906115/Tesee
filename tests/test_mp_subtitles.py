@@ -14,7 +14,7 @@ from app.crypto import CredentialCipher
 from app.db import Database
 from app.mp import models
 from app.mp.subtitles import (
-    OpenSubtitlesProvider, ShooterProvider, SubtitleCandidate, SubtitleError,
+    OpenSubtitlesProvider, ShooterProvider, SubtitleError,
     SubtitleQuery, analyze_item, fill_subtitle_for_item, normalize_language,
     pick_best_candidate, run_auto_fill, scan_missing_subtitles,
     score_candidate, subtitle_target_path,

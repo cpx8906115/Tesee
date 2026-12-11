@@ -442,6 +442,19 @@ class MetaClient:
             meta.people_fetched = True
         return meta
 
+    async def is_missing(self, media_type: str, tmdb_id: int) -> bool:
+        """TMDB 详情确认 404（条目已删除/合并）：终局状态，不再重试。"""
+        fn = getattr(self.client, "detail_http_status", None)
+        if not callable(fn):
+            return False
+        try:
+            status = fn(media_type, int(tmdb_id))
+            if inspect.isawaitable(status):
+                status = await status
+            return int(status or 0) == 404
+        except Exception:
+            return False
+
     async def movie_meta(self, tmdb_id: int) -> MediaMeta | None:
         data = await self._detail_json("movie", tmdb_id)
         if data:

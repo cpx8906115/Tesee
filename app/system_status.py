@@ -63,6 +63,8 @@ STATS_CACHE_TTL = 15.0
 
 _system_clock: Callable[[], float] = time.monotonic
 _system_store: dict[Any, tuple[float, dict[str, Any]]] = {}
+_system_stale_store: dict[Any, dict[str, Any]] = {}
+_system_refreshing: set[Any] = set()
 _docker_store: dict[Any, tuple[float, dict[str, Any]]] = {}
 _stats_store: dict[Any, tuple[float, dict[str, Any]]] = {}
 _store_lock = threading.Lock()
@@ -80,8 +82,10 @@ def set_system_status_clock(clock: Callable[[], float] | None) -> None:
 def clear_system_status_cache() -> None:
     with _store_lock:
         _system_store.clear()
+        _system_stale_store.clear()
         _docker_store.clear()
         _stats_store.clear()
+    _system_refreshing.clear()
 
 
 def _cache_get(store: dict[Any, tuple[float, dict[str, Any]]],
@@ -411,7 +415,11 @@ def _container_view(summary: dict[str, Any], inspect: dict[str, Any] | None, cor
     host_config = inspect.get("HostConfig") if isinstance(inspect.get("HostConfig"), dict) else {}
     nano = int(host_config.get("NanoCpus") or 0)
     cpu_cores = nano / 1_000_000_000 if nano else None
-    if health == "unhealthy":
+    if state in ("exited", "dead") and name in (known_stopped or KNOWN_STOPPED_CONTAINERS):
+        # 已知停止优先于残留的 unhealthy 健康状态（带 healthcheck 的容器停后健康状态可能停留在 unhealthy）
+        status_label = state
+        level = "ok"
+    elif health == "unhealthy":
         status_label = "unhealthy"
         level = "error"
     elif state == "running":
@@ -834,7 +842,7 @@ async def build_system_status(
             pass
     return {
         "ok": True,
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_at": datetime.now().astimezone().strftime("%m-%d %H:%M:%S"),
         "level": level,
         "host": host,
         "storage": storage,
@@ -862,24 +870,52 @@ async def system_status_from_request(request: Request) -> dict[str, Any]:
     payload = _cache_get(_system_store, key)
     if payload is not None:
         return payload
+
+    async def _rebuild() -> dict[str, Any]:
+        built = await build_system_status(
+            state.db,
+            state.settings,
+            proc_root=proc_root,
+            hostvol1=hostvol1,
+            docker_socket=docker_socket,
+            docker_client=docker_client,
+            started_monotonic=getattr(state, "started_monotonic", None),
+            started_at=getattr(state, "started_at", None),
+            tesee_runtime=getattr(state, "tesee", None),
+            watcher_enabled=bool(getattr(state, "watcher_enabled", False)),
+            proxies_enabled=bool(getattr(state, "proxies_enabled", True)),
+            perf_metrics=getattr(state, "perf_metrics", None),
+        )
+        _cache_put(_system_store, key, built, SYSTEM_STATUS_CACHE_TTL)
+        with _store_lock:
+            _system_stale_store[key] = copy.deepcopy(built)
+        return built
+
+    # stale-while-revalidate：有旧值时立即返回旧值并后台刷新，
+    # 轮询请求不再周期性等 docker stats 的冷构建（数秒）
+    with _store_lock:
+        stale = _system_stale_store.get(key)
+        stale = copy.deepcopy(stale) if stale is not None else None
+    if stale is not None:
+        if key not in _system_refreshing:
+            _system_refreshing.add(key)
+
+            async def _refresh() -> None:
+                try:
+                    async with _get_system_async_lock():
+                        if _cache_get(_system_store, key) is None:
+                            await _rebuild()
+                except Exception:
+                    logger.exception("系统状态后台刷新失败")
+                finally:
+                    _system_refreshing.discard(key)
+
+            asyncio.create_task(_refresh())
+        return stale
     async with _get_system_async_lock():
         payload = _cache_get(_system_store, key)
         if payload is None:
-            payload = await build_system_status(
-                state.db,
-                state.settings,
-                proc_root=proc_root,
-                hostvol1=hostvol1,
-                docker_socket=docker_socket,
-                docker_client=docker_client,
-                started_monotonic=getattr(state, "started_monotonic", None),
-                started_at=getattr(state, "started_at", None),
-                tesee_runtime=getattr(state, "tesee", None),
-                watcher_enabled=bool(getattr(state, "watcher_enabled", False)),
-                proxies_enabled=bool(getattr(state, "proxies_enabled", True)),
-                perf_metrics=getattr(state, "perf_metrics", None),
-            )
-            _cache_put(_system_store, key, payload, SYSTEM_STATUS_CACHE_TTL)
+            payload = await _rebuild()
     return payload
 
 
@@ -891,7 +927,7 @@ async def api_system_status(request: Request):
         logger.exception("系统状态聚合失败")
         payload = {
             "ok": True,
-            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "generated_at": datetime.now().astimezone().strftime("%m-%d %H:%M:%S"),
             "level": "warn",
             "host": {"available": False, "level": "warn"},
             "storage": {"available": False, "level": "warn"},

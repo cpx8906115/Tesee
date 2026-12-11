@@ -109,7 +109,7 @@ def test_stream_redirect_302_and_record(db, settings, emby_server, tmp_path):
     assert resp.headers["location"] == "https://cdn115.example/x.mkv?t=9999999999"
     records = db.list_redia_play_records()
     assert records[0]["result"] == "redirect"
-    assert records[0]["user_name"] == "tester"
+    assert records[0]["user_name"] == "alice"
     assert records[0]["drive"] == "115"
 
 

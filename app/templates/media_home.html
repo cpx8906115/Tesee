@@ -16,6 +16,7 @@
 <div class="media-lib-cards" aria-label="媒体库列表">
   {% for lib in libraries %}
   <a class="media-lib-card" href="/media/libraries/{{ lib.id }}">
+    {% if lib.cover_url %}<img class="media-lib-cover" src="{{ lib.cover_url }}" alt="" loading="lazy">{% endif %}
     <span class="media-lib-name">{{ lib.name }}</span>
     <span class="media-lib-meta"><span class="badge badge-muted">{{ lib.lib_type_label }}</span> {{ lib.item_count if lib.item_count is not none else "—" }} 个条目</span>
   </a>

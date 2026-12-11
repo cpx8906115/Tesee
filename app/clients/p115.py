@@ -27,7 +27,7 @@ import re
 import threading
 import time
 from typing import Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 import httpx
 
@@ -316,7 +316,6 @@ class P115Client:
                           else PRIORITY_BATCH)
         self._sleeper = sleeper
         self._clock = clock
-        self._last_request_at: float | None = None
         self._userkey: str | None = None
         self._sts: dict | None = None
         self._sts_expires_at: float = 0.0
@@ -372,7 +371,6 @@ class P115Client:
                 self._sleeper(wait)
             _GLOBAL_THROTTLE["last"] = self._clock()
             _GLOBAL_THROTTLE["starts"].append(_GLOBAL_THROTTLE["last"])
-            self._last_request_at = _GLOBAL_THROTTLE["last"]
 
     def _request(self, method, url, headers=None, data=None, params=None, timeout=30,
                  priority: int | None = None):
@@ -480,6 +478,112 @@ class P115Client:
             "errno": errno,
             "msg": _msg_of(payload),
         }
+
+    # -- 每日签到（枫叶） ---------------------------------------------------
+    def _points_headers(self) -> dict:
+        return self._headers(extra={
+            "Accept": "application/json",
+            "Referer": "https://115.com/",
+            "Origin": "https://115.com",
+        })
+
+    def _points_json(self, method: str, url: str, data: dict | None = None):
+        """签到接口请求：返回 (http_status, payload)。非 JSON 时 payload 为 {}。"""
+        status, _headers, body = self._request(
+            method, url, headers=self._points_headers(), data=data)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            payload = {}
+        return status, payload if isinstance(payload, dict) else {}
+
+    def _points_balance(self) -> int | None:
+        try:
+            status, payload = self._points_json(
+                "GET", "https://points.115.com/api/1.0/web/1.0/user/balance")
+        except P115Error:
+            return None
+        if status != 200:
+            return None
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        try:
+            return int(float(data.get("balance")))
+        except (TypeError, ValueError):
+            return None
+
+    def checkin(self) -> dict:
+        """115 每日签到（枫叶）：先查状态，已签到不重复 POST。
+
+        返回 ``{status, points_num, continuous_day, balance, message}``，
+        status ∈ ok / already / needs_login / failed。登录失效与网络
+        失败都收敛为结果 dict，不抛异常（网络重试由 ``_request``
+        内部退避完成）。接口 2026-12-11 NAS 实测。
+        """
+        base = {"status": "failed", "points_num": None,
+                "continuous_day": None, "balance": None, "message": ""}
+        if not self.cookie.strip():
+            return {**base, "status": "needs_login",
+                    "message": "115 未登录，请先扫码登录"}
+        sign_url = "https://proapi.115.com/android/2.0/user/points_sign"
+
+        def _auth_or_failed(status: int, payload: dict, fallback: str) -> dict:
+            errno = _errno_of(payload)
+            msg = _msg_of(payload)
+            if status in (401, 403, 405) or errno in (99, 40101032) or any(
+                    h in msg for h in ("登录", "未登录", "失效", "重新登录")):
+                return {**base, "status": "needs_login",
+                        "message": "115 登录失效，请重新扫码登录"}
+            return {**base, "message": (msg or fallback)[:200]}
+
+        try:
+            status, payload = self._points_json("GET", sign_url)
+        except P115Error as exc:
+            return {**base, "message": str(exc)[:200]}
+        if status != 200 or not payload.get("state"):
+            return _auth_or_failed(status, payload, "115 签到状态查询失败")
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+        def _int_or_none(value: Any) -> int | None:
+            try:
+                return int(float(value))
+            except (TypeError, ValueError):
+                return None
+
+        continuous = _int_or_none(data.get("continuous_day"))
+        if _int_or_none(data.get("is_sign_today")):
+            message = "今日已签到"
+            if continuous:
+                message += f"，连续 {continuous} 天"
+            return {**base, "status": "already", "continuous_day": continuous,
+                    "balance": self._points_balance(), "message": message}
+        try:
+            uid = self.userid
+        except P115Error:
+            return {**base, "status": "needs_login",
+                    "message": "115 登录失效，请重新扫码登录"}
+        token_time = int(self._clock())
+        token = hashlib.sha1(
+            f"{uid}-Points_Sign@#115-{token_time}".encode("utf-8")).hexdigest()
+        try:
+            status, payload = self._points_json(
+                "POST", sign_url, data={"token": token, "token_time": token_time})
+        except P115Error as exc:
+            return {**base, "message": str(exc)[:200]}
+        if status != 200 or not payload.get("state"):
+            msg = _msg_of(payload)
+            if "已签到" in msg or "已经签到" in msg:
+                return {**base, "status": "already", "continuous_day": continuous,
+                        "balance": self._points_balance(), "message": "今日已签到"}
+            return _auth_or_failed(status, payload, "115 签到失败")
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        points_num = _int_or_none(data.get("points_num"))
+        continuous = _int_or_none(data.get("continuous_day")) or continuous
+        message = "签到成功"
+        if continuous:
+            message += f"，连续 {continuous} 天"
+        return {**base, "status": "ok", "points_num": points_num,
+                "continuous_day": continuous,
+                "balance": self._points_balance(), "message": message}
 
     def list_dir(self, cid, offset: int = 0, limit: int = 1000) -> dict:
         """列目录一页，返回 ``{"count", "items"}``（字段已归一化）。"""

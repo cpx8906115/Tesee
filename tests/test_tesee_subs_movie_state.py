@@ -84,24 +84,67 @@ def test_movie_success_transfer_clears_stale_failure():
     asyncio.run(_run())
 
 
-def test_movie_emby_lookup_backfills_item_id():
+def _seed_local_movie(db, tmdb_id=630586):
+    lib_id = db.ms_create_library({"name": "电影", "type": "movie"})
+    return db.ms_upsert_item({
+        "library_id": lib_id, "type": "movie", "tmdb_id": tmdb_id,
+        "title": "致命弯道", "path": "/media/电影/致命弯道.strm",
+    })
+
+
+def test_movie_local_lookup_backfills_item_id():
+    """2026-12-11 起入库判定查本地 ms_items（旧 Emby 已删除）。"""
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             sub_id, _unlock_id = _seed_movie_sub(db)
+            item_id = _seed_local_movie(db)
             notes = []
-            emby = FakeEmbyMovie(found=True)
-            engine = _engine(
-                db, FakeSettings(), FakeJying(), FakeGuangya(), notes,
-                extra_clients={"emby": emby},
-            )
+            engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes)
             sub = models.get_sub(db, sub_id)
             tracking = await engine.refresh_tracking(sub)
             assert tracking["completed"] is True
             sub = models.get_sub(db, sub_id)
-            assert sub.emby_item_id == "emby-movie-1", sub
+            assert sub.emby_item_id == str(item_id), sub
             assert sub.state == "done" and sub.state_reason == "已入库", sub
-            assert emby.calls and emby.calls[0][0] == "630586"
+
+    asyncio.run(_run())
+
+
+def test_tv_local_owned_from_ms_items():
+    """剧集已入库集数来自本地 ms_items（series→season→episode 链）。"""
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            sub_id = models.create_sub(
+                db, title="大夏守墓人", media_type="tv", tmdb_id="281538",
+                total_eps=59,
+            )
+            lib_id = db.ms_create_library({"name": "国漫", "type": "tv"})
+            series_id = db.ms_upsert_item({
+                "library_id": lib_id, "type": "series", "tmdb_id": 281538,
+                "title": "大夏守墓人", "path": "/media/国漫/大夏守墓人",
+            })
+            season_id = db.ms_upsert_item({
+                "library_id": lib_id, "type": "season", "parent_id": series_id,
+                "season_no": 1, "title": "Season 1",
+                "path": "/media/国漫/大夏守墓人/Season 1",
+            })
+            for ep in range(1, 24):
+                db.ms_upsert_item({
+                    "library_id": lib_id, "type": "episode",
+                    "parent_id": season_id, "season_no": 1, "episode_no": ep,
+                    "title": f"E{ep}",
+                    "path": f"/media/国漫/大夏守墓人/Season 1/E{ep}.strm",
+                })
+            notes = []
+            engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes)
+            sub = models.get_sub(db, sub_id)
+            owned = engine._local_owned(sub)
+            assert owned == {(1, ep) for ep in range(1, 24)}, owned
+            tracking = await engine.refresh_tracking(sub, candidate_max_ep=59)
+            assert len(tracking["owned"]) == 23, tracking
+            assert len(tracking["missing"]) == 36, tracking
 
     asyncio.run(_run())
 
@@ -114,10 +157,7 @@ def test_movie_latest_failure_still_shown_and_clears_after_success():
             models.add_transfer(db, unlock_id=unlock_id, pan="guangya",
                                 status="needs_login", error="光鸭未登录")
             notes = []
-            engine = _engine(
-                db, FakeSettings(), FakeJying(), FakeGuangya(), notes,
-                extra_clients={"emby": FakeEmbyMovie(found=False)},
-            )
+            engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes)
             sub = models.get_sub(db, sub_id)
             tracking = await engine.refresh_tracking(sub)
             assert tracking["completed"] is False

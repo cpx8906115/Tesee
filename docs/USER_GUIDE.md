@@ -364,7 +364,15 @@ configuration.
 4. **Migrating from Emby**: the Media Server section includes an importer that copies items, play states, intro markers, and images from an existing Emby `library.db` (point it at a copy of the Emby config directory). Run it once, verify counts and playback, then switch clients over.
 5. **No mount required**: 115 and Guangya scanning/archiving run over the drives' APIs with snapshot caches, so a FUSE mount is optional. Downloads organised into the local staging folder are rapid-uploaded to 115 automatically (see *Settings → Drives & Transfers → Download staging*).
 
-### 4.8 License activation and status (from v1.1.0)
+### 4.8 PT sites and the RE0 source (from v1.5.0)
+
+1. **Add a PT site**: Subscriptions → PT → Site settings. Enter the site name, base URL and cookie (copied from your logged-in browser; stored encrypted) and use *Test connection* to verify. Site domains are yours to configure; Tesee ships with none baked in.
+2. **Search and download**: PT → Search runs all enabled sites in parallel (free-first ranking). *Download* pushes the torrent to qBittorrent under the `tesee` category; completed downloads enter the archive pipeline. A slow or failing site only affects its own results.
+3. **PT subscriptions**: create one under PT → Subscriptions. Tesee computes missing episodes from the local library and TMDB totals and picks torrents automatically (free bonus, minimum seeders and per-run caps live in Site settings).
+4. **Daily check-in**: PT sites, 115, RE0 and the existing sources are managed together under Subscriptions → Check-ins; runs are automatic and only failures notify over Telegram. Each source also has a manual button.
+5. **RE0**: bind your RE0 account in subscription settings to enable it as a fourth subscription source with the same unlock gating and points ledger; RE0 links sent to the Telegram bot or the web transfer page transfer directly.
+
+### 4.9 License activation and status (from v1.1.0)
 
 1. **Where to activate**: while unlicensed, opening the admin UI takes you to the activation page (`/license`); the same actions are available under **Settings → License**. Enter your license key and activate; core features unlock on success.
 2. **Checking status**: the *License* section in Settings shows the current state (active / grace period / expired / revoked), plan, expiry, remaining grace days, and this machine's fingerprint (truncated). The activation page shows the same and offers *Re-verify now*.

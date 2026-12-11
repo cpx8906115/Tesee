@@ -33,6 +33,7 @@ import re
 import shutil
 import threading
 import time
+from typing import Any
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -469,7 +470,6 @@ def _validate_dirs(task: dict, dry_run: bool) -> tuple[Path, Path, str]:
 # ---------------------------------------------------------------------------
 def _execute_run(task: dict, db: Database, run_id: int, dry_run: bool) -> dict:
     """执行一轮同步（调用方已持有任务锁并创建 run 记录），返回结果 dict。"""
-    task_id = int(task.get("id") or 0)
     stats = _empty_stats(dry_run)
     started = time.monotonic()
     last_progress = started

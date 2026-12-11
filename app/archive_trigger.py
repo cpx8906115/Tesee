@@ -1,51 +1,35 @@
-"""归档触发协调：CloudDrive2 webhook / 定时轮询 / 手动运行的统一入口。
+"""归档触发协调：定时轮询 / 手动运行的统一入口。
 
-触发链（接管 既有归档工具 的 CD2 file_notify 触发链）：
+触发链：
 
-- CD2 把 file_notify POST 到 ``/api/v1/webhook/clouddrive2/file_notify``
-  （与 既有归档工具 同路径，CD2 只需改 base_url 指到 Tesee）；按路径前缀
-  映射（``cd2_path_prefix_map``）匹配归档任务 watch_dir 后防抖触发；
-  双跑期可经 ``cd2_webhook_forward_url`` 原样转发给 既有归档工具。
-- 每任务 ``interval_minutes`` 定时轮询兜底：到期先做廉价签名检查
-  （watch_dir 顶层变化或存在未处理文件状态），有变化才跑完整归档。
+- 每任务 ``interval_minutes`` 定时轮询：到期先做廉价签名检查
+  （网盘 API 列 watch 目录顶层，或挂载顶层变化/未处理文件状态），
+  有变化才跑完整归档。
 - 手动运行（任务页「立即扫描」/历史重试）走同一协调器等待结果。
 
 互斥语义与媒体扫描同模式：同一任务运行中再次触发只标记 pending，
-当前运行结束后补跑一次（不排队多次）；webhook 在 30 秒防抖窗口内
-多次到达合并为一次触发。归档真实运行（非 dry_run）产生新 STRM 后，
-内部触发媒体服务端对应库扫描（复用其防抖/互斥）。
+当前运行结束后补跑一次（不排队多次）。归档真实运行（非 dry_run）
+产生新 STRM 后，内部触发媒体服务端对应库扫描（复用其防抖/互斥）。
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from pathlib import Path
 from typing import Any
 
-from .db import now_iso
 
 logger = logging.getLogger("mymedia.archive_trigger")
 
-#: webhook 防抖窗口（秒）：窗口内多次通知合并为一次触发。
-WEBHOOK_DEBOUNCE_SEC = 30.0
 #: 稳定性门两遍扫描的间隔：首遍登记后仍有未稳定文件时，延迟此秒数补跑。
 STABILITY_RETRY_SEC = 5.0
 #: 轮询调度 tick（秒）：检查哪些任务到期。
 POLL_TICK_SEC = 20.0
-#: CD2 路径前缀默认映射（设置项 cd2_path_prefix_map 可覆盖）。
-DEFAULT_PREFIX_MAP = {
-    "/115open": "/CloudNAS/115open",
-    "/光鸭云盘": "/CloudNAS/光鸭云盘",
-}
-
-SOURCE_WEBHOOK = "webhook"
 SOURCE_POLL = "poll"
 SOURCE_MANUAL = "manual"
 SOURCE_LABELS = {
-    SOURCE_WEBHOOK: "webhook 通知",
     SOURCE_POLL: "定时轮询",
     SOURCE_MANUAL: "手动运行",
 }
@@ -61,18 +45,6 @@ def _sget(settings: Any, key: str, default: str = "") -> str:
         return str(settings.get(key, default) or "")
     except Exception:
         return default
-
-
-def _sset(settings: Any, key: str, value: Any) -> None:
-    if settings is None:
-        return
-    if isinstance(settings, dict):
-        settings[key] = value
-        return
-    try:
-        settings.set(key, value)
-    except Exception:
-        logger.debug("设置写回失败：%s", key, exc_info=True)
 
 
 def _truthy(value: Any, default: bool = False) -> bool:
@@ -94,118 +66,6 @@ def normalize_path(value: Any) -> str:
     return text
 
 
-def path_under(path: str, root: str) -> bool:
-    path = normalize_path(path)
-    root = normalize_path(root)
-    if not path or not root:
-        return False
-    if path == root:
-        return True
-    prefix = root if root.endswith("/") else root + "/"
-    return path.startswith(prefix)
-
-
-def load_prefix_map(settings: Any) -> dict[str, str]:
-    """读取 cd2_path_prefix_map（JSON）；解析失败回落默认映射。"""
-    raw = _sget(settings, "cd2_path_prefix_map", "").strip()
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict) and parsed:
-                return {
-                    normalize_path(k): normalize_path(v)
-                    for k, v in parsed.items()
-                    if normalize_path(k) and normalize_path(v)
-                }
-        except (TypeError, ValueError):
-            logger.warning("cd2_path_prefix_map 不是合法 JSON，回落默认映射")
-    return dict(DEFAULT_PREFIX_MAP)
-
-
-def map_cd2_path(path: Any, prefix_map: dict[str, str]) -> str:
-    """CD2 路径 -> Tesee 本地路径（最长前缀替换；未命中原样返回）。"""
-    text = normalize_path(path)
-    if not text:
-        return ""
-    best: tuple[str, str] | None = None
-    for src, dst in prefix_map.items():
-        if text == src or text.startswith(src + "/"):
-            if best is None or len(src) > len(best[0]):
-                best = (src, dst)
-    if best is None:
-        return text
-    src, dst = best
-    return dst + text[len(src):]
-
-
-def parse_cd2_paths(body: Any) -> list[str]:
-    """CD2 file_notify body -> 涉及路径列表（source/destination）。"""
-    paths: list[str] = []
-    if not isinstance(body, dict):
-        return paths
-    data = body.get("data")
-    if isinstance(data, dict):
-        data = [data]
-    if not isinstance(data, list):
-        return paths
-    for entry in data:
-        if not isinstance(entry, dict):
-            continue
-        for key in ("source_file", "destination_file"):
-            value = normalize_path(entry.get(key))
-            if value and value not in paths:
-                paths.append(value)
-    return paths
-
-
-def match_tasks(
-    paths: list[str], tasks: list[dict], prefix_map: dict[str, str]
-) -> list[dict]:
-    """按映射后路径前缀匹配 enabled 任务的 watch_dir；无命中返回空。"""
-    mapped = [map_cd2_path(p, prefix_map) for p in paths]
-    matched: list[dict] = []
-    for task in tasks:
-        if not _truthy(task.get("enabled"), default=False):
-            continue
-        watch_dir = normalize_path(task.get("watch_dir"))
-        if not watch_dir:
-            continue
-        if any(path_under(p, watch_dir) for p in mapped):
-            matched.append(task)
-    return matched
-
-
-async def forward_webhook(
-    raw_body: bytes, authorization: str, url: str,
-    client: Any = None, timeout: float = 10.0,
-) -> bool:
-    """把 CD2 原始通知转发给 既有归档工具（双跑兼容）；失败只记日志。"""
-    target = str(url or "").strip()
-    if not target:
-        return False
-    headers = {"Content-Type": "application/json"}
-    if authorization:
-        headers["authorization"] = authorization
-    try:
-        if client is not None:
-            resp = await client.post(
-                target, content=raw_body, headers=headers, timeout=timeout)
-        else:
-            from .http_pool import get_shared_client
-
-            own = get_shared_client("cd2-webhook-forward", timeout=timeout)
-            resp = await own.post(
-                target, content=raw_body, headers=headers, timeout=timeout)
-        ok = 200 <= int(resp.status_code) < 300
-        if not ok:
-            logger.warning("CD2 webhook 转发返回 %s：%s",
-                           resp.status_code, target)
-        return ok
-    except Exception:
-        logger.warning("CD2 webhook 转发失败：%s", target, exc_info=True)
-        return False
-
-
 class ArchiveTriggerCoordinator:
     """归档任务触发协调器（app.state.archive_trigger）。
 
@@ -216,7 +76,6 @@ class ArchiveTriggerCoordinator:
     def __init__(
         self, db: Any, settings: Any, runner: Any = None,
         license_manager: Any = None, media_runtime_getter: Any = None,
-        debounce_sec: float = WEBHOOK_DEBOUNCE_SEC,
         tick_sec: float = POLL_TICK_SEC,
         stability_retry_sec: float = STABILITY_RETRY_SEC,
     ) -> None:
@@ -225,18 +84,14 @@ class ArchiveTriggerCoordinator:
         self._runner = runner
         self.license_manager = license_manager
         self._media_runtime_getter = media_runtime_getter
-        self.debounce_sec = float(debounce_sec)
         self.tick_sec = float(tick_sec)
         self.stability_retry_sec = float(stability_retry_sec)
         self._lock = asyncio.Lock()
         self._states: dict[int, dict] = {}
         self._run_tasks: dict[int, asyncio.Task] = {}
-        self._debounce_tasks: dict[int, asyncio.Task] = {}
         self._next_due: dict[int, float] = {}
         self._signatures: dict[int, Any] = {}
         self._loop_task: asyncio.Task | None = None
-        #: 转发用 HTTP 客户端（测试注入）；None 时用共享客户端。
-        self.forward_client: Any = None
 
     # -- 基础 ---------------------------------------------------------------
     def _archive_allowed(self) -> bool:
@@ -325,7 +180,7 @@ class ArchiveTriggerCoordinator:
         if task is None:
             state["last_results"] = []
             return
-        # webhook/轮询只跑 enabled 任务；手动运行不受 enabled 限制
+        # 轮询只跑 enabled 任务；手动运行不受 enabled 限制
         if source != SOURCE_MANUAL and not _truthy(
                 task.get("enabled"), default=False):
             state["last_results"] = []
@@ -394,79 +249,12 @@ class ArchiveTriggerCoordinator:
         except Exception:
             logger.exception("归档后触发媒体扫描失败：任务 %s", task.get("id"))
 
-    # -- webhook ---------------------------------------------------------------
-    def _schedule_debounced(self, task_id: int) -> None:
-        task_id = int(task_id)
-        existing = self._debounce_tasks.get(task_id)
-        if existing is not None and not existing.done():
-            return  # 防抖窗口已打开：合并进同一次触发
-
-        async def _fire(tid: int = task_id) -> None:
-            try:
-                await asyncio.sleep(max(0.0, self.debounce_sec))
-                await self.trigger(tid, source=SOURCE_WEBHOOK)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("webhook 防抖触发失败：%s", tid)
-            finally:
-                if self._debounce_tasks.get(tid) is asyncio.current_task():
-                    self._debounce_tasks.pop(tid, None)
-
-        self._debounce_tasks[task_id] = asyncio.create_task(_fire())
-
-    async def handle_cd2_webhook(
-        self, raw_body: bytes, authorization: str = ""
-    ) -> dict:
-        """处理 CD2 file_notify：校验 token → 匹配任务 → 防抖触发 → 转发。
-
-        返回 {status_code, matched: [task_id...], forwarded: bool}。
-        token 不符时 status_code=401 且不触发不转发。
-        """
-        expected_token = _sget(self.settings, "cd2_webhook_token", "")
-        if expected_token and str(authorization or "") != expected_token:
-            logger.warning("CD2 webhook token 校验失败，已拒绝")
-            return {"status_code": 401, "matched": [], "forwarded": False}
-        try:
-            body = json.loads((raw_body or b"").decode("utf-8", "ignore")
-                              or "{}")
-        except (TypeError, ValueError):
-            body = {}
-        paths = parse_cd2_paths(body)
-        prefix_map = load_prefix_map(self.settings)
-        tasks = self.db.list_tasks()
-        matched = match_tasks(paths, tasks, prefix_map)
-        if not matched:
-            matched = [
-                t for t in tasks
-                if _truthy(t.get("enabled"), default=False)
-            ]
-            if paths:
-                logger.info("CD2 webhook 路径未命中任务 watch_dir，"
-                            "触发全部 enabled 任务：%s", paths[:3])
-        matched_ids = [int(t["id"]) for t in matched]
-        for task_id in matched_ids:
-            self._schedule_debounced(task_id)
-        _sset(self.settings, "cd2_webhook_last_at", now_iso())
-        _sset(self.settings, "cd2_webhook_last_tasks", json.dumps(
-            [str(t.get("name") or t.get("id")) for t in matched],
-            ensure_ascii=False))
-        forwarded = False
-        forward_url = _sget(self.settings, "cd2_webhook_forward_url", "")
-        if forward_url.strip():
-            forwarded = await forward_webhook(
-                raw_body or b"", str(authorization or ""), forward_url,
-                client=self.forward_client)
-        return {"status_code": 200, "matched": matched_ids,
-                "forwarded": forwarded}
-
     # -- 定时轮询 ---------------------------------------------------------------
     async def _api_signature(self, task: dict) -> Any:
         """API 归档任务的轮询签名：经网盘 API 列 watch 目录顶层。
 
-        云盘挂载撤除后挂载签名失效（目录为空），115/光鸭 API 任务
-        改走 API 列举：115 列任务监控目录、光鸭列「来自：分享」，
-        签名格式与
+        CD2 撤除后挂载签名失效（目录为空），115/光鸭 API 任务改走
+        API 列举：115 列 Tesee、光鸭列「来自：分享」，签名格式与
         挂载版一致（条目名/类型/修改时间/大小 + 未处理数）。列举
         失败返回 None（本轮跳过，下轮重试），不误触发。
         """
@@ -482,16 +270,8 @@ class ArchiveTriggerCoordinator:
                 from .tesee.clients.p115 import P115Client
 
                 client = P115Client(self.settings)
-                api_dir = watch_dir
-                for _pref in ("/CloudNAS/115open/", "/media/115open/"):
-                    if api_dir.startswith(_pref):
-                        api_dir = api_dir[len(_pref):]
-                        break
-                api_dir = api_dir.strip("/") or (
-                    _sget(self.settings, "p115_target_dir", "Tesee")
-                    or "Tesee")
-                watch_cid = await client.get_dir_id(api_dir)
-                entries = await client.list_dir(watch_cid)
+                Tesee_cid = await client.get_dir_id("Tesee")
+                entries = await client.list_dir(Tesee_cid)
                 sig = tuple(sorted(
                     (e.name, bool(e.is_dir), int(e.modified or 0),
                      int(e.size or 0)) for e in entries))
@@ -597,9 +377,6 @@ class ArchiveTriggerCoordinator:
         if self._loop_task is not None:
             self._loop_task.cancel()
             self._loop_task = None
-        for task in list(self._debounce_tasks.values()):
-            task.cancel()
-        self._debounce_tasks.clear()
         for task in list(self._run_tasks.values()):
             task.cancel()
         self._run_tasks.clear()
@@ -624,24 +401,4 @@ class ArchiveTriggerCoordinator:
                 "last_trigger_source": str(
                     task.get("last_trigger_source") or ""),
             }
-        last_tasks: list[str] = []
-        raw_last = _sget(self.settings, "cd2_webhook_last_tasks", "")
-        if raw_last:
-            try:
-                parsed = json.loads(raw_last)
-                if isinstance(parsed, list):
-                    last_tasks = [str(x) for x in parsed]
-            except (TypeError, ValueError):
-                last_tasks = []
-        return {
-            "webhook_last_at": _sget(
-                self.settings, "cd2_webhook_last_at", ""),
-            "webhook_last_tasks": last_tasks,
-            "forward_enabled": bool(
-                _sget(self.settings, "cd2_webhook_forward_url", "").strip()),
-            "forward_url": _sget(
-                self.settings, "cd2_webhook_forward_url", ""),
-            "token_set": bool(
-                _sget(self.settings, "cd2_webhook_token", "")),
-            "tasks": tasks_status,
-        }
+        return {"tasks": tasks_status}

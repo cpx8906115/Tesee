@@ -42,7 +42,7 @@ def make_library(app, name="电影", path="/media/电影"):
         {"name": name, "path": path, "lib_type": "movies"}))
 
 
-def make_user(app, name="davide", password="secret123"):
+def make_user(app, name="alice", password="secret123"):
     return int(app.state.db.ms_create_user(
         {"name": name, "password_hash": hash_password(password)}))
 
@@ -116,7 +116,7 @@ def test_panel_renders(app, client):
     assert "媒体服务端" in resp.text
     assert "测试电影" not in resp.text  # 面板不列条目
     assert "电影" in resp.text
-    assert "davide" in resp.text
+    assert "alice" in resp.text
     assert "/settings#media-server" in resp.text
     assert 'href="/media-server"' in resp.text  # 侧边栏入口
 

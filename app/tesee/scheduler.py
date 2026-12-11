@@ -2,8 +2,9 @@
 
 - subs 每 subs_interval_sec（默认 1800），radar 每 radar_interval_sec（默认 1200），
   两者独立循环；checkin 每日 checkin_time（默认 06:13）；TG getUpdates 长轮询。
+- pt_checkin 每日 pt_checkin_time（默认 07:xx，按日确定性随机分钟避整点）。
 - 每轮更新 tasks 表（last_run/next_run/ok/message）；异常全捕获，连续失败退避 60s。
-- run_job_now(name) 供 Web 手动触发（'tesee_subs'/'radar'/'checkin'）。
+- run_job_now(name) 供 Web 手动触发（'tesee_subs'/'radar'/'checkin'/'pt_checkin'）。
 - settings.scheduler_autostart=false 时 start() 不启动循环（仍可手动触发）。
 """
 from __future__ import annotations
@@ -107,6 +108,8 @@ class Scheduler:
         checkin_engine: Any,
         tg_runner: Any = None,
         license_manager: Any = None,
+        pt_engine: Any = None,
+        pt_checkin_engine: Any = None,
     ):
         self.db = db
         self.settings = settings
@@ -114,6 +117,8 @@ class Scheduler:
         self.checkin_engine = checkin_engine
         self.tg_runner = tg_runner
         self.license_manager = license_manager
+        self.pt_engine = pt_engine
+        self.pt_checkin_engine = pt_checkin_engine
         self._tasks: list[asyncio.Task] = []
         self._stop_event: asyncio.Event | None = None
         self._running = False
@@ -171,6 +176,9 @@ class Scheduler:
         if name == "radar":
             return max(60, _setting_int_any(
                 self.settings, ("radar_poll_interval_sec", "radar_interval_sec"), 1200))
+        if name == "pt_subs":
+            return max(300, _setting_int_any(
+                self.settings, ("pt_poll_interval_sec",), 1800))
         return 0
 
     def _checkin_time(self) -> tuple[int, int]:
@@ -212,12 +220,39 @@ class Scheduler:
             nxt += timedelta(days=1)
         return nxt
 
+    def _pt_checkin_time(self, day: datetime) -> tuple[int, int]:
+        """PT 签到时刻：显式设置 pt_checkin_time 时精确执行；未设置时
+        07:00 起按日确定性随机 3–57 分钟（避整点且 next_run 稳定）。"""
+        raw = _setting_raw(self.settings, "pt_checkin_time")
+        if raw:
+            try:
+                hh, mm = str(raw).split(":")[:2]
+                return int(hh) % 24, int(mm) % 60
+            except (ValueError, IndexError):
+                pass
+        import random
+
+        jitter = random.Random(f"pt-checkin-{day.date().isoformat()}").randint(3, 57)
+        return 7, jitter
+
+    def _next_pt_checkin(self, after: datetime | None = None) -> datetime:
+        after = after or datetime.now()
+        hour, minute = self._pt_checkin_time(after)
+        nxt = after.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if nxt <= after:
+            nxt = nxt + timedelta(days=1)
+            hour, minute = self._pt_checkin_time(nxt)
+            nxt = nxt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return nxt
+
     def _next_run_for(self, name: str) -> str:
         now = datetime.now()
-        if name in ("tesee_subs", "radar"):
+        if name in ("tesee_subs", "radar", "pt_subs"):
             return _fmt(now + timedelta(seconds=self._interval(name)))
         if name == "checkin":
             return _fmt(self._next_checkin(now))
+        if name == "pt_checkin":
+            return _fmt(self._next_pt_checkin(now))
         if name == "daily_briefing":
             return _fmt(self._next_briefing(now))
         if name == "transfer_retry":
@@ -243,6 +278,14 @@ class Scheduler:
             if not callable(fn):
                 raise ValueError("订阅引擎未实现 send_daily_briefing")
             return await _await_maybe(fn())
+        if name == "pt_subs":
+            if self.pt_engine is None:
+                return {"checked": 0, "pushed": 0, "failed": 0, "errors": []}
+            return await _await_maybe(self.pt_engine.run_once())
+        if name == "pt_checkin":
+            if self.pt_checkin_engine is None:
+                return {"checked": 0, "ok": 0, "already": 0, "failed": 0, "errors": []}
+            return await _await_maybe(self.pt_checkin_engine.run_once())
         if name == "transfer_retry":
             engine = getattr(self.subs_engine, "transfer_engine", None)
             fn = getattr(engine, "process_retry_queue", None)
@@ -253,7 +296,7 @@ class Scheduler:
 
     async def run_job_now(self, name: str) -> Any:
         """手动触发单个作业（Web 调用），更新 tasks 表并返回摘要。"""
-        if name not in ("tesee_subs", "radar", "checkin", "daily_briefing", "transfer_retry"):
+        if name not in ("tesee_subs", "radar", "checkin", "daily_briefing", "transfer_retry", "pt_subs", "pt_checkin"):
             raise ValueError(f"未知作业：{name}")
         started = datetime.now()
         self._set_task(name, last_run=_fmt(started), next_run=self._next_run_for(name))
@@ -334,6 +377,53 @@ class Scheduler:
             self._set_task("checkin", ok=False, message=str(exc)[:200],
                            next_run=_fmt(self._next_checkin()))
             self._log("error", f"签到作业失败：{exc}")
+            await self._sleep(60)
+
+    async def _pt_checkin_loop(self):
+        """PT 站点每日签到：启动时若今日时刻已过先补跑（引擎按日去重）。"""
+        await self._sleep(35)
+        now = datetime.now()
+        if _setting_bool(self.settings, "pt_checkin_enabled", True) \
+                and self._next_pt_checkin(now - timedelta(days=1)) <= now:
+            try:
+                await self._run_pt_checkin_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        while not self._stopped():
+            nxt = self._next_pt_checkin()
+            self._set_task("pt_checkin", next_run=_fmt(nxt))
+            while not self._stopped():
+                remaining = (nxt - datetime.now()).total_seconds()
+                if remaining <= 0:
+                    break
+                await self._sleep(min(remaining, 60))
+            if self._stopped():
+                break
+            if _setting_bool(self.settings, "pt_checkin_enabled", True):
+                await self._run_pt_checkin_once()
+
+    async def _run_pt_checkin_once(self):
+        started = datetime.now()
+        self._set_task("pt_checkin", last_run=_fmt(started),
+                       next_run=_fmt(self._next_pt_checkin(started)))
+        try:
+            result = await self._execute("pt_checkin")
+            self._failures["pt_checkin"] = 0
+            message = ""
+            if isinstance(result, dict):
+                errors = result.get("errors") or []
+                message = f"完成，错误 {len(errors)}" if errors else "完成"
+            self._set_task("pt_checkin", ok=True, message=message,
+                           next_run=_fmt(self._next_pt_checkin()))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._failures["pt_checkin"] = self._failures.get("pt_checkin", 0) + 1
+            self._set_task("pt_checkin", ok=False, message=str(exc)[:200],
+                           next_run=_fmt(self._next_pt_checkin()))
+            self._log("error", f"PT 签到作业失败：{exc}")
             await self._sleep(60)
 
     async def _briefing_loop(self):
@@ -458,12 +548,16 @@ class Scheduler:
         self._set_task("checkin", next_run=_fmt(self._next_checkin()))
         self._set_task("daily_briefing", next_run=_fmt(self._next_briefing()))
         self._set_task("transfer_retry", next_run=_fmt(datetime.now() + timedelta(seconds=30)))
+        self._set_task("pt_subs", next_run=_fmt(datetime.now() + timedelta(seconds=40)))
+        self._set_task("pt_checkin", next_run=_fmt(self._next_pt_checkin()))
         self._tasks = [
             asyncio.create_task(self._job_loop("tesee_subs", initial_delay=20), name="myhaven-subs"),
             asyncio.create_task(self._job_loop("radar", initial_delay=10), name="myhaven-radar"),
             asyncio.create_task(self._checkin_loop(), name="myhaven-checkin"),
             asyncio.create_task(self._briefing_loop(), name="tesee-briefing"),
             asyncio.create_task(self._retry_loop(), name="tesee-transfer-retry"),
+            asyncio.create_task(self._job_loop("pt_subs", initial_delay=40), name="tesee-pt-subs"),
+            asyncio.create_task(self._pt_checkin_loop(), name="tesee-pt-checkin"),
             asyncio.create_task(self._tg_loop(), name="myhaven-tg"),
         ]
         log.info("调度器已启动")
@@ -499,5 +593,7 @@ class Scheduler:
                 "checkin": _fmt(self._next_checkin()),
                 "daily_briefing": _fmt(self._next_briefing()),
                 "transfer_retry": self._next_run_for("transfer_retry"),
+                "pt_subs": self._next_run_for("pt_subs"),
+                "pt_checkin": _fmt(self._next_pt_checkin()),
             },
         }

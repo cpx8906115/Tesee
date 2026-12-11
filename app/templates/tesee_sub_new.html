@@ -58,7 +58,7 @@ document.querySelectorAll("[data-fill-tmdb]").forEach(function (btn) {
   <h1 class="page-title">添加订阅</h1>
   <a class="btn" href="/tesee/subs">返回订阅列表</a>
 </div>
-{% include "tesee_nav.html" %}
+{% include "subs_tabs.html" %}
 
 {% if not tmdb_set %}
 <div class="flash flash-warn">尚未配置 TMDB API Key，搜索不可用。前往<a href="/settings">设置页</a>填写后即可搜索选片；也可以用下方手动添加。</div>

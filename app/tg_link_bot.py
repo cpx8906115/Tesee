@@ -27,14 +27,15 @@ from typing import Any
 
 from .tesee.clients.tg import _extract_hrefs, escape_html
 from .tesee.engine.links import (
-    PAN_115, PAN_123, PAN_GUANGYA, HDHavenTarget, parse_hdhaven_targets,
-    parse_share_links,
+    PAN_115, PAN_123, PAN_GUANGYA, HDHavenTarget, Re0Target,
+    parse_hdhaven_targets, parse_re0_targets, parse_share_links,
 )
 
 logger = logging.getLogger("mymedia.tg_link_bot")
 
 SUPPORTED_PANS = {PAN_115, PAN_GUANGYA, PAN_123}
-PAN_LABELS = {PAN_115: "115", PAN_GUANGYA: "光鸭", PAN_123: "123"}
+PAN_LABELS = {PAN_115: "115", PAN_GUANGYA: "光鸭", PAN_123: "123",
+              "p115": "115", "p123": "123"}
 # 网盘 -> 归档任务匹配关键词（watch_dir 或任务名包含即命中）
 _PAN_TASK_HINTS = {
     PAN_115: ("115open", "115"),
@@ -46,7 +47,9 @@ HELP_TEXT = (
     "<b>Tesee 收链接转存</b>\n"
     "把 115 / 光鸭 / 123 的分享链接发给我（可带提取码，一条消息"
     "可多条），我会自动转存并触发归档，完成后回复结果。\n"
-    "积分资源站 帖子链接或帖子文本也可以直接发：我会解锁并转存"
+    "HDHaven 帖子链接或帖子文本也可以直接发：我会解锁并转存"
+    "（需积分时会先请你回复「确认」）。\n"
+    "影巢（re0.me）资源链接也可以直接发：我会解锁并转存"
     "（需积分时会先请你回复「确认」）。\n"
     "其他命令：/status 运行状态、/subs 订阅列表、/help 帮助。"
 )
@@ -101,6 +104,7 @@ class TgLinkBotService:
         archive_trigger: Any = None,
         archive_settle_sec: float = 1.0,
         hdhaven_direct: Any = None,
+        re0_direct: Any = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -108,6 +112,7 @@ class TgLinkBotService:
         self.archive_trigger = archive_trigger
         self.archive_settle_sec = archive_settle_sec
         self.hdhaven_direct = hdhaven_direct
+        self.re0_direct = re0_direct
 
     # -- 设置 ------------------------------------------------------------
     def _get(self, key: str, default: str = "") -> str:
@@ -252,21 +257,27 @@ class TgLinkBotService:
             return False
 
         chat_id = chat.get("id")
-        # 积分资源站 待确认解锁：管理员回复「确认」后执行
+        # HDHaven/影巢待确认解锁：管理员回复「确认」后执行
         if stripped.lower() in _HD_CONFIRM_WORDS:
             pending = self._pop_hd_pending(user_id)
             if pending is not None:
                 await reply(chat_id, "收到确认，解锁转存中…")
                 await self._process_hdhaven(pending, chat_id, reply, confirm=True)
                 return True
+            re0_pending = self._pop_re0_pending(user_id)
+            if re0_pending is not None:
+                await reply(chat_id, "收到确认，解锁转存中…")
+                await self._process_re0(re0_pending, chat_id, reply, confirm=True)
+                return True
 
         hrefs = _extract_hrefs(message)
         hd_targets = parse_hdhaven_targets(text, hrefs)
+        re0_targets = parse_re0_targets(text, hrefs)
         links = [
             link for link in parse_share_links(text, hrefs)
             if link.pan in SUPPORTED_PANS
         ]
-        if not links and not hd_targets:
+        if not links and not hd_targets and not re0_targets:
             await reply(chat.get("id"), HELP_TEXT)
             return True
 
@@ -278,9 +289,11 @@ class TgLinkBotService:
                 await self._process_link(link, chat_id, reply)
         for target in hd_targets:
             await self._process_hdhaven(target, chat_id, reply, user_id=user_id)
+        for target in re0_targets:
+            await self._process_re0(target, chat_id, reply, user_id=user_id)
         return True
 
-    # -- 积分资源站 直达 ------------------------------------------------------
+    # -- HDHaven 直达 ------------------------------------------------------
     def _hd_pending_store(self) -> dict:
         try:
             raw = self._get("tg_hdhaven_pending", "{}")
@@ -335,16 +348,16 @@ class TgLinkBotService:
                                user_id: int = 0) -> None:
         service = self.hdhaven_direct
         if service is None:
-            await reply(chat_id, "积分资源站 直达转存未就绪，请稍后再试。")
+            await reply(chat_id, "HDHaven 直达转存未就绪，请稍后再试。")
             return
-        await reply(chat_id, "收到 积分资源站 资源，处理中…")
+        await reply(chat_id, "收到 HDHaven 资源，处理中…")
         try:
             result = await service.execute(
                 target, confirm=confirm, source="tg_hdhaven_direct",
                 notify=False)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("TG 积分资源站 直达失败")
-            text = f"❌ 积分资源站：{humanize_failure('', str(exc))}"
+            logger.exception("TG HDHaven 直达失败")
+            text = f"❌ HDHaven：{humanize_failure('', str(exc))}"
             await reply(chat_id, text)
             self._record_recent("hdhaven", "failed", text)
             return
@@ -368,20 +381,125 @@ class TgLinkBotService:
             archive_text = await self._trigger_archive(pan)
             cost = int(getattr(result, "points_cost", 0) or 0)
             size_text = str(getattr(result, "size_text", "") or "")
-            head = f"✅ 积分资源站《{escape_html(title)}》已转存到{label}"
+            head = f"✅ HDHaven《{escape_html(title)}》已转存到{label}"
             if size_text:
                 head += f"（{escape_html(size_text)}）"
             head += f"，积分消耗 {cost}。"
             if status == "exists":
-                head = f"♻️ 积分资源站《{escape_html(title)}》已转存过，不重复转存。"
+                head = f"♻️ HDHaven《{escape_html(title)}》已转存过，不重复转存。"
             text = f"{head}\n{archive_text}"
             await reply(chat_id, text)
             self._record_recent(pan or "hdhaven", status, text)
             return
         message = str(getattr(result, "message", "") or "")
-        text = f"❌ 积分资源站：{humanize_failure(status, message)}"
+        text = f"❌ HDHaven：{humanize_failure(status, message)}"
         await reply(chat_id, text)
         self._record_recent(pan or "hdhaven", status or "failed", text)
+
+    # -- 影巢直达 ----------------------------------------------------------
+    def _re0_pending_store(self) -> dict:
+        try:
+            raw = self._get("tg_re0_pending", "{}")
+            data = json.loads(raw) if raw.strip() else {}
+            return data if isinstance(data, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _save_re0_pending(self, user_id: int, target: Re0Target) -> None:
+        import time
+
+        store = self._re0_pending_store()
+        store[str(user_id)] = {
+            "slug": target.slug, "media_slug": target.media_slug,
+            "tmdb_id": target.tmdb_id, "pan_pref": target.pan_pref,
+            "title_hint": target.title_hint,
+            "media_type_hint": target.media_type_hint,
+            "quality_hints": list(target.quality_hints),
+            "raw": target.raw,
+            "expires_at": time.time() + _HD_PENDING_TTL_SEC,
+        }
+        try:
+            self.settings.set(
+                "tg_re0_pending", json.dumps(store, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _pop_re0_pending(self, user_id: int) -> Re0Target | None:
+        import time
+
+        store = self._re0_pending_store()
+        entry = store.pop(str(user_id), None)
+        try:
+            self.settings.set(
+                "tg_re0_pending", json.dumps(store, ensure_ascii=False))
+        except Exception:
+            pass
+        if not isinstance(entry, dict):
+            return None
+        if float(entry.get("expires_at") or 0) < time.time():
+            return None
+        return Re0Target(
+            slug=str(entry.get("slug") or ""),
+            media_slug=str(entry.get("media_slug") or ""),
+            tmdb_id=str(entry.get("tmdb_id") or ""),
+            pan_pref=str(entry.get("pan_pref") or ""),
+            title_hint=str(entry.get("title_hint") or ""),
+            media_type_hint=str(entry.get("media_type_hint") or ""),
+            quality_hints=tuple(entry.get("quality_hints") or ()),
+            raw=str(entry.get("raw") or ""))
+
+    async def _process_re0(self, target: Re0Target, chat_id: Any,
+                           reply, *, confirm: bool = False,
+                           user_id: int = 0) -> None:
+        service = self.re0_direct
+        if service is None:
+            await reply(chat_id, "影巢直达转存未就绪，请稍后再试。")
+            return
+        await reply(chat_id, "收到影巢资源，处理中…")
+        try:
+            result = await service.execute(
+                target, confirm=confirm, source="tg_re0_direct",
+                notify=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("TG 影巢直达失败")
+            text = f"❌ 影巢：{humanize_failure('', str(exc))}"
+            await reply(chat_id, text)
+            self._record_recent("re0", "failed", text)
+            return
+        status = str(getattr(result, "status", "") or "")
+        title = str(getattr(result, "title", "") or target.title_hint or "该资源")
+        pan = str(getattr(result, "pan", "") or "")
+        label = PAN_LABELS.get(pan, pan or "网盘")
+        if status == "needs_confirm":
+            if user_id:
+                self._save_re0_pending(user_id, target)
+            cost = int(getattr(result, "points_cost", 0) or 0)
+            balance = getattr(result, "points_balance", None)
+            balance_text = f"（余额 {balance}）" if balance is not None else ""
+            text = (
+                f"🔒 《{escape_html(title)}》解锁需 {cost} 积分{balance_text}，"
+                "回复「确认」继续（10 分钟内有效）。")
+            await reply(chat_id, text)
+            self._record_recent("re0", "needs_confirm", text)
+            return
+        if status in ("ok", "exists"):
+            archive_text = await self._trigger_archive(pan)
+            cost = int(getattr(result, "points_cost", 0) or 0)
+            size_text = str(getattr(result, "size_text", "") or "")
+            head = f"✅ 影巢《{escape_html(title)}》已转存到{label}"
+            if size_text:
+                head += f"（{escape_html(size_text)}）"
+            head += f"，积分消耗 {cost}。"
+            if status == "exists":
+                head = f"♻️ 影巢《{escape_html(title)}》已转存过，不重复转存。"
+            text = f"{head}\n{archive_text}"
+            await reply(chat_id, text)
+            self._record_recent(pan or "re0", status, text)
+            return
+        message = str(getattr(result, "message", "") or "")
+        text = f"❌ 影巢：{humanize_failure(status, message)}"
+        await reply(chat_id, text)
+        self._record_recent(pan or "re0", status or "failed", text)
 
     async def _process_link(self, link: Any, chat_id: Any, reply) -> None:
         pan = str(getattr(link, "pan", "") or "")

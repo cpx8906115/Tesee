@@ -11,9 +11,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.db import Database
 from app.main import create_app
-from app.system_status import build_system_status
 
 PASSWORD = "testpass123"
 
@@ -101,3 +99,15 @@ def test_system_status_endpoint_and_dashboard(tmp_path):
         assert "data-system-section=\"tunnel\"" not in page.text
         assert page.text.count("data-system-single-card") == 1
         assert page.text.index("当前系统情况") < page.text.index("业务概览")
+
+
+def test_known_stopped_overrides_stale_unhealthy():
+    from app.system_status import _container_view
+    summary = {"Names": ["/下载整理工具-v3"], "State": "exited", "Id": "x"}
+    inspect = {"Name": "/下载整理工具-v3",
+               "State": {"Status": "exited", "Health": {"Status": "unhealthy"}},
+               "HostConfig": {}}
+    view = _container_view(summary, inspect, 6, {"下载整理工具-v3"})
+    assert view["level"] == "ok"
+    view2 = _container_view(summary, inspect, 6, set())
+    assert view2["level"] == "error"

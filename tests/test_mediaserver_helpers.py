@@ -52,6 +52,9 @@ class FakeMetaClient:
         }
         self.calls = []
 
+    async def is_missing(self, media_type, tmdb_id):
+        return int(tmdb_id) in getattr(self, "missing_ids", set())
+
     async def movie_meta(self, tmdb_id):
         self.calls.append(("movie", tmdb_id))
         return self.movies.get(int(tmdb_id))

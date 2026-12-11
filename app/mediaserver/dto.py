@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .media_streams import parse_filename_streams
+
 TYPE_MAP = {
     "movie": "Movie",
     "series": "Series",
@@ -115,20 +117,85 @@ def container_of(item: dict) -> str:
     return "mkv"
 
 
-def media_source(
-    item: dict, token: str = "", subtitles: list[dict] | None = None
-) -> dict:
-    """PlaybackInfo 的 MediaSource（直链直出，不转码）。"""
+def _normalize_real_streams(streams: list[dict] | None) -> list[dict]:
+    """真实流清洗：补齐 Type/Codec/Index/IsDefault，索引冲突时顺延。"""
+    out: list[dict] = []
+    used: set[int] = set()
+    for raw in streams or []:
+        if not isinstance(raw, dict):
+            continue
+        stream = dict(raw)
+        stream_type = str(stream.get("Type") or "")
+        if stream_type not in ("Video", "Audio", "Subtitle"):
+            continue
+        stream["Codec"] = str(stream.get("Codec") or "").lower()
+        try:
+            index = int(stream.get("Index"))
+        except (TypeError, ValueError):
+            index = len(out)
+        while index in used:
+            index += 1
+        used.add(index)
+        stream["Index"] = index
+        stream["IsDefault"] = bool(stream.get("IsDefault"))
+        stream["IsForced"] = bool(stream.get("IsForced"))
+        stream["IsExternal"] = bool(stream.get("IsExternal"))
+        out.append(stream)
+    if out and not any(s.get("IsDefault") for s in out):
+        for stream in out:
+            if stream["Type"] in ("Video", "Audio"):
+                stream["IsDefault"] = True
+    out.sort(key=lambda s: int(s.get("Index") or 0))
+    return out
+
+
+def _combined_streams(
+    item: dict, subtitles: list[dict] | None,
+    media_info: dict | None, token: str, url_item_id: str = "",
+) -> tuple[list[dict], dict[int, dict]]:
+    """组装流数组并返回 {外挂字幕流 Index: 字幕行} 映射。
+
+    真实流优先；真实流中的外挂字幕与 ms_subtitles 同路径时复用其
+    Index 并补 DeliveryUrl，不重复追加；其余外挂字幕 Index 从
+    现有最大索引 +1 起。无真实流时用文件名解析兜底。
+    url_item_id 为字幕 DeliveryUrl 首段条目 id（多版本副版本时
+    为主条目 id，URL 形如 /Videos/{主}/{版本}/Subtitles/...）。
+    """
     item_id = str(item.get("id"))
-    streams: list[dict] = [
-        {"Type": "Video", "Codec": "h264", "Index": 0, "IsDefault": True},
-        {"Type": "Audio", "Codec": "aac", "Index": 1, "IsDefault": True},
-    ]
-    for offset, sub in enumerate(subtitles or []):
-        stream_index = 2 + offset
+    url_id = str(url_item_id or item_id)
+    real = _normalize_real_streams(
+        (media_info or {}).get("streams") if media_info else None)
+    streams = real if real else parse_filename_streams(item)
+    by_path: dict[str, dict] = {}
+    for stream in streams:
+        if stream["Type"] == "Subtitle" and stream.get("IsExternal"):
+            path = str(stream.get("Path") or "")
+            if path:
+                by_path[path] = stream
+    next_index = max(
+        (int(s.get("Index") or 0) for s in streams), default=-1) + 1
+    mapping: dict[int, dict] = {}
+    for sub in subtitles or []:
+        sub_path = str(sub.get("path") or "")
         ext = str(sub.get("codec") or "srt").lower().lstrip(".")
+        existing = by_path.get(sub_path) if sub_path else None
+        if existing is not None:
+            stream_index = int(existing["Index"])
+            delivery = (
+                f"/Videos/{url_id}/{item_id}/Subtitles/{stream_index}"
+                f"/Stream.{ext}")
+            if token:
+                delivery += f"?api_key={token}"
+            existing["DeliveryMethod"] = "External"
+            existing["DeliveryUrl"] = delivery
+            if not existing.get("Language"):
+                existing["Language"] = str(sub.get("language") or "")
+            mapping[stream_index] = sub
+            continue
+        stream_index = next_index
+        next_index += 1
         delivery = (
-            f"/Videos/{item_id}/{item_id}/Subtitles/{stream_index}"
+            f"/Videos/{url_id}/{item_id}/Subtitles/{stream_index}"
             f"/Stream.{ext}")
         if token:
             delivery += f"?api_key={token}"
@@ -137,27 +204,98 @@ def media_source(
             "Codec": ext,
             "Index": stream_index,
             "Language": str(sub.get("language") or ""),
+            "IsDefault": False,
+            "IsForced": False,
             "IsExternal": True,
             "DeliveryMethod": "External",
             "DeliveryUrl": delivery,
-            "Path": str(sub.get("path") or ""),
+            "Path": sub_path,
         })
-    direct_url = f"/Videos/{item_id}/stream?Static=true"
+        mapping[stream_index] = sub
+    streams.sort(key=lambda s: int(s.get("Index") or 0))
+    return streams, mapping
+
+
+def media_streams_for(
+    item: dict, subtitles: list[dict] | None = None,
+    media_info: dict | None = None, token: str = "",
+    url_item_id: str = "",
+) -> list[dict]:
+    """条目有效流数组（真实流 > 文件名兜底，外挂字幕已合并）。"""
+    streams, _mapping = _combined_streams(
+        item, subtitles, media_info, token, url_item_id)
+    return streams
+
+
+def subtitle_for_stream_index(
+    item: dict, subtitles: list[dict] | None,
+    media_info: dict | None, stream_index: int,
+) -> dict | None:
+    """按流 Index 反查外挂字幕行（字幕下载端点用，与 DTO 同口径）。"""
+    _streams, mapping = _combined_streams(item, subtitles, media_info, "")
+    return mapping.get(int(stream_index))
+
+
+def media_source(
+    item: dict, token: str = "", subtitles: list[dict] | None = None,
+    media_info: dict | None = None, name: str = "",
+    url_item_id: str = "", source_id: str = "",
+) -> dict:
+    """PlaybackInfo 的 MediaSource（直链直出，不转码）。
+
+    media_info 为 ms_media_streams 行（真实流/Size/Container/Bitrate）；
+    无真实流时文件名解析兜底。Size/Bitrate 有值才写。
+    多版本：name 带来源区分；url_item_id 为 DirectStreamUrl 的
+    条目 id（主条目），source_id 非空时 URL 带 MediaSourceId
+    指向本版本行，字幕 DeliveryUrl 同步用 url_item_id 首段。
+    """
+    item_id = str(item.get("id"))
+    info = media_info or {}
+    streams = media_streams_for(
+        item, subtitles, media_info, token, url_item_id)
+    direct_url = f"/Videos/{url_item_id or item_id}/stream?Static=true"
+    if source_id:
+        direct_url += f"&MediaSourceId={source_id}"
     if token:
         direct_url += f"&api_key={token}"
-    return {
+    container = str(info.get("container") or "").lower().lstrip(".")
+    if not container:
+        container = container_of(item)
+    size_bytes = info.get("size_bytes") or item.get("file_size")
+    try:
+        size_bytes = int(size_bytes) if size_bytes else 0
+    except (TypeError, ValueError):
+        size_bytes = 0
+    runtime_ticks = int(item.get("runtime_ticks") or 0)
+    bitrate = info.get("bitrate")
+    try:
+        bitrate = int(bitrate) if bitrate else 0
+    except (TypeError, ValueError):
+        bitrate = 0
+    if not bitrate and size_bytes > 0 and runtime_ticks > 0:
+        bitrate = int(size_bytes * 8 / (runtime_ticks / 10_000_000))
+    if not bitrate:
+        bitrate = sum(
+            int(s.get("BitRate") or 0) for s in streams
+            if isinstance(s.get("BitRate"), (int, float)))
+    source: dict[str, Any] = {
         "Id": item_id,
-        "Name": str(item.get("name") or ""),
+        "Name": str(name or item.get("name") or ""),
         "Path": str(item.get("source_path") or item.get("path") or ""),
         "Protocol": "Http",
-        "Container": container_of(item),
+        "Container": container,
         "SupportsDirectStream": True,
         "SupportsDirectPlay": True,
         "SupportsTranscoding": False,
         "DirectStreamUrl": direct_url,
-        "RunTimeTicks": int(item.get("runtime_ticks") or 0),
+        "RunTimeTicks": runtime_ticks,
         "MediaStreams": streams,
     }
+    if size_bytes > 0:
+        source["Size"] = size_bytes
+    if bitrate > 0:
+        source["Bitrate"] = bitrate
+    return source
 
 
 def people_dto(people: list[dict] | None) -> list[dict]:
@@ -187,8 +325,16 @@ def item_dto(
     token: str = "", subtitles: list[dict] | None = None,
     include_media_sources: bool = False,
     people: list[dict] | None = None,
+    media_info: dict | None = None,
+    include_media_streams: bool = False,
+    versions: list[dict] | None = None,
 ) -> dict:
-    """ms_items 行 -> BaseItemDto。"""
+    """ms_items 行 -> BaseItemDto。
+
+    versions 为多版本组（主版本在首位，每项含 item/media_info/
+    subtitles/name）：MediaSources 输出全部版本，顶层
+    MediaStreams 用主版本流；单版本或未传时保持旧口径。
+    """
     item_type = str(item.get("type") or "movie")
     item_id = int(item.get("id") or 0)
     year = item.get("year")
@@ -273,13 +419,33 @@ def item_dto(
         dto["VideoType"] = "VideoFile"
         dto["CanDownload"] = True
     if include_media_sources and item_type in ("movie", "episode"):
-        dto["MediaSources"] = [media_source(item, token, subtitles)]
+        if versions and len(versions) > 1:
+            sources = [
+                media_source(
+                    v["item"], token, v.get("subtitles"),
+                    v.get("media_info"), name=str(v.get("name") or ""),
+                    url_item_id=str(item_id),
+                    source_id=str(v["item"].get("id")))
+                for v in versions]
+            dto["MediaSources"] = sources
+            dto["MediaStreams"] = sources[0]["MediaStreams"]
+        else:
+            source = media_source(item, token, subtitles, media_info)
+            dto["MediaSources"] = [source]
+            dto["MediaStreams"] = source["MediaStreams"]
+    elif include_media_streams and item_type in ("movie", "episode"):
+        dto["MediaStreams"] = media_streams_for(
+            item, subtitles, media_info, token)
     return dto
 
 
 def library_dto(library: dict, server_id: str, child_count: int = 0,
-                recursive_count: int = 0) -> dict:
-    """ms_libraries 行 -> CollectionFolder DTO（Views 条目）。"""
+                recursive_count: int = 0, cover_tag: str = "") -> dict:
+    """ms_libraries 行 -> CollectionFolder DTO（Views 条目）。
+
+    cover_tag 为库封面（蒙太奇）tag：有封面时 ImageTags/Backdrop
+    带 Primary/Backdrop，播放器据此取 /Items/{lib}/Images/Primary。
+    """
     lib_type = str(library.get("lib_type") or "mixed").lower()
     collection_type = lib_type if lib_type in ("movies", "tvshows") else ""
     return {
@@ -293,8 +459,8 @@ def library_dto(library: dict, server_id: str, child_count: int = 0,
         "Path": str(library.get("path") or ""),
         "ChildCount": int(child_count),
         "RecursiveItemCount": int(recursive_count),
-        "ImageTags": {},
-        "BackdropImageTags": [],
+        "ImageTags": {"Primary": cover_tag} if cover_tag else {},
+        "BackdropImageTags": [cover_tag] if cover_tag else [],
         "UserData": {
             "PlaybackPositionTicks": 0, "PlayCount": 0,
             "IsFavorite": False, "Played": False, "PlayedPercentage": 0.0,

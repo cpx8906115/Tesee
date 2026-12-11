@@ -69,7 +69,7 @@ def old_env(tmp_path: Path):
     conn.execute(
         "INSERT INTO transfers (id, ts, unlock_id, pan, share_url, status) "
         "VALUES (9, '2026-12-07T01:43:00+00:00', 3, 'guangya', 'https://example.invalid/s/x', 'ok')")
-    conn.execute("INSERT INTO radar_state (channel, last_id) VALUES ('resourcepd', 42)")
+    conn.execute("INSERT INTO radar_state (channel, last_id) VALUES ('hdhavenpd', 42)")
     settings = {
         "tg_bot_token": cipher.encrypt_value("old-tg-token-value"),
         "tg_chat_id": "123456789",
@@ -118,7 +118,7 @@ def test_migration_moves_rows_and_reencrypts(old_env: Path, tmp_path: Path):
     unlock = db.query_one("SELECT points_before, points_after FROM tesee_unlock_log WHERE id=3")
     assert unlock == {"points_before": 312, "points_after": 312}
     assert db.query_one("SELECT status FROM tesee_transfers WHERE id=9")["status"] == "ok"
-    assert db.query_one("SELECT last_id FROM tesee_radar_state WHERE channel='resourcepd'")["last_id"] == 42
+    assert db.query_one("SELECT last_id FROM tesee_radar_state WHERE channel='hdhavenpd'")["last_id"] == 42
     # TG 以 Tesee 为准；TMDB 保留新值；115 cookie 取旧值；登录不迁移
     assert store.get_secret("tg_bot_token") == "old-tg-token-value"
     assert store.get("tg_chat_id") == "123456789"

@@ -479,7 +479,7 @@ def test_dockerfile_multistage_and_slimming():
     assert "compileall" in text
     assert "pytest" in text  # builder 过滤测试依赖
     assert "--start-period=120s" in text
-    assert "--interval=60s" in text
+    assert "--interval=30s" in text
     assert "PYTHONDONTWRITEBYTECODE=1" in text
 
 
@@ -493,8 +493,8 @@ def test_compose_healthcheck_logging_tmpfs():
     text = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "healthcheck:" in text
     assert "start_period: 120s" in text
-    assert "interval: 60s" in text
-    assert "timeout: 20s" in text
+    assert "interval: 30s" in text
+    assert "timeout: 10s" in text
     assert "retries: 3" in text
     assert "json-file" in text
     assert 'max-size: "10m"' in text

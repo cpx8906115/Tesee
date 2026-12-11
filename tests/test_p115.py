@@ -412,12 +412,12 @@ def test_check_login_wechatmini_state_zero_with_user_id():
     client, _t, _c = _make_client(
         lambda call: _json_response({
             "state": 0, "check_ssd": True,
-            "data": {"user_id": 10000001, "user_name": "tester"},
+            "data": {"user_id": 10115135, "user_name": "tester"},
         })
     )
     result = client.check_login()
     assert result["ok"] is True
-    assert result["userid"] == "10000001"
+    assert result["userid"] == "10115135"
 
 
 def test_check_login_empty_data_not_logged_in():
@@ -432,7 +432,7 @@ def test_check_login_empty_data_not_logged_in():
 def test_check_login_errno99_beats_user_id():
     client, _t, _c = _make_client(
         lambda call: _json_response({
-            "state": 0, "errno": 99, "data": {"user_id": 10000001},
+            "state": 0, "errno": 99, "data": {"user_id": 10115135},
         })
     )
     assert client.check_login()["ok"] is False
@@ -1007,3 +1007,122 @@ def test_qr_transport_failure_exhausted_is_transient():
     assert "handshake" not in str(excinfo.value)
     assert len(transport.calls) == 3
     assert sleeps == [1, 2]
+
+
+# -- 每日签到（枫叶） ---------------------------------------------------------
+
+def _sign_handler(*, is_sign_today=0, continuous_day=3, points_num=1,
+                  balance=42, sign_status=200, sign_payload=None,
+                  balance_payload=None):
+    def handler(call):
+        if "points_sign" in call["url"]:
+            if sign_payload is not None:
+                return _json_response(sign_payload, status=sign_status)
+            if call["method"] == "GET":
+                return _json_response({
+                    "state": True, "code": 0,
+                    "data": {"is_sign_today": is_sign_today,
+                             "continuous_day": continuous_day,
+                             "sign_rules": {}},
+                })
+            return _json_response({
+                "state": True, "code": 0,
+                "data": {"continuous_day": continuous_day,
+                         "points_num": points_num},
+            })
+        if "user/balance" in call["url"]:
+            if balance_payload is not None:
+                return _json_response(balance_payload)
+            return _json_response({"state": True, "data": {"balance": balance}})
+        raise AssertionError(f"unexpected url {call['url']}")
+
+    return handler
+
+
+def test_checkin_posts_token_and_returns_points():
+    import hashlib
+
+    client, transport, _clock = _make_client(_sign_handler())
+    result = client.checkin()
+    assert result["status"] == "ok"
+    assert result["points_num"] == 1
+    assert result["continuous_day"] == 3
+    assert result["balance"] == 42
+    posts = [c for c in transport.calls if c["method"] == "POST"]
+    assert len(posts) == 1
+    # FakeClock 起点 1000.0，UID=10001
+    expected = hashlib.sha1(b"10001-Points_Sign@#115-1000").hexdigest()
+    assert posts[0]["data"]["token"] == expected
+    assert posts[0]["data"]["token_time"] == 1000
+    assert posts[0]["headers"]["Referer"] == "https://115.com/"
+
+
+def test_checkin_already_signed_skips_post():
+    client, transport, _clock = _make_client(
+        _sign_handler(is_sign_today=1, continuous_day=5, balance=10))
+    result = client.checkin()
+    assert result["status"] == "already"
+    assert result["continuous_day"] == 5
+    assert result["balance"] == 10
+    assert [c for c in transport.calls if c["method"] == "POST"] == []
+
+
+def test_checkin_login_expired_needs_login():
+    client, transport, _clock = _make_client(_sign_handler(
+        sign_payload={"state": False, "errno": 99, "msg": "请重新登录"}))
+    result = client.checkin()
+    assert result["status"] == "needs_login"
+    assert [c for c in transport.calls if c["method"] == "POST"] == []
+
+
+def test_checkin_http_405_needs_login():
+    client, _transport, _clock = _make_client(_sign_handler(
+        sign_status=405, sign_payload={"state": False}))
+    result = client.checkin()
+    assert result["status"] == "needs_login"
+
+
+def test_checkin_balance_failure_keeps_ok():
+    client, _transport, _clock = _make_client(_sign_handler(
+        balance_payload={"state": False, "msg": "error"}))
+    result = client.checkin()
+    assert result["status"] == "ok"
+    assert result["balance"] is None
+
+
+def test_checkin_without_cookie_needs_login():
+    client = P115Client("", transport=MockTransport(_sign_handler()))
+    result = client.checkin()
+    assert result["status"] == "needs_login"
+
+
+def test_async_adapter_checkin_maps_engine_fields():
+    import asyncio
+
+    from app.tesee.clients.p115 import P115Client as AsyncP115Client
+
+    class _Settings:
+        def get_secret(self, key):
+            return COOKIE if key == "p115_cookie" else ""
+
+        def get(self, key, default=""):
+            return default
+
+    async def _run():
+        client = AsyncP115Client(_Settings(), transport=MockTransport(_sign_handler()))
+        result = await client.checkin()
+        assert result["ok"] is True
+        assert result["status"] == "ok"
+        assert result["points"] == 1
+        assert result["total"] == 42
+        assert result["continuous_day"] == 3
+
+        class _NoCookie(_Settings):
+            def get_secret(self, key):
+                return ""
+
+        result2 = await AsyncP115Client(_NoCookie()).checkin()
+        assert result2["ok"] is False
+        assert result2["status"] == "needs_login"
+
+    asyncio.run(_run())

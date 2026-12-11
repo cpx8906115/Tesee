@@ -1,6 +1,6 @@
 <section class="card settings-section" id="staging" data-search="下载暂存上云 staging 下载整理工具 整理 Tesee 秒传 CD2 替代">
   <h2>下载暂存上云（下载整理工具 整理 → 115）</h2>
-  <p class="muted">下载整理工具 整理目标改为 NAS 本地暂存目录后，Tesee 监视暂存目录：文件稳定后逐个秒传到 115 的目标目录（默认 Tesee），列表核实落盘后删除本地暂存文件，随后归档链路照常识别入库。下载整理不再经 CloudDrive2 挂载。</p>
+  <p class="muted">下载整理工具 整理目标改为 NAS 本地暂存目录后，Tesee 监视暂存目录：文件稳定后逐个秒传到 115 的目标目录（默认 Tesee），列表核实落盘后删除本地暂存文件，随后归档链路照常识别入库。</p>
   <p class="muted small">状态：{% if staging.enabled %}已开启{% else %}已关闭{% endif %} · 暂存目录 <code>{{ staging.dir }}</code>{% if not staging.dir_exists %}（尚不存在，首轮扫描自动创建）{% endif %}{% if staging.free_gb is not none %} · 剩余 {{ "%.1f"|format(staging.free_gb) }}GB{% endif %}{% if staging.space_alert %} · <span class="flash-err">空间告警中，上传暂停</span>{% endif %} · 待处理 {{ staging.pending_count }} · 失败 {{ staging.failed_count }}{% if staging.last_run_at %} · 上次扫描 {{ staging.last_run_at }}（{{ staging.last_result }}）{% endif %}</p>
 
   <form method="post" action="/settings/staging/save" class="form">

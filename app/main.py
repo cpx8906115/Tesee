@@ -49,7 +49,7 @@ from fastapi import APIRouter, FastAPI, Form, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from itsdangerous import URLSafeTimedSerializer
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -2693,13 +2693,6 @@ def make_session_cookie(secret: str, username: str, session_id: str = "") -> str
     return _make(secret, username, session_id)
 
 
-def parse_session_cookie(secret: str, value: str | None) -> str | None:
-    from .security import parse_session_payload
-
-    payload = parse_session_payload(secret, value)
-    return payload["u"] if payload else None
-
-
 def _session_payload(request: Request) -> dict[str, str] | None:
     from .security import parse_session_payload
 
@@ -2714,8 +2707,6 @@ def _current_session_id(request: Request) -> str:
 
 _PUBLIC_PATHS = {
     "/healthz", "/login", "/setup", "/favicon.ico", "/sw.js",
-    # CloudDrive2 file_notify 回调（无会话，靠 cd2_webhook_token 校验）
-    "/api/v1/webhook/clouddrive2/file_notify",
 }
 
 
@@ -2908,7 +2899,7 @@ async def _watcher_loop(app: FastAPI) -> None:
     """归档轮询驱动：按每任务 interval_minutes 检查到期任务（协调器执行）。
 
     tick 间隔取 min(poll_interval_sec, 30) 秒，保证 1 分钟级任务间隔
-    也能及时触发；实际运行经 ArchiveTriggerCoordinator 与 webhook/
+    也能及时触发；实际运行经 ArchiveTriggerCoordinator 与
     手动触发共用互斥与 pending 补跑。
     """
     while True:
@@ -3067,7 +3058,7 @@ async def service_worker() -> FileResponse:
 # --- 媒体服务端网页端（/media 页面；JSON API 与 stream 由 app.mediaserver.web 提供） ---
 
 _MS_TICKS_PER_SEC = 10_000_000
-_MS_PER_PAGE = 48
+_MS_PER_PAGE = 60
 
 
 def _ms_adapter() -> Any:
@@ -3200,7 +3191,8 @@ def _ms_is_top_level(view: dict[str, Any]) -> bool:
     return view["type"] not in ("season", "episode") and not view["parent_id"]
 
 
-def _ms_library_view(db: Any, lib: dict[str, Any]) -> dict[str, Any]:
+def _ms_library_view(db: Any, lib: dict[str, Any],
+                     runtime: Any = None) -> dict[str, Any]:
     adapter = _ms_adapter()
     lib_id = lib.get("id")
     count = lib.get("item_count")
@@ -3208,6 +3200,15 @@ def _ms_library_view(db: Any, lib: dict[str, Any]) -> dict[str, Any]:
         count = adapter.ms_library_item_count(db, lib_id)
     lib_type = str(lib.get("lib_type") or lib.get("type")
                    or lib.get("collection_type") or "mixed")
+    # 库封面（蒙太奇）：有封面 tag 时给封面 URL，无海报保留占位样式
+    cover_url = ""
+    tag_getter = getattr(runtime, "library_cover_tag", None)
+    if callable(tag_getter) and lib_id is not None:
+        try:
+            if tag_getter(_ms_id(lib_id)):
+                cover_url = f"/media/api/libraries/{lib_id}/image"
+        except Exception:
+            cover_url = ""
     return {
         "id": lib_id,
         "name": str(lib.get("name") or "未命名媒体库"),
@@ -3215,6 +3216,7 @@ def _ms_library_view(db: Any, lib: dict[str, Any]) -> dict[str, Any]:
         "lib_type": lib_type,
         "lib_type_label": adapter.MS_LIB_TYPE_LABELS.get(lib_type, lib_type),
         "item_count": count,
+        "cover_url": cover_url,
     }
 
 
@@ -3235,7 +3237,13 @@ def _ms_resume_items(db: Any) -> list[dict[str, Any]]:
             continue
         seen.add(key)
         try:
-            rows = adapter.ms_resume(db, user_id=user_id, limit=24)
+            # 多版本分组续播（同集双源只出一条）；旧替身无此方法时回退
+            grouped_resume = getattr(db, "ms_resume", None)
+            if callable(grouped_resume) and user_id is not None:
+                rows = grouped_resume(
+                    _ms_id(user_id), limit=24, grouped=True)
+            else:
+                rows = adapter.ms_resume(db, user_id=user_id, limit=24)
         except Exception:
             rows = []
         if rows:
@@ -3282,13 +3290,39 @@ def _ms_seasons(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
                 raw_map = batch(
                     [_ms_id(s["id"]) for s in season_items],
                     user_id=_ms_id(user_id) if user_id is not None else None)
+                # 多版本：同季号重复季行合并后按组去重（双源同集一条）
+                group_rows = getattr(db, "ms_group_item_rows", None)
+                season_no_by_id = {
+                    str(s["id"]): s["season_number"] for s in season_items}
+                raw_by_season_no: dict[Any, list[dict[str, Any]]] = {}
+                for sid, raw_rows in (raw_map or {}).items():
+                    raw_by_season_no.setdefault(
+                        season_no_by_id.get(str(sid)), []).extend(
+                        dict(r) for r in raw_rows or [])
+                grouped_by_season_no: dict[Any, list[dict[str, Any]]] = {}
+                for season_no, raw_rows in raw_by_season_no.items():
+                    if callable(group_rows):
+                        primaries, _vm = group_rows(
+                            raw_rows,
+                            user_id=_ms_id(user_id)
+                            if user_id is not None else None)
+                        grouped_by_season_no[season_no] = primaries
+                    else:
+                        grouped_by_season_no[season_no] = raw_rows
                 episodes_by_season = {
-                    str(k): [_ms_item_view(r) for r in v]
-                    for k, v in (raw_map or {}).items()}
+                    str(s["id"]): [
+                        _ms_item_view(r)
+                        for r in grouped_by_season_no.get(
+                            s["season_number"], [])]
+                    for s in season_items}
             except Exception:
                 episodes_by_season = {}
+        seen_season_numbers: set[Any] = set()
         for season in sorted(season_items,
                              key=lambda s: (s["season_number"] or 0, str(s["id"]))):
+            if season["season_number"] in seen_season_numbers:
+                continue
+            seen_season_numbers.add(season["season_number"])
             eps = episodes_by_season.get(str(season["id"]))
             if eps is None:
                 eps = _ms_children(db, season)
@@ -3303,7 +3337,14 @@ def _ms_seasons(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
             })
     if episodes:
         by_season: dict[Any, list[dict[str, Any]]] = {}
+        seen_episode_keys: set[tuple[Any, Any]] = set()
         for ep in episodes:
+            # 双源同集只留一条（视图层按季/集号去重）
+            ep_key = (ep["season_number"], ep["episode_number"])
+            if ep["episode_number"] is not None:
+                if ep_key in seen_episode_keys:
+                    continue
+                seen_episode_keys.add(ep_key)
             by_season.setdefault(ep["season_number"], []).append(ep)
         for number in sorted(by_season, key=lambda n: (n is None, n or 0)):
             seasons.append({
@@ -3318,10 +3359,37 @@ def _ms_seasons(db: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _ms_subtitle_views(db: Any, item_id: Any) -> list[dict[str, Any]]:
     adapter = _ms_adapter()
+    # 多版本：合并组内全部外挂字幕（按路径去重，序号重排）
+    rows: list[dict[str, Any]] | None = None
+    merged = False
+    group_getter = getattr(db, "ms_version_group", None)
+    batch_getter = getattr(db, "ms_list_subtitles_batch", None)
+    if callable(group_getter) and callable(batch_getter):
+        try:
+            group = group_getter(_ms_id(item_id)) or []
+            if len(group) > 1:
+                batch = batch_getter([int(m["id"]) for m in group])
+                rows = []
+                seen_paths: set[str] = set()
+                for member in group:
+                    for sub in batch.get(int(member["id"]), []):
+                        path = str(sub.get("path") or "")
+                        if path and path in seen_paths:
+                            continue
+                        if path:
+                            seen_paths.add(path)
+                        rows.append(sub)
+                merged = True
+        except Exception:
+            rows = None
+    if rows is None:
+        rows = adapter.ms_list_subtitles(db, _ms_id(item_id))
     views: list[dict[str, Any]] = []
-    for pos, row in enumerate(adapter.ms_list_subtitles(db, _ms_id(item_id))):
+    for pos, row in enumerate(rows):
         index_no = _to_int(_ms_first(row, "index_no", "index", "Index",
                                      "stream_index"), pos)
+        if merged:
+            index_no = pos  # 合并字幕序号重排，避免跨版本撞号
         language = str(_ms_first(row, "language", "lang", "Language",
                                  default="") or "")
         views.append({
@@ -3345,10 +3413,21 @@ async def media_home(request: Request):
     recent: list[dict[str, Any]] = []
     ms_error = ""
     try:
-        libraries = [_ms_library_view(db, lib)
-                     for lib in adapter.ms_list_libraries(db)]
+        libraries = [_ms_library_view(
+            db, lib,
+            runtime=getattr(request.app.state, "mediaserver", None))
+            for lib in adapter.ms_list_libraries(db)]
         resume = _ms_resume_items(db)
-        recent = [_ms_item_view(r) for r in adapter.ms_recent(db, limit=24)]
+        # 最近添加按多版本分组（双源同片/同集只出一张卡）
+        grouped_query = getattr(db, "ms_query_items_grouped", None)
+        if callable(grouped_query):
+            recent_rows, _rt, _vm = grouped_query(
+                recursive=True, types=("movie", "series", "episode"),
+                sort="DateCreated", sort_order="Descending",
+                start=0, limit=24)
+            recent = [_ms_item_view(r) for r in recent_rows]
+        else:
+            recent = [_ms_item_view(r) for r in adapter.ms_recent(db, limit=24)]
         recent = [v for v in recent if not v["is_season"]]
     except Exception as exc:
         logger.exception("媒体库首页数据读取失败")
@@ -3369,10 +3448,20 @@ async def media_library(request: Request, library_id: str):
     page = max(1, _to_int(request.query_params.get("page"), 1) or 1)
 
     def _fetch(page_no: int) -> tuple[list[dict[str, Any]], int]:
-        rows, total = adapter.ms_query_items(
-            db, library_id=_ms_id(library_id), search=query,
-            limit=_MS_PER_PAGE, offset=(page_no - 1) * _MS_PER_PAGE,
-            types=["movie", "series"])
+        # 多版本分组查询（双源同片只出一张卡，计数按组）；
+        # 旧替身无此方法时回退适配层行级查询
+        grouped_query = getattr(db, "ms_query_items_grouped", None)
+        if callable(grouped_query):
+            rows, total, _vm = grouped_query(
+                library_id=_ms_id(library_id), recursive=bool(query),
+                types=["movie", "series"], search=query or None,
+                sort="SortName", start=(page_no - 1) * _MS_PER_PAGE,
+                limit=_MS_PER_PAGE)
+        else:
+            rows, total = adapter.ms_query_items(
+                db, library_id=_ms_id(library_id), search=query,
+                limit=_MS_PER_PAGE, offset=(page_no - 1) * _MS_PER_PAGE,
+                types=["movie", "series"])
         views = [_ms_item_view(r) for r in rows]
         views = [v for v in views if _ms_is_top_level(v)]
         return views, int(total if total is not None else len(views))
@@ -3389,6 +3478,8 @@ async def media_library(request: Request, library_id: str):
         page=page, total_pages=total_pages, total=total,
         has_prev=page > 1, has_next=page < total_pages,
         page_numbers=page_numbers,
+        per_page=_MS_PER_PAGE,
+        loaded_count=min(page * _MS_PER_PAGE, total),
         pager_base=f"/media/libraries/{library_id}",
         pager_query=f"q={quote(query)}" if query else "")
 
@@ -3416,6 +3507,23 @@ def _ms_enrich_episode(db: Any, item: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def _ms_primary_row(db: Any, row: dict[str, Any]) -> dict[str, Any]:
+    """多版本：行所属组主条目行（传副版本 id 时详情/播放落主条目）。"""
+    resolver = getattr(db, "ms_version_primary_id", None)
+    getter = getattr(db, "ms_get_item", None)
+    if not callable(resolver) or not callable(getter):
+        return row
+    try:
+        primary_id = resolver(_ms_id(row.get("id")))
+        if primary_id and int(primary_id) != int(row.get("id") or 0):
+            primary = getter(int(primary_id))
+            if primary is not None:
+                return dict(primary)
+    except Exception:
+        pass
+    return row
+
+
 @router.get("/media/items/{item_id}")
 async def media_item(request: Request, item_id: str):
     adapter = _ms_adapter()
@@ -3423,6 +3531,7 @@ async def media_item(request: Request, item_id: str):
     row = adapter.ms_get_item(db, _ms_id(item_id))
     if row is None:
         return _redirect("/media", err="条目不存在")
+    row = _ms_primary_row(db, dict(row))
     item = _ms_enrich_episode(db, _ms_item_view(row))
     seasons: list[dict[str, Any]] = []
     if item["is_series"] or item["is_season"]:
@@ -3487,6 +3596,18 @@ async def media_person(request: Request, person_id: str):
             raw_items = lister(_ms_id(person_id)) or []
         except Exception:
             raw_items = []
+        # 多版本：双源同片/同集只出一张卡
+        group_rows = getattr(db, "ms_group_item_rows", None)
+        if callable(group_rows) and raw_items:
+            try:
+                enriched, _t = db.ms_query_items(
+                    ids=[int(r["id"]) for r in raw_items],
+                    limit=len(raw_items))
+                by_id = {int(r["id"]): r for r in enriched}
+                raw_items = [by_id.get(int(r["id"]), r) for r in raw_items]
+                raw_items, _vm = group_rows(raw_items)
+            except Exception:
+                pass
         items = [_ms_item_view(r) for r in raw_items]
     return _render(request, "media_person.html", person=person,
                    items=items)
@@ -3499,6 +3620,7 @@ async def media_play(request: Request, item_id: str):
     row = adapter.ms_get_item(db, _ms_id(item_id))
     if row is None:
         return _redirect("/media", err="条目不存在")
+    row = _ms_primary_row(db, dict(row))
     item = _ms_enrich_episode(db, _ms_item_view(row))
     if not item["is_playable"]:
         return _redirect(f"/media/items/{item['id']}", err="该条目不可直接播放")
@@ -3513,6 +3635,17 @@ async def media_play(request: Request, item_id: str):
                 [s for s in siblings if s["is_episode"]],
                 key=lambda e: (e["season_number"] or 0,
                                e["episode_number"] or 0, str(e["id"])))
+            # 双源同集只留一条；当前集按集号定位（副版本 id 也对得上）
+            deduped: list[dict[str, Any]] = []
+            seen_episode_numbers: set[Any] = set()
+            for sib in siblings:
+                ep_no = sib["episode_number"]
+                if ep_no is not None:
+                    if ep_no in seen_episode_numbers:
+                        continue
+                    seen_episode_numbers.add(ep_no)
+                deduped.append(sib)
+            siblings = deduped
             for pos, sib in enumerate(siblings):
                 if str(sib["id"]) == str(item["id"]) and pos + 1 < len(siblings):
                     next_episode = siblings[pos + 1]
@@ -3727,8 +3860,23 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
         rows = db.query_all(
             "SELECT * FROM ms_items WHERE type IN ('movie','series') "
             "AND poster_path IS NOT NULL AND poster_path <> '' "
-            "ORDER BY added_at DESC, id DESC LIMIT 12")
-        poster_wall = [_ms_item_view(dict(r)) for r in rows]
+            "ORDER BY added_at DESC, id DESC LIMIT 72")
+        # 多版本去重：双源同片只出一张卡（取 72 去重后截 36）
+        from .mediaserver.versions import group_key as _version_key
+
+        seen_keys: set = set()
+        deduped: list[dict[str, Any]] = []
+        for r in rows:
+            row = dict(r)
+            key = _version_key(row)
+            if key is not None:
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+            deduped.append(row)
+            if len(deduped) >= 36:
+                break
+        poster_wall = [_ms_item_view(r) for r in deduped]
     except Exception:
         logger.exception("仪表盘海报墙查询失败（不影响页面）")
     return {
@@ -3744,19 +3892,8 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
     }
 
 
-@router.get("/")
-async def dashboard(request: Request):
-    db = _db(request)
-    settings = _settings(request)
-    sync_data = await asyncio.to_thread(_dashboard_sync_data, db, settings)
-    tasks = sync_data["tasks"]
-    sync_tasks = sync_data["sync_tasks"]
-    recent = sync_data["recent"]
-    rapid_counts_data = sync_data["rapid_counts_data"]
-    p115_state = sync_data["p115_state"]
-    redia_stats = sync_data["redia_stats"]
-    timeline = sync_data["timeline"]
-    tesee_stats: dict[str, Any] = {
+async def _dashboard_tesee_stats(request: Request) -> dict[str, Any]:
+    stats: dict[str, Any] = {
         "subs_total": 0, "subs_enabled": 0, "subs_following": 0, "subs_done": 0,
         "unlocks_today": 0, "unlocks_total": 0, "transfers_today": 0,
         "transfers_pending": 0, "transfers_total": 0, "checkins_today": 0,
@@ -3765,16 +3902,41 @@ async def dashboard(request: Request):
     try:
         tesee_web = _load_tesee_web()
         if tesee_web is not None:
-            tesee_stats = await tesee_web.tesee_dashboard_stats(request)
+            stats = await tesee_web.tesee_dashboard_stats(request)
     except Exception:
         logger.exception("追更仪表盘统计失败（不影响页面）")
-    system_status: dict[str, Any] = {}
+    return stats
+
+
+async def _dashboard_system_status(request: Request) -> dict[str, Any]:
     try:
         from .system_status import system_status_from_request
 
-        system_status = await system_status_from_request(request)
+        return await system_status_from_request(request)
     except Exception:
         logger.exception("系统情况聚合失败（不影响页面）")
+        return {}
+
+
+@router.get("/")
+async def dashboard(request: Request):
+    db = _db(request)
+    settings = _settings(request)
+    # 三路数据并行：本地同步组装（线程池）/ 追更统计 / 系统状态，
+    # 不再串行等待（追更积分查询与 docker 状态都可能耗时数秒）
+    sync_task = asyncio.create_task(asyncio.to_thread(_dashboard_sync_data, db, settings))
+    tesee_task = asyncio.create_task(_dashboard_tesee_stats(request))
+    system_task = asyncio.create_task(_dashboard_system_status(request))
+    sync_data = await sync_task
+    tasks = sync_data["tasks"]
+    sync_tasks = sync_data["sync_tasks"]
+    recent = sync_data["recent"]
+    rapid_counts_data = sync_data["rapid_counts_data"]
+    p115_state = sync_data["p115_state"]
+    redia_stats = sync_data["redia_stats"]
+    timeline = sync_data["timeline"]
+    tesee_stats = await tesee_task
+    system_status = await system_task
     return _render(
         request, "dashboard.html",
         tasks_total=len(tasks),
@@ -3959,36 +4121,10 @@ async def tasks_delete(request: Request, task_id: int):
     return _redirect("/tasks", msg=f"任务「{task['name'] if task else task_id}」已删除")
 
 
-@router.post("/api/v1/webhook/clouddrive2/file_notify")
-async def clouddrive2_file_notify(request: Request):
-    """CloudDrive2 file_notify 接收端（与 既有归档工具 同路径，CD2 只改 base_url）。
-
-    无会话鉴权（AuthMiddleware 放行此路径），靠 cd2_webhook_token
-    校验 authorization 头；命中任务后防抖触发归档，双跑期可转发。
-    """
-    coordinator = getattr(request.app.state, "archive_trigger", None)
-    if coordinator is None:
-        return JSONResponse(
-            {"ok": False, "error": "archive trigger unavailable"},
-            status_code=503)
-    raw_body = await request.body()
-    outcome = await coordinator.handle_cd2_webhook(
-        raw_body, request.headers.get("authorization", ""))
-    status_code = int(outcome.get("status_code") or 200)
-    if status_code != 200:
-        return JSONResponse(
-            {"ok": False, "error": "unauthorized"}, status_code=status_code)
-    return JSONResponse({
-        "ok": True,
-        "matched_tasks": outcome.get("matched") or [],
-        "forwarded": bool(outcome.get("forwarded")),
-    })
-
-
 async def _trigger_archive_task(
     request: Request, task_id: int, raw: Any, task: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """手动触发归档任务并等待结果（经协调器，与 webhook/轮询互斥）。"""
+    """手动触发归档任务并等待结果（经协调器，与轮询互斥）。"""
     coordinator = getattr(request.app.state, "archive_trigger", None)
     if coordinator is None:
         return await _process_task(
@@ -5314,7 +5450,7 @@ def _load_tesee_web() -> Any:
     _TESEE_WEB_LOADED = True
     candidates: list[tuple[str, str | None]] = []
     if __package__:
-        candidates.append((f".tesee.web", __package__))
+        candidates.append((".tesee.web", __package__))
     candidates.append(("app.tesee.web", None))
     for cand, pkg in candidates:
         try:
@@ -5587,6 +5723,12 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                 await license_task
             except asyncio.CancelledError:
                 pass
+        try:
+            from .http_pool import aclose_shared_clients
+
+            await aclose_shared_clients()
+        except Exception:
+            logger.exception("共享 HTTP 客户端关闭失败")
         if mediaserver_runtime is not None:
             try:
                 await mediaserver_runtime.stop()
@@ -5641,7 +5783,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.redia = redia_runtime
     app.state.mp = mp_runtime
     app.state.mediaserver = mediaserver_runtime
-    # 归档触发协调器：CD2 webhook / 定时轮询 / 手动运行统一入口
+    # 归档触发协调器：定时轮询 / 手动运行统一入口
     from .archive_trigger import ArchiveTriggerCoordinator
 
     app.state.archive_trigger = ArchiveTriggerCoordinator(
@@ -5656,7 +5798,8 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
         db, settings,
         transfer_engine=getattr(tesee_runtime, "transfer_engine", None),
         archive_trigger=app.state.archive_trigger,
-        hdhaven_direct=getattr(tesee_runtime, "hdhaven_direct", None))
+        hdhaven_direct=getattr(tesee_runtime, "hdhaven_direct", None),
+        re0_direct=getattr(tesee_runtime, "re0_direct", None))
     _bot_runner = getattr(tesee_runtime, "bot_runner", None)
     if _bot_runner is not None:
         _bot_runner.services["link_bot"] = app.state.tg_link_bot
@@ -5667,6 +5810,9 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     from .license import license_banner
 
     templates.env.globals["license_banner"] = license_banner
+    from . import __version__ as _app_version
+
+    templates.env.globals["app_version"] = _app_version
     app.state.proxies_enabled = bool(start_proxies)
     app.state.started_monotonic = time.monotonic()
     app.state.started_at = datetime.now().astimezone()
@@ -5785,6 +5931,9 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
 
         _mp_models.ensure_tables(db)
         app.include_router(_mp_router)
+        from .pt.web import router as _pt_router
+
+        app.include_router(_pt_router)
     except Exception:
         logger.exception("MP 路由加载失败")
     STATIC_DIR.mkdir(parents=True, exist_ok=True)

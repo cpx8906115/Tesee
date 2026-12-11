@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import socket
 import sqlite3
 import time
 
 import httpx
-import pytest
 from starlette.testclient import TestClient
 
 from app.main import create_app
@@ -139,7 +137,7 @@ def _make_old_db(tmp_path):
     conn.execute(
         "INSERT INTO play_records (id, server_id, item_id, item_name, user_name,"
         " client, result, drive, cloud_path, duration_ms, error, created)"
-        " VALUES (3, 7, '42', '测试电影', 'tester', 'Infuse', 'redirect', '115',"
+        " VALUES (3, 7, '42', '测试电影', 'alice', 'Infuse', 'redirect', '115',"
         " '媒体/x.mkv', 120, '', '2026-12-08T01:00:00+00:00')")
     settings_rows = {
         "p115_cookie": cipher.encrypt_value("UID=old; CID=2; SEID=3; KID=4"),
@@ -197,7 +195,7 @@ def test_migration_idempotent_and_priority(tmp_path):
     assert settings_new.get("tg_notify_fail_302") == "0"
     assert settings_new.get_secret("tg_bot_token") == ""
     assert settings_new.get("tg_chat_id") == ""
-    assert settings_new.get("web_username") == ""
+    assert settings_new.get("web_username") == "admin"
     assert "tg_bot_token" not in keys and "web_password_hash" not in keys
     # 幂等：重跑行数不变、无重复行
     db_new2, _s2, counts2, _k2 = _run_migrate(tmp_path, old_path, old_dir)

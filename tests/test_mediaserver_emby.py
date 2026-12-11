@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import stat
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,7 +26,7 @@ PASSWORD = "secret123"
 def emby(ms_runtime, tmp_path):
     scan_sample_libraries(ms_runtime, tmp_path)
     admin = ms_runtime.db.ms_create_user({
-        "name": "davide", "password": PASSWORD, "is_admin": 1})
+        "name": "alice", "password": PASSWORD, "is_admin": 1})
     viewer = ms_runtime.db.ms_create_user({
         "name": "viewer", "password": "viewer123", "is_admin": 0})
     # 用上下文管理器保持 TestClient 事件循环存活，后台探测任务才能跑完
@@ -35,7 +34,7 @@ def emby(ms_runtime, tmp_path):
         yield client, ms_runtime, admin, viewer
 
 
-def _auth(client, username="davide", password=PASSWORD, field="Pw"):
+def _auth(client, username="alice", password=PASSWORD, field="Pw"):
     resp = client.post("/Users/AuthenticateByName",
                        json={"Username": username, field: password})
     assert resp.status_code == 200, resp.text
@@ -68,10 +67,10 @@ def test_public_endpoints_and_auth_flow(emby):
 
     public_users = client.get("/Users/Public")
     assert public_users.status_code == 200
-    assert {u["Name"] for u in public_users.json()} == {"davide", "viewer"}
+    assert {u["Name"] for u in public_users.json()} == {"alice", "viewer"}
 
     bad = client.post("/Users/AuthenticateByName",
-                      json={"Username": "davide", "Pw": "wrong"})
+                      json={"Username": "alice", "Pw": "wrong"})
     assert bad.status_code == 401
 
     auth = _auth(client)
@@ -422,7 +421,7 @@ def test_landing_page_root_and_web(emby):
         assert runtime.server_name() in resp.text
         assert "媒体服务端运行中" in resp.text
         assert "SenPlayer" in resp.text and "Infuse" in resp.text
-        assert "打开媒体库" not in resp.text  # 未配置网址时不显示入口按钮
+        assert 'href=""' in resp.text  # 公开版落地页默认 URL 为空
     # API 路由不受落地页影响
     assert client.get("/System/Info/Public").status_code == 200
     assert client.get("/emby/System/Info/Public").status_code == 200
@@ -434,7 +433,7 @@ def test_landing_page_web_url_override_and_license_lock(ms_runtime):
     resp = client.get("/")
     assert resp.status_code == 200
     assert "https://example.com/media" in resp.text
-    assert "http://nas.example.com:8120/media" not in resp.text
+    assert 'href=""' not in resp.text
 
     class DeniedLicense:
         def feature_allowed(self, feature):
@@ -497,3 +496,96 @@ def test_users_query_and_items_counts(emby):
                       headers=_headers(raw)).status_code == 200
     assert client.get("/Users/Query",
                       headers=_headers(raw)).status_code == 200
+
+def test_episodes_people_and_duplicate_season_rows(emby, monkeypatch):
+    """单集列表带演职员（继承剧集）；重复季行去重且空季可取单集。"""
+    client, runtime, admin, _viewer = emby
+    token = _auth(client)["AccessToken"]
+    headers = _headers(token)
+    db = runtime.db
+    series_items, _ = db.ms_query_items(types=["series"], recursive=True)
+    series = series_items[0]
+    series_id = int(series["id"])
+    seasons = [s for s in db.ms_children(series_id)
+               if str(s.get("type")) == "season"]
+    assert len(seasons) == 1
+    season_id = int(seasons[0]["id"])
+
+    # 剧集演职员（单集应继承）
+    actor_id = db.ms_upsert_person(9001, "测试演员")
+    db.ms_set_item_people(series_id, [
+        {"person_id": actor_id, "role": "主角", "kind": "Actor",
+         "sort_order": 0}])
+
+    # 重复季行：同季号第二行，名下只有 E4
+    dup_season_id = db.ms_upsert_item({
+        "library_id": series["library_id"], "parent_id": series_id,
+        "type": "season", "name": "Season 1", "sort_name": "Season 1",
+        "season_no": 1, "path": "/dup/Season 1"})
+    assert dup_season_id != season_id
+    db.ms_upsert_item({
+        "library_id": series["library_id"], "parent_id": dup_season_id,
+        "type": "episode", "name": "第四集标题", "sort_name": "第四集标题",
+        "season_no": 1, "episode_no": 4, "path": "/dup/S01E04.strm",
+        "source_path": "/dup/S01E04.mkv"})
+
+    # Fields=People：单集带继承的演职员，且批量取人物不逐集查询
+    people_calls = []
+    original = db.ms_get_item_people
+
+    def counting(item_id):
+        people_calls.append(int(item_id))
+        return original(item_id)
+
+    monkeypatch.setattr(db, "ms_get_item_people", counting)
+    episodes = client.get(
+        f"/Shows/{series_id}/Episodes?SeasonId={season_id}"
+        f"&Fields=People&UserId={admin}", headers=headers).json()
+    assert episodes["TotalRecordCount"] == 4  # 合并重复季行单集
+    assert [e["IndexNumber"] for e in episodes["Items"]] == [1, 2, 3, 4]
+    for ep in episodes["Items"]:
+        assert [p["Name"] for p in ep["People"]] == ["测试演员"]
+        assert ep["People"][0]["Role"] == "主角"
+    assert people_calls == [series_id]  # 只查一次剧集演职员
+
+    # Fields 缺省同样带 People；Fields 不含 People 时不带
+    episodes = client.get(
+        f"/Shows/{series_id}/Episodes?SeasonId={season_id}&UserId={admin}",
+        headers=headers).json()
+    assert episodes["Items"][0]["People"][0]["Name"] == "测试演员"
+    episodes = client.get(
+        f"/Shows/{series_id}/Episodes?SeasonId={season_id}"
+        f"&Fields=Overview&UserId={admin}", headers=headers).json()
+    assert episodes["Items"][0].get("People")  # Fields 不含 People 也恒带演员表
+
+    # Seasons 去重：只返回一行且为单集较多的原季行
+    seasons_resp = client.get(
+        f"/Shows/{series_id}/Seasons?UserId={admin}",
+        headers=headers).json()
+    assert seasons_resp["TotalRecordCount"] == 1
+    assert seasons_resp["Items"][0]["Id"] == str(season_id)
+
+    # SeasonId 传重复季行同样合并返回全部单集
+    episodes = client.get(
+        f"/Shows/{series_id}/Episodes?SeasonId={dup_season_id}"
+        f"&UserId={admin}", headers=headers).json()
+    assert episodes["TotalRecordCount"] == 4
+    assert [e["IndexNumber"] for e in episodes["Items"]] == [1, 2, 3, 4]
+
+    # Items ParentId=重复季行合并返回；ParentId=剧集季行去重
+    items = client.get(
+        f"/Users/{admin}/Items?ParentId={dup_season_id}",
+        headers=headers).json()
+    assert items["TotalRecordCount"] == 4
+    assert [i["IndexNumber"] for i in items["Items"]] == [1, 2, 3, 4]
+    items = client.get(
+        f"/Users/{admin}/Items?ParentId={series_id}",
+        headers=headers).json()
+    season_items = [i for i in items["Items"] if i["Type"] == "Season"]
+    assert [i["Id"] for i in season_items] == [str(season_id)]
+
+    # SeasonId 指向不存在的季：保持现状返回空
+    episodes = client.get(
+        f"/Shows/{series_id}/Episodes?SeasonId=99999&UserId={admin}",
+        headers=headers).json()
+    assert episodes["TotalRecordCount"] == 0

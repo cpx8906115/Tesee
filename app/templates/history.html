@@ -16,36 +16,28 @@
   {% include "_skeleton_list.html" %}
   <div data-skeleton-content>
   {% if rows %}
-  <div class="table-wrap">
-    <table class="table table-compact">
-      <thead>
-        <tr><th>时间</th><th>文件</th><th>识别标题</th><th>TMDB</th><th>季集</th><th>状态</th><th>AI</th><th>目标路径</th><th>错误</th><th>操作</th></tr>
-      </thead>
-      <tbody>
-        {% for h in rows %}
-        <tr>
-          <td class="nowrap" data-label="时间">{{ h.created_fmt }}</td>
-          <td class="ellipsis" title="{{ h.source_path }}" data-label="文件">{{ h.file_name or "—" }}</td>
-          <td data-label="识别标题">{{ h.title or "—" }}</td>
-          <td class="nowrap" data-label="TMDB">{{ h.tmdb_id or "—" }}</td>
-          <td class="nowrap" data-label="季集">{{ h.season_episode }}</td>
-          <td data-label="状态"><span class="badge badge-{{ h.badge }}">{{ h.status_label }}</span></td>
-          <td data-label="AI">{% if h.used_ai_bool %}<span class="badge badge-ok">AI</span>{% else %}<span class="badge badge-muted">规则</span>{% endif %}</td>
-          <td class="ellipsis" title="{{ h.target_path }}" data-label="目标路径">{{ h.target_path or "—" }}</td>
-          <td class="ellipsis err-text" title="{{ h.error }}" data-label="错误">{{ h.error or "—" }}</td>
-          <td class="actions" data-label="操作">
-            {% if h.can_rename %}
-            <a class="btn btn-sm" href="/history/{{ h.id }}/rename">重命名</a>
-            {% endif %}
-            {% if h.can_retry %}
-            <form method="post" action="/history/{{ h.id }}/retry" class="js-scan"><button class="btn btn-sm" type="submit">重试</button></form>
-            {% endif %}
-            <form method="post" action="/history/{{ h.id }}/delete" onsubmit="return confirm('删除这条记录？只删记录，不动已归档文件。')"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="rec-list">
+    {% for h in rows %}
+    <article class="rec-item">
+      <div class="rec-item-head">
+        <span class="rec-item-title">{{ h.file_name or "—" }}</span>
+        <span class="badge badge-{{ h.badge }}">{{ h.status_label }}</span>
+        <span class="rec-item-time">{{ h.created_fmt }}</span>
+      </div>
+      <div class="rec-meta">
+        <span>{{ h.title or "—" }}{% if h.season_episode %} · {{ h.season_episode }}{% endif %}</span>
+        {% if h.tmdb_id %}<span>TMDB {{ h.tmdb_id }}</span>{% endif %}
+        <span>{% if h.used_ai_bool %}<span class="badge badge-ok">AI</span>{% else %}<span class="badge badge-muted">规则</span>{% endif %}</span>
+      </div>
+      {% if h.target_path %}<div class="rec-path" title="{{ h.target_path }}">→ {{ h.target_path }}</div>{% endif %}
+      {% if h.error %}<div class="rec-err err-text">{{ h.error }}</div>{% endif %}
+      <div class="rec-actions">
+        {% if h.can_rename %}<a class="btn btn-sm" href="/history/{{ h.id }}/rename">重命名</a>{% endif %}
+        {% if h.can_retry %}<form method="post" action="/history/{{ h.id }}/retry" class="js-scan"><button class="btn btn-sm" type="submit">重试</button></form>{% endif %}
+        <form method="post" action="/history/{{ h.id }}/delete" onsubmit="return confirm('删除这条记录？只删记录，不动已归档文件。')"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   {{ empty_state("暂无历史记录", "任务扫描后，每次识别与归档结果都会记录在这里。", action_href="/tasks", action_label="查看归档任务", icon="clock") }}

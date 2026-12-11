@@ -404,6 +404,36 @@ class P115Client:
         except P115Error as exc:
             raise _wrap_error(exc) from exc
 
+    # -- 每日签到（枫叶） ---------------------------------------------------
+    async def checkin(self) -> dict:
+        """115 每日签到：返回引擎口径 dict（ok/points/total/message）。
+
+        未登录直接返回 needs_login 结果不抛异常；请求走同步客户端的
+        全局串行节流（``_sync_client`` 批处理通道）。
+        """
+        if not self._cookie():
+            return {"ok": False, "status": "needs_login", "points": None,
+                    "total": None, "continuous_day": None,
+                    "message": "115 未登录，请先扫码登录"}
+        client = self._sync_client()
+        try:
+            result = await asyncio.to_thread(client.checkin)
+        except P115Error as exc:
+            wrapped = _wrap_error(exc)
+            return {"ok": False,
+                    "status": "needs_login" if wrapped.kind == "auth" else "failed",
+                    "points": None, "total": None, "continuous_day": None,
+                    "message": wrapped.message}
+        status = str(result.get("status") or "failed")
+        return {
+            "ok": status in ("ok", "already"),
+            "status": status,
+            "points": result.get("points_num"),
+            "total": result.get("balance"),
+            "continuous_day": result.get("continuous_day"),
+            "message": str(result.get("message") or ("签到成功" if status == "ok" else "签到失败")),
+        }
+
     # -- 状态 -------------------------------------------------------------
     async def status(self, priority: int = PRIORITY_PLAYBACK) -> AccountStatus:
         if not self._cookie():

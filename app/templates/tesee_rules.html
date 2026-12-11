@@ -3,8 +3,8 @@
 {% block title %}规则 · Tesee{% endblock %}
 {% block content %}
 <h1 class="page-title">订阅规则</h1>
-{% include "tesee_nav.html" %}
-<p class="muted">规则决定订阅匹配到的资源是否解锁、转存：包含/排除词、分辨率、大小、积分上限、目标网盘、最小集数与等升级策略。规则内的自动解锁开关与<a href="/settings#subs">追更设置</a>的全局门控同时生效。</p>
+{% include "subs_tabs.html" %}
+<p class="muted">规则决定订阅匹配到的资源是否解锁、转存：包含/排除词、分辨率、大小、积分上限、目标网盘、最小集数与等升级策略。规则内的自动解锁开关与<a href="/tesee/subs/settings">追更设置</a>的全局门控同时生效。</p>
 
 {% macro rule_form(r) %}
 <form method="post" action="/tesee/rules" class="form">

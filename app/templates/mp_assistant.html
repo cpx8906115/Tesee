@@ -7,7 +7,7 @@
 {% include "mp_nav.html" %}
 
 <div class="card">
-  <p class="hint">助手只能使用白名单工具：查订阅状态、查缺集、查播放记录、查资源站积分、查归档历史；
+  <p class="hint">助手只能使用白名单工具：查订阅状态、查缺集、查播放记录、查积分资源站积分、查归档历史；
     建订阅、触发订阅轮询、触发字幕补全会先生成待确认动作，你点确认后才执行。任意命令/文件操作一律拒绝。
     {% if ai_configured %}当前模型：{{ ai_model }}。{% else %}AI 未配置（在<a href="/settings">设置页</a>填写 AI 密钥后可用大模型对话；未配置时走关键词路由）。{% endif %}</p>
   {% if history %}

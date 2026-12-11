@@ -523,7 +523,7 @@ def _execute_rapid_run(db: Database, settings, task: dict, run_id: int,
         sha1 = ""
         preid = ""
 
-        def duration_ms() -> int:
+        def duration_ms(started: float = started) -> int:
             return int((time.monotonic() - started) * 1000)
 
         # 增量跳过：已成功且未变化的文件不写 history

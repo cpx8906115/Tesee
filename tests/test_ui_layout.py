@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261210-10"
+STATIC_VERSION = "20261211-9"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -100,19 +100,21 @@ def test_sidebar_all_group_pages_linked(tmp_path):
     html = client.get("/").text
     for href in ("/", "/mp/discover", "/tasks", "/history", "/recognize",
                  "/mp/subtitles", "/mp/downloads", "/sync", "/p115", "/rapid",
-                 "/rapid/codes", "/clean", "/tesee/subs", "/tesee/rules",
-                 "/tesee/unlocks", "/tesee/transfers", "/tesee/checkins",
-                 "/tesee/radar", "/mp/library-scan", "/playback",
+                 "/rapid/codes", "/clean", "/tesee/subs", "/pt/search",
+                 "/tesee/transfers", "/tesee/checkins",
+                 "/playback",
                  "/playback/records", "/playback/cache",
-                 "/mp/assistant", "/settings",
-                 # 设置中心重构后：设置单入口 + 分组锚点（旧设置页入口已收敛）
-                 "/settings#security", "/settings#pan-accounts",
-                 "/settings#media", "/settings#downloader",
-                 "/settings#notify", "/settings#playback",
-                 "/settings#subs", "/settings#system"):
+                 "/mp/assistant", "/settings"):
         assert f'href="{href}"' in html, href
     for old_href in ("/playback/settings", "/accounts", "/tesee/settings",
-                     "/mp/settings", "/settings#tg-notify"):
+                     "/mp/settings", "/settings#tg-notify",
+                     # 侧边栏瘦身：设置分区锚点只在设置中心页内导航，不再占侧栏
+                     # （顶栏网盘状态点 /settings#pan-accounts 是状态深链，保留）
+                     "/settings#security", "/settings#media",
+                     "/settings#downloader",
+                     "/settings#notify", "/settings#playback",
+                     "/settings#system", "/settings#media-server",
+                     "/tesee/subs/settings"):
         assert f'href="{old_href}"' not in html, old_href
 
 
@@ -152,7 +154,7 @@ def test_topbar_badges_render_values(tmp_path):
     _seed_status_data(app)
     html = client.get("/").text
     assert 'class="topbar"' in html
-    # 资源站积分（签到总积分 312）
+    # 积分资源站积分（签到总积分 312）
     assert 'data-status-bind="tesee.points.value"' in html
     assert re.search(r'tesee\.points\.value"[^>]*>312<', html)
     # 今日播放 2 · 命中率 50%
@@ -257,20 +259,21 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     assert "异常" in html  # 系统总体/归档 error 文案
 
 
-def test_dashboard_poster_wall_caps_at_twelve(tmp_path):
+def test_dashboard_poster_wall_caps_at_36(tmp_path):
     app, client = _client(tmp_path)
     _seed_status_data(app)
     db = app.state.db
     lib_id = db.ms_create_library(name="电影", lib_type="movie",
                                   root_paths=["/media/电影"])
-    for i in range(15):
+    for i in range(40):
         db.execute(
             "INSERT INTO ms_items (library_id, type, name, poster_path, path, added_at) "
             "VALUES (?, 'movie', ?, 'p.jpg', ?, ?)",
             (lib_id, f"海报片{i}", f"/media/电影/{i}.strm", f"2026-12-10T00:{i:02d}:00"))
     html = client.get("/").text
-    assert len(re.findall(r'class="media-card"', html)) == 12
-    assert "海报片14" in html  # 最新入库优先
+    assert len(re.findall(r'class="media-card"', html)) == 36
+    assert "海报片39" in html  # 最新入库优先
+    assert "poster-wall-grid" in html  # 横向双排滑动容器
 
 
 def test_dashboard_poster_wall_rendering(tmp_path):
@@ -406,7 +409,9 @@ def test_all_template_table_cells_have_data_labels():
     # 发现页已改为海报卡片网格，不再贡献 6 个表格单元格；
     # 同步/归档/秒传/清理四个任务列表页已改为紧凑任务卡，不再贡献 30 个表格单元格；
     # 追更全部子页（订阅/详情/解锁/转存/签到/雷达）已改为紧凑记录卡，不再贡献 72 个表格单元格。
-    assert checked >= 85, checked
+    # 2026-12-11 设置整合：媒体库/用户/API Key 表格随管理块迁到媒体面板
+    # （库改为卡片表单，不再贡献表格单元格），阈值相应下调
+    assert checked >= 81, checked
     discover = (templates / "mp_discover.html").read_text(encoding="utf-8")
     assert "<table" not in discover and "data-discover-grid" in discover
 

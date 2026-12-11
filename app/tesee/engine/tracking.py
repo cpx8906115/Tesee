@@ -330,7 +330,7 @@ def owned_from_episode_texts(texts: Iterable[Any], default_season: int = 1) -> s
 # 候选评分（同集多候选按评分取优）
 # ----------------------------------------------------------------------
 DEFAULT_WEIGHTS = {"resolution": 40.0, "subtitle": 20.0, "size": 15.0, "source": 25.0}
-DEFAULT_SOURCE_PRIORITY = ("hdhaven", "jying", "radar")
+DEFAULT_SOURCE_PRIORITY = ("hdhaven", "re0", "jying", "radar")
 
 _ZH_SUBTITLE_WORDS = ("中字", "中文", "国语", "双语", "简中", "繁中", "中英")
 _SUBTITLE_WORDS = ("字幕", "外挂", "内封", "内嵌")
@@ -474,11 +474,16 @@ def parse_source_priority(settings: Any) -> tuple[str, ...]:
                 raw = None
     if isinstance(raw, (list, tuple)):
         order = tuple(str(s).strip().lower() for s in raw if str(s).strip())
-        return order or DEFAULT_SOURCE_PRIORITY
-    if isinstance(raw, str) and raw.strip():
+    elif isinstance(raw, str) and raw.strip():
         order = tuple(s.strip().lower() for s in re.split(r"[,，\s]+", raw) if s.strip())
-        return order or DEFAULT_SOURCE_PRIORITY
-    return DEFAULT_SOURCE_PRIORITY
+    else:
+        order = ()
+    if not order:
+        return DEFAULT_SOURCE_PRIORITY
+    # 旧设置可能不含新增来源（如 re0）：未列出的已知来源补到末尾，
+    # 保持用户已列顺序不变，避免新来源被当未知来源打低分。
+    missing = tuple(s for s in DEFAULT_SOURCE_PRIORITY if s not in order)
+    return order + missing
 
 
 def score_candidate(

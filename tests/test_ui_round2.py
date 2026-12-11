@@ -58,14 +58,14 @@ def test_history_pagination_page2_and_nav(tmp_path):
         db.add_history(task_id=1, file_name=f"f{i:03d}.mkv", status="success",
                        title=f"历史片{i:03d}", created=_iso(1))
     page1 = client.get("/history").text
-    assert page1.count('data-label="文件"') == 50
+    assert page1.count('class="rec-item"') == 50
     assert "历史片120" in page1 and "历史片071" in page1
     assert "历史片070" not in page1
     assert "第 1 / 3 页" in page1 and "共 120 条" in page1
     assert 'href="/history?page=2"' in page1 and "下一页" in page1
     assert 'data-pager' in page1
     page2 = client.get("/history?page=2").text
-    assert page2.count('data-label="文件"') == 50
+    assert page2.count('class="rec-item"') == 50
     assert "历史片070" in page2 and "历史片021" in page2
     assert "历史片120" not in page2 and "历史片020" not in page2
     assert "第 2 / 3 页" in page2
@@ -73,7 +73,7 @@ def test_history_pagination_page2_and_nav(tmp_path):
     assert 'href="/history?page=3"' in page2
     assert 'aria-current="page">2<' in page2
     page3 = client.get("/history?page=3").text
-    assert page3.count('data-label="文件"') == 20
+    assert page3.count('class="rec-item"') == 20
     assert "历史片001" in page3
     # 越界页码钳制到最后一页
     clamped = client.get("/history?page=999").text
@@ -92,10 +92,10 @@ def test_play_records_pagination_with_result_filter(tmp_path):
                                  item_name=f"失败片{i}", result="failed",
                                  drive="115", duration_ms=10)
     page1 = client.get("/playback/records").text
-    assert page1.count('data-label="条目"') == 50
+    assert page1.count('class="rec-item"') == 50
     assert "共 63 条" in page1 and "第 1 / 2 页" in page1
     page2 = client.get("/playback/records?page=2").text
-    assert page2.count('data-label="条目"') == 13
+    assert page2.count('class="rec-item"') == 13
     assert "播放片001" in page2
     # result 过滤下分页：导航链接保留过滤参数
     filtered = client.get("/playback/records?result=redirect&page=2").text
@@ -148,7 +148,7 @@ def test_db_pagination_query_methods(tmp_path):
 
 
 def test_pager_mobile_card_compat_structure(tmp_path):
-    """移动端卡片布局下分页不破版：卡片 td 标签齐全 + 分页触控/换行 CSS。"""
+    """移动端卡片布局下分页不破版：紧凑卡片结构齐全 + 分页触控/换行 CSS。"""
     app, client = _client(tmp_path)
     db = app.state.db
     db.create_task(name="t", watch_dir="/tmp/w", target_root="/tmp/m",
@@ -160,8 +160,9 @@ def test_pager_mobile_card_compat_structure(tmp_path):
                                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"}
     html = client.get("/history?page=2", headers=mobile_ua).text
     assert 'data-pager' in html and 'aria-label="分页"' in html
-    for label in ("时间", "文件", "识别标题", "状态", "操作"):
-        assert f'data-label="{label}"' in html, label
+    assert 'class="rec-list"' in html and 'class="rec-item"' in html
+    for marker in ("rec-item-title", "rec-item-time", "rec-actions"):
+        assert marker in html, marker
     css = _css()
     mobile = css[css.index("@media (max-width: 860px)"):]
     assert ".pager-btn { min-height: 44px" in mobile
@@ -357,8 +358,8 @@ def test_service_worker_route_and_registration(tmp_path):
     js = _js()
     assert 'navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION' in js
     assert '{ scope: "/" }' in js
-    assert 'var SW_VERSION = "20261210-10"' in js  # 占位常量与静态版本同源
-    assert 'const SW_VERSION = "20261210-10"' in sw
+    assert 'var SW_VERSION = "20261211-9"' in js  # 占位常量与静态版本同源
+    assert 'const SW_VERSION = "20261211-9"' in sw
 
 
 def test_offline_page_and_manifest(tmp_path):

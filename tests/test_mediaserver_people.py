@@ -70,14 +70,14 @@ def people_env(ms_runtime, tmp_path, fake_meta):
     _seed_people(fake_meta)
     scan_sample_libraries(ms_runtime, tmp_path)
     ms_runtime.db.ms_create_user({
-        "name": "davide", "password": PASSWORD, "is_admin": 1})
+        "name": "alice", "password": PASSWORD, "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "davide", "Pw": PASSWORD})
+                       json={"Username": "alice", "Pw": PASSWORD})
     assert resp.status_code == 200, resp.text
     return {"X-Emby-Token": resp.json()["AccessToken"]}
 
@@ -253,10 +253,11 @@ def test_movie_detail_people_and_episode_inheritance(people_env):
     names = {p["Name"] for p in ep_people}
     assert "演员甲" in names and "主创甲" in names
 
-    # 列表默认不带 People，Fields=People 时带
+    # 列表恒带 People（部分播放器 Fields 不含 People 也期望演员表，
+    # 2026-12-11 演员修复）；Fields=People 时同样带
     listing = client.get(
         "/Items", params={"Ids": str(movie_id)}, headers=headers)
-    assert "People" not in listing.json()["Items"][0]
+    assert listing.json()["Items"][0]["People"][0]["Name"] == "演员甲"
     listing = client.get(
         "/Items", params={"Ids": str(movie_id), "Fields": "People"},
         headers=headers)
@@ -416,6 +417,32 @@ def test_poster_wall_people_pages(tmp_path):
                              follow_redirects=False)
         assert missing.headers["location"].startswith("/media")
 
-        settings_page = client.get("/settings")
+        # 演职员回填入口已收归媒体服务端面板
+        settings_page = client.get("/media-server")
         assert "演职员回填" in settings_page.text
         assert "启动演职员回填" in settings_page.text
+
+
+def test_people_backfill_tmdb_404_terminal(ms_runtime, fake_meta):
+    """TMDB 详情 404 的条目终局标记，不再每轮重试；瞬时失败仍重试。"""
+    fake_meta.missing_ids = {999}
+    lib_id = ms_runtime.db.ms_create_library({"name": "电影", "type": "movie"})
+    gone_id = ms_runtime.db.ms_upsert_item({
+        "library_id": lib_id, "type": "movie", "tmdb_id": 999,
+        "name": "已删条目", "path": "/media/电影/已删条目.strm"})
+    flaky_id = ms_runtime.db.ms_upsert_item({
+        "library_id": lib_id, "type": "movie", "tmdb_id": 998,
+        "name": "瞬时失败", "path": "/media/电影/瞬时失败.strm"})
+
+    async def _run():
+        result = await ms_runtime.run_people_backfill_once()
+        assert result["missing"] == 1 and result["failed"] == 1, result
+        gone = ms_runtime.db.ms_get_item(gone_id)
+        flaky = ms_runtime.db.ms_get_item(flaky_id)
+        assert gone["people_fetched_at"], gone
+        assert not flaky["people_fetched_at"], flaky
+        # 第二轮只剩瞬时失败条目
+        result2 = await ms_runtime.run_people_backfill_once()
+        assert result2["processed"] == 1 and result2["failed"] == 1, result2
+
+    asyncio.run(_run())

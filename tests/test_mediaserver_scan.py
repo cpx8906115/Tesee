@@ -72,7 +72,7 @@ def test_scan_subtitles_associated(ms_runtime, tmp_path):
 def test_scan_incremental_delete(ms_runtime, tmp_path):
     movie_lib, tv_lib, _reports = scan_sample_libraries(ms_runtime, tmp_path)
     db = ms_runtime.db
-    user = db.ms_create_user({"name": "davide", "password": "secret123"})
+    user = db.ms_create_user({"name": "alice", "password": "secret123"})
     movies, _ = db.ms_query_items(library_id=movie_lib)
     local = [m for m in movies if m["name"] == "本地电影"][0]
     db.ms_upsert_playstate(user, int(local["id"]), played=True)

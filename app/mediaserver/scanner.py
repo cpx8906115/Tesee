@@ -464,7 +464,6 @@ async def _upsert_root_files(
     movies, series_groups = _group_files(library, media_files, file_roots)
     meta_cache = ctx.meta_cache
     seen_paths: list[str] = []
-    roots = Database.ms_library_roots(library) or [root]
 
     # ---- 剧集层级 ------------------------------------------------------
     series_items: list[dict] = []

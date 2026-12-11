@@ -26,30 +26,30 @@
   {% include "_skeleton_list.html" %}
   <div data-skeleton-content>
   {% if records %}
-  <div class="table-wrap">
-    <table class="table table-compact">
-      <thead><tr><th>时间</th><th>条目</th><th>用户</th><th>客户端</th><th>结果</th><th>网盘</th><th>耗时</th><th>备注</th><th>操作</th></tr></thead>
-      <tbody>
-        {% for r in records %}
-        <tr>
-          <td class="nowrap" data-label="时间">{{ r.created }}</td>
-          <td data-label="条目">{{ r.item_name or r.item_id or "—" }}{% if r.cloud_path %}<div class="small muted ellipsis" title="{{ r.cloud_path }}">{{ r.cloud_path }}</div>{% endif %}</td>
-          <td data-label="用户">{{ r.user_name or "—" }}</td>
-          <td class="ellipsis" title="{{ r.client }}" data-label="客户端">{{ r.client or "—" }}</td>
-          <td data-label="结果">{% if r.result == "redirect" %}<span class="badge badge-ok">{{ result_labels.get(r.result, r.result) }}</span>{% elif r.result == "proxy" %}<span class="badge badge-muted">{{ result_labels.get(r.result, r.result) }}</span>{% elif r.result == "failed" %}<span class="badge badge-warn">{{ result_labels.get(r.result, r.result) }}</span>{% else %}<span class="badge badge-err">{{ result_labels.get(r.result, r.result) }}</span>{% endif %}</td>
-          <td data-label="网盘">{{ r.drive or "—" }}</td>
-          <td class="nowrap" data-label="耗时">{{ r.duration_ms if r.duration_ms is not none else "—" }} ms</td>
-          <td class="small muted" data-label="备注">{{ r.error or "" }}</td>
-          <td data-label="操作">
-            <form method="post" action="/playback/records/{{ r.id }}/delete" onsubmit="return confirm('删除这条播放记录？')">
-              {% if result %}<input type="hidden" name="result" value="{{ result }}">{% endif %}
-              <button class="btn btn-sm btn-danger" type="submit">删除</button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="rec-list">
+    {% for r in records %}
+    <article class="rec-item">
+      <div class="rec-item-head">
+        <span class="rec-item-title">{{ r.item_name or r.item_id or "—" }}</span>
+        {% if r.result == "redirect" %}<span class="badge badge-ok">{{ result_labels.get(r.result, r.result) }}</span>{% elif r.result == "proxy" %}<span class="badge badge-muted">{{ result_labels.get(r.result, r.result) }}</span>{% elif r.result == "failed" %}<span class="badge badge-warn">{{ result_labels.get(r.result, r.result) }}</span>{% else %}<span class="badge badge-err">{{ result_labels.get(r.result, r.result) }}</span>{% endif %}
+        <span class="rec-item-time">{{ r.created_fmt or r.created }}</span>
+      </div>
+      <div class="rec-meta">
+        <span>{{ r.user_name or "—" }}</span>
+        {% if r.client %}<span title="{{ r.client }}">{{ r.client }}</span>{% endif %}
+        <span>{{ r.drive or "—" }}</span>
+        <span>{{ r.duration_ms if r.duration_ms is not none else "—" }} ms</span>
+      </div>
+      {% if r.cloud_path %}<div class="rec-path" title="{{ r.cloud_path }}">{{ r.cloud_path }}</div>{% endif %}
+      {% if r.error %}<div class="rec-err err-text">{{ r.error }}</div>{% endif %}
+      <div class="rec-actions">
+        <form method="post" action="/playback/records/{{ r.id }}/delete" onsubmit="return confirm('删除这条播放记录？')">
+          {% if result %}<input type="hidden" name="result" value="{{ result }}">{% endif %}
+          <button class="btn btn-sm btn-danger" type="submit">删除</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% else %}
   {{ empty_state("暂无播放记录", "经反代端口播放 STRM 后，这里会显示每次播放的直链/代理结果。", icon="play") }}

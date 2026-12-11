@@ -22,7 +22,7 @@ from typing import Any
 
 from ..archiver import VIDEO_EXTS, archive_file
 from ..db import add_history, get_task, list_tasks, mark_file_processed
-from ..notify import emby_refresh, tg_event_enabled, tg_send
+from ..notify import emby_refresh
 from ..parser import extract_tmdb_hint
 from ..recognize import recognize
 from ..syncer import trigger_sync_for_path

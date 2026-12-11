@@ -1,0 +1,7 @@
+<div class="btn-row" style="margin-bottom:16px">
+  <a class="btn btn-sm{% if current_path.startswith('/tesee/subs') and not current_path.startswith('/tesee/subs/settings') %} btn-primary{% endif %}" href="/tesee/subs">订阅</a>
+  <a class="btn btn-sm{% if current_path.startswith('/tesee/rules') %} btn-primary{% endif %}" href="/tesee/rules">规则</a>
+  <a class="btn btn-sm{% if current_path.startswith('/mp/library-scan') %} btn-primary{% endif %}" href="/mp/library-scan">缺集扫描</a>
+  <a class="btn btn-sm{% if current_path.startswith('/tesee/radar') %} btn-primary{% endif %}" href="/tesee/radar">雷达</a>
+  <a class="btn btn-sm{% if current_path.startswith('/tesee/subs/settings') %} btn-primary{% endif %}" href="/tesee/subs/settings">追更设置</a>
+</div>

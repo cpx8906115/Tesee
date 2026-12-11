@@ -1,4 +1,4 @@
-"""媒体服务端网页端与设置中心集成测试（v1.4.1）。
+"""媒体服务端网页端与设置中心集成测试（v1.2.0）。
 
 覆盖：设置中心「媒体服务端（自建）」分组保存、媒体库/媒体用户 CRUD、
 扫描触发、Emby 数据迁移预检/导入报告、/media 首页/库/详情/播放页、
@@ -26,7 +26,7 @@ from app.main import create_app  # noqa: E402
 from app.settings_center import verify_password  # noqa: E402
 
 PASSWORD = "password123"
-STATIC_VERSION = "20261210-10"
+STATIC_VERSION = "20261211-9"
 TICKS = 10_000_000
 
 
@@ -58,7 +58,7 @@ def make_library(app, name: str = "电影", path: str = "/media/电影",
         {"name": name, "path": path, "lib_type": lib_type}))
 
 
-def make_user(app, name: str = "davide", password: str = "secret123") -> int:
+def make_user(app, name: str = "alice", password: str = "secret123") -> int:
     from app.settings_center import hash_password
 
     return int(app.state.db.ms_create_user(
@@ -154,18 +154,27 @@ def test_settings_media_server_group_renders(client):
     # 顶层导航指向「常用」组，媒体服务端节锚点保留在组内
     assert 'href="#group-common"' in html
     assert "媒体服务端（自建）" in html
-    for action in ("/settings/media-server/save",
-                   "/settings/media-server/libraries",
-                   "/settings/media-server/users",
-                   "/settings/media-server/import/dry-run"):
-        assert f'action="{action}"' in html or f'formaction="{action}"' in html, action
+    # 设置中心只保留服务配置 + 面板入口（2026-12-11 整合）
+    assert 'action="/settings/media-server/save"' in html
     for field in ("media_server_enabled", "media_server_port",
-                  "media_server_name", "emby_db_path", "metadata_dir",
-                  "target_user"):
+                  "media_server_name"):
         assert f'name="{field}"' in html, field
-    assert "/data/emby-import/library.db" in html
-    assert "Emby 数据迁移" in html
-    assert "预检（dry-run）" in html and "正式导入" in html
+    assert 'href="/media-server"' in html
+    for gone in ("/settings/media-server/libraries",
+                 "/settings/media-server/users",
+                 "/settings/media-server/import/dry-run",
+                 "/settings/media-server/api-keys"):
+        assert f'action="{gone}"' not in html, gone
+    # 管理块统一在媒体服务端面板
+    panel = client.get("/media-server").text
+    for action in ("/settings/media-server/libraries",
+                   "/settings/media-server/import/dry-run"):
+        assert f'action="{action}"' in panel or f'formaction="{action}"' in panel, action
+    for field in ("emby_db_path", "metadata_dir", "target_user"):
+        assert f'name="{field}"' in panel, field
+    assert "/data/emby-import/library.db" in panel
+    assert "Emby 数据迁移" in panel
+    assert "预检（dry-run）" in panel and "正式导入" in panel
 
 
 def test_settings_media_server_save(app, client):
@@ -216,9 +225,10 @@ def test_media_library_crud(app, client):
     assert libraries[0]["name"] == "电影"
     assert libraries[0]["lib_type"] == "movies"
 
-    html = client.get("/settings").text
-    assert f'action="/settings/media-server/libraries/{lib_id}/scan"' in html
+    html = client.get("/media-server").text
+    assert f'action="/media-server/libraries/{lib_id}/scan"' in html
     assert f'action="/settings/media-server/libraries/{lib_id}/delete"' in html
+    assert f'action="/settings/media-server/libraries/{lib_id}/update"' in html
 
     resp = client.post(
         f"/settings/media-server/libraries/{lib_id}/update",
@@ -245,18 +255,18 @@ def test_media_library_crud(app, client):
 def test_media_user_crud_and_password(app, client):
     resp = client.post(
         "/settings/media-server/users",
-        data={"name": "davide", "password": "secret123"},
+        data={"name": "alice", "password": "secret123"},
         follow_redirects=False)
     assert resp.status_code == 303
     users = app.state.db.ms_list_users()
     assert len(users) == 1
     user = users[0]
-    assert user["name"] == "davide"
+    assert user["name"] == "alice"
     assert verify_password("secret123", user["password_hash"])
     assert not verify_password("wrong-pass", user["password_hash"])
 
-    html = client.get("/settings").text
-    assert "davide" in html
+    html = client.get("/media-server").text
+    assert "alice" in html
     assert "secret123" not in html
     assert user["password_hash"] not in html  # 页面不回显哈希
 
@@ -345,25 +355,25 @@ def test_settings_image_size_mode_save(app, client):
 
 
 def test_settings_api_key_lifecycle(app, client):
-    html = client.get("/settings").text
+    html = client.get("/media-server").text
     assert "API Key" in html
-    assert 'action="/settings/media-server/api-keys"' in html
+    assert 'action="/media-server/api-keys"' in html
 
     resp = client.post(
         "/settings/media-server/api-keys",
-        data={"name": "external-tool"}, follow_redirects=False)
+        data={"name": "下载整理工具"}, follow_redirects=False)
     assert resp.status_code == 303
     keys = app.state.db.ms_list_api_keys()
-    assert len(keys) == 1 and keys[0]["name"] == "external-tool"
+    assert len(keys) == 1 and keys[0]["name"] == "下载整理工具"
     key_id = keys[0]["id"]
 
     # 明文仅在生成后的首次页面显示一次
-    html = client.get("/settings").text
-    match = re.search(r"明文仅此一次显示[^<]*<br><code>([^<]+)</code>", html)
+    html = client.get("/media-server").text
+    match = re.search(r"明文（仅显示一次）：<code>([^<]+)</code>", html)
     assert match, "生成后应显示一次明文"
     raw_key = match.group(1)
     assert app.state.db.ms_api_key_valid(raw_key) is not None
-    html2 = client.get("/settings").text
+    html2 = client.get("/media-server").text
     assert raw_key not in html2
     # 哈希也不回显
     stored = app.state.db.query_one(
@@ -382,7 +392,7 @@ def test_settings_api_key_lifecycle(app, client):
         follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.db.ms_api_key_valid(raw_key) is None
-    html3 = client.get("/settings").text
+    html3 = client.get("/media-server").text
     # 吊销即删除：列表不再展示已吊销 Key
     assert "已吊销" not in html3
     assert app.state.db.ms_list_api_keys() == []
@@ -403,7 +413,7 @@ def test_emby_import_dry_run_report(app, client, tmp_path):
         follow_redirects=False)
     assert resp.status_code == 303
     assert "err=" not in resp.headers["location"]
-    html = client.get("/settings").text
+    html = client.get("/media-server").text
     assert "预检报告" in html
     assert "孤儿条目" in html and "示例警告" in html
     assert re.search(r"条目</span>\s*<strong>3</strong>", html)
@@ -419,7 +429,7 @@ def test_emby_import_runs_in_background(app, client, tmp_path):
         "/settings/media-server/import",
         data={"emby_db_path": str(emby_db),
               "metadata_dir": str(tmp_path / "metadata"),
-              "target_user": "davide"},
+              "target_user": "alice"},
         follow_redirects=False)
     assert resp.status_code == 303
     assert "err=" not in resp.headers["location"]
@@ -432,14 +442,14 @@ def test_emby_import_runs_in_background(app, client, tmp_path):
         time.sleep(0.1)
     assert status.get("has_report") is True
     assert fake.import_calls and fake.import_calls[0]["dry_run"] is False
-    assert fake.import_calls[0]["target_user"] == "davide"
-    html = client.get("/settings").text
+    assert fake.import_calls[0]["target_user"] == "alice"
+    html = client.get("/media-server").text
     assert "导入结果报告" in html
     assert "导入的用户无密码" in html
 
 
 def test_emby_import_dry_run_real_runtime(app, client, tmp_path):
-    """真实 runtime 预检：核心迷你 Emby 夹具 -> 报告数字渲染到设置页。"""
+    """真实 runtime 预检：核心迷你 Emby 夹具 -> 报告数字渲染到媒体面板。"""
     from tests.test_mediaserver_import import build_emby_fixture
 
     runtime = app.state.mediaserver
@@ -453,7 +463,7 @@ def test_emby_import_dry_run_real_runtime(app, client, tmp_path):
         follow_redirects=False)
     assert resp.status_code == 303
     assert "err=" not in resp.headers["location"]
-    html = client.get("/settings").text
+    html = client.get("/media-server").text
     assert "预检报告" in html
     assert re.search(r"电影</span>\s*<strong>1</strong>", html)
     assert re.search(r"剧集</span>\s*<strong>1</strong>", html)
@@ -490,7 +500,7 @@ def test_emby_import_real_runtime_end_to_end(app, client, tmp_path):
     assert {lib["name"] for lib in libraries} >= {"电影", "剧集"}
     users = app.state.db.ms_list_users()
     assert users and all(not u["password_hash"] for u in users)
-    html = client.get("/settings").text
+    html = client.get("/media-server").text
     assert "导入结果报告" in html and "已导入" in html
     assert "未设密码" in html
     # 导入后媒体库首页可见
@@ -553,12 +563,24 @@ def test_media_home_renders(app, client, media_data):
 
 def test_media_library_search_and_pagination(app, client, media_data):
     lib_id = media_data["lib"]
-    for i in range(50):
+    for i in range(70):
         make_item(app, lib_id, f"批量电影 {i:02d}", year=2000 + i)
     resp = client.get(f"/media/libraries/{lib_id}")
     assert resp.status_code == 200
-    assert "共 52 个条目" in resp.text  # 50 批量 + 测试电影 + 测试剧集
+    assert "共 72 个条目" in resp.text  # 70 批量 + 测试电影 + 测试剧集
     assert "page=2" in resp.text
+    # 无限滚动：哨兵 + IntersectionObserver + 首屏已加载 60
+    assert 'id="media-load-sentinel"' in resp.text
+    assert 'data-start="60"' in resp.text
+    assert 'data-total="72"' in resp.text
+    assert "IntersectionObserver" in resp.text
+    assert "/media/api/libraries/" in resp.text
+    # JSON 接口第二页返回剩余 12 条
+    api = client.get(
+        f"/media/api/libraries/{lib_id}?start=60&limit=60").json()
+    assert api["total"] == 72
+    assert len(api["items"]) == 12
+    assert "poster_url" in api["items"][0] and "playstate" in api["items"][0]
     resp = client.get(f"/media/libraries/{lib_id}?page=2")
     assert resp.status_code == 200
     assert "第 2 / 2 页" in resp.text
@@ -639,7 +661,8 @@ def test_sidebar_media_entries_and_static_version(client):
     html = client.get("/media").text
     assert 'href="/media"' in html
     assert 'href="/settings#media-server"' in html
-    assert "媒体库" in html and "媒体服务端设置" in html
+    assert "媒体库" in html and "媒体服务端" in html
     assert f"/static/app.css?v={STATIC_VERSION}" in html
     assert f"/static/app.js?v={STATIC_VERSION}" in html
-    assert 'data-app-version="1.4.1"' in html
+    from app import __version__ as _v
+    assert f'data-app-version="{_v}"' in html

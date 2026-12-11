@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sqlite3
 import sys
 import tempfile
@@ -489,30 +488,37 @@ def test_transfer_retry_queue_idempotent_unlock():
     asyncio.run(_run())
 
 
-def test_engine_tracking_from_emby():
-    class FakeEmby:
-        def configured(self):
-            return True
-
-        async def find_series(self, tmdb_id="", title=""):
-            return {"emby_id": "emby-1", "title": "沧元图", "tmdb_id": "229192"}
-
-        async def series_episodes(self, emby_id):
-            return {(1, e) for e in range(1, 41)}
-
+def test_engine_tracking_from_local_library():
+    """已入库集数来自本地 ms_items（2026-12-11 起替代旧 Emby 查询）。"""
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             sub_id = models.create_sub(db, title="沧元图", media_type="tv",
                                        tmdb_id="229192")
+            lib_id = db.ms_create_library({"name": "国漫", "type": "tv"})
+            series_id = db.ms_upsert_item({
+                "library_id": lib_id, "type": "series", "tmdb_id": 229192,
+                "title": "沧元图", "path": "/media/国漫/沧元图",
+            })
+            season_id = db.ms_upsert_item({
+                "library_id": lib_id, "type": "season", "parent_id": series_id,
+                "season_no": 1, "title": "Season 1",
+                "path": "/media/国漫/沧元图/Season 1",
+            })
+            for ep in range(1, 41):
+                db.ms_upsert_item({
+                    "library_id": lib_id, "type": "episode",
+                    "parent_id": season_id, "season_no": 1, "episode_no": ep,
+                    "title": f"E{ep}",
+                    "path": f"/media/国漫/沧元图/Season 1/E{ep}.strm",
+                })
             notes = []
-            engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes,
-                             extra_clients={"emby": FakeEmby()})
+            engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes)
             sub = models.get_sub(db, sub_id)
             tracking = await engine.refresh_tracking(sub, candidate_max_ep=42)
             assert tracking["missing"] == {(1, 41), (1, 42)}
             sub = models.get_sub(db, sub_id)
-            assert sub.owned_eps_count == 40 and sub.emby_item_id == "emby-1"
+            assert sub.owned_eps_count == 40
             assert "S01E41" in sub.missing_eps_json
 
     asyncio.run(_run())
@@ -839,7 +845,9 @@ def test_web_settings_new_switches_persist(app, client):
     assert settings.get("candidate_score_weight_resolution") == "50.0"
     assert settings.get("candidate_source_priority") == "jying,hdhaven"
     page = client.get("/tesee/settings")
-    assert "新候选汇总通知" in page.text and "每日追更简报" in page.text
+    # 旧页跳转追更设置：简报开关在追更设置页；TG 分事件开关在设置中心通知组
+    assert "每日追更简报" in page.text
+    assert "新候选汇总通知" in client.get("/settings").text
 
 
 def test_web_rule_new_fields_persist(app, client):
@@ -898,7 +906,7 @@ def test_smoke_full_flow(app, client):
     assert "S01E42" in detail.text and "缺集" in detail.text
     assert "候选资源" in detail.text and "待处理" in detail.text
     assert "不可解锁" in detail.text
-    # 候选来源为聚影（限定候选表区断言：全站顶部状态栏含「资源站积分」徽标）
+    # 候选来源为聚影（限定候选表区断言：全站顶部状态栏含「积分资源站积分」徽标）
     candidates_html = detail.text.split("候选资源", 1)[1].split("<h2>", 1)[0]
     assert "积分资源站" not in candidates_html
     assert "聚影" in candidates_html

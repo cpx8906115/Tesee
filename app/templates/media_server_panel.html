@@ -49,20 +49,44 @@
       · 根 {{ lib.progress.get("roots_done") or 0 }}/{{ lib.progress.get("roots_total") or 0 }}
       {% elif lib.scan_error %}<span class="flash-err">{{ lib.scan_error }}</span>{% endif %}
     </p>
-    <form method="post" action="/media-server/libraries/{{ lib.id }}/roots" class="form">
+    <form method="post" action="/settings/media-server/libraries/{{ lib.id }}/update" class="form">
+      <div class="form-grid">
+        <label>名称<input name="name" value="{{ lib.name }}" required></label>
+        <label>类型
+          <select name="lib_type">
+            {% for t in ms_lib_types %}<option value="{{ t }}" {% if lib.lib_type == t %}selected{% endif %}>{{ ms_lib_type_labels[t] }}（{{ t }}）</option>{% endfor %}
+          </select>
+        </label>
+      </div>
       <label>根目录（每行一个，可多根）
         <textarea name="root_paths" rows="2" class="mono" spellcheck="false" required>{{ lib.roots_text }}</textarea>
       </label>
-      <div class="btn-row"><button class="btn btn-sm" type="submit">保存根目录</button></div>
+      <div class="btn-row"><button class="btn btn-sm" type="submit">保存</button></div>
     </form>
     <div class="btn-row">
       <form method="post" action="/media-server/libraries/{{ lib.id }}/scan"><button class="btn btn-sm btn-primary" type="submit">立即扫描</button></form>
+      <form method="post" action="/settings/media-server/libraries/{{ lib.id }}/delete" data-confirm="删除媒体库「{{ lib.name }}」？库内条目索引将一并移除，媒体文件本身不受影响。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
       <a class="btn btn-sm" href="/media/libraries/{{ lib.id }}">浏览海报墙</a>
     </div>
   </div>
   {% else %}
-  <p class="muted">尚无媒体库，请在<a href="/settings#media-server">设置中心</a>添加。</p>
+  <p class="muted">尚无媒体库，在下方添加。</p>
   {% endfor %}
+  <details class="settings-advanced" {% if not libraries %}open{% endif %}>
+    <summary>添加媒体库</summary>
+    <form method="post" action="/settings/media-server/libraries" class="form">
+      <div class="form-grid">
+        <label>新媒体库名称<input name="name" placeholder="如：电影" required></label>
+        <label>类型
+          <select name="lib_type">
+            {% for t in ms_lib_types %}<option value="{{ t }}">{{ ms_lib_type_labels[t] }}（{{ t }}）</option>{% endfor %}
+          </select>
+        </label>
+      </div>
+      <label>根路径（每行一个，可多根）<textarea name="root_paths" rows="2" class="mono" spellcheck="false" placeholder="如：/media/115open/电影&#10;/media/光鸭云盘/电影" required></textarea></label>
+      <div class="btn-row"><button class="btn btn-primary" type="submit">添加媒体库</button></div>
+    </form>
+  </details>
 </section>
 
 <section class="card" id="people" aria-label="演职员回填">
@@ -152,7 +176,7 @@
   <p class="muted">暂无 API Key。</p>
   {% endif %}
   <form method="post" action="/media-server/api-keys" class="form">
-    <div class="form-grid"><label>新 Key 名称<input name="name" placeholder="如：moviepilot" required></label></div>
+    <div class="form-grid"><label>新 Key 名称<input name="name" placeholder="如：下载整理工具" required></label></div>
     <div class="btn-row"><button class="btn btn-primary" type="submit">生成 API Key</button></div>
   </form>
 </section>
@@ -161,7 +185,29 @@
   <h2>图片维护</h2>
   <p class="muted small">图片目录：<span data-ms-image-dir>{{ status.image_dir.files }} 个文件 · {{ status.image_dir.bytes_text }}</span>（60 秒缓存统计）</p>
   {% if image_stats %}
-  <p class="muted small">统计：共 {{ image_stats.total_files }} 张（{{ image_stats_bytes_text }}），被引用 {{ image_stats.referenced_files }} 张，孤儿 {{ image_stats.orphan_files }} 张（{{ image_orphan_bytes_text }}）。上次扫描：{{ image_stats.scanned_at }}</p>
+  <p class="muted small">统计：共 {{ image_stats.total_files }} 张（{{ image_stats_bytes_text }}），被引用 {{ image_stats.referenced_files }} 张，孤儿 {{ image_stats.orphan_files }} 张（{{ image_orphan_bytes_text }}）。上次扫描：{{ image_stats.scanned_at }}{% if image_stats.missing_referenced %}；引用指向缺失文件 {{ image_stats.missing_referenced }} 条（扫描补图可修复）{% endif %}</p>
+  {% if ms_image_stats %}
+  <div class="form-grid">
+    <div>
+      <p class="muted small"><strong>按类型</strong></p>
+      <ul class="audit-list">
+        {% for row in ms_image_stats.by_kind_rows %}<li>{{ row.kind }}：{{ row.files }} 张 · {{ row.bytes_text }}</li>{% endfor %}
+      </ul>
+    </div>
+    <div>
+      <p class="muted small"><strong>按格式</strong></p>
+      <ul class="audit-list">
+        {% for row in ms_image_stats.by_ext_rows %}<li>{{ row.ext }}：{{ row.files }} 张 · {{ row.bytes_text }}</li>{% endfor %}
+      </ul>
+    </div>
+    <div>
+      <p class="muted small"><strong>孤儿按目录</strong></p>
+      <ul class="audit-list">
+        {% for row in ms_image_stats.by_dir_rows %}<li><code>{{ row.dir }}</code>：{{ row.files }} 张 · {{ row.bytes_text }}</li>{% else %}<li>无孤儿</li>{% endfor %}
+      </ul>
+    </div>
+  </div>
+  {% endif %}
   {% else %}
   <p class="muted small">尚无孤儿统计，点「扫描孤儿图片」生成。</p>
   {% endif %}
@@ -180,6 +226,149 @@
     <form method="post" action="/media-server/images/webp/start" class="inline-form"><button class="btn btn-sm btn-primary" type="submit" {% if webp_running %}disabled{% endif %}>启动批量转 WebP</button></form>
     <form method="post" action="/media-server/images/webp/stop" class="inline-form"><button class="btn btn-sm" type="submit" {% if not webp_running %}disabled{% endif %}>停止转换</button></form>
   </div>
+  {% endif %}
+</section>
+
+<section class="card" id="compare" aria-label="对照校验">
+  <h2>对照校验（API vs 挂载）</h2>
+  <h3>光鸭对照校验</h3>
+  <p class="muted small">对全部光鸭库同时跑 API 列表与挂载遍历，输出差异（仅 API 有 / 仅挂载有 / 大小不一致）。</p>
+  <form method="post" action="/settings/media-server/guangya-compare" class="form">
+    <div class="btn-row">
+      <button class="btn btn-sm" type="submit" {% if ms_compare_running %}disabled{% endif %}>{% if ms_compare_running %}对照校验运行中…{% else %}开始对照校验{% endif %}</button>
+    </div>
+  </form>
+  {% if ms_compare_last_at %}<p class="muted small">上次对照（{{ ms_compare_last_at }}）：{{ ms_compare_last_result }}</p>{% endif %}
+  {% if ms_compare_report %}
+  {% for rep in ms_compare_report %}
+  <div class="ms-lib-card">
+    <p class="small"><strong>{{ rep.library_name }}</strong>
+    {% if rep.error %}：<span class="flash-err">{{ rep.error }}</span>
+    {% else %}：API {{ rep.api_count }} / 挂载 {{ rep.mount_count }}，仅API {{ rep.only_api_count }}、仅挂载 {{ rep.only_mount_count }}、大小不一致 {{ rep.size_mismatch_count }}{% if rep.consistent %}，<strong>一致</strong>{% endif %}（目录 {{ rep.dir_count }}，API 请求约 {{ rep.request_count }}）{% endif %}</p>
+    {% if rep.only_api %}<p class="muted small">仅 API 有（样本）：{{ rep.only_api | join("；") }}</p>{% endif %}
+    {% if rep.only_mount %}<p class="muted small">仅挂载有（样本）：{{ rep.only_mount | join("；") }}</p>{% endif %}
+    {% if rep.size_mismatch %}<p class="muted small">大小不一致（样本）：{% for m in rep.size_mismatch %}{{ m.path }}（API {{ m.api_size }} / 挂载 {{ m.mount_size }}）{% if not loop.last %}；{% endif %}{% endfor %}</p>{% endif %}
+  </div>
+  {% endfor %}
+  {% endif %}
+
+  <h3>115 对照校验</h3>
+  <p class="muted small">对全部 115 库同时跑 API 列表与挂载遍历，按文件名干（stem）比对（云视频与本地 STRM 字节数不可比，不比大小）。</p>
+  <form method="post" action="/settings/media-server/p115-compare" class="form">
+    <div class="btn-row">
+      <button class="btn btn-sm" type="submit" {% if ms_p115_compare_running %}disabled{% endif %}>{% if ms_p115_compare_running %}对照校验运行中…{% else %}开始 115 对照校验{% endif %}</button>
+    </div>
+  </form>
+  {% if ms_p115_compare_last_at %}<p class="muted small">上次对照（{{ ms_p115_compare_last_at }}）：{{ ms_p115_compare_last_result }}</p>{% endif %}
+  {% if ms_p115_compare_report %}
+  {% for rep in ms_p115_compare_report %}
+  <div class="ms-lib-card">
+    <p class="small"><strong>{{ rep.library_name }}</strong>
+    {% if rep.error %}：<span class="flash-err">{{ rep.error }}</span>
+    {% else %}：API {{ rep.api_count }} / 挂载 {{ rep.mount_count }}，匹配 {{ rep.matched_count }}、仅API {{ rep.only_api_count }}、仅挂载 {{ rep.only_mount_count }}{% if rep.consistent %}，<strong>一致</strong>{% endif %}（目录 {{ rep.dir_count }}，API 请求约 {{ rep.request_count }}，快照命中 {{ rep.cache_hits }}{% if rep.collisions %}，同名冲突跳过 {{ rep.collisions }}{% endif %}）{% endif %}</p>
+    {% if rep.only_api %}<p class="muted small">仅 API 有（样本）：{{ rep.only_api | join("；") }}</p>{% endif %}
+    {% if rep.only_mount %}<p class="muted small">仅挂载有（样本）：{{ rep.only_mount | join("；") }}</p>{% endif %}
+  </div>
+  {% endfor %}
+  {% endif %}
+</section>
+
+<section class="card" id="import" aria-label="Emby 数据迁移">
+  <h2>Emby 数据迁移</h2>
+  {% if not runtime_ready %}
+  <div class="flash flash-warn">媒体服务端运行时未就绪，迁移工具不可用（启用并重启 Tesee 后可用）。</div>
+  {% endif %}
+  <p class="muted small">从现有 Emby 迁移媒体库与播放状态：先把 Emby 的 <code>config/data/library.db</code> 拷贝到下方路径（或填只读挂载路径），如需迁移海报等图片再一并拷贝 Emby 的 <code>metadata</code> 目录。先「预检」看报告，确认无误再「正式导入」。导入的用户没有密码，导入后请在上方「媒体用户」为其设密码；图片缺失的条目可跑一次媒体库扫描补 TMDB 图。</p>
+  <form method="post" action="/settings/media-server/import/dry-run" class="form" id="ms-import-form">
+    <div class="form-grid">
+      <label>Emby library.db 路径
+        <input name="emby_db_path" value="{{ ms_import_db_path }}" placeholder="/data/emby-import/library.db">
+        <span class="hint">先把 Emby 的 config/data/library.db 拷贝到该位置，或填只读挂载路径。</span>
+      </label>
+      <label>metadata 目录（可空）
+        <input name="metadata_dir" value="{{ ms_import_metadata_dir }}" placeholder="/data/emby-import/metadata">
+        <span class="hint">Emby 的 metadata 目录（海报/背景图）；留空则不迁移图片，导入后扫描补图。</span>
+      </label>
+      <label>目标媒体用户
+        <select name="target_user">
+          <option value="" {% if not ms_import_target_user %}selected{% endif %}>按 Emby 用户名自动建用户</option>
+          {% for user in users %}<option value="{{ user.name }}" {% if ms_import_target_user == user.name %}selected{% endif %}>导入到现有用户：{{ user.name }}</option>{% endfor %}
+        </select>
+        <span class="hint">播放状态（已播/进度）归入所选用户；自动建的用户导入后需设密码。</span>
+      </label>
+    </div>
+    <div class="btn-row">
+      <button class="btn" type="submit" formaction="/settings/media-server/import/dry-run" {% if not runtime_ready %}disabled{% endif %}>预检（dry-run）</button>
+      <button class="btn btn-primary" type="submit" formaction="/settings/media-server/import" onclick="return confirm('正式导入 Emby 数据？条目较多时需数分钟，导入在后台进行。')" {% if not runtime_ready %}disabled{% endif %}>正式导入</button>
+      {% if ms_import_running %}<span class="badge badge-info" id="ms-import-running">导入进行中…</span>{% endif %}
+    </div>
+  </form>
+  {% if ms_import_error %}<div class="flash flash-err" role="alert">{{ ms_import_error }}</div>{% endif %}
+  {% if ms_import_report %}
+  <div class="ms-import-report" id="ms-import-report">
+    <h4>{{ "预检报告（dry-run，未写入）" if ms_import_report.dry_run else "导入结果报告" }}</h4>
+    {% if ms_import_report.totals %}
+    <div class="ms-import-totals">
+      {% for key, value in ms_import_report.totals.items() %}
+      <span class="ms-import-total"><span class="muted small">{{ key }}</span> <strong>{{ value }}</strong></span>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if ms_import_report.imported %}
+    <p class="muted small">已导入：</p>
+    <div class="ms-import-totals">
+      {% for key, value in ms_import_report.imported.items() %}
+      <span class="ms-import-total"><span class="muted small">{{ key }}</span> <strong>{{ value }}</strong></span>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if ms_import_report.libraries %}
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>媒体库</th><th>条目</th><th>播放状态</th><th>图片</th></tr></thead>
+        <tbody>
+          {% for lib in ms_import_report.libraries %}
+          <tr>
+            <td data-label="媒体库">{{ lib.name or lib.library or lib.id or "—" }}{% if lib.mapped_type %} <span class="badge badge-muted">{{ lib.mapped_type }}</span>{% endif %}{% if lib.path %}<br><span class="muted small"><code>{{ lib.path }}</code></span>{% endif %}</td>
+            <td data-label="条目">{{ lib["items"] if lib["items"] is not none else (lib.count if lib.count is not none else (lib.total if lib.total is not none else "—")) }}</td>
+            <td data-label="播放状态">{{ lib.play_states if lib.play_states is not none else (lib.user_data if lib.user_data is not none else "—") }}</td>
+            <td data-label="图片">{{ lib.images if lib.images is not none else (lib.image_hits if lib.image_hits is not none else "—") }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% if ms_import_report.unmapped %}
+    <p class="muted small">无法映射的条目（共 {{ ms_import_report.unmapped_total }} 条{% if ms_import_report.unmapped_total > ms_import_report.unmapped|length %}，仅显示前 {{ ms_import_report.unmapped|length }} 条{% endif %}）：</p>
+    <ul class="ms-import-unmapped">
+      {% for entry in ms_import_report.unmapped %}<li>{{ entry }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if ms_import_report.warnings %}
+    <p class="muted small">警告：</p>
+    <ul class="ms-import-warnings">
+      {% for warning in ms_import_report.warnings %}<li>{{ warning }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    {% if not ms_import_report.dry_run %}
+    <p class="muted small">导入完成。提醒：导入的用户无密码，请在上方「媒体用户」设密码；图片缺失的条目对所属媒体库点一次「立即扫描」可补 TMDB 图。播放器改连本服务端端口（默认 8140）即可。</p>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if ms_import_running %}
+  <script>
+  (function () {
+    var timer = setInterval(function () {
+      fetch("/settings/media-server/import/status", { headers: { "Accept": "application/json" } })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (!d.running) { clearInterval(timer); window.location.reload(); }
+        })
+        .catch(function () {});
+    }, 3000);
+  })();
+  </script>
   {% endif %}
 </section>
 

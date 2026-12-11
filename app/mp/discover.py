@@ -682,10 +682,9 @@ async def refresh_discover_cache(
     tmdb: Any,
     douban: Any,
     targets: list[tuple[str, str, str]] | None = None,
-    request_timeout: float = DISCOVER_REQUEST_TIMEOUT_SEC,
     total_timeout: float = DISCOVER_TOTAL_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """并发刷新榜单缓存；单请求与总耗时均有硬上限，失败保留旧数据。"""
+    """并发刷新榜单缓存；单请求超时由客户端控制、整榜有总预算，失败保留旧数据。"""
     selected = targets or discover_refresh_targets(settings)
     tmdb_configured = bool(sget_secret(settings, "tmdb_api_key")) or bool(
         getattr(tmdb, "api_key", "")

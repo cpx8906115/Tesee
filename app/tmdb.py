@@ -303,6 +303,24 @@ class TMDBClient:
         data, _ok = await self._get_json_status(path, params)
         return data
 
+    async def detail_http_status(self, media_type: str, tmdb_id: int) -> int:
+        """详情接口 HTTP 状态码（网络异常返回 0）：区分 404 终局与瞬时失败。"""
+        url = f"{self.base_url}/{media_type}/{int(tmdb_id)}"
+        try:
+            if self._client is not None:
+                resp = await self._client.get(
+                    url, params=self._params(), headers=self._headers())
+            else:
+                from .http_pool import get_shared_client
+
+                client = get_shared_client(
+                    "tmdb", timeout=TMDB_REQUEST_TIMEOUT_SEC)
+                resp = await client.get(
+                    url, params=self._params(), headers=self._headers())
+            return int(resp.status_code)
+        except Exception:
+            return 0
+
     # -- 搜索 ------------------------------------------------------------
     async def _search(self, media_type: str, title: str,
                       year: int | None = None) -> list[TMDBMatch]:

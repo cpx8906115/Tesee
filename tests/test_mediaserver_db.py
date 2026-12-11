@@ -31,7 +31,7 @@ def _seed(db):
             "name": f"第{ep}集", "path": f"/tv/测试剧/Season 1/e{ep}.strm",
             "season_no": 1, "episode_no": ep,
             "runtime_ticks": 1440 * 10_000_000}))
-    user = db.ms_create_user({"name": "davide", "password": "secret123",
+    user = db.ms_create_user({"name": "alice", "password": "secret123",
                               "is_admin": 1})
     return lib, tv_lib, movie_ids, series, season, episodes, user
 

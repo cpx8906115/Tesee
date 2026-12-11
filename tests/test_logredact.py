@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 import sys
 
-import pytest
 
 from app.db import Database
 from app.logredact import RedactFilter, install_log_redaction, redact_text
@@ -96,15 +95,15 @@ def test_redact_query_secret_variants():
 
 
 def test_redact_url_userinfo_password():
-    out = redact_text("connect https://davide:p4ssw0rd-secret@example.com:9090/path ok")
+    out = redact_text("connect https://alice:p4ssw0rd-secret@example.com:9090/path ok")
     assert "p4ssw0rd-secret" not in out
-    assert "https://davide:***@example.com:9090/path" in out
+    assert "https://alice:***@example.com:9090/path" in out
 
 
 def test_redact_json_and_dict_forms():
-    out = redact_text('{"password": "hunter2-secret", "user": "davide"}')
+    out = redact_text('{"password": "hunter2-secret", "user": "alice"}')
     assert "hunter2-secret" not in out
-    assert '"password": "***"' in out and '"user": "davide"' in out
+    assert '"password": "***"' in out and '"user": "alice"' in out
     out2 = redact_text("{'access_token': 'at-secret-2', 'ok': True}")
     assert "at-secret-2" not in out2
     assert "'access_token': '***'" in out2

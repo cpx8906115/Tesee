@@ -26,6 +26,7 @@ from .clients.jying import JyingClient
 from .clients.p115 import P115Client
 from .clients.p123 import P123Client
 from .clients.radar import RadarClient
+from .clients.re0 import Re0Client
 from .clients.tg import BotRunner, TelegramClient
 from .clients.tmdb import TMDBClient
 from .engine.checkin import CheckinEngine
@@ -46,6 +47,7 @@ class TeseeRuntime:
         self._seed_default_rules()
         self.clients: dict[str, Any] = {
             "hdhaven": HDHavenClient(settings),
+            "re0": Re0Client(settings),
             "jying": JyingClient(settings),
             "guangya": GuangyaClient(settings),
             "p115": P115Client(settings),
@@ -65,6 +67,11 @@ class TeseeRuntime:
         self.hdhaven_direct = HDHavenDirectService(
             db, settings, hdhaven_client=self.clients["hdhaven"],
             transfer_engine=self.transfer_engine)
+        from ..re0_direct import Re0DirectService
+
+        self.re0_direct = Re0DirectService(
+            db, settings, re0_client=self.clients["re0"],
+            transfer_engine=self.transfer_engine)
         self.subs_engine = SubsEngine(
             db, settings, clients=self.clients,
             transfer_engine=self.transfer_engine, notify=notify,
@@ -78,9 +85,15 @@ class TeseeRuntime:
             subs_engine=self.subs_engine, checkin_engine=self.checkin_engine,
             transfer_engine=self.transfer_engine,
         )
+        from ..pt.engine import PtCheckinEngine, PtSubsEngine
+
+        self.pt_engine = PtSubsEngine(
+            db, settings, tmdb_client=self.clients.get("tmdb"))
+        self.pt_checkin_engine = PtCheckinEngine(db, settings)
         self.scheduler = Scheduler(
             db, settings, self.subs_engine, self.checkin_engine,
             tg_runner=self.bot_runner, license_manager=license_manager,
+            pt_engine=self.pt_engine, pt_checkin_engine=self.pt_checkin_engine,
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None

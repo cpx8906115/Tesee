@@ -287,7 +287,7 @@ def test_path_mapping_defaults():
     assert p115_api_base("/media/115open") == "媒体"
     assert p115_api_base("/CloudNAS/115open") == ""
     assert detect_p115_prefix("/media/115open/电影") == "/media/115open"
-    assert detect_p115_prefix("/CloudNAS/115open/incoming") == \
+    assert detect_p115_prefix("/CloudNAS/115open/Tesee") == \
         "/CloudNAS/115open"
     assert detect_p115_prefix("/media/光鸭云盘/电影") is None
 
@@ -657,7 +657,7 @@ def movie_recognition() -> Recognition:
 def p115_task(tmp_path, dry_run=0) -> dict:
     return {
         "id": 1, "name": "115open",
-        "watch_dir": "/CloudNAS/115open/incoming",
+        "watch_dir": "/CloudNAS/115open/Tesee",
         "target_root": "/CloudNAS/115open/媒体",
         "strm_root": str(tmp_path / "media" / "115open"),
         "dry_run": dry_run, "enabled": 1, "delete_empty_dir": 1,
@@ -666,7 +666,7 @@ def p115_task(tmp_path, dry_run=0) -> dict:
 
 def archive_spec() -> dict:
     return {
-        "incoming": {"新片.2024.mkv": ("f-new", 100, "pc-new")},
+        "Tesee": {"新片.2024.mkv": ("f-new", 100, "pc-new")},
         "媒体": {"电影": {}},
     }
 
@@ -684,8 +684,8 @@ async def test_archive_stability_gate(p115_db, p115_settings):
         settings=p115_settings)
     assert len(candidates) == 1
     assert candidates[0]["file_id"] == "f-new"
-    assert candidates[0]["path"] == "/CloudNAS/115open/incoming/新片.2024.mkv"
-    assert "/CloudNAS/115open/incoming" in dir_index
+    assert candidates[0]["path"] == "/CloudNAS/115open/Tesee/新片.2024.mkv"
+    assert "/CloudNAS/115open/Tesee" in dir_index
 
 
 async def test_archive_api_success(tmp_path, p115_settings):
@@ -698,7 +698,7 @@ async def test_archive_api_success(tmp_path, p115_settings):
     store.put_entries(target_cid, 1.0, "sig", "媒体/电影", [])
     store.save()
     result = await archive_file_api(
-        task, "/CloudNAS/115open/incoming/新片.2024.mkv", "f-new",
+        task, "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings, snapshot_store=store)
     assert result["status"] == "success", result
@@ -714,9 +714,9 @@ async def test_archive_api_success(tmp_path, p115_settings):
         str(Path(result["target_path"]).parent).replace(
             "/CloudNAS/115open/", ""))
     assert entry.parent_id == target_dir_cid
-    # incoming 已空
-    incoming_cid = client.dir_id_by_path("incoming")
-    assert client.dirs[incoming_cid] == []
+    # Tesee 已空
+    Tesee_cid = client.dir_id_by_path("Tesee")
+    assert client.dirs[Tesee_cid] == []
     # 目标目录链快照已失效（新实例读文件验证）
     store2 = make_store(tmp_path)
     assert store2.get_entries(target_cid, 1.0, "sig") is None
@@ -729,27 +729,27 @@ async def test_archive_move_verify_failure_removes_strm(
     client.move_noop = True
     task = p115_task(tmp_path)
     result = await archive_file_api(
-        task, "/CloudNAS/115open/incoming/新片.2024.mkv", "f-new",
+        task, "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings)
     assert result["status"] == "failed"
     assert not Path(result["strm_path"]).exists()
     located = client.find_entry("f-new")
     assert located is not None
-    assert located[0] == client.dir_id_by_path("incoming")
+    assert located[0] == client.dir_id_by_path("Tesee")
 
 
 async def test_archive_dry_run_no_mutation(tmp_path, p115_settings):
     client = FakeP115Client(archive_spec())
     task = p115_task(tmp_path, dry_run=1)
     result = await archive_file_api(
-        task, "/CloudNAS/115open/incoming/新片.2024.mkv", "f-new",
+        task, "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings)
     assert result["status"] == "dry_run"
     assert not Path(result["strm_path"]).exists()
     located = client.find_entry("f-new")
-    assert located[0] == client.dir_id_by_path("incoming")
+    assert located[0] == client.dir_id_by_path("Tesee")
 
 
 async def test_archive_plan_parity(tmp_path, p115_settings):
@@ -777,8 +777,8 @@ async def test_archive_plan_parity(tmp_path, p115_settings):
     mount_plan = plan_archive_target(
         task, "新片.2024.mkv", movie_recognition())
     result = await archive_file_api(
-        {**task, "watch_dir": "/CloudNAS/115open/incoming"},
-        "/CloudNAS/115open/incoming/新片.2024.mkv", "f-new",
+        {**task, "watch_dir": "/CloudNAS/115open/Tesee"},
+        "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings)
     assert result["target_path"] == mount_plan["target_path"]
@@ -907,7 +907,8 @@ def client(app):
 def test_settings_p115_toggles(app, client):
     html = client.get("/settings").text
     assert 'name="media_scan_api_115"' in html
-    assert 'action="/settings/media-server/p115-compare"' in html
+    panel = client.get("/media-server").text
+    assert 'action="/settings/media-server/p115-compare"' in panel
     assert 'name="archive_api_115"' in html
     assert 'action="/settings/archive-trigger/p115-compare"' in html
     # 关闭 115 API 扫描并改前缀

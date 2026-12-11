@@ -202,7 +202,7 @@ def build_emby_fixture(tmp_path: Path, with_auth: bool = True,
         auth_conn = sqlite3.connect(str(data_dir / "authentication.db"))
         auth_conn.execute("CREATE TABLE Users (Id TEXT, Name TEXT)")
         auth_conn.execute(
-            "INSERT INTO Users VALUES (?, ?)", (_dashed(USER_GUID), "davide"))
+            "INSERT INTO Users VALUES (?, ?)", (_dashed(USER_GUID), "alice"))
         auth_conn.commit()
         auth_conn.close()
     return config, db_path
@@ -241,7 +241,7 @@ def test_import_and_idempotent(ms_runtime, tmp_path):
     assert report["dry_run"] is False
     assert report["imported"]["items"] == 5
     assert report["imported"]["playstates"] == 2
-    assert report["imported"]["users_created"] == ["davide"]
+    assert report["imported"]["users_created"] == ["alice"]
     assert any("设置密码" in w for w in report["warnings"])
 
     db = ms_runtime.db
@@ -271,7 +271,7 @@ def test_import_and_idempotent(ms_runtime, tmp_path):
     assert ep1["intro_end_ticks"] == 65 * 10_000_000
     assert ep1["credits_start_ticks"] == 1400 * 10_000_000
 
-    user = db.ms_get_user_by_name("davide")
+    user = db.ms_get_user_by_name("alice")
     assert user is not None and user["password_hash"] == ""
     state = db.ms_get_playstate(int(user["id"]), int(movie["id"]))
     assert state["played"] == 1 and state["play_count"] == 2
@@ -559,7 +559,7 @@ def build_emby48_fixture(tmp_path: Path, with_auth: bool = True):
     if with_auth:
         auth_conn = sqlite3.connect(str(data_dir / "authentication.db"))
         auth_conn.execute("CREATE TABLE Users (Id INTEGER, Name TEXT)")
-        auth_conn.execute("INSERT INTO Users VALUES (1, 'davide')")
+        auth_conn.execute("INSERT INTO Users VALUES (1, 'alice')")
         auth_conn.commit()
         auth_conn.close()
     return config, db_path
@@ -611,7 +611,7 @@ def test_48_import_and_idempotent(ms_runtime, tmp_path):
     report = ms_runtime.import_emby(str(db_path))
     assert report["imported"]["items"] == 6
     assert report["imported"]["playstates"] == 2
-    assert report["imported"]["users_created"] == ["davide"]
+    assert report["imported"]["users_created"] == ["alice"]
 
     db = ms_runtime.db
     movies, _ = db.ms_query_items(recursive=True, types=["movie"])
@@ -651,7 +651,7 @@ def test_48_import_and_idempotent(ms_runtime, tmp_path):
     assert ep1["intro_end_ticks"] == 65 * 10_000_000
     assert ep1["credits_start_ticks"] == 1400 * 10_000_000
 
-    user = db.ms_get_user_by_name("davide")
+    user = db.ms_get_user_by_name("alice")
     state = db.ms_get_playstate(int(user["id"]), int(movie["id"]))
     assert state["played"] == 1 and state["play_count"] == 2
     assert state["favorite"] == 1
@@ -787,6 +787,6 @@ def test_48_images_download_failure_does_not_block(ms_db, ms_settings,
     movie = {m["name"]: m for m in movies}["导入电影"]
     assert not movie["poster_path"]  # URL 与 TMDB 兜底同源图均失败
     assert movie["backdrop_path"]  # 背景图正常回填
-    user = ms_db.ms_get_user_by_name("davide")
+    user = ms_db.ms_get_user_by_name("alice")
     state = ms_db.ms_get_playstate(int(user["id"]), int(movie["id"]))
     assert state["played"] == 1

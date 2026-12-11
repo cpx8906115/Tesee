@@ -38,7 +38,6 @@ from __future__ import annotations
 import json
 import os
 import logging
-import os
 import re
 import shutil
 import sqlite3
@@ -50,7 +49,7 @@ from urllib.parse import quote
 
 from ..db import Database
 from ..redia.strm import read_strm_source
-from .scanner import TICKS_PER_SECOND, subtitle_language
+from .scanner import subtitle_language
 from .tmdb_meta import (
     download_image_result, fetch_poster_backdrop, is_oversized_image,
     normalize_image_size_mode, wrap_meta_client)
@@ -1660,6 +1659,206 @@ def _copy_image(source: str, images_dir: Path, guid: str, kind: str) -> str:
     return f"media-images/{name}"
 
 
+def _stream_type_name(value: Any) -> str:
+    """Emby MediaStreams2.StreamType -> Emby DTO Type（1/2/3 映射）。"""
+    if isinstance(value, (int, float)):
+        return {1: "Audio", 2: "Video", 3: "Subtitle"}.get(int(value), "")
+    text = str(value or "").strip().lower()
+    return {"audio": "Audio", "video": "Video",
+            "subtitle": "Subtitle"}.get(text, "")
+
+
+def _emby_stream_to_dto(row: dict) -> dict | None:
+    """MediaStreams2 一行 -> Emby DTO 流（非空字段才写）。"""
+    stream_type = _stream_type_name(_col(row, "StreamType", "Type"))
+    if not stream_type:
+        return None
+    stream: dict[str, Any] = {
+        "Type": stream_type,
+        "Codec": str(_col(row, "Codec") or "").lower(),
+        "Index": _to_int_or_none(_col(row, "StreamIndex", "Index")) or 0,
+        "IsDefault": _truthy(_col(row, "IsDefault")),
+        "IsForced": _truthy(_col(row, "IsForced")),
+        "IsExternal": _truthy(_col(row, "IsExternal")),
+    }
+    for src, dst in (
+            ("Language", "Language"), ("ChannelLayout", "ChannelLayout"),
+            ("Profile", "Profile"), ("AspectRatio", "AspectRatio"),
+            ("Title", "Title")):
+        value = str(_col(row, src) or "").strip()
+        if value:
+            stream[dst] = value
+    for src, dst in (
+            ("BitRate", "BitRate"), ("Channels", "Channels"),
+            ("SampleRate", "SampleRate"), ("Height", "Height"),
+            ("Width", "Width"), ("BitDepth", "BitDepth")):
+        value = _to_int_or_none(_col(row, src))
+        if value:
+            stream[dst] = value
+    frame_rate = _col(row, "AverageFrameRate", "FrameRate")
+    try:
+        frame_rate_value = float(frame_rate) if frame_rate else 0.0
+    except (TypeError, ValueError):
+        frame_rate_value = 0.0
+    if frame_rate_value > 0:
+        stream["AverageFrameRate"] = frame_rate_value
+    path = str(_col(row, "Path") or "").strip()
+    if path and stream["IsExternal"]:
+        stream["Path"] = path
+    return stream
+
+
+def _streams_total_bitrate(
+    streams: list[dict], size_bytes: int | None, runtime_ticks: int
+) -> int | None:
+    if size_bytes and runtime_ticks > 0:
+        return int(size_bytes * 8 / (runtime_ticks / 10_000_000))
+    total = sum(
+        int(s.get("BitRate") or 0) for s in streams
+        if isinstance(s.get("BitRate"), (int, float)))
+    return total or None
+
+
+def import_media_streams(db: Database, emby_db_path: str) -> dict:
+    """从 Emby library.db 导入真实媒体流到 ms_media_streams（幂等）。
+
+    匹配口径：MediaStreams2.ItemId -> MediaItems 行（整数 Id），再按
+    该行的 guid 候选形态 / 整数 Id 与 ms_items.emby_id 匹配（导入时
+    emby_id 存 canonical guid）。匹配不到的 Emby 条目跳过并计数。
+    Size/Container/RunTimeTicks 取 MediaItems；总码率优先
+    Size*8/时长，其次各流 BitRate 合计。只读打开 Emby 库。
+    """
+    report: dict[str, Any] = {
+        "matched_items": 0, "imported_items": 0, "streams": 0,
+        "skipped_unmatched_items": 0, "skipped_unmatched_streams": 0,
+        "warnings": [],
+    }
+    conn = _open_ro(emby_db_path)
+    try:
+        tables = _discover(conn)
+        streams_table = _table(tables, "MediaStreams2", "MediaStreams")
+        if streams_table is None:
+            report["warnings"].append(
+                "未找到 MediaStreams2/MediaStreams 表，媒体流未导入")
+            return report
+        items_table = _table(tables, "MediaItems", "TypedBaseItems",
+                             "BaseItems", "Items")
+        emby_items: dict[str, dict] = {}
+        if items_table is not None:
+            for row in _select_cols(conn, items_table, tables, [
+                    "Id", "guid", "Size", "Container", "RunTimeTicks",
+                    "Path"]):
+                int_id = _to_int_or_none(row.get("Id"))
+                keys: list[str] = []
+                if int_id is not None:
+                    keys.append(str(int_id))
+                    keys.append(f"mi-{int_id}")
+                raw_guid = row.get("guid")
+                canon = canonical_guid(raw_guid)
+                if canon:
+                    keys.append(canon)
+                if isinstance(raw_guid, (bytes, bytearray)) \
+                        and len(raw_guid) == 16:
+                    alt = uuid.UUID(bytes=bytes(raw_guid)).hex
+                    if alt != canon:
+                        keys.append(alt)
+                for key in keys:
+                    emby_items.setdefault(key, row)
+        stream_rows = _select_cols(conn, streams_table, tables, [
+            "ItemId", "StreamIndex", "StreamType", "Codec", "Language",
+            "ChannelLayout", "Profile", "AspectRatio", "BitRate",
+            "Channels", "SampleRate", "IsDefault", "IsForced",
+            "IsExternal", "Height", "Width", "AverageFrameRate",
+            "BitDepth", "Title", "Path"])
+    finally:
+        conn.close()
+
+    # ms_items.emby_id 索引：原样 + canonical guid + 整数形态
+    ms_by_emby: dict[str, dict] = {}
+    for row in db.query_all(
+            "SELECT id, emby_id, runtime_ticks, path, source_path "
+            "FROM ms_items WHERE emby_id <> ''"):
+        emby_id = str(row.get("emby_id") or "")
+        ms_by_emby.setdefault(emby_id, row)
+        canon = canonical_guid(emby_id)
+        if canon:
+            ms_by_emby.setdefault(canon, row)
+
+    def _ms_for_emby_item(emby_row: dict | None, item_ref: Any) -> dict | None:
+        candidates: list[str] = []
+        if emby_row is not None:
+            int_id = _to_int_or_none(emby_row.get("Id"))
+            if int_id is not None:
+                candidates.extend([str(int_id), f"mi-{int_id}"])
+            raw_guid = emby_row.get("guid")
+            canon = canonical_guid(raw_guid)
+            if canon:
+                candidates.append(canon)
+            if isinstance(raw_guid, (bytes, bytearray)) \
+                    and len(raw_guid) == 16:
+                candidates.append(uuid.UUID(bytes=bytes(raw_guid)).hex)
+        ref_text = str(item_ref or "")
+        if ref_text:
+            candidates.append(ref_text)
+            canon = canonical_guid(ref_text)
+            if canon:
+                candidates.append(canon)
+        for key in candidates:
+            found = ms_by_emby.get(key)
+            if found is not None:
+                return found
+        return None
+
+    grouped: dict[str, list[dict]] = {}
+    for row in stream_rows:
+        grouped.setdefault(str(row.get("ItemId") or ""), []).append(row)
+
+    entries: list[dict] = []
+    for item_ref, rows in grouped.items():
+        emby_row = emby_items.get(item_ref) or emby_items.get(
+            canonical_guid(item_ref))
+        ms_row = _ms_for_emby_item(emby_row, item_ref)
+        if ms_row is None:
+            report["skipped_unmatched_items"] += 1
+            report["skipped_unmatched_streams"] += len(rows)
+            continue
+        report["matched_items"] += 1
+        streams = []
+        for row in rows:
+            stream = _emby_stream_to_dto(row)
+            if stream is not None:
+                streams.append(stream)
+        streams.sort(key=lambda s: int(s.get("Index") or 0))
+        if not streams:
+            continue
+        size_bytes = _to_int_or_none((emby_row or {}).get("Size"))
+        container = str((emby_row or {}).get("Container") or "").strip()
+        if not container:
+            path = str((emby_row or {}).get("Path")
+                       or ms_row.get("source_path")
+                       or ms_row.get("path") or "")
+            suffix = Path(path.split("?")[0]).suffix.lower().lstrip(".")
+            if suffix and suffix != "strm":
+                container = suffix
+        runtime_ticks = _to_int_or_none(
+            (emby_row or {}).get("RunTimeTicks")) or int(
+            ms_row.get("runtime_ticks") or 0)
+        entries.append({
+            "item_id": int(ms_row["id"]),
+            "streams": streams,
+            "size_bytes": size_bytes,
+            "container": container.lower().lstrip("."),
+            "bitrate": _streams_total_bitrate(
+                streams, size_bytes, runtime_ticks),
+            "source": "emby",
+        })
+        report["streams"] += len(streams)
+    for start in range(0, len(entries), 500):
+        report["imported_items"] += db.ms_set_media_streams_batch(
+            entries[start:start + 500])
+    return report
+
+
 def import_emby_library(
     db: Database, settings: Any, data_dir: str | Path, emby_db_path: str,
     metadata_dir: str | None = None, target_user: str | None = None,
@@ -1901,6 +2100,17 @@ def import_emby_library(
             merged.setdefault(sub["path"], sub)
         db.ms_replace_subtitles(item_id, list(merged.values()))
         subtitle_written += len(subs)
+
+    # 真实媒体流：条目已落库（emby_id 已写）后导入，失败不阻塞主导入
+    try:
+        report["media_streams"] = import_media_streams(db, emby_db_path)
+    except Exception:
+        logger.exception("Emby 媒体流导入失败（主导入继续）")
+        report["media_streams"] = {
+            "matched_items": 0, "imported_items": 0, "streams": 0,
+            "skipped_unmatched_items": 0, "skipped_unmatched_streams": 0,
+            "warnings": ["媒体流导入异常，见日志"],
+        }
 
     # 用户与播放状态
     user_ids: dict[str, int] = {}

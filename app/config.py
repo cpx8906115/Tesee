@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextvars
 import json
 import secrets
+import time
 from typing import Any
 
 from .crypto import CredentialCipher
@@ -43,14 +44,14 @@ MASK = "********"
 # 全部默认值以字符串形式存放（settings 表 value 为 TEXT）。
 DEFAULT_SETTINGS: dict[str, str] = {
     "tmdb_api_key": "",
-    "ai_base_url": "https://api.openai.com/v1",
-    "ai_model": "",
+    "ai_base_url": "https://maas.qianwenaiapi.com/compatible-mode/v1",
+    "ai_model": "qwen4-max",
     "ai_api_key": "",
     "emby_url": "http://127.0.0.1:8096",
     "emby_api_key": "",
     "tg_bot_token": "",
     "tg_chat_id": "",
-    "web_username": "",
+    "web_username": "admin",
     "web_password_hash": "",
     "poll_interval_sec": "60",
     "max_files_per_run": "20",
@@ -62,6 +63,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "tg_poll_interval_sec": "5",
     "tesee_scheduler_enabled": "1",
     "checkin_enabled": "1",
+    "p115_checkin_enabled": "1",
     # 每日签到时刻
     "checkin_hour": "6",
     "checkin_minute": "13",
@@ -71,9 +73,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 115 根下无 115open 文件夹（CD2 /CloudNAS/115open 即 115 根），
     # 归档 watch 的 API 路径是根级 Tesee。
     "p115_target_dir": "Tesee",
-    "p115_offline_dir": "Tesee/离线",
-    "p123_target_dir": "Tesee",
-    "p123_offline_dir": "Tesee/离线",
+    "p115_offline_dir": "Tesee",
+    "p123_target_dir": "MyHaven",
+    "p123_offline_dir": "MyHaven/离线",
     # 解锁预算（门控语义与 Tesee 一致：auto_unlock 关或单轮/每日上限为 0 即暂停；
     # 单条积分上限 0 = 不限）。默认值取生产状态：自动解锁关闭、每日上限 0。
     "auto_unlock": "0",
@@ -94,11 +96,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "candidate_score_weight_subtitle": "20",
     "candidate_score_weight_size": "15",
     "candidate_score_weight_source": "25",
-    "candidate_source_priority": "hdhaven,jying,radar",
+    "candidate_source_priority": "hdhaven,re0,jying,radar",
     # 每日追更简报时刻（HH:MM，本地时间）
     "daily_briefing_time": "09:00",
     # 雷达频道（逗号或换行分隔）
-    "radar_channels": "",
+    "radar_channels": "hdhavenpd",
     # Telegram（与 MyMedia 现有 TG 设置共用一份；迁移时以 Tesee 机器人配置为准）
     "tg_allowed_user_ids": "",
     "tg_notify_enabled": "1",
@@ -106,8 +108,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "tg_notify_new_candidate": "1",
     "tg_notify_daily_briefing": "1",
     # 资源站账号（敏感项自动加密）
-    "hdhaven_username": "",
-    "hdhaven_password": "",
     "hdhaven_token": "",
     "hdhaven_app_id": "",
     "hdhaven_app_key": "",
@@ -119,11 +119,17 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "jying_username": "",
     "jying_password": "",
     "jying_token": "",
+    "re0_username": "",
+    "re0_password": "",
+    "re0_api_base": "https://re0.me",
+    "re0_direct_max_points": "0",
+    "re0_checkin_enabled": "1",
+    "re0_session": "",
+    "re0_bound_user": "",
     # 网盘登录态（p115_cookie 与秒传模块共用同一会话）
     "guangya_token": "",
     "guangya_refresh_token": "",
     "p115_cookie": "",
-    "p115_app_slot": "wechatmini",
     "p123_token": "",
     "p123_username": "",
     "p123_password": "",
@@ -156,7 +162,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "guangya_device_id": "",
     "guangya_smid": "",
     "guangya_phone": "",
-    # ---- 媒体发现与下载联动（app/mp）----
+    # ---- 下载整理工具 同类功能（app/mp）----
     # 发现：豆瓣热门榜单开关（失败降级只显示 TMDB）
     "mp_discover_douban_enabled": "1",
     # 字幕补全：OpenSubtitles 已实现（API Key 必填，下载需账号令牌故另有
@@ -180,6 +186,16 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "qb_archive_enabled": "0",
     "qb_archive_task_id": "0",
     "qb_poll_interval_sec": "60",
+    # PT 站点（NexusPHP）：站点 Cookie 经 secret 机制加密存储
+    # （键 pt_site_cookie_{id}，不在默认值表内）；保存路径为 qB 侧路径。
+    "pt_enabled": "1",
+    "pt_poll_interval_sec": "1800",
+    "pt_min_seeders": "1",
+    "pt_free_first": "1",
+    "pt_max_per_run": "3",
+    "pt_request_interval_sec": "1",
+    "pt_savepath_tv": "/downloads/tv",
+    "pt_savepath_movie": "/downloads/movies",
     # ---- 授权（app.license）----
     # 授权服务器地址（空 = 环境变量 TESEE_LICENSE_SERVER 或官方默认地址）
     "license_server": "",
@@ -200,6 +216,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "media_server_name": "Tesee",
     "media_server_id": "",
     "media_auto_scan_hours": "6",
+    # media_probe_enabled：ffprobe 媒体流探测（新条目懒探测+回填，
+    # 单并发限速；真实流优先 Emby 导入，探测补新入库条目）
+    "media_probe_enabled": "1",
     # media_image_size_mode：sized=TMDB 图片按展示尺寸落盘（海报
     # w500/背景 w1280/剧照 w300），导入重跑时超尺寸存量重下替换；
     # compact=省空间档（海报 w342/背景 w780/剧照 w185）；
@@ -211,19 +230,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "image_stats_cache": "",
     "image_webp_progress": "",
     "image_webp_stop": "0",
-    # ---- 归档触发（CloudDrive2 webhook 接管 既有归档工具 触发链）----
-    # cd2_webhook_forward_url：双跑期把 CD2 通知原样转发给 既有归档工具 的
-    # 地址（空=不转发）；cd2_webhook_token：校验 CD2 的 authorization
-    # 头（空=不校验，敏感键加密落库）；cd2_path_prefix_map：CD2 路径
-    # 前缀 -> Tesee 本地路径前缀的 JSON 映射（部署时以实测路径为准）。
-    "cd2_webhook_forward_url": "",
-    "cd2_webhook_token": "",
-    "cd2_path_prefix_map": (
-        '{"/115open": "/CloudNAS/115open", '
-        '"/光鸭云盘": "/CloudNAS/光鸭云盘"}'
-    ),
-    "cd2_webhook_last_at": "",
-    "cd2_webhook_last_tasks": "",
+    # ---- 归档触发 ----
     # ---- CD2 替代一期：光鸭 API 原生化 ----
     # media_scan_api_guangya / archive_api_guangya：光鸭库扫描与 GY
     # 归档是否走光鸭 API（关=回退挂载遍历/文件操作，双跑期对照用）；
@@ -305,15 +312,41 @@ def _to_storage(value: Any) -> str:
 class SettingsStore:
     """settings 表的访问层。"""
 
+    # 读缓存 TTL（秒）：设置页一次组装要读上百个键，逐键查库在
+    # 生产库上可达秒级；批量加载一次 + 本实例写入即时更新缓存。
+    _CACHE_TTL_SEC = 3.0
+
     def __init__(self, db: Database, cipher: CredentialCipher | None = None) -> None:
         self.db = db
         self.cipher = cipher
+        self._cache: dict[str, str] | None = None
+        self._cache_ts = 0.0
         self._ensure_session_secret()
 
     # -- 内部 ----------------------------------------------------------
+    def _load_cache(self) -> dict[str, str]:
+        now = time.monotonic()
+        if self._cache is not None and now - self._cache_ts < self._CACHE_TTL_SEC:
+            return self._cache
+        rows = self.db.query_all("SELECT key, value FROM settings")
+        self._cache = {
+            str(r["key"]): ("" if r["value"] is None else str(r["value"]))
+            for r in rows
+        }
+        self._cache_ts = now
+        return self._cache
+
+    def invalidate_cache(self) -> None:
+        self._cache = None
+        self._cache_ts = 0.0
+
     def _raw(self, key: str) -> str | None:
-        row = self.db.query_one("SELECT value FROM settings WHERE key=?", (key,))
-        return None if row is None else ("" if row["value"] is None else str(row["value"]))
+        try:
+            cache = self._load_cache()
+        except Exception:
+            row = self.db.query_one("SELECT value FROM settings WHERE key=?", (key,))
+            return None if row is None else ("" if row["value"] is None else str(row["value"]))
+        return cache.get(key)
 
     def _decrypt(self, raw: str) -> str:
         if self.cipher is not None:
@@ -329,6 +362,9 @@ class SettingsStore:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
             (key, text, now_iso()),
         )
+        if self._cache is not None:
+            self._cache[key] = text
+            self._cache_ts = time.monotonic()
 
     def _ensure_session_secret(self) -> None:
         """首次启动自动生成 session_secret 并落库；已存在则不动。"""
@@ -395,6 +431,9 @@ class SettingsStore:
     def delete(self, key: str) -> None:
         old = self.get(key, "")
         self.db.execute("DELETE FROM settings WHERE key=?", (key,))
+        if self._cache is not None:
+            self._cache.pop(key, None)
+            self._cache_ts = time.monotonic()
         self._audit(key, old, "")
 
     def is_set(self, key: str) -> bool:
@@ -426,13 +465,6 @@ class SettingsStore:
         raw = self.get(key, "")
         try:
             return int(float(raw)) if raw != "" else default
-        except (TypeError, ValueError):
-            return default
-
-    def get_float(self, key: str, default: float = 0.0) -> float:
-        raw = self.get(key, "")
-        try:
-            return float(raw) if raw != "" else default
         except (TypeError, ValueError):
             return default
 
@@ -477,19 +509,6 @@ class SettingsStore:
             else:
                 out[key] = "" if is_sensitive_key(key) else DEFAULT_SETTINGS.get(key, "")
         return out
-
-    def public_items(self) -> list[dict]:
-        """设置页用的条目列表：``{key, value(掩码后), sensitive, is_set}``。"""
-        public = self.all_public()
-        return [
-            {
-                "key": key,
-                "value": value,
-                "sensitive": is_sensitive_key(key),
-                "is_set": self.is_set(key),
-            }
-            for key, value in public.items()
-        ]
 
     # -- 快照（导入前备份 / 回滚） ----------------------------------------
     def snapshot_raw(self) -> dict[str, str]:

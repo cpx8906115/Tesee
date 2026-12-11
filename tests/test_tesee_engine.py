@@ -56,17 +56,17 @@ def _link_field(link, *names):
 def test_radar_parse_ids_and_dates():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "resourcepd")
+    posts = parse_channel_html(_load_fixture(), "hdhavenpd")
     assert [p.post_id for p in posts] == [101, 102, 103]
     assert posts[0].date == "2026-12-07T01:02:03+00:00"
     assert posts[0].views == "3.21K"
-    assert posts[0].url == "https://t.me/resourcepd/101"
+    assert posts[0].url == "https://t.me/hdhavenpd/101"
 
 
 def test_radar_parse_115_link_with_code():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "resourcepd")
+    posts = parse_channel_html(_load_fixture(), "hdhavenpd")
     links = posts[0].links
     assert links, "应解析出 115 链接"
     link = links[0]
@@ -80,7 +80,7 @@ def test_radar_parse_115_link_with_code():
 def test_radar_parse_anchor_href_and_123_code():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "resourcepd")
+    posts = parse_channel_html(_load_fixture(), "hdhavenpd")
     post = posts[1]
     assert "https://www.guangyapan.com/s/gAbc123Xy" in post.hrefs
     pans = [_link_field(l, "pan", "pan_type") for l in post.links]
@@ -94,7 +94,7 @@ def test_radar_parse_anchor_href_and_123_code():
 def test_radar_video_duration_time_trap_and_edited():
     from app.tesee.clients.radar import parse_channel_html
 
-    posts = parse_channel_html(_load_fixture(), "resourcepd")
+    posts = parse_channel_html(_load_fixture(), "hdhavenpd")
     post = posts[2]
     # 日期必须来自 .tgme_widget_message_date time[datetime]，不是视频时长 02:47
     assert post.date == "2026-12-07T03:04:05+00:00"
@@ -486,7 +486,7 @@ class _E2ESettings:
         self.values = {
             "search_interval_sec": "0",
             "guangya_target_dir": "来自：分享",
-            "radar_channels": "resourcepd",
+            "radar_channels": "hdhavenpd",
             "unlock_max_per_run": "12",
             "unlock_daily_max": "50",
         }
@@ -607,10 +607,76 @@ def test_radar_engine_end_to_end():
             assert summary["posts"] == 3, summary
             assert summary["transferred"] >= 1, summary
             assert p115.calls >= 1
-            assert models.get_radar_last_id(db, "resourcepd") == 103
+            assert models.get_radar_last_id(db, "hdhavenpd") == 103
             # 第二轮无新帖
             summary2 = await engine.run_radar_once()
             assert summary2["posts"] == 0
+
+    asyncio.run(_run())
+
+
+def test_radar_dead_channel_logs_once_per_day():
+    """无公开预览频道：当日只记一条警告，后续轮次直接跳过不抓取。"""
+    from app.tesee.engine.subs import SubsEngine
+    from app.tesee.engine.transfer import TransferEngine
+    from app.tesee.errors import ClientError
+
+    class DeadRadar:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch_new(self, channel, last_id):
+            self.calls += 1
+            raise ClientError(f"频道 {channel} 无公开预览", kind="invalid")
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            notes = []
+            radar = DeadRadar()
+            settings = _E2ESettings()
+            transfer = TransferEngine(db, settings, {}, notify=notes.append)
+            engine = SubsEngine(db, settings, {"radar": radar}, transfer,
+                                notify=notes.append)
+            logs = []
+            engine._log = lambda level, msg: logs.append((level, msg))
+            s1 = await engine.run_radar_once()
+            assert radar.calls == 1, radar.calls
+            assert len([1 for lv, m in logs if "雷达频道不可用" in m]) == 1, logs
+            assert not [1 for lv, m in logs if lv == "error"], logs
+            # 第二、三轮：当日 dead 标记生效，不再抓取、不再记日志
+            await engine.run_radar_once()
+            await engine.run_radar_once()
+            assert radar.calls == 1, radar.calls
+            assert len(logs) == 1, logs
+
+    asyncio.run(_run())
+
+
+def test_radar_network_error_logs_once_per_day():
+    """同一频道同一错误状态每天至多一条 ERROR。"""
+    from app.tesee.engine.subs import SubsEngine
+    from app.tesee.engine.transfer import TransferEngine
+    from app.tesee.errors import ClientError
+
+    class FlakyRadar:
+        async def fetch_new(self, channel, last_id):
+            raise ClientError("连接超时", kind="network")
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            notes = []
+            settings = _E2ESettings()
+            transfer = TransferEngine(db, settings, {}, notify=notes.append)
+            engine = SubsEngine(db, settings, {"radar": FlakyRadar()}, transfer,
+                                notify=notes.append)
+            logs = []
+            engine._log = lambda level, msg: logs.append((level, msg))
+            await engine.run_radar_once()
+            await engine.run_radar_once()
+            errors = [m for lv, m in logs if lv == "error" and "雷达抓取失败" in m]
+            assert len(errors) == 1, logs
 
     asyncio.run(_run())
 
@@ -627,25 +693,76 @@ def test_checkin_engine_end_to_end():
         async def checkin(self):
             from app.tesee.errors import ClientError
 
-            raise ClientError("积分资源站 接口待映射", kind="not_implemented")
+            raise ClientError("HDHaven 接口待映射", kind="not_implemented")
+
+    class FakeP115:
+        def __init__(self):
+            self.calls = 0
+
+        async def checkin(self):
+            self.calls += 1
+            return {"ok": True, "status": "ok", "points": 1, "total": 42,
+                    "continuous_day": 3, "message": "签到成功，连续 3 天"}
 
     async def _run():
         with tempfile.TemporaryDirectory() as tmp:
             db = _make_db(tmp)
             notes = []
+            p115 = FakeP115()
             engine = CheckinEngine(
-                db, _E2ESettings(), {"jying": FakeJying(), "hdhaven": FakeHDHaven()},
+                db, _E2ESettings(),
+                {"jying": FakeJying(), "hdhaven": FakeHDHaven(), "p115": p115},
                 notify=notes.append,
             )
             summary = await engine.run_once()
             assert summary["jying"]["ok"] is True
             assert summary["hdhaven"]["message"] == "待接口映射"
+            assert summary["p115"]["ok"] is True
+            assert summary["p115"]["points"] == 1
+            assert summary["p115"]["total"] == 42
+            assert p115.calls == 1
+            assert "115" in summary["text"] and "枫叶" in summary["text"]
             rows = models.list_checkins(db)
-            assert len(rows) == 2
-            # 第二轮：聚影已签到跳过，积分资源站 待映射不重复记
+            assert len(rows) == 3
+            p115_rows = [r for r in rows if r.site == "p115"]
+            assert len(p115_rows) == 1 and p115_rows[0].ok and p115_rows[0].points == 1
+            # 第二轮：聚影与 115 已签到跳过，HDHaven 待映射不重复记
             summary2 = await engine.run_once()
             assert summary2["jying"]["skipped"] is True
-            assert len(models.list_checkins(db)) == 2
+            assert summary2["p115"]["skipped"] is True
+            assert p115.calls == 1
+            assert len(models.list_checkins(db)) == 3
+
+    asyncio.run(_run())
+
+
+def test_checkin_engine_p115_disabled_skips_without_record():
+    from app.tesee import models
+    from app.tesee.engine.checkin import CheckinEngine
+
+    class FakeP115:
+        def __init__(self):
+            self.calls = 0
+
+        async def checkin(self):
+            self.calls += 1
+            return {"ok": True, "status": "ok", "points": 1, "total": 42,
+                    "message": "签到成功"}
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            notes = []
+            p115 = FakeP115()
+            settings = _E2ESettings({"p115_checkin_enabled": "0"})
+            engine = CheckinEngine(db, settings, {"p115": p115}, notify=notes.append)
+            summary = await engine.run_once()
+            assert summary["p115"]["skipped"] is True
+            assert p115.calls == 0
+            assert "115" not in summary["text"]
+            assert [r for r in models.list_checkins(db) if r.site == "p115"] == []
+            outcome = await engine.checkin_site("p115", force=True)
+            assert outcome["skipped"] is True and p115.calls == 0
 
     asyncio.run(_run())
 
@@ -663,3 +780,38 @@ if __name__ == "__main__":
                 failures += 1
                 print(f"FAIL {name}: {type(exc).__name__}: {exc}")
     sys.exit(1 if failures else 0)
+
+
+def test_radar_invalid_channel_marked_dead_and_skipped():
+    from app.tesee.clients.radar import make_error
+    from app.tesee.engine.subs import SubsEngine
+    from app.tesee.engine.transfer import TransferEngine
+
+    class DeadRadar:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch_new(self, channel, last_id):
+            self.calls += 1
+            raise make_error("invalid", f"频道 {channel} 无公开预览")
+
+    class _Settings(_E2ESettings):
+        def set(self, key, value):
+            self.values[key] = value
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            notes = []
+            radar = DeadRadar()
+            settings = _Settings()
+            transfer = TransferEngine(db, settings, {}, notify=notes.append)
+            engine = SubsEngine(db, settings, {"radar": radar}, transfer, notify=notes.append)
+            s1 = await engine.run_radar_once()
+            assert radar.calls == 1
+            assert any("当日跳过" in e for e in s1["errors"]), s1
+            s2 = await engine.run_radar_once()
+            assert radar.calls == 1, "当日已标记的死频道不应再请求"
+            assert s2["errors"] == []
+
+    asyncio.run(_run())

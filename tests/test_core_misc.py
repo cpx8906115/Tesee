@@ -104,7 +104,7 @@ def test_cipher_bad_token_raises():
 def test_settings_defaults_and_plain(tmp_path):
     db = Database(tmp_path / "t.db")
     settings = SettingsStore(db)
-    assert settings.get("ai_model") == ""
+    assert settings.get("ai_model") == "qwen4-max"
     assert settings.get("emby_url") == "http://127.0.0.1:8096"
     assert settings.get("nonexistent", "fallback") == "fallback"
     settings.set("ai_model", "other-model")

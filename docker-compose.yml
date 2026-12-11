@@ -1,77 +1,28 @@
-# Tesee 公开示例编排
-# 快速启动：docker compose up -d --build
-# 首次启动前可按需复制 .env.example 为 .env，调整 TZ / PUID / PGID。
-# 默认仅挂载应用数据与媒体目录，核心功能可直接启动；
-# 系统监控等高级挂载在下方以注释形式提供，默认关闭。
-
 services:
-  tesee:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: tesee:latest
-    # 也可直接使用 GHCR 预构建镜像（linux/amd64、linux/arm64）：
-    # 删除上面的 build 段，把 image 改为 ghcr.io/cpx8906115/tesee:latest
-    # （或指定版本如 :v1.0.0），其余配置不变。
-    container_name: tesee
+  mymedia:
+    build: .
+    container_name: Tesee
     restart: unless-stopped
     ports:
-      # 8120：管理界面；8131：Emby 反向代理（直链播放）；8140：自建媒体服务端
-      # 如仅经本机反向代理访问，可改为 "127.0.0.1:8120:8120" 等形式，
-      # 避免将管理界面直接暴露到不可信网络。
       - "8120:8120"
       - "8131:8131"
       - "8140:8140"
-    environment:
-      # 应用数据目录：数据库、secret.key 等均保存在此目录，
-      # 请定期备份，并确保 data/ 不被提交到版本库或公开分享。
-      MYMEDIA_DATA_DIR: /data
-      TZ: ${TZ:-Asia/Shanghai}
-      # 容器内应用进程的运行用户（非 root）；应与宿主机媒体目录的
-      # 属主一致，以便应用能写入 STRM 等文件。
-      PUID: ${PUID:-1000}
-      PGID: ${PGID:-1000}
-      # 可选系统面板参数（默认不设置；启用下方 hostdata 挂载时再开启）：
-      # TESEE_HOST_DATA_DIR: /hostdata
-      # TESEE_CPU_LIMIT_PCT: "80"
-      # TESEE_TUNNEL_METRICS_URL: http://127.0.0.1:20241/metrics
     volumes:
       - ./data:/data
-      # 媒体与云盘挂载目录：按宿主机实际路径修改左侧路径。
-      # 默认播放映射使用 /media/115 与 /media/guangya；若把云盘挂到
-      # 其他容器路径，请同步修改播放设置中的路径映射。
-      - ./media:/media
-      - ./cloud/115:/media/115
-      - ./cloud/guangya:/media/guangya
-      # ------------------------------------------------------------------
-      # 可选高级功能：系统监控挂载（默认关闭，启用前请评估风险）
-      #
-      # 以下挂载仅用于系统状态面板（宿主机存储、容器状态等展示）；
-      # 不启用时核心功能不受影响，面板对应项显示为不可用。
-      #
-      # 风险说明：
-      # - /:/hostroot:ro 会把宿主机整个文件系统只读暴露给容器，
-      #   容器内进程可读取宿主机任意文件（包括其他应用的配置与凭据）。
-      # - /srv/data:/hostdata:ro 会把该数据卷只读暴露给容器；左侧仅为
-      #   通用示例路径，请替换为自己的宿主机路径，并设置
-      #   TESEE_HOST_DATA_DIR=/hostdata。
-      # - docker.sock 即使以 :ro 方式挂载，仍可通过 Docker API
-      #   管理宿主机容器，实际权限等同宿主机 root，风险最高；
-      #   非 root 运行用户还需要额外的 socket 访问权限
-      #   （例如通过 group_add 加入宿主机 docker 组）。仅在完全
-      #   信任本应用且确有需要时启用。
-      #
-      # - /:/hostroot:ro
-      # - /srv/data:/hostdata:ro
-      # - /var/run/docker.sock:/var/run/docker.sock:ro
-      # ------------------------------------------------------------------
-    # 示例 CPU 上限（核数），按宿主机性能调整；删除此行则不限制。
-    cpus: 1.0
-    # 启动含后台调度延迟与首屏聚合，给足 start_period 避免误判 unhealthy。
+      - /vol1/1000/CloudNAS:/CloudNAS
+      - /vol1/1000/media:/media
+      # 系统情况面板：只读宿主机存储/提取进度与 Docker 容器状态
+      - /vol1:/hostvol1:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    cpus: 0.03
+    environment:
+      - MYMEDIA_DATA_DIR=/data
+      - TZ=Asia/Shanghai
+    # 启动含后台调度延迟与首屏聚合，给足 start_period 避免误判 unhealthy
     healthcheck:
-      test: ["CMD", "python3", "-c", "import socket; s=socket.socket(); s.settimeout(5); s.connect(('127.0.0.1',8120)); s.sendall(b'GET /healthz HTTP/1.0\\r\\n\\r\\n'); d=s.recv(64); raise SystemExit(0 if b'200' in d else 1)"]
-      interval: 60s
-      timeout: 20s
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8120/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 10s
       retries: 3
       start_period: 120s
     logging:

@@ -375,11 +375,13 @@ def test_gate_settings_persist_auto_unlock_zero(app, client, fake):
     page = client.get("/tesee/settings")
     assert page.status_code == 200
     assert "暂停" in page.text  # 门控暂停提示
-    # 设置中心重构后：旧追更设置页跳转 /settings#subs，TG token / TMDB key
-    # 与门控在同一设置中心页可编辑（不再只读展示）
-    assert 'name="tg_bot_token"' in page.text
-    assert 'name="tmdb_api_key"' in page.text
-    assert "设置中心" in page.text
+    # 设置整合后：旧追更设置页跳转 /tesee/subs/settings（追更设置真页面）；
+    # TG token / TMDB key 仍在设置中心页可编辑
+    assert "追更设置" in page.text
+    settings_page = client.get("/settings")
+    assert 'name="tg_bot_token"' in settings_page.text
+    assert 'name="tmdb_api_key"' in settings_page.text
+    assert "设置中心" in settings_page.text
 
     resp = client.post("/tesee/settings", data={
         "auto_unlock": "1", "unlock_daily_max": "20", "unlock_max_per_run": "3",
@@ -418,7 +420,7 @@ def test_accounts_page_reachable_and_links_p115(client, fake):
     do_setup(client)
     resp = client.get("/tesee/accounts")
     assert resp.status_code == 200
-    for text in ("光鸭", "115", "123", "积分资源站", "聚影"):
+    for text in ("光鸭", "115", "123", "HDHaven", "聚影"):
         assert text in resp.text
     assert 'href="/p115"' in resp.text
 
@@ -579,10 +581,27 @@ def test_unlocks_and_checkins_pages(app, client, fake):
 
     models.add_checkin(app.state.db, site="hdhaven", ok=True, points=5,
                        message="签到成功", total=312)
+    models.add_checkin(app.state.db, site="p115", ok=True, points=1,
+                       message="签到成功，连续 3 天", total=42)
     page = client.get("/tesee/checkins")
     assert page.status_code == 200
-    assert "hdhaven" in page.text
+    assert "HDHaven" in page.text
     assert "成功" in page.text
+    # 115 今日状态卡：已签到 + 枫叶 + 余额 + 立即签到按钮
+    assert "今日已签到" in page.text
+    assert "+1 枫叶" in page.text
+    assert "余额 42 枫叶" in page.text
+    assert 'action="/tesee/checkins/p115"' in page.text
+
+    async def _fake_p115_checkin(site, force=False):
+        assert site == "p115" and force is True
+        return {"site": "p115", "ok": True, "skipped": False,
+                "message": "签到成功，连续 4 天", "points": 2, "total": 44}
+
+    fake.checkin_engine.checkin_site = _fake_p115_checkin
+    resp = client.post("/tesee/checkins/p115", follow_redirects=False)
+    assert resp.status_code in (302, 303)
+    assert "checkins" in resp.headers["location"]
 
 
 # ---------------------------------------------------------------------------
@@ -602,7 +621,7 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
     assert "追更订阅" in resp.text
     assert "今日解锁" in resp.text
     assert "积分资源站 积分余额" in resp.text
-    assert "312" in resp.text  # 假 积分资源站 profile 积分
+    assert "312" in resp.text  # 假 HDHaven profile 积分
     assert "待转存" in resp.text
     assert "Tesee" in resp.text
     assert "MyMedia" not in resp.text
@@ -610,7 +629,7 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
 
 def test_dashboard_points_dash_when_unavailable(client, fake):
     do_setup(client)
-    # 未绑定 积分资源站：积分显示 —
+    # 未绑定 HDHaven：积分显示 —
     fake.clients["hdhaven"] = SimpleNamespace(
         status=lambda: _status(ok=False, configured=False, message="未绑定"))
     resp = client.get("/")

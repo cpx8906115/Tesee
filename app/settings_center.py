@@ -2,14 +2,16 @@
 
 分组（锚点）：
 - #security     账户与安全（管理员用户名 / 改密码）
-- #pan-accounts 网盘账号（115 扫码、光鸭短信/扫码、123、积分资源站 积分资源站、聚影）
+- #pan-accounts 网盘账号（115 扫码、光鸭短信/扫码、123、HDHaven 积分资源站、聚影）
 - #media        媒体服务（TMDB / Emby / AI / OpenSubtitles / 字幕与发现）
-- #media-server 媒体服务端（自建）（开关/端口/媒体库/媒体用户/Emby 数据迁移）
+- #media-server 媒体服务端（自建）（开关/端口/扫描/图片配置；库/用户/API Key 等管理在 /media-server 面板）
 - #downloader   下载器（qBittorrent）
 - #notify       通知（Telegram 机器人 + 分事件开关）
 - #playback     播放（UA 策略 / 直链缓存 / 直链失败通知）
-- #subs         订阅（解锁门控 / 每日简报 / 调度间隔 / 转存与评分）
 - #system       系统（调度总开关 / 轮询 / 日志级别）
+
+订阅设置在追更「追更设置」页（/tesee/subs/settings），PT 站点管理在
+PT 页「站点设置」（/pt/settings）；旧锚点 #subs / #pt-sites 由设置页 JS 跳转。
 
 纪律：
 - 所有保存走同一 SettingsStore，键名与历史完全一致，不改键名；
@@ -17,7 +19,7 @@
 - 门控语义不变：auto_unlock=0 或 unlock_daily_max / unlock_max_per_run 为 0 即暂停；
 - 网盘登录动作复用既有端点：115 扫码走 /p115/qr/*，光鸭/123 扫码与短信走
   /tesee/accounts/{pan}/qr/* 与 /sms/*，测试连接走 /tesee/accounts/{svc}/test，
-  积分资源站 绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
+  HDHaven 绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
 - 旧 POST /settings 与 POST /settings/password 保留兼容（旧表单/旧测试），
   语义与原主应用实现一致，保存后跳回对应分组锚点。
 """
@@ -41,6 +43,17 @@ from .config import DEFAULT_SETTINGS, audit_source_var, is_sensitive_key
 from .notify import TG_EVENT_KEYS, tg_event_enabled, tg_send
 
 logger = logging.getLogger("mymedia.settings_center")
+
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_background(coro: Any) -> asyncio.Task:
+    """启动后台任务并持有强引用，避免任务在完成前被 GC 回收而静默中断。"""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
 
 
 async def _audit_source_dep(request: Request) -> None:
@@ -254,6 +267,29 @@ def _redirect_anchor(anchor: str, msg: str | None = None, err: str | None = None
     return RedirectResponse(url, status_code=303)
 
 
+def _redirect_path(path: str, msg: str | None = None,
+                   err: str | None = None) -> RedirectResponse:
+    qs: dict[str, str] = {}
+    if msg:
+        qs["msg"] = msg
+    if err:
+        qs["err"] = err
+    url = path + (("?" + urlencode(qs)) if qs else "")
+    return RedirectResponse(url, status_code=303)
+
+
+def _redirect_panel(anchor: str, msg: str | None = None,
+                    err: str | None = None) -> RedirectResponse:
+    """媒体管理操作完成后回媒体服务端面板（管理功能唯一入口）。"""
+    qs: dict[str, str] = {}
+    if msg:
+        qs["msg"] = msg
+    if err:
+        qs["err"] = err
+    url = "/media-server" + (("?" + urlencode(qs)) if qs else "") + f"#{anchor}"
+    return RedirectResponse(url, status_code=303)
+
+
 def _current_session_id(request: Request) -> str:
     from .security import parse_session_payload
 
@@ -354,6 +390,8 @@ def _subs_view(settings: Any) -> dict[str, Any]:
             settings, "radar_poll_interval_sec", "radar_interval_sec", default_sec=1200),
         "checkin_time": f"{sget_int(settings, 'checkin_hour', 6):02d}:{sget_int(settings, 'checkin_minute', 13):02d}",
         "checkin_enabled": sget_bool(settings, "checkin_enabled", True),
+        "p115_checkin_enabled": sget_bool(settings, "p115_checkin_enabled", True),
+        "re0_checkin_enabled": sget_bool(settings, "re0_checkin_enabled", True),
         "guangya_target_dir": sget(settings, "guangya_target_dir", "来自：分享"),
         "guangya_offline_dir": sget(settings, "guangya_offline_dir", "来自：离线"),
         "p115_target_dir": sget(settings, "p115_target_dir", "MyHaven"),
@@ -368,7 +406,7 @@ def _subs_view(settings: Any) -> dict[str, Any]:
         "candidate_score_weight_subtitle": sget(settings, "candidate_score_weight_subtitle", "20"),
         "candidate_score_weight_size": sget(settings, "candidate_score_weight_size", "15"),
         "candidate_score_weight_source": sget(settings, "candidate_score_weight_source", "25"),
-        "candidate_source_priority": sget(settings, "candidate_source_priority", "hdhaven,jying,radar"),
+        "candidate_source_priority": sget(settings, "candidate_source_priority", "hdhaven,re0,jying,radar"),
         "daily_briefing_time": sget(settings, "daily_briefing_time", "09:00") or "09:00",
     }
     s["unlock_paused"] = (not s["auto_unlock"] or s["unlock_daily_max"] <= 0
@@ -377,7 +415,7 @@ def _subs_view(settings: Any) -> dict[str, Any]:
 
 
 def _hdhaven_view(request: Request, settings: Any) -> dict[str, Any]:
-    """积分资源站 只读状态（不发网络请求；探活走「测试连接」）。"""
+    """HDHaven 只读状态（不发网络请求；探活走「测试连接」）。"""
     has_token = is_set(settings, "hdhaven_access_token") or is_set(settings, "hdhaven_token")
     has_app = bool(sget(settings, "hdhaven_app_id", "").strip())
     bound_user = sget(settings, "hdhaven_bound_user", "")
@@ -389,11 +427,11 @@ def _hdhaven_view(request: Request, settings: Any) -> dict[str, Any]:
     except Exception:
         points = None
     if has_token:
-        label, badge, message = "已绑定", "ok", "积分资源站 访问令牌已保存"
+        label, badge, message = "已绑定", "ok", "HDHaven 访问令牌已保存"
     elif has_app:
-        label, badge, message = "待授权", "warn", "应用已填写，点「绑定 积分资源站」完成授权"
+        label, badge, message = "待授权", "warn", "应用已填写，点「绑定 HDHaven」完成授权"
     else:
-        label, badge, message = "未配置", "muted", "尚未填写 积分资源站 应用"
+        label, badge, message = "未配置", "muted", "尚未填写 HDHaven 应用"
     return {"ok": has_token, "configured": has_token or has_app, "label": label,
             "badge": badge, "message": message, "bound_user": bound_user, "points": points}
 
@@ -966,7 +1004,7 @@ def ms_query_items(db: Any, library_id: Any = None, parent_id: Any = None,
             params.append(item_type)
         where_sql = " AND ".join(where)
         total_row = db.query_one(
-            f"SELECT COUNT(*) AS c FROM ms_items"
+            "SELECT COUNT(*) AS c FROM ms_items"
             + (f" WHERE {where_sql}" if where_sql else ""), tuple(params))
         total = int(total_row["c"]) if total_row else 0
         sql = "SELECT * FROM ms_items" + (f" WHERE {where_sql}" if where_sql else "")
@@ -1087,15 +1125,15 @@ def compute_completeness(settings: Any, pan: dict[str, Any] | None = None) -> di
         "归档 AI 识别与助手需要 AI 接口")
     add("opensubtitles", "OpenSubtitles API Key", "media", False,
         is_set(settings, "opensubtitles_api_key"), "字幕补全需要 OpenSubtitles 凭据")
-    add("hdhaven", "积分资源站 积分资源站 绑定", "pan-accounts", False,
+    add("hdhaven", "积分资源站 HDHaven 绑定", "pan-accounts", False,
         is_set(settings, "hdhaven_access_token") or is_set(settings, "hdhaven_token"),
-        "订阅解锁与签到依赖 积分资源站 授权")
+        "订阅解锁与签到依赖 HDHaven 授权")
     add("jying", "聚影登录", "pan-accounts", False, is_set(settings, "jying_token"),
         "聚影资源解锁与签到需要登录 Token")
     tg_done = is_set(settings, "tg_bot_token") and bool(sget(settings, "tg_chat_id", "").strip())
     add("tg", "Telegram 通知", "notify", False, tg_done,
         "Bot Token 与 Chat ID 齐备后才能收到通知")
-    add("unlock", "自动解锁门控", "subs", False, not _subs_view(settings)["unlock_paused"],
+    add("unlock", "自动解锁门控", "/tesee/subs/settings", False, not _subs_view(settings)["unlock_paused"],
         "门控暂停时只通知不解锁（自动解锁关闭或上限为 0）")
     qb_done = bool(sget(settings, "qb_username", "").strip()) or is_set(settings, "qb_password")
     add("qb", "qBittorrent 账号", "downloader", False, qb_done,
@@ -1157,6 +1195,7 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "radar_poll_interval_sec": (60, 604800), "radar_interval_sec": (60, 604800),
     "tg_poll_interval_sec": (1, 3600), "checkin_hour": (0, 23), "checkin_minute": (0, 59),
     "hdhaven_daily_max": (1, 100000), "hdhaven_direct_max_points": (0, 100000),
+    "re0_direct_max_points": (0, 100000),
     "subtitle_daily_max": (0, 10000),
     "subtitle_auto_hour": (0, 23), "qb_poll_interval_sec": (30, 86400),
     "qb_archive_task_id": (0, 10 ** 9), "log_retention_days": (0, 3650),
@@ -1176,7 +1215,7 @@ _ENUM_VALUES: dict[str, tuple[str, ...]] = {
     "subtitle_provider": ("opensubtitles", "shooter"),
 }
 _BOOL_KEYS = frozenset({
-    "auto_unlock", "checkin_enabled", "tesee_scheduler_enabled", "scheduler_autostart",
+    "auto_unlock", "checkin_enabled", "p115_checkin_enabled", "re0_checkin_enabled", "tesee_scheduler_enabled", "scheduler_autostart",
     "tg_notify_enabled", "subtitle_auto_enabled", "mp_discover_douban_enabled",
     "qb_archive_enabled", "prefetch_next_episode",
 } | set(TG_EVENT_KEYS.values()))
@@ -1442,6 +1481,13 @@ async def settings_rollback(request: Request):
 
 @router.get("/settings")
 async def settings_center_page(request: Request):
+    # 上下文组装含数百次同步 DB/settings 读取：放线程池执行，
+    # 不阻塞事件循环（/healthz 与播放路径不受设置页拖累）
+    context = await asyncio.to_thread(_settings_page_context, request)
+    return _render(request, "settings.html", **context)
+
+
+def _settings_page_context(request: Request) -> dict[str, Any]:
     settings = _settings(request)
     pan = drive_account_statuses(settings)
     secret_keys = (
@@ -1465,22 +1511,11 @@ async def settings_center_page(request: Request):
             if _snap else None)
     except Exception:
         settings_audit, latest_snapshot = [], None
-    # 性能小面板 / 备份区（系统）
-    try:
-        from .perf import perf_summary
-
-        perf_view = perf_summary(
-            _db(request), getattr(request.app.state, "perf_metrics", None))
-    except Exception:
-        perf_view = {"requests_1h": 0, "avg_ms": None, "slow_1h": 0, "slow_top10": []}
-    try:
-        from .backup import list_backups
-
-        backups_view = list_backups(request.app.state.data_dir)
-    except Exception:
-        backups_view = []
-    return _render(
-        request, "settings.html",
+    # 性能小面板 / 备份区（系统）：60 秒缓存，避免每次打开设置页
+    # 都重算慢请求聚合与备份目录扫描
+    perf_view = _cached_view(request, "settings_perf", 60.0, lambda: _perf_view(request))
+    backups_view = _cached_view(request, "settings_backups", 60.0, lambda: _backups_view(request))
+    return dict(
         completeness=compute_completeness(settings, pan),
         settings_audit=settings_audit,
         latest_snapshot=latest_snapshot,
@@ -1545,7 +1580,7 @@ async def settings_center_page(request: Request):
         tg_notify_fail_302=tg_event_enabled(settings, "fail_302"),
         # 媒体服务端（自建）
         **_media_server_view(request, settings),
-        # 归档触发（CloudDrive2 webhook / 轮询）
+        # 归档触发（轮询）
         **_archive_trigger_view(request, settings),
         # 下载暂存上云（CD2 替代三期）
         **_staging_view(request, settings),
@@ -1556,8 +1591,6 @@ async def settings_center_page(request: Request):
         drive_min_interval_sec=sget(settings, "drive_min_interval_sec", "0.35"),
         prefetch_next_episode=sget_bool(settings, "prefetch_next_episode", True),
         redia_ready=redia_runtime is not None,
-        # 订阅
-        s=_subs_view(settings),
         # 授权
         license_status=_license_status_view(request),
         feature_labels=_license_feature_labels(),
@@ -1581,8 +1614,49 @@ async def settings_center_page(request: Request):
 # 媒体服务端（自建）：分组视图与保存端点（/settings/media-server/*）
 # ---------------------------------------------------------------------------
 
+def _cached_view(request: Request, key: str, ttl: float, factory: Any) -> Any:
+    """app.state 上的短 TTL 视图缓存（设置页重算项共用）。"""
+    import time as _time
+
+    store = getattr(request.app.state, "_view_cache", None)
+    if store is None:
+        store = request.app.state._view_cache = {}
+    now = _time.monotonic()
+    hit = store.get(key)
+    if hit is not None and now - hit[0] < ttl:
+        return hit[1]
+    value = factory()
+    store[key] = (now, value)
+    return value
+
+
+def _perf_view(request: Request) -> dict[str, Any]:
+    try:
+        from .perf import perf_summary
+
+        return perf_summary(
+            _db(request), getattr(request.app.state, "perf_metrics", None))
+    except Exception:
+        return {"requests_1h": 0, "avg_ms": None, "slow_1h": 0, "slow_top10": []}
+
+
+def _backups_view(request: Request) -> list:
+    try:
+        from .backup import list_backups
+
+        return list_backups(request.app.state.data_dir)
+    except Exception:
+        return []
+
+
 def _cleanup_view(request: Request, settings: Any) -> list[dict[str, Any]]:
-    """日志与数据清理小节视图：每项将删行数/字节预览。"""
+    """日志与数据清理小节视图：每项将删行数/字节预览（60 秒缓存）。"""
+    return _cached_view(
+        request, "settings_cleanup", 60.0,
+        lambda: _cleanup_view_uncached(request, settings))
+
+
+def _cleanup_view_uncached(request: Request, settings: Any) -> list[dict[str, Any]]:
     from .maintenance import cleanup_inventory
     from .mediaserver.image_maint import human_bytes
 
@@ -1808,86 +1882,18 @@ def _ms_auto_scan_result_text(settings: Any) -> str:
 
 
 def _media_server_view(request: Request, settings: Any) -> dict[str, Any]:
-    db = _db(request)
+    """媒体服务端配置视图（设置中心只管服务配置；库/用户/API Key/
+    图片维护/导入/对照等管理功能统一在 /media-server 面板）。"""
     runtime = _ms_runtime(request)
     scan_view = _ms_scan_status_view(runtime)
-    libraries: list[dict[str, Any]] = []
-    users: list[dict[str, Any]] = []
-    api_keys: list[dict[str, Any]] = []
-    ms_error = ""
-    try:
-        for lib in ms_list_libraries(db):
-            lib_id = lib.get("id")
-            roots = db.ms_library_roots(lib) \
-                if hasattr(db, "ms_library_roots") else [
-                    str(lib.get("path") or "")]
-            coverage = {}
-            if hasattr(db, "ms_library_root_coverage"):
-                try:
-                    coverage = db.ms_library_root_coverage(int(lib_id))
-                except Exception:
-                    coverage = {}
-            libraries.append({
-                **lib,
-                "lib_type": str(lib.get("lib_type") or lib.get("type")
-                                or lib.get("collection_type") or "mixed"),
-                "root_paths": roots,
-                "root_paths_text": "\n".join(roots),
-                "uncovered_count": int(coverage.get("uncovered") or 0),
-                "item_count": (lib.get("item_count")
-                               if lib.get("item_count") is not None
-                               else ms_library_item_count(db, lib_id)),
-                "scan_status": scan_view.get(str(lib_id)) or "",
-            })
-        for user in ms_list_users(db):
-            users.append({
-                "id": user.get("id"),
-                "name": str(user.get("name") or user.get("username") or ""),
-                "is_admin": bool(user.get("is_admin")),
-                "has_password": bool(user.get("password_hash")
-                                     or user.get("has_password")),
-            })
-        for key in ms_list_api_keys(db):
-            api_keys.append({
-                "id": key.get("id"),
-                "name": str(key.get("name") or ""),
-                "created_at": str(key.get("created_at") or ""),
-                "last_used_at": str(key.get("last_used_at") or ""),
-                "revoked": bool(key.get("revoked")),
-            })
-    except Exception as exc:
-        ms_error = f"媒体服务端数据读取失败：{exc}"
-        logger.exception("媒体服务端设置视图构建失败")
-    import_state = getattr(request.app.state, "ms_import_state", None) or {}
-    # 新生成的 API Key 明文只显示一次：取出后立即清除暂存
-    new_api_key = getattr(request.app.state, "ms_new_api_key", None)
-    if new_api_key is not None:
-        request.app.state.ms_new_api_key = None
     auto_scan_hours = sget_int(settings, "media_auto_scan_hours", 6)
     if auto_scan_hours not in MS_AUTO_SCAN_CHOICES:
         auto_scan_hours = 6
-    people_status: dict[str, Any] = {}
-    status_fn = getattr(runtime, "people_backfill_status", None) \
-        if runtime is not None else None
-    if callable(status_fn):
-        try:
-            people_status = status_fn() or {}
-        except Exception:
-            people_status = {}
-    elif hasattr(db, "ms_people_stats"):
-        try:
-            people_status = db.ms_people_stats() or {}
-        except Exception:
-            people_status = {}
-    people_text = ""
-    if people_status:
-        people_text = (
-            f"作品 {people_status.get('works', 0)} 部"
-            f" · 已拉取 {people_status.get('fetched', 0)}"
-            f" · 待拉取 {people_status.get('pending', 0)}"
-            f" · 人物 {people_status.get('people', 0)} 位"
-            f" · 链接 {people_status.get('links', 0)} 条"
-            + (" · 回填运行中" if people_status.get("running") else ""))
+    size_mode = sget(settings, "media_image_size_mode", "sized").strip().lower()
+    if size_mode not in ("sized", "compact", "original"):
+        size_mode = "sized"
+    from .mediaserver.tmdb_meta import webp_supported
+
     return {
         "ms_enabled": sget_bool(settings, "media_server_enabled", True),
         "ms_port": sget_int(settings, "media_server_port", 8140),
@@ -1897,26 +1903,35 @@ def _media_server_view(request: Request, settings: Any) -> dict[str, Any]:
         "ms_runtime_port": getattr(runtime, "port", None) if runtime else None,
         "ms_scan_status_all": scan_view.get("_all", ""),
         "ms_auto_scan_hours": auto_scan_hours,
-        "ms_image_size_mode": (
-            sget(settings, "media_image_size_mode", "sized")
-            .strip().lower()
-            if sget(settings, "media_image_size_mode", "sized")
-            .strip().lower() in ("sized", "compact", "original")
-            else "sized"),
-        "ms_image_webp": sget_bool(settings, "media_image_webp", True),
-        **_ms_image_maint_view(request, settings),
         "ms_auto_scan_choices": MS_AUTO_SCAN_CHOICES,
         "ms_auto_scan_last": _ms_auto_scan_result_text(settings),
         "ms_auto_scan_next_at": sget(settings, "media_auto_scan_next_at", ""),
-        "ms_people_status": people_status,
-        "ms_people_status_text": people_text,
-        "ms_api_keys": api_keys,
-        "ms_new_api_key": new_api_key,
-        "ms_libraries": libraries,
-        "ms_users": users,
+        "ms_image_size_mode": size_mode,
+        "ms_image_webp": sget_bool(settings, "media_image_webp", True),
+        "ms_webp_supported": webp_supported(),
+        "ms_scan_api_guangya": sget_bool(settings, "media_scan_api_guangya", True),
+        "ms_guangya_mount_prefix": sget(
+            settings, "media_guangya_mount_prefix", "/media/光鸭云盘")
+        or "/media/光鸭云盘",
+        "ms_scan_api_115": sget_bool(settings, "media_scan_api_115", True),
+        "ms_p115_mount_prefix": sget(
+            settings, "media_p115_mount_prefix", "/media/115open")
+        or "/media/115open",
+        "ms_error": "",
+    }
+
+
+def media_panel_extra_view(request: Request, settings: Any) -> dict[str, Any]:
+    """媒体服务端面板附加视图：库类型、图片维护明细、Emby 导入与对照校验。
+
+    管理功能统一在 /media-server 面板呈现，本函数供面板组装上下文；
+    底层状态仍存 app.state / settings，与原设置页小节同口径。
+    """
+    import_state = getattr(request.app.state, "ms_import_state", None) or {}
+    return {
+        **_ms_image_maint_view(request, settings),
         "ms_lib_types": MS_LIB_TYPES,
         "ms_lib_type_labels": MS_LIB_TYPE_LABELS,
-        "ms_error": ms_error,
         "ms_import_running": bool(import_state.get("running")),
         "ms_import_report": _ms_import_report_view(
             getattr(request.app.state, "ms_import_report", None)),
@@ -1926,16 +1941,14 @@ def _media_server_view(request: Request, settings: Any) -> dict[str, Any]:
         "ms_import_metadata_dir": str(import_state.get("metadata_dir")
                                       or "/data/emby-import/metadata"),
         "ms_import_target_user": str(import_state.get("target_user") or ""),
-        "ms_scan_api_guangya": sget_bool(
-            settings, "media_scan_api_guangya", True),
-        "ms_guangya_mount_prefix": sget(
-            settings, "media_guangya_mount_prefix", "/media/光鸭云盘")
-        or "/media/光鸭云盘",
-        "ms_scan_api_115": sget_bool(
-            settings, "media_scan_api_115", True),
-        "ms_p115_mount_prefix": sget(
-            settings, "media_p115_mount_prefix", "/media/115open")
-        or "/media/115open",
+        "ms_compare_running": bool(
+            (getattr(request.app.state, "ms_compare_state", None)
+             or {}).get("running")),
+        "ms_compare_report": getattr(
+            request.app.state, "ms_compare_report", None),
+        "ms_compare_last_at": sget(settings, "guangya_compare_last_at", ""),
+        "ms_compare_last_result": sget(
+            settings, "guangya_compare_last_result", ""),
         "ms_p115_compare_running": bool(
             (getattr(request.app.state, "ms_p115_compare_state", None)
              or {}).get("running")),
@@ -1945,15 +1958,6 @@ def _media_server_view(request: Request, settings: Any) -> dict[str, Any]:
             settings, "p115_compare_last_at", ""),
         "ms_p115_compare_last_result": sget(
             settings, "p115_compare_last_result", ""),
-        "ms_compare_running": bool(
-            (getattr(request.app.state, "ms_compare_state", None)
-             or {}).get("running")),
-        "ms_compare_report": getattr(
-            request.app.state, "ms_compare_report", None),
-        "ms_compare_last_at": sget(
-            settings, "guangya_compare_last_at", ""),
-        "ms_compare_last_result": sget(
-            settings, "guangya_compare_last_result", ""),
     }
 
 
@@ -2106,9 +2110,9 @@ async def settings_ms_images_scan(request: Request):
             request.app.state.data_dir, settings)
     except Exception as exc:
         logger.exception("孤儿图片扫描失败")
-        return _redirect_anchor("media-server", err=f"扫描失败：{exc}")
-    return _redirect_anchor(
-        "media-server",
+        return _redirect_panel("images", err=f"扫描失败：{exc}")
+    return _redirect_panel(
+        "images",
         msg=f"扫描完成：共 {stats.get('total_files', 0)} 张图片"
             f"（{human_bytes(int(stats.get('total_bytes') or 0))}），"
             f"孤儿 {stats.get('orphan_files', 0)} 张"
@@ -2133,13 +2137,13 @@ async def settings_ms_images_delete_orphans(request: Request):
             request.app.state.data_dir, settings)
     except Exception as exc:
         logger.exception("孤儿图片删除失败")
-        return _redirect_anchor("media-server", err=f"删除失败：{exc}")
+        return _redirect_panel("images", err=f"删除失败：{exc}")
     msg = (f"已删除孤儿图片 {result['deleted']} 张，回收 "
            f"{human_bytes(int(result['bytes_reclaimed']))}；"
            f"删除清单已存 {Path(str(result['manifest'])).name}")
     if result["failed"]:
         msg += f"；{len(result['failed'])} 张删除失败已跳过（见清单）"
-    return _redirect_anchor("media-server", msg=msg)
+    return _redirect_panel("images", msg=msg)
 
 
 @router.post("/settings/media-server/images/webp/start")
@@ -2152,12 +2156,12 @@ async def settings_ms_images_webp_start(request: Request):
 
     settings = _settings(request)
     if not webp_supported():
-        return _redirect_anchor(
-            "media-server",
+        return _redirect_panel(
+            "images",
             err="Pillow 无 WebP 支持，批量转换不可用（新下载亦降级）")
     existing = getattr(request.app.state, "image_webp_task", None)
     if existing is not None and not existing.done():
-        return _redirect_anchor("media-server", msg="WebP 批量转换已在运行")
+        return _redirect_panel("images", msg="WebP 批量转换已在运行")
     sset(settings, "image_webp_stop", "0")
 
     async def _run() -> None:
@@ -2168,9 +2172,9 @@ async def settings_ms_images_webp_start(request: Request):
         except Exception:
             logger.exception("WebP 批量转换失败")
 
-    request.app.state.image_webp_task = asyncio.create_task(_run())
-    return _redirect_anchor(
-        "media-server",
+    request.app.state.image_webp_task = _spawn_background(_run())
+    return _redirect_panel(
+        "images",
         msg="WebP 批量转换已启动：先抽样测收益，再逐张转换"
             "（转后更小才替换），进度见下方小节")
 
@@ -2178,8 +2182,8 @@ async def settings_ms_images_webp_start(request: Request):
 @router.post("/settings/media-server/images/webp/stop")
 async def settings_ms_images_webp_stop(request: Request):
     sset(_settings(request), "image_webp_stop", "1")
-    return _redirect_anchor(
-        "media-server", msg="已请求停止 WebP 转换（当前文件处理完后停）")
+    return _redirect_panel(
+        "images", msg="已请求停止 WebP 转换（当前文件处理完后停）")
 
 
 @router.post("/settings/system/cleanup")
@@ -2307,18 +2311,18 @@ async def settings_media_server_library_create(request: Request):
     form = await request.form()
     data, err = _ms_library_form(form)
     if err:
-        return _redirect_anchor("media-server", err=err)
+        return _redirect_panel("libraries", err=err)
     try:
         ms_create_library(_db(request), data or {})
     except Exception as exc:
         logger.exception("媒体库创建失败")
-        return _redirect_anchor("media-server", err=f"媒体库创建失败：{exc}")
+        return _redirect_panel("libraries", err=f"媒体库创建失败：{exc}")
     warnings = await _ms_root_warnings(
         request, list((data or {}).get("root_paths") or []))
     msg = "媒体库已添加，可点「立即扫描」入库"
     if warnings:
         msg += "；注意：" + "；".join(warnings)
-    return _redirect_anchor("media-server", msg=msg)
+    return _redirect_panel("libraries", msg=msg)
 
 
 @router.post("/settings/media-server/libraries/{library_id}/update")
@@ -2326,18 +2330,18 @@ async def settings_media_server_library_update(request: Request, library_id: int
     form = await request.form()
     data, err = _ms_library_form(form)
     if err:
-        return _redirect_anchor("media-server", err=err)
+        return _redirect_panel("libraries", err=err)
     try:
         ms_update_library(_db(request), library_id, data or {})
     except Exception as exc:
         logger.exception("媒体库更新失败")
-        return _redirect_anchor("media-server", err=f"媒体库更新失败：{exc}")
+        return _redirect_panel("libraries", err=f"媒体库更新失败：{exc}")
     warnings = await _ms_root_warnings(
         request, list((data or {}).get("root_paths") or []))
     msg = "媒体库已更新"
     if warnings:
         msg += "；注意：" + "；".join(warnings)
-    return _redirect_anchor("media-server", msg=msg)
+    return _redirect_panel("libraries", msg=msg)
 
 
 @router.post("/settings/media-server/libraries/{library_id}/delete")
@@ -2346,16 +2350,16 @@ async def settings_media_server_library_delete(request: Request, library_id: int
         ms_delete_library(_db(request), library_id)
     except Exception as exc:
         logger.exception("媒体库删除失败")
-        return _redirect_anchor("media-server", err=f"媒体库删除失败：{exc}")
-    return _redirect_anchor("media-server", msg="媒体库已删除")
+        return _redirect_panel("libraries", err=f"媒体库删除失败：{exc}")
+    return _redirect_panel("libraries", msg="媒体库已删除")
 
 
 @router.post("/settings/media-server/libraries/{library_id}/scan")
 async def settings_media_server_library_scan(request: Request, library_id: int):
     runtime = _ms_runtime(request)
     if runtime is None:
-        return _redirect_anchor(
-            "media-server",
+        return _redirect_panel(
+            "libraries",
             err="媒体服务端运行时未就绪，无法扫描（请确认已启用并重启 Tesee）")
     try:
         result = runtime.scan_library_async(library_id)
@@ -2363,14 +2367,14 @@ async def settings_media_server_library_scan(request: Request, library_id: int):
             result = await result
     except Exception as exc:
         logger.exception("媒体库扫描启动失败")
-        return _redirect_anchor("media-server", err=f"扫描启动失败：{exc}")
+        return _redirect_panel("libraries", err=f"扫描启动失败：{exc}")
     if isinstance(result, dict) and result.get("status") == "already_running":
-        return _redirect_anchor(
-            "media-server",
+        return _redirect_panel(
+            "libraries",
             msg="该媒体库正在扫描中，已排队：当前扫描结束后自动补跑一次"
                 "（进度见扫描状态，刷新页面查看）")
-    return _redirect_anchor(
-        "media-server", msg="扫描已启动，进度见各媒体库的扫描状态（刷新页面查看）")
+    return _redirect_panel(
+        "libraries", msg="扫描已启动，进度见各媒体库的扫描状态（刷新页面查看）")
 
 
 @router.post("/settings/media-server/people-backfill")
@@ -2379,21 +2383,21 @@ async def settings_media_server_people_backfill(request: Request):
     starter = getattr(runtime, "start_people_backfill", None) \
         if runtime is not None else None
     if not callable(starter):
-        return _redirect_anchor(
-            "media-server",
+        return _redirect_panel(
+            "people",
             err="媒体服务端运行时未就绪，无法启动演职员回填")
     try:
         started = starter()
     except Exception as exc:
         logger.exception("演职员回填启动失败")
-        return _redirect_anchor(
-            "media-server", err=f"演职员回填启动失败：{exc}")
+        return _redirect_panel(
+            "people", err=f"演职员回填启动失败：{exc}")
     if started:
-        return _redirect_anchor(
-            "media-server",
+        return _redirect_panel(
+            "people",
             msg="演职员回填已启动，进度见下方回填状态（刷新页面查看）")
-    return _redirect_anchor(
-        "media-server", msg="演职员回填正在运行中，进度见下方回填状态")
+    return _redirect_panel(
+        "people", msg="演职员回填正在运行中，进度见下方回填状态")
 
 
 @router.post("/settings/media-server/users")
@@ -2402,9 +2406,9 @@ async def settings_media_server_user_create(request: Request):
     name = str(form.get("name") or form.get("username") or "").strip()
     password = str(form.get("password") or "")
     if not name:
-        return _redirect_anchor("media-server", err="媒体用户名不能为空")
+        return _redirect_panel("users", err="媒体用户名不能为空")
     if len(password) < 4:
-        return _redirect_anchor("media-server", err="媒体用户密码至少 4 位")
+        return _redirect_panel("users", err="媒体用户密码至少 4 位")
     try:
         password_hash = await asyncio.to_thread(hash_password, password)
         ms_create_user(_db(request), {
@@ -2412,8 +2416,8 @@ async def settings_media_server_user_create(request: Request):
         })
     except Exception as exc:
         logger.exception("媒体用户创建失败")
-        return _redirect_anchor("media-server", err=f"媒体用户创建失败：{exc}")
-    return _redirect_anchor("media-server", msg="媒体用户已添加")
+        return _redirect_panel("users", err=f"媒体用户创建失败：{exc}")
+    return _redirect_panel("users", msg="媒体用户已添加")
 
 
 @router.post("/settings/media-server/users/{user_id}/password")
@@ -2421,14 +2425,14 @@ async def settings_media_server_user_password(request: Request, user_id: int):
     form = await request.form()
     password = str(form.get("password") or "")
     if len(password) < 4:
-        return _redirect_anchor("media-server", err="新密码至少 4 位")
+        return _redirect_panel("users", err="新密码至少 4 位")
     try:
         password_hash = await asyncio.to_thread(hash_password, password)
         ms_update_user(_db(request), user_id, {"password_hash": password_hash})
     except Exception as exc:
         logger.exception("媒体用户改密失败")
-        return _redirect_anchor("media-server", err=f"改密失败：{exc}")
-    return _redirect_anchor("media-server", msg="媒体用户密码已更新")
+        return _redirect_panel("users", err=f"改密失败：{exc}")
+    return _redirect_panel("users", msg="媒体用户密码已更新")
 
 
 @router.post("/settings/media-server/users/{user_id}/delete")
@@ -2437,8 +2441,8 @@ async def settings_media_server_user_delete(request: Request, user_id: int):
         ms_delete_user(_db(request), user_id)
     except Exception as exc:
         logger.exception("媒体用户删除失败")
-        return _redirect_anchor("media-server", err=f"媒体用户删除失败：{exc}")
-    return _redirect_anchor("media-server", msg="媒体用户已删除")
+        return _redirect_panel("users", err=f"媒体用户删除失败：{exc}")
+    return _redirect_panel("users", msg="媒体用户已删除")
 
 
 @router.post("/settings/media-server/api-keys")
@@ -2446,16 +2450,16 @@ async def settings_media_server_api_key_create(request: Request):
     form = await request.form()
     name = str(form.get("name") or "").strip()
     if not name:
-        return _redirect_anchor("media-server", err="API Key 名称不能为空")
+        return _redirect_panel("users", err="API Key 名称不能为空")
     try:
         _key_id, raw_key = ms_create_api_key(_db(request), name)
     except Exception as exc:
         logger.exception("API Key 生成失败")
-        return _redirect_anchor("media-server", err=f"API Key 生成失败：{exc}")
+        return _redirect_panel("users", err=f"API Key 生成失败：{exc}")
     # 明文只暂存于内存供下一次设置页渲染显示一次，绝不落库/写日志/进 URL
     request.app.state.ms_new_api_key = {"name": name, "key": raw_key}
-    return _redirect_anchor(
-        "media-server", msg="API Key 已生成，明文仅显示一次，请立即复制保存")
+    return _redirect_panel(
+        "users", msg="API Key 已生成，明文仅显示一次，请立即复制保存")
 
 
 @router.post("/settings/media-server/api-keys/{key_id}/revoke")
@@ -2464,12 +2468,12 @@ async def settings_media_server_api_key_revoke(request: Request, key_id: int):
         ms_revoke_api_key(_db(request), key_id)
     except Exception as exc:
         logger.exception("API Key 吊销失败")
-        return _redirect_anchor("media-server", err=f"API Key 吊销失败：{exc}")
-    return _redirect_anchor("media-server", msg="API Key 已吊销")
+        return _redirect_panel("users", err=f"API Key 吊销失败：{exc}")
+    return _redirect_panel("users", msg="API Key 已吊销")
 
 
 # ---------------------------------------------------------------------------
-# 归档触发（CloudDrive2 webhook / 定时轮询）：分组视图与保存端点
+# 归档触发（定时轮询）：分组视图与保存端点
 # ---------------------------------------------------------------------------
 
 def _tg_link_bot_recent(settings: Any) -> list[dict[str, Any]]:
@@ -2520,25 +2524,8 @@ def _archive_trigger_view(request: Request, settings: Any) -> dict[str, Any]:
             "running": bool(state.get("running")),
             "pending": bool(state.get("pending")),
         })
-    prefix_map_text = sget(settings, "cd2_path_prefix_map", "")
-    try:
-        import json as _json
-
-        parsed_map = _json.loads(prefix_map_text or "{}")
-        if isinstance(parsed_map, dict) and parsed_map:
-            prefix_map_text = _json.dumps(
-                parsed_map, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError):
-        pass
     return {
-        "cd2_forward_url": sget(settings, "cd2_webhook_forward_url", ""),
-        "cd2_forward_enabled": bool(
-            sget(settings, "cd2_webhook_forward_url", "").strip()),
-        "cd2_token_set": is_set(settings, "cd2_webhook_token"),
-        "cd2_prefix_map": prefix_map_text,
-        "cd2_webhook_last_at": sget(settings, "cd2_webhook_last_at", ""),
-        "cd2_webhook_last_tasks": status.get("webhook_last_tasks") or [],
-        "cd2_tasks": rows,
+        "archive_tasks": rows,
         "archive_api_guangya": sget_bool(
             settings, "archive_api_guangya", True),
         "gy_compare_running": bool(
@@ -2567,32 +2554,6 @@ def _archive_trigger_view(request: Request, settings: Any) -> dict[str, Any]:
 async def settings_archive_trigger_save(request: Request):
     form = await request.form()
     settings = _settings(request)
-    forward_url = str(form.get("cd2_webhook_forward_url") or "").strip()
-    if forward_url and not forward_url.startswith(("http://", "https://")):
-        return _redirect_anchor(
-            "archive-trigger", err="转发地址须以 http:// 或 https:// 开头")
-    prefix_map_raw = str(form.get("cd2_path_prefix_map") or "").strip()
-    if prefix_map_raw:
-        import json as _json
-
-        try:
-            parsed = _json.loads(prefix_map_raw)
-            if not isinstance(parsed, dict) or not parsed:
-                raise ValueError("not a non-empty object")
-        except (TypeError, ValueError):
-            return _redirect_anchor(
-                "archive-trigger",
-                err='路径前缀映射须为 JSON 对象，如 '
-                    '{"/115open": "/CloudNAS/115open"}')
-    sset(settings, "cd2_webhook_forward_url", forward_url)
-    if prefix_map_raw:
-        sset(settings, "cd2_path_prefix_map", prefix_map_raw)
-    if str(form.get("cd2_webhook_token_clear") or "") == "1":
-        sset_secret(settings, "cd2_webhook_token", "")
-    else:
-        token = str(form.get("cd2_webhook_token") or "")
-        if token:
-            sset_secret(settings, "cd2_webhook_token", token)
     if "archive_api_guangya_present" in form:
         sset(settings, "archive_api_guangya",
              "1" if str(form.get("archive_api_guangya") or "")
@@ -2688,7 +2649,7 @@ async def settings_archive_trigger_gy_compare(request: Request):
             "archive-trigger", err="GY 对照正在运行，请稍后再看结果")
     state["running"] = True
     state["error"] = ""
-    asyncio.create_task(_run_gy_compare(request))
+    _spawn_background(_run_gy_compare(request))
     return _redirect_anchor(
         "archive-trigger",
         msg="GY 对照已在后台启动（逐个识别待归档文件，需一些时间），"
@@ -2790,7 +2751,7 @@ async def settings_archive_trigger_p115_compare(request: Request):
             "archive-trigger", err="115 对照正在运行，请稍后再看结果")
     state["running"] = True
     state["error"] = ""
-    asyncio.create_task(_run_p115_archive_compare(request))
+    _spawn_background(_run_p115_archive_compare(request))
     return _redirect_anchor(
         "archive-trigger",
         msg="115 对照已在后台启动（逐个识别待归档文件，需一些时间），"
@@ -2889,8 +2850,6 @@ async def settings_staging_retry(request: Request):
 
 @router.post("/settings/staging/run")
 async def settings_staging_run(request: Request):
-    import asyncio
-
     from .staging_uploader import run_staging_once
 
     async def _run() -> None:
@@ -2900,7 +2859,7 @@ async def settings_staging_run(request: Request):
         except Exception:
             logger.exception("暂存上云手动运行失败")
 
-    asyncio.create_task(_run())
+    _spawn_background(_run())
     return _redirect_anchor("staging", msg="已触发一轮暂存扫描，稍后刷新查看状态")
 
 
@@ -2930,8 +2889,8 @@ def _ms_import_remember(request: Request, db_path: str,
 async def settings_media_server_import_dry_run(request: Request):
     runtime = _ms_runtime(request)
     if runtime is None or not callable(getattr(runtime, "emby_import_report", None)):
-        return _redirect_anchor(
-            "media-server", err="媒体服务端运行时未就绪，无法预检 Emby 数据")
+        return _redirect_panel(
+            "import", err="媒体服务端运行时未就绪，无法预检 Emby 数据")
     form = await request.form()
     db_path, metadata_dir, target_user = _ms_import_form(form)
     _ms_import_remember(request, db_path, metadata_dir, target_user)
@@ -2940,23 +2899,23 @@ async def settings_media_server_import_dry_run(request: Request):
             runtime.emby_import_report, db_path, metadata_dir)
     except Exception as exc:
         logger.exception("Emby 导入预检失败")
-        return _redirect_anchor("media-server", err=f"预检失败：{exc}")
+        return _redirect_panel("import", err=f"预检失败：{exc}")
     if isinstance(report, dict):
         report.setdefault("dry_run", True)
     request.app.state.ms_import_report = report
-    return _redirect_anchor(
-        "media-server", msg="预检完成：报告见下方「Emby 数据迁移」，确认无误后可正式导入")
+    return _redirect_panel(
+        "import", msg="预检完成：报告见下方「Emby 数据迁移」，确认无误后可正式导入")
 
 
 @router.post("/settings/media-server/import")
 async def settings_media_server_import(request: Request):
     runtime = _ms_runtime(request)
     if runtime is None or not callable(getattr(runtime, "import_emby", None)):
-        return _redirect_anchor(
-            "media-server", err="媒体服务端运行时未就绪，无法导入 Emby 数据")
+        return _redirect_panel(
+            "import", err="媒体服务端运行时未就绪，无法导入 Emby 数据")
     state = getattr(request.app.state, "ms_import_state", None)
     if isinstance(state, dict) and state.get("running"):
-        return _redirect_anchor("media-server", err="已有导入正在进行，请等待完成")
+        return _redirect_panel("import", err="已有导入正在进行，请等待完成")
     form = await request.form()
     db_path, metadata_dir, target_user = _ms_import_form(form)
     _ms_import_remember(request, db_path, metadata_dir, target_user)
@@ -2979,8 +2938,8 @@ async def settings_media_server_import(request: Request):
     import threading
 
     threading.Thread(target=_run, name="emby-import", daemon=True).start()
-    return _redirect_anchor(
-        "media-server",
+    return _redirect_panel(
+        "import",
         msg="Emby 导入已在后台启动（条目多时需数分钟），本页会自动刷新进度；"
             "导入完成后请为导入的用户设置密码")
 
@@ -3080,13 +3039,13 @@ async def settings_media_server_guangya_compare(request: Request):
         state = {"running": False, "error": ""}
         request.app.state.ms_compare_state = state
     if state.get("running"):
-        return _redirect_anchor(
-            "media-server", err="光鸭对照校验正在运行，请稍后再看结果")
+        return _redirect_panel(
+            "compare", err="光鸭对照校验正在运行，请稍后再看结果")
     state["running"] = True
     state["error"] = ""
-    asyncio.create_task(_run_guangya_compare(request))
-    return _redirect_anchor(
-        "media-server",
+    _spawn_background(_run_guangya_compare(request))
+    return _redirect_panel(
+        "compare",
         msg="光鸭对照校验已在后台启动（挂载遍历 5 万级文件需数分钟），"
             "完成后本节显示差异报告")
 
@@ -3188,13 +3147,13 @@ async def settings_media_server_p115_compare(request: Request):
         state = {"running": False, "error": ""}
         request.app.state.ms_p115_compare_state = state
     if state.get("running"):
-        return _redirect_anchor(
-            "media-server", err="115 对照校验正在运行，请稍后再看结果")
+        return _redirect_panel(
+            "compare", err="115 对照校验正在运行，请稍后再看结果")
     state["running"] = True
     state["error"] = ""
-    asyncio.create_task(_run_p115_compare(request))
-    return _redirect_anchor(
-        "media-server",
+    _spawn_background(_run_p115_compare(request))
+    return _redirect_panel(
+        "compare",
         msg="115 对照校验已在后台启动（首次列举需建快照，挂载遍历亦需时间），"
             "完成后本节显示差异报告")
 
@@ -3491,7 +3450,7 @@ async def settings_subs_save(request: Request):
         if value is None:
             continue
         if value < 0:
-            return _redirect_anchor("subs", err=f"{name} 须为非负整数")
+            return _redirect_path("/tesee/subs/settings", err=f"{name} 须为非负整数")
         sset(settings, name, str(value))
     per_run = _int_field("unlock_max_per_run")
     if per_run is not None and per_run >= 0:
@@ -3505,7 +3464,7 @@ async def settings_subs_save(request: Request):
         if minutes is None:
             continue
         if minutes <= 0:
-            return _redirect_anchor("subs", err="调度间隔须为正整数（分钟）")
+            return _redirect_path("/tesee/subs/settings", err="调度间隔须为正整数（分钟）")
         for key in sec_keys:
             sset(settings, key, str(minutes * 60))
 
@@ -3513,7 +3472,7 @@ async def settings_subs_save(request: Request):
     if checkin_time:
         match = re.match(r"^(\d{1,2}):(\d{2})$", checkin_time)
         if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-            return _redirect_anchor("subs", err="签到时刻格式应为 HH:MM")
+            return _redirect_path("/tesee/subs/settings", err="签到时刻格式应为 HH:MM")
         hh, mm = int(match.group(1)), int(match.group(2))
         sset(settings, "checkin_hour", str(hh))
         sset(settings, "checkin_minute", str(mm))
@@ -3529,7 +3488,7 @@ async def settings_subs_save(request: Request):
     if briefing_time:
         match = re.match(r"^(\d{1,2}):(\d{2})$", briefing_time)
         if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-            return _redirect_anchor("subs", err="简报时刻格式应为 HH:MM")
+            return _redirect_path("/tesee/subs/settings", err="简报时刻格式应为 HH:MM")
         sset(settings, "daily_briefing_time",
              f"{int(match.group(1)):02d}:{int(match.group(2)):02d}")
 
@@ -3541,17 +3500,19 @@ async def settings_subs_save(request: Request):
         try:
             value = float(raw)
         except ValueError:
-            return _redirect_anchor("subs", err="候选评分权重须为非负数")
+            return _redirect_path("/tesee/subs/settings", err="候选评分权重须为非负数")
         if value < 0:
-            return _redirect_anchor("subs", err="候选评分权重须为非负数")
+            return _redirect_path("/tesee/subs/settings", err="候选评分权重须为非负数")
         sset(settings, key, str(value))
 
     # 复选框：未勾选即 0（门控语义：auto_unlock 关或上限为 0 即暂停）
     sset(settings, "auto_unlock", "1" if form.get("auto_unlock") else "0")
     sset(settings, "checkin_enabled", "1" if form.get("checkin_enabled") else "0")
+    sset(settings, "p115_checkin_enabled", "1" if form.get("p115_checkin_enabled") else "0")
+    sset(settings, "re0_checkin_enabled", "1" if form.get("re0_checkin_enabled") else "0")
     sset(settings, "tg_notify_daily_briefing",
          "1" if form.get("tg_notify_daily_briefing") else "0")
-    return _redirect_anchor("subs", msg="订阅设置已保存")
+    return _redirect_path("/tesee/subs/settings", msg="订阅设置已保存")
 
 
 # ---------------------------------------------------------------------------
@@ -3727,7 +3688,7 @@ async def settings_hdhaven_save(request: Request, hdhaven_app_id: str = Form("")
         sset_secret(settings, "hdhaven_app_key", hdhaven_app_key.strip())
     if hdhaven_access_token.strip():
         sset_secret(settings, "hdhaven_access_token", hdhaven_access_token.strip())
-    return _redirect_anchor("pan-accounts", msg="积分资源站 应用设置已保存")
+    return _redirect_anchor("pan-accounts", msg="HDHaven 应用设置已保存")
 
 
 @router.post("/settings/pan/jying/save")
@@ -3740,6 +3701,33 @@ async def settings_jying_save(request: Request, jying_username: str = Form(""),
     if jying_token.strip():
         sset_secret(settings, "jying_token", jying_token.strip())
     return _redirect_anchor("pan-accounts", msg="聚影账号已保存")
+
+
+@router.post("/settings/re0/save")
+async def settings_re0_save(request: Request, re0_username: str = Form(""),
+                            re0_password: str = Form(""),
+                            re0_api_base: str = Form(""),
+                            re0_direct_max_points: str = Form(""),
+                            re0_checkin_enabled: str = Form("")):
+    settings = _settings(request)
+    username = (re0_username or "").strip()
+    old_username = sget(settings, "re0_username", "").strip()
+    credentials_changed = username != old_username
+    sset(settings, "re0_username", username)
+    if re0_password:
+        if re0_password != sget_secret(settings, "re0_password"):
+            credentials_changed = True
+        sset_secret(settings, "re0_password", re0_password)
+    if re0_api_base.strip():
+        sset(settings, "re0_api_base", re0_api_base.strip())
+    direct_max = _to_int(re0_direct_max_points)
+    if direct_max is not None and direct_max >= 0:
+        sset(settings, "re0_direct_max_points", str(direct_max))
+    sset(settings, "re0_checkin_enabled", "1" if re0_checkin_enabled else "0")
+    if credentials_changed:
+        sset_secret(settings, "re0_session", "")
+        sset(settings, "re0_bound_user", "")
+    return _redirect_path("/tesee/subs/settings", msg="影巢账号已保存，可点「测试连接」确认")
 
 
 @router.post("/settings/pan/jying/login")

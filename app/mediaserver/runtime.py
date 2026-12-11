@@ -53,7 +53,9 @@ logger = logging.getLogger("mymedia.mediaserver.runtime")
 
 DEFAULT_PORT = 8140
 PORT_ENV = "TESEE_MEDIA_PORT"
-PROBE_TIMEOUT_SEC = 15.0
+PROBE_TIMEOUT_SEC = 20.0
+#: 媒体流探测失败重试间隔（秒）：失败标记后 7 天内不重复探测。
+MEDIA_PROBE_RETRY_SEC = 7 * 24 * 3600
 
 #: Media/Updated 通知防抖窗口（秒）：窗口内多次到达合并为一次扫描触发。
 MEDIA_UPDATED_DEBOUNCE_SEC = 30.0
@@ -146,6 +148,7 @@ class StreamDecision:
     error: str = ""
     drive: str = ""
     cloud_path: str = ""
+    prefetch_hit: bool = False
 
 
 class MediaServerRuntime:
@@ -189,6 +192,8 @@ class MediaServerRuntime:
         self._probing: set[int] = set()
         self._probe_tasks: set[asyncio.Task] = set()
         self._prefetching: set[int] = set()
+        self._cover_generating: set[int] = set()
+        self._cover_lock = threading.Lock()
         self._prefetch_tasks: set[asyncio.Task] = set()
         self.ffprobe_path: str | None = shutil.which("ffprobe")
         #: 演职员回填：后台任务与状态（断点靠 ms_items.people_fetched_at）。
@@ -198,6 +203,13 @@ class MediaServerRuntime:
         }
         #: 回填每条间隔秒（限速；测试可置 0）。
         self.people_backfill_interval_sec = 0.35
+        #: 媒体流探测回填：后台任务与状态（断点靠 ms_media_streams）。
+        self._media_probe_backfill_task: asyncio.Task | None = None
+        self._media_probe_backfill_state: dict[str, Any] = {
+            "running": False, "last_run_at": "", "last_result": {},
+        }
+        #: 媒体流回填每条间隔秒（单并发 + 限速，护 0.4 核 CPU 上限）。
+        self.media_probe_backfill_interval_sec = 1.0
 
     # -- 基础属性 ----------------------------------------------------------
     @property
@@ -302,6 +314,7 @@ class MediaServerRuntime:
                 self._auto_scan_task = asyncio.ensure_future(
                     self._auto_scan_loop())
             self.start_people_backfill()
+            self.start_media_probe_backfill()
             return True
         self.listening = False
         self.listen_error = f"端口 {self.port} 启动失败（可能被占用）"
@@ -309,6 +322,9 @@ class MediaServerRuntime:
         return False
 
     async def stop(self) -> None:
+        if self._media_probe_backfill_task is not None:
+            self._media_probe_backfill_task.cancel()
+            self._media_probe_backfill_task = None
         if self._people_backfill_task is not None:
             self._people_backfill_task.cancel()
             self._people_backfill_task = None
@@ -961,6 +977,7 @@ class MediaServerRuntime:
             "enabled": self.enabled(),
             "auto_scan": self.auto_scan_status(),
             "people_backfill": self.people_backfill_status(),
+            "media_probe": self.media_probe_status(),
         }
 
     # -- 演职员回填 ----------------------------------------------------------
@@ -1015,7 +1032,22 @@ class MediaServerRuntime:
                 except Exception:
                     meta = None
                 if meta is None or not meta.people_fetched:
-                    result["failed"] += 1
+                    # TMDB 详情 404（旧导入的失效 id）：终局标记，
+                    # 避免每轮回填无限重试同一批条目
+                    is_missing_fn = getattr(client, "is_missing", None)
+                    missing = False
+                    if callable(is_missing_fn):
+                        try:
+                            missing = bool(await is_missing_fn(
+                                media_type, int(row["tmdb_id"])))
+                        except Exception:
+                            missing = False
+                    if missing:
+                        self.db.ms_mark_people_fetched(int(row["id"]))
+                        result["fetched"] += 1
+                        result["missing"] = result.get("missing", 0) + 1
+                    else:
+                        result["failed"] += 1
                 else:
                     result["links"] += await store_people(
                         self.db, int(row["id"]), meta.people, images_dir,
@@ -1146,7 +1178,9 @@ class MediaServerRuntime:
             if decision.action == "redirect":
                 return StreamDecision(
                     kind="redirect", url=decision.url,
-                    drive=decision.drive, cloud_path=decision.cloud_path)
+                    drive=decision.drive, cloud_path=decision.cloud_path,
+                    prefetch_hit=bool(
+                        getattr(decision, "prefetch_hit", False)))
             if decision.drive == "115":
                 # 115 取链失败：清所在目录快照，下轮扫描重列自愈
                 self._invalidate_p115_snapshot_for(path)
@@ -1166,33 +1200,53 @@ class MediaServerRuntime:
         return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
     def next_episode_item(self, item: dict) -> dict | None:
-        """同剧下一集（跨季）：本季后续集优先，否则下一季首集。"""
+        """同剧下一集（跨季）：本季后续集优先，否则下一季首集。
+
+        多版本感知：同集双源只算一集，返回下一组的主条目
+        （预取/网页下一集不重复指向同集副版本）。
+        """
         if str(item.get("type") or "") != "episode":
             return None
         season_id = item.get("parent_id")
         if not season_id:
             return None
+        current_no = int(item.get("episode_no") or 0)
         siblings = [e for e in self.db.ms_children(int(season_id))
                     if str(e.get("type") or "") == "episode"]
-        for index, sibling in enumerate(siblings):
-            if int(sibling.get("id") or 0) == int(item.get("id") or 0):
-                if index + 1 < len(siblings):
-                    return siblings[index + 1]
-                break
+        later = [
+            e for e in siblings
+            if int(e.get("episode_no") or 0) > current_no]
+        if later:
+            later.sort(key=lambda e: (
+                int(e.get("episode_no") or 0), int(e.get("id") or 0)))
+            return self._group_primary(later[0])
         season = self.db.ms_get_item(int(season_id))
         if season is None or not season.get("parent_id"):
             return None
         seasons = [s for s in self.db.ms_children(int(season["parent_id"]))
                    if str(s.get("type") or "") == "season"]
-        current_no = int(season.get("season_no") or 0)
+        current_season_no = int(season.get("season_no") or 0)
+        seasons.sort(key=lambda s: int(s.get("season_no") or 0))
         for candidate in seasons:
-            if int(candidate.get("season_no") or 0) <= current_no:
+            if int(candidate.get("season_no") or 0) <= current_season_no:
                 continue
             episodes = [e for e in self.db.ms_children(int(candidate["id"]))
                         if str(e.get("type") or "") == "episode"]
             if episodes:
-                return episodes[0]
+                episodes.sort(key=lambda e: (
+                    int(e.get("episode_no") or 0), int(e.get("id") or 0)))
+                return self._group_primary(episodes[0])
         return None
+
+    def _group_primary(self, item: dict) -> dict:
+        """条目所属多版本组主条目行（解析失败返回自身）。"""
+        try:
+            group = self.db.ms_version_group(int(item["id"]))
+            if group:
+                return group[0]
+        except Exception:
+            logger.exception("多版本主条目解析失败 item=%s", item.get("id"))
+        return item
 
     def prefetch_playback(self, item: dict, client_ua: str = "") -> bool:
         """PlaybackInfo 后台预解析：本集直链入缓存 + 预取下一集。
@@ -1256,18 +1310,26 @@ class MediaServerRuntime:
 
         playing/progress 存位置；stopped 时位置 >= 90% 时长判定看完
         （无时长信息时按 position>0 判定），看完后 play_count+1 且
-        位置清零；未看完保留位置供续播。
+        位置清零；未看完保留位置供续播。多版本：上报任一版本 id
+        均落到组主条目，进度全组共享。
         """
-        item = self.db.ms_get_item(int(item_id)) or {}
+        primary_id = int(item_id)
+        try:
+            resolved = self.db.ms_version_primary_id(int(item_id))
+            if resolved:
+                primary_id = int(resolved)
+        except Exception:
+            logger.exception("多版本主条目解析失败 item=%s", item_id)
+        item = self.db.ms_get_item(primary_id) or {}
         runtime = int(item.get("runtime_ticks") or 0)
-        current = self.db.ms_get_playstate(int(user_id), int(item_id)) or {}
+        current = self.db.ms_get_playstate(int(user_id), primary_id) or {}
         position = (
             int(position_ticks) if position_ticks is not None
             else int(current.get("position_ticks") or 0))
         event = str(event or "").strip().lower()
         if event in ("playing", "progress", "start"):
             return self.db.ms_upsert_playstate(
-                int(user_id), int(item_id), position_ticks=position,
+                int(user_id), primary_id, position_ticks=position,
                 last_played_at=now_iso())
         if event in ("stopped", "stop", "ended"):
             if runtime > 0:
@@ -1276,14 +1338,14 @@ class MediaServerRuntime:
                 finished = position > 0
             if finished:
                 return self.db.ms_upsert_playstate(
-                    int(user_id), int(item_id), position_ticks=0,
+                    int(user_id), primary_id, position_ticks=0,
                     play_count=int(current.get("play_count") or 0) + 1,
                     played=True, last_played_at=now_iso())
             return self.db.ms_upsert_playstate(
-                int(user_id), int(item_id), position_ticks=position,
+                int(user_id), primary_id, position_ticks=position,
                 last_played_at=now_iso())
         return self.db.ms_upsert_playstate(
-            int(user_id), int(item_id), position_ticks=position,
+            int(user_id), primary_id, position_ticks=position,
             last_played_at=now_iso())
 
     def default_media_user(self) -> dict | None:
@@ -1332,7 +1394,174 @@ class MediaServerRuntime:
                 return path
         return None
 
+    # -- 媒体库封面（2x2 蒙太奇） ------------------------------------------
+    COVER_WIDTH = 800
+    COVER_HEIGHT = 450
+    COVER_MAX_AGE_SEC = 24 * 3600
+
+    def _library_cover_path(self, library_id: int) -> Path:
+        return (self.data_dir / "media-images" / "libraries"
+                / f"{int(library_id)}.webp")
+
+    def _library_poster_files(
+            self, library_id: int, limit: int = 4) -> list[Path]:
+        """库内最近入库且有 poster 文件的 movie/series 海报路径。"""
+        rows = self.db.query_all(
+            "SELECT poster_path FROM ms_items WHERE library_id=? "
+            "AND type IN ('movie', 'series') AND poster_path<>'' "
+            "ORDER BY added_at DESC, id DESC LIMIT 24",
+            (int(library_id),))
+        files: list[Path] = []
+        for row in rows:
+            path = self.data_dir / str(row["poster_path"])
+            if path.is_file():
+                files.append(path)
+            if len(files) >= limit:
+                break
+        return files
+
+    def _library_cover_stale(self, library_id: int, path: Path) -> bool:
+        """封面过期判定：文件缺失/超 24h/库 generation 已变化。"""
+        try:
+            stat = path.stat()
+        except OSError:
+            return True
+        if time.time() - stat.st_mtime > self.COVER_MAX_AGE_SEC:
+            return True
+        gen_file = path.with_suffix(".gen")
+        try:
+            stored = gen_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return True
+        try:
+            current = str(self.db.ms_items_generation())
+        except Exception:
+            return False
+        return stored != current
+
+    def generate_library_cover(self, library_id: int) -> Path | None:
+        """同步生成库封面：4 张海报 2x2 蒙太奇，不足 4 张单图裁切。
+
+        输出 800x450 WebP（无 WebP 支持时 JPEG 同名 .webp 路径
+        仍写 JPEG 字节由端点按内容下发——实际改写 .jpg 并清理旧
+        .webp）。库内无海报返回 None；失败只记日志。
+        """
+        posters = self._library_poster_files(library_id, limit=4)
+        if not posters:
+            return None
+        try:
+            from PIL import Image
+
+            def _crop_fill(img: Any, width: int, height: int) -> Any:
+                img = img.convert("RGB")
+                scale = max(width / img.width, height / img.height)
+                resized = img.resize(
+                    (max(1, round(img.width * scale)),
+                     max(1, round(img.height * scale))),
+                    Image.LANCZOS)
+                left = (resized.width - width) // 2
+                top = (resized.height - height) // 2
+                return resized.crop(
+                    (left, top, left + width, top + height))
+
+            canvas = Image.new(
+                "RGB", (self.COVER_WIDTH, self.COVER_HEIGHT), (24, 24, 28))
+            if len(posters) >= 4:
+                cell_w, cell_h = self.COVER_WIDTH // 2, self.COVER_HEIGHT // 2
+                for index, poster in enumerate(posters[:4]):
+                    with Image.open(poster) as img:
+                        cell = _crop_fill(img, cell_w, cell_h)
+                    canvas.paste(
+                        cell, ((index % 2) * cell_w, (index // 2) * cell_h))
+            else:
+                with Image.open(posters[0]) as img:
+                    canvas = _crop_fill(
+                        img, self.COVER_WIDTH, self.COVER_HEIGHT)
+            dest = self._library_cover_path(library_id)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # 临时名带线程号：后台生成与端点同步生成并发时不互踩
+            tmp = dest.with_suffix(f".{threading.get_ident()}.tmp")
+            from .tmdb_meta import webp_supported
+
+            if webp_supported():
+                canvas.save(tmp, format="WEBP", quality=82, method=4)
+            else:
+                dest = dest.with_suffix(".jpg")
+                tmp = dest.with_suffix(f".{threading.get_ident()}.tmp")
+                canvas.save(tmp, format="JPEG", quality=85)
+            tmp.replace(dest)
+            try:
+                dest.with_suffix(".gen").write_text(
+                    str(self.db.ms_items_generation()), encoding="utf-8")
+            except Exception:
+                pass
+            return dest
+        except Exception:
+            logger.exception("媒体库封面生成失败 library=%s", library_id)
+            return None
+
+    def _schedule_library_cover(self, library_id: int) -> None:
+        """后台线程生成封面（同库并发只跑一次，失败静默）。"""
+        lid = int(library_id)
+        with self._cover_lock:
+            if lid in self._cover_generating:
+                return
+            self._cover_generating.add(lid)
+
+        def _run() -> None:
+            try:
+                self.generate_library_cover(lid)
+            finally:
+                with self._cover_lock:
+                    self._cover_generating.discard(lid)
+
+        threading.Thread(
+            target=_run, name=f"library-cover-{lid}", daemon=True).start()
+
+    def library_cover_file(
+            self, library_id: int, generate: bool = True) -> Path | None:
+        """库封面文件：已有直接返回（过期后台重生成）；
+        缺失时同步生成（图片端点用），无海报返回 None。"""
+        dest = self._library_cover_path(library_id)
+        if not dest.is_file():
+            jpg = dest.with_suffix(".jpg")
+            if jpg.is_file():
+                dest = jpg
+        if dest.is_file():
+            if self._library_cover_stale(library_id, dest):
+                self._schedule_library_cover(library_id)
+            return dest
+        if not generate:
+            self._schedule_library_cover(library_id)
+            return None
+        return self.generate_library_cover(library_id)
+
+    def library_cover_tag(self, library_id: int) -> str:
+        """库封面 DTO tag：已有封面用 mtime 派生；未生成但库内有
+        海报时给占位 tag（播放器取图时端点同步生成）并后台生成；
+        无海报返回空串（DTO 不带 tag）。"""
+        dest = self._library_cover_path(library_id)
+        if not dest.is_file():
+            jpg = dest.with_suffix(".jpg")
+            if jpg.is_file():
+                dest = jpg
+        if dest.is_file():
+            if self._library_cover_stale(library_id, dest):
+                self._schedule_library_cover(library_id)
+            return f"{dest.stat().st_mtime_ns:x}"[:16]
+        if self._library_poster_files(library_id, limit=1):
+            self._schedule_library_cover(library_id)
+            try:
+                generation = self.db.ms_items_generation()
+            except Exception:
+                generation = 0
+            return f"cover-{int(library_id)}-{generation}"
+        return ""
+
     def library_image_file(self, library_id: int) -> Path | None:
+        cover = self.library_cover_file(library_id)
+        if cover is not None:
+            return cover
         rows = self.db.query_all(
             "SELECT poster_path FROM ms_items WHERE library_id=? "
             "AND poster_path<>'' ORDER BY added_at DESC, id DESC LIMIT 1",
@@ -1342,24 +1571,28 @@ class MediaServerRuntime:
         path = self.data_dir / str(rows[0]["poster_path"])
         return path if path.is_file() else None
 
-    # -- 时长懒探测 ------------------------------------------------------------
-    def maybe_probe(self, item: dict) -> bool:
-        """PlaybackInfo 触发的后台时长探测（不阻塞本次返回）。
+    # -- 时长/媒体流懒探测 -----------------------------------------------------
+    def media_probe_enabled(self) -> bool:
+        return sget_bool(self.settings, "media_probe_enabled", True)
 
-        runtime 为 0 且未探测过（或条目在探测后被更新）时安排探测；
-        无 ffprobe 时跳过且不打标记（装上 ffprobe 后仍可探测）。
-        """
-        item_id = int(item.get("id") or 0)
-        if not item_id or int(item.get("runtime_ticks") or 0) > 0:
+    def _streams_probe_due(self, media_info: dict | None) -> bool:
+        """无真实流且失败标记已满 7 天（或从未探测）时才需探测。"""
+        if media_info and media_info.get("streams"):
             return False
-        if str(item.get("type") or "") not in ("movie", "episode"):
-            return False
-        if not self.ffprobe_path:
-            return False
-        probed_at = str(item.get("runtime_probed_at") or "")
-        updated_at = str(item.get("updated_at") or "")
-        if probed_at and probed_at >= updated_at:
-            return False
+        probed_at = str((media_info or {}).get("probed_at") or "")
+        if not probed_at:
+            return True
+        try:
+            probed = datetime.fromisoformat(
+                probed_at.replace("Z", "+00:00"))
+            if probed.tzinfo is None:
+                probed = probed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return True
+        return (datetime.now(timezone.utc) - probed).total_seconds() \
+            >= MEDIA_PROBE_RETRY_SEC
+
+    def _schedule_probe(self, item_id: int) -> bool:
         if item_id in self._probing:
             return False
         try:
@@ -1373,25 +1606,95 @@ class MediaServerRuntime:
         task.add_done_callback(self._probe_tasks.discard)
         return True
 
+    def maybe_probe(self, item: dict) -> bool:
+        """PlaybackInfo 触发的后台探测（时长 + 媒体流，不阻塞返回）。
+
+        时长为 0 未探测过、或无真实媒体流时安排一次 ffprobe
+        （同一次探测同时补时长与流）；无 ffprobe 时跳过不打标记。
+        """
+        item_id = int(item.get("id") or 0)
+        if not item_id or str(item.get("type") or "") not in (
+                "movie", "episode"):
+            return False
+        if not self.ffprobe_path:
+            return False
+        needs_runtime = False
+        if int(item.get("runtime_ticks") or 0) <= 0:
+            probed_at = str(item.get("runtime_probed_at") or "")
+            updated_at = str(item.get("updated_at") or "")
+            needs_runtime = not (probed_at and probed_at >= updated_at)
+        needs_streams = self.media_probe_enabled() and \
+            self._streams_probe_due(
+                self.db.ms_get_media_streams(item_id))
+        if not needs_runtime and not needs_streams:
+            return False
+        return self._schedule_probe(item_id)
+
+    def maybe_probe_media_streams(
+        self, item: dict, media_info: dict | None = None
+    ) -> bool:
+        """详情/PlaybackInfo 命中无真实流条目时后台探测（不阻塞）。"""
+        item_id = int(item.get("id") or 0)
+        if not item_id or str(item.get("type") or "") not in (
+                "movie", "episode"):
+            return False
+        if not self.ffprobe_path or not self.media_probe_enabled():
+            return False
+        if media_info is None:
+            media_info = self.db.ms_get_media_streams(item_id)
+        if not self._streams_probe_due(media_info):
+            return False
+        return self._schedule_probe(item_id)
+
     async def _probe(self, item_id: int) -> None:
         if self._probe_sem is None:
             self._probe_sem = asyncio.Semaphore(1)
         try:
             async with self._probe_sem:
                 item = self.db.ms_get_item(item_id)
-                if item is None or int(item.get("runtime_ticks") or 0) > 0:
+                if item is None:
+                    return
+                needs_runtime = int(item.get("runtime_ticks") or 0) <= 0
+                media_info = self.db.ms_get_media_streams(item_id)
+                needs_streams = self.media_probe_enabled() and \
+                    self._streams_probe_due(media_info)
+                if not needs_runtime and not needs_streams:
                     return
                 target = await self._probe_target(item)
-                ticks = 0
-                if target:
-                    ticks = await self._ffprobe_duration_ticks(target)
-                self.db.ms_update_item_runtime(item_id, ticks, now_iso())
-                if ticks:
-                    logger.info("时长探测完成：条目 %d -> %d ticks", item_id, ticks)
+                media = await self._ffprobe_media(target) if target else None
+                if media and media.get("streams"):
+                    if needs_streams:
+                        self.db.ms_set_media_streams(
+                            item_id, media["streams"],
+                            size_bytes=media.get("size_bytes"),
+                            container=str(media.get("container") or ""),
+                            bitrate=media.get("bitrate"),
+                            probed_at=now_iso(), source="ffprobe")
+                    ticks = int(media.get("duration_ticks") or 0)
+                    if needs_runtime:
+                        self.db.ms_update_item_runtime(
+                            item_id, ticks, now_iso())
+                    if ticks:
+                        logger.info(
+                            "媒体探测完成：条目 %d -> %d ticks，%d 条流",
+                            item_id, ticks, len(media["streams"]))
+                    return
+                # 探测失败：时长能取则取（无流但有时长），媒体流打
+                # 失败标记（7 天后重试）
+                if needs_runtime:
+                    ticks = int((media or {}).get("duration_ticks") or 0)
+                    self.db.ms_update_item_runtime(item_id, ticks, now_iso())
+                if needs_streams:
+                    self.db.ms_mark_media_streams_probe_failed(item_id)
         except Exception:
-            logger.debug("时长探测失败：条目 %d", item_id, exc_info=True)
+            logger.debug("媒体探测失败：条目 %d", item_id, exc_info=True)
             try:
-                self.db.ms_update_item_runtime(item_id, 0, now_iso())
+                item = self.db.ms_get_item(item_id)
+                if item is not None and int(
+                        item.get("runtime_ticks") or 0) <= 0:
+                    self.db.ms_update_item_runtime(item_id, 0, now_iso())
+                if self.media_probe_enabled():
+                    self.db.ms_mark_media_streams_probe_failed(item_id)
             except Exception:
                 pass
         finally:
@@ -1406,7 +1709,7 @@ class MediaServerRuntime:
             return path
         if is_http_url(source):
             return source
-        if source:
+        if source or str(item.get("cloud_file_id") or ""):
             cache, drives = self._playback_deps()
             decision = await resolve_source_direct_url(
                 source, mappings_json_for_db(self.db),
@@ -1419,27 +1722,125 @@ class MediaServerRuntime:
                 return decision.url
         return ""
 
-    async def _ffprobe_duration_ticks(self, target: str) -> int:
-        if not self.ffprobe_path:
-            return 0
+    async def _ffprobe_media(self, target: str) -> dict | None:
+        """ffprobe 读流+格式（只读头部，20 秒超时）；失败返回 None。"""
+        from .media_streams import streams_from_ffprobe
+
+        if not self.ffprobe_path or not target:
+            return None
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.ffprobe_path, "-v", "error",
-                "-show_entries", "format=duration", "-of", "json", target,
+                "-show_streams", "-show_format", "-of", "json", target,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL)
             stdout, _stderr = await asyncio.wait_for(
                 proc.communicate(), timeout=PROBE_TIMEOUT_SEC)
         except Exception:
-            return 0
+            return None
         try:
             data = json.loads(stdout.decode("utf-8", errors="ignore") or "{}")
-            duration = float((data.get("format") or {}).get("duration") or 0)
         except (TypeError, ValueError):
-            return 0
-        if duration <= 0:
-            return 0
-        return int(duration * 10_000_000)
+            return None
+        media = streams_from_ffprobe(data)
+        return media if isinstance(data, dict) and data else None
+
+    async def _ffprobe_duration_ticks(self, target: str) -> int:
+        media = await self._ffprobe_media(target)
+        if media:
+            return int(media.get("duration_ticks") or 0)
+        return 0
+
+    # -- 媒体流探测回填 --------------------------------------------------------
+    def media_probe_status(self) -> dict:
+        try:
+            stats = self.db.ms_media_streams_stats()
+        except Exception:
+            stats = {"playable": 0, "with_streams": 0,
+                     "pending": 0, "failed": 0}
+        return {
+            **stats,
+            "enabled": self.media_probe_enabled(),
+            "ffprobe": bool(self.ffprobe_path),
+            "running": bool(self._media_probe_backfill_state.get("running")),
+            "last_run_at": self._media_probe_backfill_state.get(
+                "last_run_at", ""),
+            "last_result": dict(
+                self._media_probe_backfill_state.get("last_result") or {}),
+        }
+
+    async def run_media_probe_backfill_once(
+        self, max_items: int = 20
+    ) -> dict:
+        """回填一轮：单并发逐个探测无真实流条目，负载高时跳过。
+
+        断点靠 ms_media_streams（成功落流、失败打标记 7 天重试）；
+        直链解析走批处理优先级通道，不抢播放起播。
+        """
+        result = {"processed": 0, "probed": 0, "failed": 0, "skipped": 0}
+        if not self.media_probe_enabled():
+            result["error"] = "media_probe_enabled 关闭"
+            return result
+        if not self.ffprobe_path:
+            result["error"] = "ffprobe 未安装"
+            return result
+        if _loadavg1() > AUTO_SCAN_LOAD_LIMIT:
+            result["skipped"] = 1
+            result["error"] = "负载过高跳过本轮"
+            return result
+        candidates = self.db.ms_items_missing_streams(
+            limit=max(1, int(max_items)))
+        for item in candidates:
+            if _loadavg1() > AUTO_SCAN_LOAD_LIMIT:
+                result["skipped"] += 1
+                break
+            item_id = int(item["id"])
+            result["processed"] += 1
+            await self._probe(item_id)
+            info = self.db.ms_get_media_streams(item_id)
+            if info and info.get("streams"):
+                result["probed"] += 1
+            else:
+                result["failed"] += 1
+            if self.media_probe_backfill_interval_sec > 0:
+                await asyncio.sleep(self.media_probe_backfill_interval_sec)
+        return result
+
+    async def _media_probe_backfill_loop(self) -> None:
+        self._media_probe_backfill_state["running"] = True
+        try:
+            while True:
+                result = await self.run_media_probe_backfill_once(
+                    max_items=20)
+                self._media_probe_backfill_state["last_run_at"] = (
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                self._media_probe_backfill_state["last_result"] = result
+                if result["processed"] == 0:
+                    # 无待探测（或 ffprobe/开关未就绪）：低频复查
+                    await asyncio.sleep(3600)
+                elif result["probed"] == 0:
+                    await asyncio.sleep(600)
+                else:
+                    await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("媒体流探测回填循环异常")
+        finally:
+            self._media_probe_backfill_state["running"] = False
+
+    def start_media_probe_backfill(self) -> bool:
+        """启动媒体流探测回填（已在跑返回 False）。"""
+        if self._media_probe_backfill_task is not None \
+                and not self._media_probe_backfill_task.done():
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._media_probe_backfill_task = asyncio.ensure_future(
+            self._media_probe_backfill_loop())
+        return True
 
     # -- Emby 数据导入 ---------------------------------------------------------
     def emby_import_report(

@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% block title %}PT 订阅 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">PT 订阅</h1>
+</div>
+{% include "pt_tabs.html" %}
+
+<div class="card">
+  <h2>新建 PT 订阅</h2>
+  <form method="post" action="/pt/subs/create" class="form">
+    <div class="form-grid">
+      <label>标题<input name="title" value="{{ prefill_title }}" placeholder="片名" required></label>
+      <label>类型
+        <select name="media_type">
+          <option value="tv" {% if prefill_media_type != 'movie' %}selected{% endif %}>剧集</option>
+          <option value="movie" {% if prefill_media_type == 'movie' %}selected{% endif %}>电影</option>
+        </select>
+      </label>
+      <label>TMDB ID（可空）<input name="tmdb_id" value="{{ prefill_tmdb_id }}" placeholder="填了自动算总集数/已入库"></label>
+      <label>年份<input name="year" placeholder="2026"></label>
+      <label>季<input name="season" type="number" min="1" value="1"></label>
+      <label>总集数（0=自动）<input name="total_eps" type="number" min="0" value="0"></label>
+      <label>目标分辨率<input name="target_res" placeholder="2160p / 1080p（可空）"></label>
+      <label>做种数下限（0=全局）<input name="min_seeders" type="number" min="0" value="0"></label>
+    </div>
+    <label>附加搜索词（逗号分隔，可空）<input name="keywords" placeholder="英文名, 别名"></label>
+    {% if sites %}
+    <div class="form-grid">
+      {% for s in sites %}
+      <label class="check"><input type="checkbox" name="site_ids" value="{{ s.id }}"> {{ s.name }}{% if not s.enabled %}（停用）{% endif %}</label>
+      {% endfor %}
+    </div>
+    <p class="hint">站点不勾选=全部启用站点。</p>
+    {% endif %}
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">添加订阅</button>
+      <a class="btn btn-sm" href="/pt/settings">站点管理</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>订阅列表</h2>
+  <form method="post" action="/pt/run" class="js-scan" style="margin-bottom:12px">
+    <button class="btn btn-sm" type="submit">立即轮询全部</button>
+  </form>
+  {% if subs %}
+  <div class="dl-list">
+    {% for sub in subs %}
+    <article class="dl-item">
+      <div class="dl-item-main">
+        <div class="dl-item-name">{{ sub.title }}
+          {% if sub.media_type == 'movie' %}<span class="badge badge-muted">电影</span>{% else %}<span class="badge badge-muted">S{{ sub.season }}</span>{% endif %}
+          {% if sub.state == 'done' %}<span class="badge badge-ok">已齐</span>{% elif sub.enabled %}<span class="badge badge-warn">追更中</span>{% else %}<span class="badge badge-muted">停用</span>{% endif %}
+        </div>
+        <div class="dl-meta">
+          {% if sub.media_type != 'movie' %}
+          <span>已入库 {{ sub.owned_eps | length }}{% if sub.total_eps %}/{{ sub.total_eps }}{% endif %} 集</span>
+          {% if sub.missing_eps %}<span>缺 {{ sub.missing_eps | join(",") }}</span>{% endif %}
+          {% endif %}
+          <span>{{ sub.site_names }}</span>
+          {% if sub.last_check %}<span>上次检查 {{ sub.last_check | ts }}</span>{% endif %}
+          {% if sub.state_reason %}<span>{{ sub.state_reason }}</span>{% endif %}
+        </div>
+        {% if sub.downloads %}
+        <div class="dl-meta">
+          {% for d in sub.downloads %}
+          <span>{% if d.status == 'pushed' %}⬇️{% else %}⚠️{% endif %} {{ d.title[:50] }}{% if d.free %} · 免费{% endif %}{% if d.error %} · {{ d.error }}{% endif %}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      <div class="dl-actions">
+        <form method="post" action="/pt/subs/{{ sub.id }}/run"><button class="btn btn-sm" type="submit">立即检查</button></form>
+        <form method="post" action="/pt/subs/{{ sub.id }}/toggle"><button class="btn btn-sm" type="submit">{{ "停用" if sub.enabled else "启用" }}</button></form>
+        <form method="post" action="/pt/subs/{{ sub.id }}/delete"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  {{ empty_state("暂无 PT 订阅", "在上方添加订阅后，轮询会自动在 PT 站点搜索缺集并推送下载。", icon="inbox", small=true) }}
+  {% endif %}
+</div>
+{% endblock %}

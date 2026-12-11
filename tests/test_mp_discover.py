@@ -195,7 +195,6 @@ async def test_refresh_discover_cache_concurrent(db):
         {"tmdb_api_key": "fake", "mp_discover_douban_enabled": "1"},
         tmdb=ConcurrentTMDB(),
         douban=ConcurrentDouban(),
-        request_timeout=1,
         total_timeout=2,
     )
     assert result["refreshed"] == 17
@@ -236,7 +235,6 @@ async def test_refresh_discover_cache_timeout_preserves_stale(db):
         tmdb=TimeoutTMDB(),
         douban=FakeDouban(),
         targets=[("tmdb", "movie", "trending_week")],
-        request_timeout=0.05,
         total_timeout=0.2,
     )
     assert result["failed"] == 1

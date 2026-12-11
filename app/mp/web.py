@@ -9,7 +9,6 @@ mp_poll_trigger。凭据只经 SettingsStore 加密存取，页面不回显明�
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from typing import Any
 from urllib.parse import urlencode
@@ -17,23 +16,21 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
-from ..db import list_tasks
-from ..notify import tg_event_enabled
 from . import assistant as assistant_mod
 from . import models
 from .common import (
     is_set, sget, sget_bool, sget_int, sget_secret, sset, sset_secret, tg_notify, to_int, truthy,
 )
 from .discover import (
-    BOARD_LABELS, BOARDS, DOUBAN_BOARDS, DiscoverError, DoubanClient,
+    BOARD_LABELS, BOARDS, DOUBAN_BOARDS, DoubanClient,
     TMDBDiscoverClient, boards_for, discover_cache_view, discover_refreshing,
-    enrich_cached_items, enrich_items, normalize_discover_params,
+    enrich_cached_items, normalize_discover_params,
     resolve_douban_item, schedule_discover_refresh,
 )
 from .downloads import ConfirmationRequired, NotTeseeTask, guarded_write, run_archive_monitor
 from .emby import EmbyClient, EmbyError
 from .library_scan import first_missing_season, report_to_csv, scan_library
-from .qbittorrent import QBError, QBittorrentClient
+from .qbittorrent import QBittorrentClient
 from .subs_service import create_subscription
 from .subtitles import fill_subtitle_for_item, make_provider, run_auto_fill, scan_missing_subtitles
 

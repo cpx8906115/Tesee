@@ -236,7 +236,7 @@ def test_subtitles_scan_and_fill(app, client, tmp_path):
 def test_downloads_add_and_guarded_actions(app, client):
     qb = FakeQB(torrents=[
         make_torrent("h-tesee", name="Tesee任务", category="tesee", progress=0.5),
-        make_torrent("h-mp", name="MP任务", category="other-tool", progress=0.5),
+        make_torrent("h-mp", name="MP任务", category="下载整理工具", progress=0.5),
     ])
     app.state.mp_qb = qb
     page = client.get("/mp/downloads")
@@ -334,3 +334,15 @@ def test_mp_settings_secrets_not_echoed(app, client):
     assert app.state.settings.get_secret("opensubtitles_api_key") == "OS-SECRET-1"
     assert app.state.settings.get_secret("qb_password") == "QB-SECRET-1"
     assert app.state.settings.get("tg_notify_subtitle") == "1"
+
+
+def test_downloads_list_uses_compact_cards(app, client):
+    qb = FakeQB(torrents=[
+        make_torrent("h-tesee", name="Tesee任务", category="tesee", progress=0.5),
+    ])
+    app.state.mp_qb = qb
+    page = client.get("/mp/downloads")
+    assert page.status_code == 200
+    assert 'class="dl-list"' in page.text
+    assert 'class="dl-progress"' in page.text
+    assert "50.0%" in page.text or "50%" in page.text

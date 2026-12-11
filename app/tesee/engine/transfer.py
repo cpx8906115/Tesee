@@ -18,7 +18,6 @@ from __future__ import annotations
 import inspect
 import logging
 import re
-import time
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -71,9 +70,9 @@ def error_kind(err: BaseException) -> str:
 
 
 try:
-    from .links import ShareLink, parse_share_links, detect_pan  # type: ignore
+    from .links import parse_share_links, detect_pan  # type: ignore
 except Exception:  # pragma: no cover
-    from ..clients.radar import ShareLink, parse_share_links  # type: ignore
+    from ..clients.radar import parse_share_links  # type: ignore
 
     def detect_pan(url: str) -> str:  # type: ignore
         links = parse_share_links(url or "")

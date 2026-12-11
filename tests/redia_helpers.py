@@ -72,7 +72,7 @@ class FakeEmby:
         return self.item
 
     async def resolve_user(self, token):
-        return "tester" if token else ""
+        return "alice" if token else ""
 
 
 @pytest.fixture()

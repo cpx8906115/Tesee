@@ -1,0 +1,116 @@
+<section class="card settings-section" id="pt-sites" data-search="PT 站点 NexusPHP 种子 搜索 订阅 pt cookie">
+  <h2>PT 站点</h2>
+  <p class="muted">接入 NexusPHP 架构的 PT 站点：站点搜索一键下载、PT 订阅自动追更（下载走 qB 分类 tesee，完成自动归档）。站点 Cookie 加密存储，页面不回显明文；从浏览器复制站点 Cookie 粘贴即可（需含登录字段）。</p>
+
+  <form method="post" action="/settings/pt/save" class="form">
+    <div class="form-grid">
+      <label class="check" data-search="pt_enabled PT 模块开关"><input type="checkbox" name="pt_enabled" value="1" {% if pt_enabled %}checked{% endif %}> 启用 PT 模块（订阅轮询）</label>
+      <label class="check" data-search="pt_free_first 免费种子优先"><input type="checkbox" name="pt_free_first" value="1" {% if pt_free_first %}checked{% endif %}> 免费种子优先</label>
+      <label data-search="pt_poll_interval_sec PT 订阅轮询间隔（秒）">订阅轮询间隔（秒）<input name="pt_poll_interval_sec" type="number" min="300" value="{{ pt_poll_interval_sec }}"></label>
+      <label data-search="pt_min_seeders 做种数下限">做种数下限<input name="pt_min_seeders" type="number" min="0" value="{{ pt_min_seeders }}"></label>
+      <label data-search="pt_max_per_run 单轮最多推送">单轮最多推送（每个订阅）<input name="pt_max_per_run" type="number" min="1" max="20" value="{{ pt_max_per_run }}"></label>
+      <label data-search="pt_savepath_tv 剧集保存路径">剧集保存路径（qB 侧）<input name="pt_savepath_tv" value="{{ pt_savepath_tv }}" placeholder="/downloads/tv"></label>
+      <label data-search="pt_savepath_movie 电影保存路径">电影保存路径（qB 侧）<input name="pt_savepath_movie" value="{{ pt_savepath_movie }}" placeholder="/downloads/movies"></label>
+      <label class="check" data-search="pt_checkin_enabled PT 每日签到"><input type="checkbox" name="pt_checkin_enabled" value="1" {% if pt_checkin_enabled %}checked{% endif %}> 每日自动签到</label>
+      <label data-search="pt_checkin_time PT 签到时间">签到时间（留空=早上 7 点随机分钟）<input name="pt_checkin_time" value="{{ pt_checkin_time }}" placeholder="07:30"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存 PT 设置</button>
+      <a class="btn btn-sm" href="/pt/search">站点搜索</a>
+      <a class="btn btn-sm" href="/pt/subs">PT 订阅</a>
+    </div>
+  </form>
+  <form method="post" action="/settings/pt/checkin/run">
+    <div class="btn-row">
+      <button class="btn btn-sm" type="submit">全部站点立即签到</button>
+    </div>
+  </form>
+
+  <h3 data-search="PT 站点列表">站点列表</h3>
+  {% if pt_sites %}
+  <div class="dl-list">
+    {% for site in pt_sites %}
+    <article class="dl-item">
+      <div class="dl-item-main">
+        <div class="dl-item-name">{{ site.name }}
+          {% if site.enabled %}<span class="badge badge-ok">启用</span>{% else %}<span class="badge badge-muted">停用</span>{% endif %}
+          {% if site.cookie_set %}<span class="badge badge-ok">Cookie 已设置</span>{% else %}<span class="badge badge-warn">未设置 Cookie</span>{% endif %}
+        </div>
+        <div class="dl-item-path muted small">{{ site.base_url }} · 优先级 {{ site.priority }} · 分类 {{ site.category }}</div>
+        <div class="dl-meta">
+          {% if site.last_check_at %}
+          <span>{% if site.last_check_ok %}✅{% else %}⚠️{% endif %} {{ site.last_check_msg }}（{{ site.last_check_at | ts }}）</span>
+          {% else %}
+          <span>尚未测试连通性</span>
+          {% endif %}
+          {% if site.stats.username %}<span>用户 {{ site.stats.username }}{% if site.stats.user_class %} · {{ site.stats.user_class }}{% endif %}</span>{% endif %}
+          {% if site.stats.uploaded_text %}<span>上传 {{ site.stats.uploaded_text }} / 下载 {{ site.stats.downloaded_text }}{% if site.stats.ratio %} · 分享率 {{ site.stats.ratio }}{% endif %}{% if site.stats.bonus %} · 魔力 {{ site.stats.bonus }}{% endif %}</span>{% endif %}
+        </div>
+        <div class="dl-meta">
+          {% if site.checkin_today and site.checkin_today.status == "ok" %}
+          <span class="badge badge-ok">今日已签到</span>
+          {% if site.checkin_today.bonus %}<span>+{{ site.checkin_today.bonus }} 魔力</span>{% endif %}
+          {% elif site.checkin_today and site.checkin_today.status == "already" %}
+          <span class="badge badge-ok">今日已签到</span>
+          {% elif site.checkin_today and site.checkin_today.status == "needs_login" %}
+          <span class="badge badge-err">签到失败：登录失效</span>
+          {% elif site.checkin_today %}
+          <span class="badge badge-err">签到失败</span><span>{{ site.checkin_today.message }}</span>
+          {% else %}
+          <span class="badge badge-muted">今日未签到</span>
+          {% endif %}
+          {% if site.checkin_today and site.checkin_today.streak_days %}<span>连续 {{ site.checkin_today.streak_days }} 天</span>{% endif %}
+          {% if site.checkin_latest and site.checkin_latest.checked_at %}<span>最近签到 {{ site.checkin_latest.checked_at | ts }}</span>{% endif %}
+        </div>
+        <details class="settings-advanced">
+          <summary>编辑站点</summary>
+          <form method="post" action="/settings/pt/sites/save" class="form">
+            <input type="hidden" name="site_id" value="{{ site.id }}">
+            <div class="form-grid">
+              <label>名称<input name="name" value="{{ site.name }}" required></label>
+              <label>域名<input name="base_url" value="{{ site.base_url }}" placeholder="https://example.com" required></label>
+              <label>优先级（小优先）<input name="priority" type="number" value="{{ site.priority }}"></label>
+              <label>qB 分类<input name="category" value="{{ site.category }}"></label>
+              <label>电影品类 id（可空）<input name="cat_movie" value="{{ site.cat_movie }}"></label>
+              <label>剧集品类 id（可空）<input name="cat_tv" value="{{ site.cat_tv }}"></label>
+              <label class="check"><input type="checkbox" name="enabled" value="1" {% if site.enabled %}checked{% endif %}> 启用</label>
+            </div>
+            <label>Cookie（留空不修改）<textarea name="cookie" rows="2" autocomplete="off" placeholder="{% if site.cookie_set %}已设置（留空不修改）{% else %}粘贴站点 Cookie{% endif %}"></textarea></label>
+            <div class="btn-row">
+              <button class="btn btn-sm btn-primary" type="submit">保存站点</button>
+            </div>
+          </form>
+        </details>
+      </div>
+      <div class="dl-actions">
+        <form method="post" action="/settings/pt/sites/{{ site.id }}/checkin"><button class="btn btn-sm" type="submit">立即签到</button></form>
+        <form method="post" action="/settings/pt/sites/{{ site.id }}/test"><button class="btn btn-sm" type="submit">测试登录</button></form>
+        <form method="post" action="/settings/pt/sites/{{ site.id }}/delete"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">尚无 PT 站点，在下方添加。</p>
+  {% endif %}
+
+  <details class="settings-advanced" {% if not pt_sites %}open{% endif %}>
+    <summary>添加站点</summary>
+    <form method="post" action="/settings/pt/sites/save" class="form">
+      <div class="form-grid">
+        <label>名称<input name="name" placeholder="站点名" required></label>
+        <label>域名<input name="base_url" placeholder="https://example.com" required></label>
+        <label>优先级（小优先）<input name="priority" type="number" value="100"></label>
+        <label>qB 分类<input name="category" value="tesee"></label>
+        <label>电影品类 id（可空）<input name="cat_movie"></label>
+        <label>剧集品类 id（可空）<input name="cat_tv"></label>
+        <label class="check"><input type="checkbox" name="enabled" value="1" checked> 启用</label>
+      </div>
+      <label>Cookie<textarea name="cookie" rows="2" autocomplete="off" placeholder="粘贴站点 Cookie（加密存储）"></textarea></label>
+      <div class="btn-row">
+        <button class="btn btn-primary" type="submit">添加站点</button>
+      </div>
+    </form>
+  </details>
+  <p class="hint">品类 id 为站点 torrents.php 的 cat 参数（不同站点不同，留空=全部品类，靠标题匹配过滤）。下载完成归档需开启<a href="/settings#downloader">设置中心下载器分组</a>的「下载完成自动归档」。</p>
+</section>

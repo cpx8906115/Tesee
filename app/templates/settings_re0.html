@@ -1,0 +1,40 @@
+<section class="card settings-section" id="re0" data-search="影巢 RE0 re0.me 资源站 账号 绑定 登录 积分 签到 直达">
+  <h2>影巢（RE0）</h2>
+  <p class="muted">影巢作为第二个资源源与积分资源站并列参与订阅候选合并；账号密码加密保存，页面不会回显已保存的密码。保存后点「测试连接」可确认登录与积分。</p>
+  <p class="pan-status"><span class="muted">{% if re0.bound_user %}已绑定账号：{{ re0.bound_user }}{% elif re0.username %}已填写账号：{{ re0.username }}（尚未验证）{% else %}尚未绑定影巢账号{% endif %}</span>
+  <button class="btn btn-sm" type="button" data-test-service="re0">测试连接</button>
+  <span class="muted small" data-test-result="re0"></span></p>
+  <form method="post" action="/settings/re0/save" class="form">
+    <div class="form-grid">
+      <label data-search="re0_username 用户名或邮箱">用户名或邮箱<input name="re0_username" value="{{ re0.username }}" autocomplete="username"></label>
+      <label data-search="re0_password 密码">密码
+        <input type="password" name="re0_password" value="" autocomplete="off" placeholder="{{ '已设置（留空不修改）' if re0.secret_set else '未设置' }}">
+        <span class="hint">{% if re0.secret_set %}已设置{% else %}未设置{% endif %} · 留空不修改</span>
+      </label>
+      <label data-search="re0_api_base 站点地址">站点地址<input name="re0_api_base" value="{{ re0.api_base }}"></label>
+      <label data-search="re0_direct_max_points 直达解锁积分上限">直达解锁积分上限<input name="re0_direct_max_points" type="number" min="0" value="{{ re0.direct_max_points }}"></label>
+      <label class="check" data-search="re0_checkin_enabled 影巢自动签到"><input type="checkbox" name="re0_checkin_enabled" value="1" {% if re0.checkin_enabled %}checked{% endif %}> 影巢自动签到</label>
+    </div>
+    <p class="hint">「直达解锁积分上限」：把影巢链接发给 TG 机器人或网页转存页时，单次解锁积分不超过此值会自动解锁转存；超过会先请你确认。0 = 仅免费资源自动转存。订阅自动解锁仍走上方解锁门控。</p>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">保存影巢账号</button>
+    </div>
+  </form>
+</section>
+<script>
+(function () {
+  "use strict";
+  var btn = document.querySelector('[data-test-service="re0"]');
+  if (!btn) return;
+  btn.addEventListener("click", function () {
+    var out = document.querySelector('[data-test-result="re0"]');
+    btn.disabled = true;
+    if (out) out.textContent = "检测中…";
+    fetch("/tesee/accounts/re0/test", { method: "POST", body: new URLSearchParams({}) })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (out) out.textContent = d.message || (d.ok ? "正常" : "异常"); })
+      .catch(function () { if (out) out.textContent = "检测失败"; })
+      .finally(function () { btn.disabled = false; });
+  });
+})();
+</script>

@@ -158,8 +158,8 @@ def test_logs_transfers_checkin_state(db):
     assert models.has_checkin(db, "hdhaven")
     assert models.latest_checkin_total(db, "hdhaven") == 105
 
-    models.set_radar_last_id(db, "resourcepd", 42)
-    assert models.get_radar_last_id(db, "resourcepd") == 42
+    models.set_radar_last_id(db, "hdhavenpd", 42)
+    assert models.get_radar_last_id(db, "hdhavenpd") == 42
     assert models.get_radar_last_id(db, "nope") == 0
 
     models.set_tg_state(db, "last_update_id", 7)
@@ -197,7 +197,7 @@ def test_settings_defaults_and_types(store):
     assert store.get_int("subs_poll_interval_sec") == 1800
     assert store.get_int("radar_poll_interval_sec") == 1200
     assert store.get("guangya_target_dir") == "来自：分享"
-    assert store.get("web_username") == ""
+    assert store.get("web_username") == "admin"
     store.set("subs_poll_interval_sec", 900)
     assert store.get_int("subs_poll_interval_sec") == 900
     store.set("emby_enabled", True)
@@ -217,8 +217,8 @@ def test_settings_sensitive_masking(store, db):
     assert raw.startswith("enc:") and "123:abc" not in raw
     public = store.all_public()
     assert public["tg_bot_token"] == MASK
-    assert public["web_username"] == ""
-    assert public["hdhaven_password"] == ""  # 未设置的敏感项为空而非掩码
+    assert public["web_username"] == "admin"
+    assert public["jying_password"] == ""  # 未设置的敏感项为空而非掩码
     assert store.is_set("tg_bot_token")
 
 

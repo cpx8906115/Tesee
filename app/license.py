@@ -619,7 +619,6 @@ FEATURE_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
     ("/rapid", "rapid"),
     ("/clean", "rapid"),
     ("/tasks", "archive"),
-    ("/api/v1/webhook/clouddrive2", "archive"),
     ("/sync", "archive"),
     ("/history", "archive"),
     ("/recognize", "archive"),

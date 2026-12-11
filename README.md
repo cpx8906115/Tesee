@@ -73,7 +73,13 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 - Archive completion notifications are grouped per series/season or film and sent as a poster photo with a rich caption over Telegram, falling back to plain text if needed. Image maintenance (orphan cleanup, WebP conversion, compact size tier) and log/data cleanup live in the Settings Center.
 - The media server has a dedicated admin panel (sidebar "Media server", path `/media-server`): library root editing and one-click scans (per library or all, with live progress), cast backfill progress, playback activity (recent plays, resume), media user and API key management, and image maintenance entry points on one page. Configuration stays in the Settings Center's media-server section, with links both ways. Poster-wall and home responses carry a 30-second cache, detail queries are batched, and images use 7-day cache headers with 304 revalidation, so large libraries browse more responsively.
 
-### 2.9 Themes, global search, and keyboard shortcuts
+### 2.9 PT sites and additional sources
+
+- A built-in PT module manages NexusPHP sites you configure (cookies encrypted at rest): multi-site search with free-first ranking, one-click push to qBittorrent under the `tesee` category, PT subscriptions that compute missing episodes against the local library and TMDB totals with greedy episode coverage, and daily automatic check-in per site (only failures notify). No site domains are baked in.
+- Subscription sources include RE0 （影巢） alongside the existing points-based sources, sharing the same unlock gating, points ledger, transfer engine and daily check-in. 115 accounts also get an automatic daily points check-in.
+- The built-in media server exposes real media streams (imported from an existing Emby library, then lazily probed with ffprobe), merges multi-drive copies of the same episode or movie into one item with selectable sources, and generates a 2×2 poster-montage cover per library. Playback through the media server feeds the dashboard play statistics.
+
+### 2.10 Themes, global search, and keyboard shortcuts
 
 The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings Center, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
 
@@ -158,7 +164,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.4.1
+docker pull ghcr.io/cpx8906115/tesee:v1.5.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -178,7 +184,7 @@ services:
       - /srv/media:/media
 ```
 
-The current version is v1.4.1 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+The current version is v1.5.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
 ## 5. Configuration: the Settings Center
 

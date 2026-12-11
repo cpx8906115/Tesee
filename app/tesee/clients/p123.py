@@ -22,7 +22,6 @@ import json
 import random as _random
 import re
 import time
-import uuid
 import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any

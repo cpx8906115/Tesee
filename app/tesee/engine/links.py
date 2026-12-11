@@ -21,6 +21,7 @@ PAN_GUANGYA = "guangya"
 PAN_MAGNET = "magnet"
 PAN_ED2K = "ed2k"
 PAN_HDHAVEN = "hdhaven"
+PAN_RE0 = "re0"
 
 _CODE_PARAM_NAMES = {
     "password",
@@ -358,7 +359,7 @@ def parse_share_links(text: str | None, hrefs: list[str] | None = None) -> list[
 
 
 # ----------------------------------------------------------------------
-# 积分资源站（OPENAPI）直达目标识别
+# HDHaven（积分资源站）直达目标识别
 # ----------------------------------------------------------------------
 _SLUG_UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -376,7 +377,7 @@ _HD_HAVEN_HOST_RE = re.compile(r"(?:^|\.)hdhaven\.com$", re.IGNORECASE)
 
 @dataclass
 class HDHavenTarget:
-    """一个 积分资源站 直达转存目标（slug 直达或 TMDB 帖子文本）。"""
+    """一个 HDHaven 直达转存目标（slug 直达或 TMDB 帖子文本）。"""
 
     slug: str = ""
     tmdb_id: str = ""
@@ -400,7 +401,7 @@ def _slug_from_text(fragment: str) -> str:
 
 
 def _slug_from_hdhaven_url(url: str) -> str:
-    """从 积分资源站 URL 的路径/查询中宽容提取 slug 候选。"""
+    """从 HDHaven URL 的路径/查询中宽容提取 slug 候选。"""
     try:
         parts = urlsplit(url if "://" in url else f"https://{url}")
     except ValueError:
@@ -467,10 +468,10 @@ def _quality_hints_from_text(text: str) -> tuple[str, ...]:
 def parse_hdhaven_targets(
     text: str | None, hrefs: list[str] | None = None
 ) -> list[HDHavenTarget]:
-    """识别 积分资源站 资源页 URL / 裸 slug / 帖子文本，产出直达目标。
+    """识别 HDHaven 资源页 URL / 裸 slug / 帖子文本，产出直达目标。
 
     与 :func:`parse_share_links` 并列使用：直达分享链接仍走原解析，
-    本函数只认 积分资源站 目标（slug 或 TMDB 帖子）。
+    本函数只认 HDHaven 目标（slug 或 TMDB 帖子）。
     """
     body = "" if text is None else str(text)
     results: dict[tuple[str, str], HDHavenTarget] = {}
@@ -494,7 +495,7 @@ def parse_hdhaven_targets(
     quality = _quality_hints_from_text(body)
     title_hint = _title_hint_from_text(body)
 
-    # a. 积分资源站 资源页 URL（正文与 href）
+    # a. HDHaven 资源页 URL（正文与 href）
     urls: list[str] = [m.group(0) for m in _HTTP_TOKEN_RE.finditer(body)]
     urls += [str(h) for h in (hrefs or []) if h]
     for raw_url in urls:
@@ -523,5 +524,162 @@ def parse_hdhaven_targets(
             tmdb_id=tmdb_match.group(1), pan_pref=pan_pref,
             title_hint=title_hint, media_type_hint=media_hint,
             quality_hints=quality, raw=body.strip()[:500]))
+
+    return [results[key] for key in order]
+
+
+# ----------------------------------------------------------------------
+# RE0（影巢）直达目标识别
+# ----------------------------------------------------------------------
+_RE0_HOST_RE = re.compile(r"(?:^|\.)re0\.me$", re.IGNORECASE)
+_RE0_SLUG_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_RE0_DISK_PAN = {
+    "115": "p115",
+    "p115": "p115",
+    "123": "p123",
+    "p123": "p123",
+    "guangya": PAN_GUANGYA,
+    "gy": PAN_GUANGYA,
+    "quark": "quark",
+    "xunlei": "xunlei",
+    "baidu": "baidu",
+    "189": "189",
+}
+
+
+@dataclass
+class Re0Target:
+    """一个影巢直达转存目标（资源 slug / 媒体页 id / TMDB 帖子文本）。"""
+
+    slug: str = ""
+    media_slug: str = ""
+    tmdb_id: str = ""
+    pan_pref: str = ""
+    title_hint: str = ""
+    media_type_hint: str = ""
+    quality_hints: tuple[str, ...] = ()
+    raw: str = ""
+    kind: str = PAN_RE0
+
+    @property
+    def dedupe_key(self) -> tuple[str, str]:
+        if self.slug:
+            return (PAN_RE0, self.slug.lower())
+        if self.media_slug:
+            return (PAN_RE0, f"media:{self.media_slug.lower()}:{self.pan_pref}")
+        return (PAN_RE0, f"tmdb:{self.tmdb_id}:{self.pan_pref}")
+
+
+def _re0_pan_pref_from_text(text: str) -> str:
+    hits: list[tuple[int, str]] = []
+    for token, pan in (("光鸭", PAN_GUANGYA), ("夸克", "quark"), ("迅雷", "xunlei"),
+                       ("百度", "baidu"), ("天翼", "189")):
+        idx = text.find(token)
+        if idx >= 0:
+            hits.append((idx, pan))
+    for pattern, pan in ((r"(?<![0-9A-Za-z])115(?![0-9])", "p115"),
+                         (r"(?<![0-9A-Za-z])123(?![0-9])", "p123"),
+                         (r"quark", "quark"), (r"xunlei", "xunlei"), (r"baidu", "baidu")):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            hits.append((match.start(), pan))
+    if not hits:
+        return ""
+    hits.sort()
+    return hits[0][1]
+
+
+def _re0_target_from_url(url: str, pan_pref: str, title_hint: str,
+                         media_hint: str, quality: tuple[str, ...]) -> Re0Target | None:
+    try:
+        parts = urlsplit(url if "://" in url else f"https://{url}")
+    except ValueError:
+        return None
+    segments = [s for s in parts.path.split("/") if s]
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    if len(segments) >= 3 and segments[0].lower() == "resource":
+        disk = segments[1].lower()
+        slug = segments[2]
+        return Re0Target(
+            slug=slug, pan_pref=_RE0_DISK_PAN.get(disk, pan_pref),
+            title_hint=title_hint, media_type_hint=media_hint,
+            quality_hints=quality, raw=url)
+    if len(segments) >= 2 and segments[0].lower() in ("resource", "resources"):
+        return Re0Target(
+            slug=segments[1], pan_pref=pan_pref, title_hint=title_hint,
+            media_type_hint=media_hint, quality_hints=quality, raw=url)
+    if len(segments) >= 2 and segments[0].lower() in ("tv", "movie"):
+        return Re0Target(
+            media_slug=segments[1], pan_pref=pan_pref, title_hint=title_hint,
+            media_type_hint=segments[0].lower(), quality_hints=quality, raw=url)
+    if len(segments) >= 3 and segments[0].lower() == "tmdb" and segments[1].lower() in ("tv", "movie"):
+        return Re0Target(
+            tmdb_id=segments[2], pan_pref=pan_pref, title_hint=title_hint,
+            media_type_hint=segments[1].lower(), quality_hints=quality, raw=url)
+    for name in ("slug", "resource_id", "resource", "id"):
+        value = str(query.get(name) or "").strip()
+        if value and _RE0_SLUG_RE.match(value):
+            return Re0Target(
+                slug=value, pan_pref=pan_pref, title_hint=title_hint,
+                media_type_hint=media_hint, quality_hints=quality, raw=url)
+    tmdb_value = str(query.get("tmdb_id") or query.get("tmdb") or "").strip()
+    if tmdb_value.isdigit():
+        return Re0Target(
+            tmdb_id=tmdb_value, pan_pref=pan_pref, title_hint=title_hint,
+            media_type_hint=media_hint, quality_hints=quality, raw=url)
+    return None
+
+
+def parse_re0_targets(
+    text: str | None, hrefs: list[str] | None = None
+) -> list[Re0Target]:
+    """识别影巢资源页/媒体页/TMDB 链接与裸 slug，产出直达目标。"""
+    body = "" if text is None else str(text)
+    results: dict[tuple[str, str], Re0Target] = {}
+    order: list[tuple[str, str]] = []
+
+    def _add(target: Re0Target | None) -> None:
+        if target is None:
+            return
+        key = target.dedupe_key
+        if key in results:
+            existing = results[key]
+            for field in ("pan_pref", "title_hint", "media_type_hint"):
+                if not getattr(existing, field) and getattr(target, field):
+                    setattr(existing, field, getattr(target, field))
+            if not existing.quality_hints and target.quality_hints:
+                existing.quality_hints = target.quality_hints
+            return
+        results[key] = target
+        order.append(key)
+
+    pan_pref = _re0_pan_pref_from_text(body)
+    media_hint = _media_type_from_text(body)
+    quality = _quality_hints_from_text(body)
+    title_hint = _title_hint_from_text(body)
+
+    urls: list[str] = [m.group(0) for m in _HTTP_TOKEN_RE.finditer(body)]
+    urls += [str(h) for h in (hrefs or []) if h]
+    for raw_url in urls:
+        cleaned = _clean_http_token(raw_url.strip())
+        host = _host_of(cleaned)
+        if not host or not _RE0_HOST_RE.search(host):
+            continue
+        _add(_re0_target_from_url(cleaned, pan_pref, title_hint, media_hint, quality))
+
+    for token in re.split(r"\s+", body.strip()):
+        token = token.strip("，。；：、）】》」』…·*\"'")
+        if token and _RE0_SLUG_RE.match(token):
+            _add(Re0Target(
+                slug=token, pan_pref=pan_pref, title_hint=title_hint,
+                media_type_hint=media_hint, quality_hints=quality, raw=token))
+
+    if "影巢" in body or "re0" in body.lower():
+        tmdb_match = _TMDB_ID_RE.search(body)
+        if tmdb_match:
+            _add(Re0Target(
+                tmdb_id=tmdb_match.group(1), pan_pref=pan_pref,
+                title_hint=title_hint, media_type_hint=media_hint,
+                quality_hints=quality, raw=body.strip()[:500]))
 
     return [results[key] for key in order]

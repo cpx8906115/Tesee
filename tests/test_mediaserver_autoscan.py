@@ -15,7 +15,6 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app.mediaserver import build_runtime
 from app.mediaserver import runtime as runtime_mod
 from app.mediaserver.emby_api import make_emby_app
 from tests.test_mediaserver_helpers import (  # noqa: F401
@@ -109,14 +108,14 @@ def emby_auto(ms_runtime, fake_scanner, tmp_path):
     tv_lib = ms_runtime.db.ms_create_library({
         "name": "剧集", "path": str(tv_root), "lib_type": "tvshows"})
     admin = ms_runtime.db.ms_create_user({
-        "name": "davide", "password": PASSWORD, "is_admin": 1})
+        "name": "alice", "password": PASSWORD, "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime, fake_scanner, movie_lib, tv_lib, admin
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "davide", "Pw": PASSWORD})
+                       json={"Username": "alice", "Pw": PASSWORD})
     assert resp.status_code == 200, resp.text
     return resp.json()["AccessToken"]
 
@@ -170,7 +169,7 @@ def test_library_refresh_scans_all_with_user_token(emby_auto):
 
 def test_refresh_with_api_key_header_and_query(emby_auto):
     client, runtime, scanner, movie_lib, tv_lib, _admin = emby_auto
-    _key_id, raw_key = runtime.db.ms_create_api_key("external-tool")
+    _key_id, raw_key = runtime.db.ms_create_api_key("下载整理工具")
     resp = client.post(
         "/Library/Refresh", headers={"X-Emby-Token": raw_key})
     assert resp.status_code == 204
@@ -183,7 +182,7 @@ def test_refresh_with_api_key_header_and_query(emby_auto):
 
 def test_media_updated_maps_paths_to_libraries(emby_auto, tmp_path):
     client, runtime, scanner, movie_lib, tv_lib, _admin = emby_auto
-    _key_id, raw_key = runtime.db.ms_create_api_key("external-tool")
+    _key_id, raw_key = runtime.db.ms_create_api_key("既有归档工具")
     headers = {"X-Emby-Token": raw_key}
     resp = client.post("/Library/Media/Updated", headers=headers, json={
         "Updates": [{
@@ -209,7 +208,7 @@ def test_media_updated_maps_paths_to_libraries(emby_auto, tmp_path):
 def test_media_updated_debounce_coalesces(emby_auto, tmp_path):
     client, runtime, scanner, movie_lib, _tv, _admin = emby_auto
     runtime.media_updated_debounce_sec = 0.25
-    _key_id, raw_key = runtime.db.ms_create_api_key("external-tool")
+    _key_id, raw_key = runtime.db.ms_create_api_key("既有归档工具")
     headers = {"X-Emby-Token": raw_key}
     for i in range(3):
         resp = client.post("/Library/Media/Updated", headers=headers, json={
@@ -329,7 +328,7 @@ def test_refresh_license_locked_403(ms_runtime, fake_scanner):
 
 def test_api_key_lifecycle_and_secrecy(emby_auto, caplog):
     client, runtime, scanner, movie_lib, _tv, _admin = emby_auto
-    key_id, raw_key = runtime.db.ms_create_api_key("external-tool")
+    key_id, raw_key = runtime.db.ms_create_api_key("下载整理工具")
     # 明文不落库：库中只有 sha256 哈希
     rows = runtime.db.query_all("SELECT * FROM ms_api_keys")
     assert len(rows) == 1
@@ -356,7 +355,7 @@ def test_api_key_lifecycle_and_secrecy(emby_auto, caplog):
 
 def test_api_key_acts_as_admin_for_reads(emby_auto):
     client, runtime, _scanner, _ml, _tv, admin = emby_auto
-    _key_id, raw_key = runtime.db.ms_create_api_key("external-tool")
+    _key_id, raw_key = runtime.db.ms_create_api_key("下载整理工具")
     resp = client.get(f"/Users/{admin}/Views?api_key={raw_key}")
     assert resp.status_code == 200
     assert resp.json()["TotalRecordCount"] == 2

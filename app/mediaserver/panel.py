@@ -290,6 +290,15 @@ async def media_server_panel(request: Request):
     from .image_maint import human_bytes, load_image_stats_cache
     from .tmdb_meta import webp_supported
 
+    # 库类型/图片明细/Emby 导入/对照校验视图（与原设置页小节同口径，
+    # 管理功能统一收归本面板）
+    try:
+        from ..settings_center import media_panel_extra_view
+
+        extra = media_panel_extra_view(request, settings)
+    except Exception:
+        logger.exception("媒体面板附加视图构建失败")
+        extra = {}
     image_stats = load_image_stats_cache(settings)
     webp_prog = {}
     try:
@@ -318,6 +327,7 @@ async def media_server_panel(request: Request):
         webp_reclaimed_text=human_bytes(
             int(webp_prog.get("bytes_reclaimed") or 0)),
         runtime_ready=runtime is not None,
+        **extra,
     )
 
 

@@ -24,7 +24,7 @@ PASSWORD = "test-pass-123"
 
 GROUP_ANCHORS = (
     "security", "pan-accounts", "media", "downloader",
-    "notify", "playback", "subs", "system",
+    "notify", "playback", "system",
 )
 
 
@@ -66,9 +66,9 @@ def test_settings_center_renders_all_groups(client):
     html = resp.text
     for anchor in GROUP_ANCHORS:
         assert f'id="{anchor}"' in html, f"缺少分组锚点 {anchor}"
-    # 顶层分组导航（2026-12-10 精简重组：6 组，节锚点保留在组内）
+    # 顶层分组导航（2026-12-11 整合：5 组，订阅/PT 已迁出设置中心）
     for group in ("group-common", "group-notify", "group-media",
-                  "group-transfer", "group-subs", "group-system"):
+                  "group-transfer", "group-system"):
         assert f'id="{group}"' in html, f"缺少顶层分组 {group}"
         assert f'href="#{group}"' in html, f"缺少分组导航 {group}"
     # 各分组关键字段
@@ -80,17 +80,23 @@ def test_settings_center_renders_all_groups(client):
         "tg_bot_token", "tg_chat_id", "tg_notify_enabled",           # 通知
         "tg_notify_archive", "tg_notify_fail_302",
         "ua_strategy", "url_cache_expire", "drive_min_interval_sec",  # 播放
-        "auto_unlock", "unlock_daily_max", "unlock_max_per_run",     # 订阅
-        "daily_briefing_time", "tg_notify_daily_briefing",
         "tesee_scheduler_enabled", "poll_interval_sec", "log_level",  # 系统
         "hdhaven_app_id", "jying_username", "p123_username",         # 网盘账号
     ):
         assert f'name="{field}"' in html, f"设置页缺少字段 {field}"
     # 分组保存端点
     for action in ("/settings/security", "/settings/media", "/settings/downloader",
-                   "/settings/notify", "/settings/playback", "/settings/subs",
+                   "/settings/notify", "/settings/playback",
                    "/settings/system"):
         assert f'action="{action}"' in html, f"缺少分组保存表单 {action}"
+    # 订阅设置已迁到追更「追更设置」页，设置中心不再含订阅/PT 节
+    assert 'id="subs"' not in html and 'id="pt-sites"' not in html
+    assert 'action="/settings/subs"' not in html
+    subs_html = client.get("/tesee/subs/settings").text
+    for field in ("auto_unlock", "unlock_daily_max", "unlock_max_per_run",
+                  "daily_briefing_time", "tg_notify_daily_briefing"):
+        assert f'name="{field}"' in subs_html, f"追更设置页缺少字段 {field}"
+    assert 'action="/settings/subs"' in subs_html
 
 
 def test_settings_center_pan_login_entries(client):
@@ -107,7 +113,7 @@ def test_settings_center_pan_login_entries(client):
     for element_id in ("p123-sms-phone", "p123-sms-code", "p123-sms-send",
                        "p123-sms-login", "p123-password-login"):
         assert f'id="{element_id}"' in html, f"缺少 123 登录元素 {element_id}"
-    # 光鸭 / 123 扫码与 积分资源站 绑定、聚影登录
+    # 光鸭 / 123 扫码与 HDHaven 绑定、聚影登录
     assert 'data-qr-box="guangya"' in html
     assert 'data-qr-box="p123"' in html
     assert 'href="/oauth/hdhaven/start"' in html
@@ -120,8 +126,11 @@ def test_settings_center_pan_login_entries(client):
 def test_nav_single_settings_entry(client):
     html = client.get("/settings").text
     assert "设置中心" in html
-    assert 'href="/settings#pan-accounts"' in html
-    assert 'href="/settings#media"' in html
+    # 设置页内有分组锚点条；侧边栏不再重复挂分区锚点（瘦身，
+    # 顶栏网盘状态点的 /settings#pan-accounts 深链除外）
+    assert 'href="#group-common"' in html
+    assert 'href="/settings#media"' not in html
+    assert 'href="/settings#security"' not in html
     # 导航不再保留旧设置页入口（测试端点 data-mp-test 不算导航链接）
     assert 'href="/mp/settings"' not in html
     assert 'href="/playback/settings"' not in html
@@ -134,19 +143,18 @@ def test_nav_single_settings_entry(client):
 # 旧路由跳转
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("path,anchor", [
-    ("/accounts", "#pan-accounts"),
-    ("/playback/settings", "#playback"),
-    ("/mp/settings", "#media"),
-    ("/tesee/accounts", "#pan-accounts"),
-    ("/tesee/settings", "#subs"),
+@pytest.mark.parametrize("path,expected", [
+    ("/accounts", "/settings#pan-accounts"),
+    ("/playback/settings", "/settings#playback"),
+    ("/mp/settings", "/settings#media"),
+    ("/tesee/accounts", "/settings#pan-accounts"),
+    ("/tesee/settings", "/tesee/subs/settings"),
 ])
-def test_legacy_settings_routes_redirect(client, path, anchor):
+def test_legacy_settings_routes_redirect(client, path, expected):
     resp = client.get(path, follow_redirects=False)
     assert resp.status_code == 303, (path, resp.status_code)
     location = resp.headers["location"]
-    assert location.startswith("/settings"), (path, location)
-    assert location.endswith(anchor), (path, location)
+    assert location.endswith(expected), (path, location)
 
 
 def test_legacy_redirect_preserves_msg(client):
@@ -340,14 +348,14 @@ def test_subs_gate_semantics_unchanged(app, client):
         # auto_unlock 不传 = 未勾选
     }, follow_redirects=False)
     assert resp.status_code == 303
-    assert resp.headers["location"].endswith("#subs")
+    assert resp.headers["location"].split("?")[0] == "/tesee/subs/settings"
     assert settings.get("auto_unlock") == "0"
     assert settings.get("unlock_daily_max") == "0"
     assert settings.get("daily_briefing_time") == "08:30"
     gate_open, reason = engine.unlock_gate_status()
     assert gate_open is False
     assert reason
-    page = client.get("/settings")
+    page = client.get("/tesee/subs/settings")
     assert "暂停" in page.text
 
     # 开启自动解锁并设置上限：门控打开
@@ -377,23 +385,23 @@ def test_subs_gate_semantics_unchanged(app, client):
 
 def test_security_change_username_and_password(app, client):
     bad = client.post("/settings/security", data={
-        "new_username": "davide", "current_password": "wrong-pass",
+        "new_username": "alice", "current_password": "wrong-pass",
     }, follow_redirects=False)
     assert "err=" in bad.headers["location"]
     assert app.state.settings.get("web_username") == "admin"
 
     ok = client.post("/settings/security", data={
-        "new_username": "davide", "current_password": PASSWORD,
+        "new_username": "alice", "current_password": PASSWORD,
         "new_password": "newpass456", "confirm_password": "newpass456",
     }, follow_redirects=False)
     assert ok.status_code == 303
     assert "err=" not in ok.headers["location"]
-    assert app.state.settings.get("web_username") == "davide"
+    assert app.state.settings.get("web_username") == "alice"
 
     client.post("/logout", follow_redirects=False)
     fresh = TestClient(app)
     login = fresh.post("/login", data={
-        "username": "davide", "password": "newpass456", "next": "/",
+        "username": "alice", "password": "newpass456", "next": "/",
     }, follow_redirects=False)
     assert login.status_code == 303
     assert fresh.get("/settings").status_code == 200
@@ -472,3 +480,24 @@ def test_settings_requires_login(app):
     resp = fresh.get("/settings", follow_redirects=False)
     assert resp.status_code in (303, 307)
     assert "/login" in resp.headers["location"] or "/setup" in resp.headers["location"]
+
+
+def test_spawn_background_holds_strong_reference():
+    import asyncio
+
+    from app.settings_center import _BACKGROUND_TASKS, _spawn_background
+
+    async def main():
+        done = []
+
+        async def job():
+            await asyncio.sleep(0.01)
+            done.append(True)
+
+        task = _spawn_background(job())
+        assert task in _BACKGROUND_TASKS
+        await task
+        assert done == [True]
+        assert task not in _BACKGROUND_TASKS
+
+    asyncio.run(main())

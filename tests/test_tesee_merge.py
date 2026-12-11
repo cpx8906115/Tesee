@@ -58,7 +58,7 @@ def env(tmp_path):
 # 解锁门控语义
 # ----------------------------------------------------------------------
 class FakeHDHaven:
-    """命中一条需解锁候选的假 积分资源站 客户端（积分 100，解锁扣 5）。"""
+    """命中一条需解锁候选的假 HDHaven 客户端（积分 100，解锁扣 5）。"""
 
     def __init__(self):
         self.unlocks = 0
@@ -95,7 +95,7 @@ class FakeGuangya:
 
 
 def _gating_run(db, settings, **gates):
-    """建一条订阅并跑一轮 SubsEngine（假 积分资源站 命中候选）。"""
+    """建一条订阅并跑一轮 SubsEngine（假 HDHaven 命中候选）。"""
     for key, value in gates.items():
         settings.set(key, value)
     rule_id = models.create_rule(

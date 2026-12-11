@@ -71,7 +71,7 @@ def make_service(bot_db, bot_settings, engine=None, coordinator=None):
         "target_root": "/CloudNAS/光鸭云盘/电影", "enabled": 1,
         "dry_run": 0})
     bot_db.create_task({
-        "name": "115open", "watch_dir": "/CloudNAS/115open/incoming",
+        "name": "115open", "watch_dir": "/CloudNAS/115open/Tesee",
         "target_root": "/CloudNAS/115open/电影", "enabled": 1,
         "dry_run": 0})
     return TgLinkBotService(

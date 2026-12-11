@@ -95,10 +95,6 @@ def _decrypt_package(data: bytes, password: str | None) -> bytes:
         raise BackupError("口令不正确或备份包已损坏") from exc
 
 
-def is_encrypted_package(data: bytes) -> bool:
-    return bool(data) and data.startswith(_ENC_MAGIC)
-
-
 # ---------------------------------------------------------------------------
 # DB 快照
 # ---------------------------------------------------------------------------

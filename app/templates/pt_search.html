@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% block title %}PT 搜索 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">PT 搜索</h1>
+</div>
+{% include "pt_tabs.html" %}
+
+<div class="card">
+  <h2>站点搜索</h2>
+  <form method="get" action="/pt/search" class="form">
+    <div class="form-grid">
+      <label>关键词<input name="q" value="{{ keyword }}" placeholder="片名 / 英文名"></label>
+      <label>站点
+        <select name="site_id">
+          <option value="0">全部启用站点</option>
+          {% for s in sites %}
+          <option value="{{ s.id }}" {% if site_id == s.id %}selected{% endif %}>{{ s.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>类型
+        <select name="media_type">
+          <option value="tv" {% if media_type == 'tv' %}selected{% endif %}>剧集</option>
+          <option value="movie" {% if media_type == 'movie' %}selected{% endif %}>电影</option>
+        </select>
+      </label>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">搜索</button>
+      {% if keyword %}<a class="btn btn-sm" href="/pt/subs?title={{ keyword | urlencode }}&media_type={{ media_type }}">订阅此标题</a>{% endif %}
+      <a class="btn btn-sm" href="/pt/settings">站点管理</a>
+    </div>
+  </form>
+  {% for e in errors %}<p class="hint">⚠️ {{ e }}</p>{% endfor %}
+</div>
+
+<div class="card">
+  <h2>结果{% if results %}（{{ results | length }}）{% endif %}</h2>
+  {% if results %}
+  <div class="dl-list">
+    {% for t in results %}
+    <article class="dl-item">
+      <div class="dl-item-main">
+        <div class="dl-item-name">{{ t.title }}{% if t.free %} <span class="badge badge-ok">免费</span>{% elif t.promo %} <span class="badge badge-warn">{{ t.promo }}</span>{% endif %}{% if t.downloaded %} <span class="badge badge-muted">已下载</span>{% endif %}</div>
+        {% if t.subtitle %}<div class="dl-item-path muted small">{{ t.subtitle }}</div>{% endif %}
+        <div class="dl-meta">
+          <span>{{ t.site_name }}</span>
+          <span>{{ t.size_text or "—" }}</span>
+          <span>做种 {{ t.seeders }} · 下载 {{ t.leechers }} · 完成 {{ t.completed }}</span>
+          {% if t.added_at %}<span>{{ t.added_at }}</span>{% endif %}
+          <a href="{{ t.detail_url }}" target="_blank" rel="noopener">详情</a>
+        </div>
+      </div>
+      <div class="dl-actions">
+        <form method="post" action="/pt/search/download">
+          <input type="hidden" name="site_id" value="{{ t.site_id }}">
+          <input type="hidden" name="torrent_id" value="{{ t.id }}">
+          <input type="hidden" name="title" value="{{ t.title }}">
+          <input type="hidden" name="media_type" value="{{ media_type }}">
+          <input type="hidden" name="q" value="{{ keyword }}">
+          <button class="btn btn-sm btn-primary" type="submit">下载</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% elif keyword and not errors %}
+  {{ empty_state("没有搜到结果", "换个关键词或检查站点 Cookie 是否有效。", icon="inbox", small=true) }}
+  {% elif not keyword %}
+  <p class="muted">输入关键词后在已启用站点中搜索，免费种子排在前面。</p>
+  {% endif %}
+</div>
+{% endblock %}

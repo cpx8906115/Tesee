@@ -8,6 +8,107 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.5.0] - 2026-12-11
+
+### Added / 新增
+
+- **PT site module.** NexusPHP site management (cookie stored
+  encrypted), multi-site search with free-first ranking and one-click
+  push to qBittorrent, PT subscriptions that compute missing episodes
+  against the local library and TMDB totals, and daily automatic
+  check-in per site (failures notify via Telegram). Site domains are
+  user-configured; none are baked in.
+- **PT 站点模块。** NexusPHP 站点管理（Cookie 加密保存）、多站
+  搜索（免费优先排序、一键推送 qBittorrent）、PT 订阅（按本地库
+  与 TMDB 总集数算缺集）、每日自动签到（失败才通知）。站点域名
+  由用户自行配置，代码不写死任何站点。
+- **RE0 （影巢） source.** A fourth subscription source with the same
+  unlock gating, points ledger and transfer pipeline as the existing
+  sources; account binding in subscription settings, daily check-in,
+  and Telegram/web direct transfer for RE0 links.
+- **影巢 RE0 来源。** 第四条订阅来源，解锁门控、积分台账与转存
+  链路与既有来源一致；追更设置中绑定账号，每日自动签到，TG 与
+  网页均可直达转存影巢链接。
+- **115 daily check-in.** Automatic points check-in for 115 alongside
+  the existing site check-ins, with a status card and manual button.
+- **115 自动签到。** 与既有站点签到并列的 115 积分签到，含状态
+  卡与手动按钮。
+- **Real media info.** Media streams (video/audio/subtitle tracks,
+  size, bitrate) are imported from an existing Emby library and
+  lazily probed with ffprobe for new items; item details and
+  playback sources expose the real streams instead of filename
+  guesses.
+- **真实媒体信息。** 从既有 Emby 库导入媒体流（视频/音频/字幕轨、
+  大小、码率），新条目以 ffprobe 懒探测补齐；详情与播放源展示
+  真实流信息，不再靠文件名猜测。
+- **Multi-version merging.** The same episode or movie from multiple
+  drives is merged into one item with multiple selectable media
+  sources; progress, resume and search operate on the merged item.
+- **多版本合并。** 同集/同片的多个网盘版本合并为一个条目、多个
+  可选播放源；进度、继续观看与搜索按合并条目工作。
+- **Library covers.** Each library gets a generated 2×2 poster
+  montage cover shown on the media home page and via the image API.
+- **库封面。** 每库自动生成 2×2 海报拼贴封面，媒体首页与图片
+  接口均可取用。
+
+### Changed / 变更
+
+- **Settings consolidation.** Subscription settings move into the
+  subscriptions area, PT site settings into the PT area, and media
+  management (libraries, users, keys, import, comparison) into the
+  media-server panel; the settings center keeps service configuration
+  only. The sidebar is slimmed accordingly.
+- **设置整合。** 订阅设置归入追更区、PT 站点设置归入 PT 区、
+  媒体管理（库/用户/API Key/导入/对照）归入媒体服务端面板；设置
+  中心只保留服务配置，侧边栏同步瘦身。
+- **Poster walls.** The dashboard shows 36 posters in two
+  horizontally scrolling rows; library pages load posters with
+  infinite scroll.
+- **海报墙。** 仪表盘 36 部双排横向滑动；库页面无限滚动加载。
+- **Legacy mount-tool removal.** The old mount webhook receiver
+  and its settings are gone; archive triggering is API-listing
+  polling plus manual runs only.
+- **移除旧挂载工具。** 删除其 webhook 接收端与相关设置；归档
+  触发只走 API 列举轮询与手动运行。
+- **Performance pass.** Settings reads are bulk-cached, the settings
+  page and dashboard assemble off the event loop / in parallel,
+  system status uses stale-while-revalidate caching, PT search runs
+  sites in parallel with per-site timeouts, and subscription
+  in-library checks read the local database instead of a legacy
+  external server. Dashboard, settings and health endpoints drop
+  from seconds to well under a second on warm requests.
+- **性能优化。** 设置读取批量缓存；设置页与仪表盘移出事件循环/
+  并行组装；系统状态 stale-while-revalidate 缓存；PT 搜索多站
+  并行+单站超时；订阅入库判定改查本地库。热请求下仪表盘、设置
+  页与健康检查由秒级降至亚秒级。
+
+### Fixed / 修复
+
+- Cast (`People`) is always included on item/season/episode lists,
+  so players that send explicit `Fields` still show cast; duplicate
+  season rows are merged.
+- 演员表在条目/季/集列表恒带 `People`，带显式 Fields 的播放器
+  也能显示演职员；重复季行合并。
+- Playback through the built-in media server now records play
+  statistics, so dashboard today/ hit-rate counters are correct.
+- 内置媒体服务端的播放计入播放统计，仪表盘今日播放/命中率恢复
+  正确计数。
+- qBittorrent 5.x JSON add-torrent responses are recognised as
+  success (409 treated as already pushed).
+- 识别 qBittorrent 5.x 添加种子的 JSON 成功响应（409 视为已
+  推送）。
+- PT search result subtitles no longer leak raw SVG/JS markup, and
+  long torrent titles no longer overflow mobile cards.
+- PT 搜索副标题不再泄漏 SVG/JS 标记，长标题不再冲出移动端卡片。
+- Radar channels without a public preview are marked dead for the
+  day and log at most one warning; repeated radar errors are
+  deduplicated per day.
+- 无公开预览的雷达频道当日标记跳过、至多一条警告；雷达重复
+  错误按日去重。
+- People backfill treats TMDB 404s as terminal instead of retrying
+  the same dead ids every round.
+- 演职员回填对 TMDB 404 终局标记，不再每轮重试失效 id。
+
 ## [1.4.1] - 2026-12-11
 
 ### Added / 新增
@@ -324,11 +425,11 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 ### Security / 安全
 
-- The `TESEE_LICENSE_MODE=off` environment-variable license bypass
+- The environment-variable license bypass (`mode=off` via env)
   has been removed from production code. License mode is decided
   only by constructor parameters (default: enforce); tests inject
   the bypass through a module-level constant instead.
-  已移除生产代码中的 `TESEE_LICENSE_MODE=off` 环境变量授权旁路。
+  已移除生产代码中的环境变量授权旁路。
   授权模式仅由构造参数决定（默认 enforce），测试改经模块级常量
   注入旁路。
 

@@ -101,7 +101,7 @@ def test_progress_requires_user_then_updates(web):
     assert resp.status_code == 409
     assert resp.json()["error"] == "no_media_user"
 
-    runtime.db.ms_create_user({"name": "davide", "password": "secret123"})
+    runtime.db.ms_create_user({"name": "alice", "password": "secret123"})
     resp = client.post(f"/media/api/items/{movie_id}/progress", json={
         "position_ticks": 5000, "event": "progress"})
     assert resp.status_code == 200

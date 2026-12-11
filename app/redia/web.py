@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import RedirectResponse
 
-from ..notify import tg_event_enabled, tg_send
+from ..notify import tg_send
 from .drives.base import DriveError
 from .strm import DRIVES, default_mappings, parse_mappings
 
@@ -291,6 +291,22 @@ async def server_restart(request: Request, server_id: int):
 RECORDS_PER_PAGE = 50
 
 
+def _fmt_local_time(value: Any) -> str:
+    """UTC ISO 时间 -> 本地 'MM-DD HH:MM:SS'；解析失败原样返回。"""
+    text = str(value or "")
+    if not text:
+        return ""
+    try:
+        from datetime import datetime
+
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone()
+        return parsed.strftime("%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return text
+
+
 @router.get("/records")
 async def records_page(request: Request):
     result = request.query_params.get("result", "") or None
@@ -314,6 +330,8 @@ async def records_page(request: Request):
     if total is None:
         total_pages = page + 1 if len(records) == RECORDS_PER_PAGE else page
         total = (page - 1) * RECORDS_PER_PAGE + len(records)
+    for rec in records:
+        rec["created_fmt"] = _fmt_local_time(rec.get("created"))
     page_numbers = list(range(max(1, page - 2), min(total_pages, page + 2) + 1))
     return _render(request, "redia_records.html", records=records,
                    result=result or "", page=page, total_pages=total_pages,

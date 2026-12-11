@@ -192,10 +192,21 @@ class PerfMiddleware:
                 if duration_ms > threshold:
                     db = getattr(state, "db", None)
                     if db is not None:
-                        record_slow_request(
-                            db, str(scope.get("method") or ""),
-                            str(scope.get("path") or ""), duration_ms,
-                            status_code)
+                        # 落表走线程池：同步 DB 写不阻塞事件循环
+                        # （慢请求扎堆时更不能拖慢后续请求）
+                        import asyncio
+
+                        try:
+                            asyncio.get_running_loop().run_in_executor(
+                                None, record_slow_request, db,
+                                str(scope.get("method") or ""),
+                                str(scope.get("path") or ""), duration_ms,
+                                status_code)
+                        except RuntimeError:
+                            record_slow_request(
+                                db, str(scope.get("method") or ""),
+                                str(scope.get("path") or ""), duration_ms,
+                                status_code)
             except Exception:
                 logger.exception("性能指标记录失败")
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import socket
 
 import httpx
-import pytest
 
 from app.mediaserver import build_runtime
 from app.redia.cache import DirectUrlCache

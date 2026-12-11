@@ -1,4 +1,4 @@
-"""签到编排：聚影签到 + 积分资源站 签到（接口待映射时每日记一条待映射）。
+"""签到编排：聚影签到 + HDHaven 签到 + 115 签到（枫叶，可关）。
 
 结果写 checkin_log 并 TG 通知汇总。今日已有 ok 记录时跳过（force 可重跑）。
 """
@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -72,7 +72,9 @@ def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-SITE_LABELS = {"jying": "聚影", "hdhaven": "积分资源站"}
+SITE_LABELS = {"jying": "聚影", "hdhaven": "HDHaven", "re0": "影巢", "p115": "115"}
+SITES = ("jying", "hdhaven", "re0", "p115")
+SITE_POINT_UNITS = {"p115": "枫叶"}
 
 
 class CheckinEngine:
@@ -107,6 +109,40 @@ class CheckinEngine:
 
     def _client(self, name: str) -> Any:
         return self.clients.get(name)
+
+    def _p115_enabled(self) -> bool:
+        raw = _setting(self.settings, "p115_checkin_enabled", "1")
+        return str(raw).strip().lower() not in ("0", "false", "no", "off", "")
+
+    def _re0_enabled(self) -> bool:
+        raw = _setting(self.settings, "re0_checkin_enabled", "1")
+        return str(raw).strip().lower() not in ("0", "false", "no", "off", "")
+
+    def _re0_bound(self) -> bool:
+        username = str(_setting(self.settings, "re0_username", "") or "").strip()
+        password = ""
+        getter = getattr(self.settings, "get_secret", None)
+        if callable(getter):
+            try:
+                password = str(getter("re0_password", "") or "")
+            except Exception:
+                password = ""
+        if not password:
+            password = str(_setting(self.settings, "re0_password", "") or "")
+        return bool(username and password)
+
+    async def checkin_site(self, site: str, force: bool = False) -> dict:
+        """单站签到（签到页「立即签到」用）；115 关闭时返回 skipped。"""
+        if site == "p115" and not self._p115_enabled():
+            return {"site": site, "ok": False, "skipped": True,
+                    "message": "115 自动签到已关闭", "points": None, "total": None}
+        if site == "re0" and not self._re0_enabled():
+            return {"site": site, "ok": False, "skipped": True,
+                    "message": "影巢自动签到已关闭", "points": None, "total": None}
+        if site == "re0" and not self._re0_bound():
+            return {"site": site, "ok": False, "skipped": True,
+                    "message": "尚未绑定影巢账号", "points": None, "total": None}
+        return await self._do_checkin(site, force)
 
     def _today_row(self, site: str) -> dict | None:
         if self.db is None:
@@ -170,6 +206,8 @@ class CheckinEngine:
         client = self._client(site)
         if client is None:
             msg = f"未配置{label}客户端"
+            if site == "re0":
+                return {"site": site, "ok": False, "skipped": True, "message": "尚未绑定影巢账号", "points": None, "total": None}
             self._record(site, False, None, msg)
             return {"site": site, "ok": False, "skipped": False, "message": msg, "points": None, "total": None}
 
@@ -183,6 +221,8 @@ class CheckinEngine:
             result = await _await_maybe(fn())
         except Exception as exc:
             status = classify_error(exc)
+            if site == "re0" and status == "not_configured":
+                return {"site": site, "ok": False, "skipped": True, "message": "尚未绑定影巢账号", "points": None, "total": None}
             if status == "not_implemented":
                 msg = "待接口映射" if site == "hdhaven" else "接口未实现"
                 if existing is None or force:
@@ -217,10 +257,25 @@ class CheckinEngine:
                 site: {"site": site, "ok": False, "skipped": True,
                        "message": "授权未激活或已过期，签到已暂停",
                        "points": None, "total": None}
-                for site in ("jying", "hdhaven")
+                for site in SITES
             }
         results: dict[str, dict] = {}
-        for site in ("jying", "hdhaven"):
+        for site in SITES:
+            if site == "p115" and not self._p115_enabled():
+                results[site] = {"site": site, "ok": False, "skipped": True,
+                                 "message": "115 自动签到已关闭",
+                                 "points": None, "total": None}
+                continue
+            if site == "re0" and not self._re0_enabled():
+                results[site] = {"site": site, "ok": False, "skipped": True,
+                                 "message": "影巢自动签到已关闭",
+                                 "points": None, "total": None}
+                continue
+            if site == "re0" and not self._re0_bound():
+                results[site] = {"site": site, "ok": False, "skipped": True,
+                                 "message": "尚未绑定影巢账号",
+                                 "points": None, "total": None}
+                continue
             try:
                 results[site] = await self._do_checkin(site, force)
             except Exception as exc:
@@ -229,17 +284,23 @@ class CheckinEngine:
                                  "message": str(exc)[:200], "points": None, "total": None}
 
         lines = ["📋 每日签到"]
-        for site in ("jying", "hdhaven"):
+        for site in SITES:
             r = results[site]
+            if site == "p115" and r.get("message") == "115 自动签到已关闭":
+                continue  # 关闭时不打扰
+            if site == "re0" and r.get("message") in ("影巢自动签到已关闭", "尚未绑定影巢账号"):
+                continue  # 关闭/未绑定时不打扰
             label = SITE_LABELS.get(site, site)
+            unit = SITE_POINT_UNITS.get(site, "积分")
             if r.get("skipped") and r.get("ok"):
                 lines.append(f"· {label}：今日已签到")
             elif r.get("ok"):
                 extra = ""
                 if r.get("points") is not None:
-                    extra += f" +{r['points']} 积分"
+                    extra += f" +{r['points']} {unit}"
                 if r.get("total") is not None:
-                    extra += f"（总 {r['total']}）"
+                    total_label = "余额" if site == "p115" else "总"
+                    extra += f"（{total_label} {r['total']}）"
                 lines.append(f"· {label}：✅ {r.get('message') or '签到成功'}{extra}")
             elif r.get("skipped"):
                 lines.append(f"· {label}：{r.get('message') or '跳过'}")
@@ -247,4 +308,4 @@ class CheckinEngine:
                 lines.append(f"· {label}：❌ {r.get('message') or '签到失败'}")
         text = "\n".join(lines)
         await self._notify(text)
-        return {"jying": results["jying"], "hdhaven": results["hdhaven"], "text": text}
+        return {**results, "text": text}

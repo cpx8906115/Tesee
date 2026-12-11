@@ -42,18 +42,25 @@ class FakeTMDB:
         return dict(self.detail)
 
 
-class FakeEmby:
-    def __init__(self, owned):
-        self.owned = owned
-
-    def configured(self):
-        return True
-
-    async def find_series(self, tmdb_id="", title=""):
-        return {"emby_id": "emby-1", "title": title, "tmdb_id": tmdb_id}
-
-    async def series_episodes(self, emby_id):
-        return set(self.owned)
+def seed_local_series(db, tmdb_id, owned, title="醉梦"):
+    """把已入库集数种进本地 ms_items（2026-12-11 起引擎查本地库）。"""
+    lib_id = db.ms_create_library({"name": "剧集", "type": "tv"})
+    series_id = db.ms_upsert_item({
+        "library_id": lib_id, "type": "series", "tmdb_id": int(tmdb_id),
+        "title": title, "path": f"/media/剧集/{title}",
+    })
+    season_id = db.ms_upsert_item({
+        "library_id": lib_id, "type": "season", "parent_id": series_id,
+        "season_no": 1, "title": "Season 1",
+        "path": f"/media/剧集/{title}/Season 1",
+    })
+    for _season, ep in sorted(owned):
+        db.ms_upsert_item({
+            "library_id": lib_id, "type": "episode", "parent_id": season_id,
+            "season_no": 1, "episode_no": ep, "title": f"E{ep}",
+            "path": f"/media/剧集/{title}/Season 1/E{ep}.strm",
+        })
+    return series_id
 
 
 def test_clamp_and_episode_target():
@@ -125,10 +132,8 @@ def test_engine_pollution_scenario_no_phantom_missing():
                 _cand(slug="real", title="醉梦 全18集 1080P 中字",
                       episode_range="全18集", tmdb_id="279923"),
             ])
-            engine = _engine(
-                db, FakeSettings(), jying, FakeGuangya(), notes,
-                extra_clients={"emby": FakeEmby({(1, e) for e in range(1, 19)})},
-            )
+            seed_local_series(db, 279923, {(1, e) for e in range(1, 19)})
+            engine = _engine(db, FakeSettings(), jying, FakeGuangya(), notes)
             summary = await engine.run_once()
             sub = models.get_sub(db, sub_id)
             assert sub.candidate_max_ep == 18, sub
@@ -152,12 +157,10 @@ def test_engine_tmdb_backfill_and_failure_nonblocking():
                 candidate_max_ep=20,
             )
             notes = []
+            seed_local_series(db, 279923, {(1, e) for e in range(1, 19)})
             engine = _engine(
                 db, FakeSettings(), FakeJying(), FakeGuangya(), notes,
-                extra_clients={
-                    "tmdb": FakeTMDB(),
-                    "emby": FakeEmby({(1, e) for e in range(1, 19)}),
-                },
+                extra_clients={"tmdb": FakeTMDB()},
             )
             await engine.run_once()
             sub = models.get_sub(db, sub_id)
@@ -197,10 +200,8 @@ def test_engine_self_heal_and_state_revert():
             )
             models.update_sub(db, sub_id, completed=True, completed_at="2026-12-08T00:00:00+00:00")
             notes = []
-            engine = _engine(
-                db, FakeSettings(), FakeJying(), FakeGuangya(), notes,
-                extra_clients={"emby": FakeEmby({(1, e) for e in range(1, 19)})},
-            )
+            seed_local_series(db, 279923, {(1, e) for e in range(1, 19)})
+            engine = _engine(db, FakeSettings(), FakeJying(), FakeGuangya(), notes)
             sub = models.get_sub(db, sub_id)
             tracking = await engine.refresh_tracking(sub)
             assert tracking["candidate_max_ep"] == 18
@@ -240,10 +241,8 @@ def test_engine_normal_chase_still_discovers_new_episode():
                 _cand(slug="ep19", title="醉梦 第19集 1080P 中字",
                       episode_range="第19集", tmdb_id="279923"),
             ])
-            engine = _engine(
-                db, FakeSettings(), jying, FakeGuangya(), notes,
-                extra_clients={"emby": FakeEmby({(1, e) for e in range(1, 19)})},
-            )
+            seed_local_series(db, 279923, {(1, e) for e in range(1, 19)})
+            engine = _engine(db, FakeSettings(), jying, FakeGuangya(), notes)
             summary = await engine.run_once()
             assert summary["transferred"] == 1, summary
             sub = models.get_sub(db, sub_id)

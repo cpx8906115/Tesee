@@ -11,7 +11,6 @@ import sys
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -139,7 +138,7 @@ def jying_handler(state: dict):
             assert body.get("pool_id") == 7
             return json_resp({"status": "success", "points": 3})
         if path == "/api/app/profile/":
-            return json_resp({"status": "success", "user": {"username": "davide", "points": 108}})
+            return json_resp({"status": "success", "user": {"username": "alice", "points": 108}})
         return json_resp({"status": "error", "message": f"unexpected {path}"}, status=404)
 
     return handler
@@ -558,7 +557,7 @@ def p123_handler(state: dict):
             auth = request.headers.get("authorization", "")
             if state.get("force_401") and auth != "Bearer new.token.here":
                 return json_resp({"code": 401, "message": "token invalid"})
-            return json_resp({"code": 0, "data": {"Nickname": "davide"}})
+            return json_resp({"code": 0, "data": {"Nickname": "alice"}})
         if path == "/b/api/file/list/new":
             parent = params.get("parentFileId", "0")
             if parent == "0":
@@ -676,7 +675,7 @@ def test_p123_set_token_strips_bearer():
 
 
 # ----------------------------------------------------------------------
-# TMDB / 积分资源站
+# TMDB / HDHaven
 # ----------------------------------------------------------------------
 def tmdb_handler(state: dict):
     def handler(request: httpx.Request) -> httpx.Response:

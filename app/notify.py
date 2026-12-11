@@ -20,6 +20,7 @@ TG_EVENT_KEYS = {
     "unlock": "tg_notify_unlock",
     "transfer": "tg_notify_transfer",
     "checkin": "tg_notify_checkin",
+    "pt_checkin": "tg_notify_pt_checkin",
     "fail_302": "tg_notify_fail_302",
     "proxy_start": "tg_notify_proxy_start",
     "new_candidate": "tg_notify_new_candidate",

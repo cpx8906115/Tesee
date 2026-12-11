@@ -1,4 +1,4 @@
-"""积分资源站 直达转存测试：识别、选资源、解锁门控、TG 确认流程、网页确认。"""
+"""HDHaven 直达转存测试：识别、选资源、解锁门控、TG 确认流程、网页确认。"""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def test_parse_hdhaven_url_and_bare_slug():
     assert targets[0].slug == "imp-3794ab8f2e8ab400d4a615c01bda"
     targets = parse_hdhaven_targets(GY_SLUG)
     assert targets[0].slug == GY_SLUG
-    # 非 积分资源站 链接不产出目标
+    # 非 HDHaven 链接不产出目标
     assert parse_hdhaven_targets("https://115.com/s/abc123") == []
     assert parse_hdhaven_targets("普通聊天文本") == []
 
@@ -98,7 +98,7 @@ def test_select_candidate_pan_pref_and_ed2k_skip():
 
 
 # ---------------------------------------------------------------------------
-# 服务流程（mock 积分资源站 + 转存引擎）
+# 服务流程（mock HDHaven + 转存引擎）
 # ---------------------------------------------------------------------------
 
 class FakeHDHaven:

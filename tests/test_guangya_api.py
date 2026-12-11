@@ -828,7 +828,8 @@ def client(app):
 def test_settings_guangya_toggles(app, client):
     html = client.get("/settings").text
     assert 'name="media_scan_api_guangya"' in html
-    assert 'action="/settings/media-server/guangya-compare"' in html
+    panel = client.get("/media-server").text
+    assert 'action="/settings/media-server/guangya-compare"' in panel
     assert 'name="archive_api_guangya"' in html
     assert 'action="/settings/archive-trigger/gy-compare"' in html
     # 关闭 API 扫描并改前缀

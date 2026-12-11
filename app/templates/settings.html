@@ -2,7 +2,7 @@
 {% block title %}设置中心 · Tesee{% endblock %}
 {% block content %}
 <h1 class="page-title">设置中心</h1>
-<p class="muted">全部设置统一在此配置：账户、网盘登录、媒体服务、下载器、通知、播放、订阅与系统。密钥类字段加密保存，页面不会回显明文，留空表示不修改。</p>
+<p class="muted">全部设置统一在此配置：账户、网盘登录、媒体服务、下载器、通知、播放与系统。追更设置在「追更 → 追更设置」，PT 站点在「PT → 站点设置」，媒体库/用户/API Key 管理在媒体服务端面板。密钥类字段加密保存，页面不会回显明文，留空表示不修改。</p>
 
 <style>
 .settings-anchor-bar{position:sticky;top:0;z-index:20;display:flex;gap:8px;overflow-x:auto;padding:10px 2px;margin:0 0 14px;background:var(--bg,transparent);scrollbar-width:none}
@@ -41,7 +41,7 @@
     <p class="muted small">待完善清单（点击跳转对应分组）：</p>
     <ul class="completeness-list">
       {% for item in completeness.pending %}
-      <li><a href="#{{ item.anchor }}" data-goto-anchor="{{ item.anchor }}">{{ item.label }}</a>
+      <li><a href="{% if item.anchor.startswith('/') %}{{ item.anchor }}{% else %}#{{ item.anchor }}{% endif %}" data-goto-anchor="{{ item.anchor }}">{{ item.label }}</a>
         <span class="badge {% if item.required %}badge-err{% else %}badge-muted{% endif %}">{% if item.required %}必需{% else %}可选{% endif %}</span>
         <span class="muted small">{{ item.hint }}</span></li>
       {% endfor %}
@@ -57,7 +57,6 @@
   <a href="#group-notify">通知</a>
   <a href="#group-media">媒体服务端</a>
   <a href="#group-transfer">网盘与转存</a>
-  <a href="#group-subs">订阅与发现</a>
   <a href="#group-system">系统与维护</a>
 </nav>
 
@@ -85,11 +84,6 @@
   {% include "settings_downloader.html" %}
 </div>
 
-<div class="settings-group" id="group-subs">
-  <h2 class="settings-group-title">订阅与发现</h2>
-  {% include "settings_subs.html" %}
-</div>
-
 <div class="settings-group" id="group-system">
   <h2 class="settings-group-title">系统与维护</h2>
   {% include "settings_security.html" %}
@@ -97,7 +91,7 @@
   {% include "settings_system.html" %}
 </div>
 
-<script src="/static/settings.js?v=20261210-10"></script>
+<script src="/static/settings.js?v=20261211-9"></script>
 <script>
 (function () {
   "use strict";

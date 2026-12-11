@@ -108,7 +108,7 @@
     <section class="sys-section level-{{ appst.get('level', 'ok') }}" data-system-section="app" data-system-card-level="app.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span>Tesee</h3>
       {# 版本号与 app/__init__.py 的 __version__ 对齐；前端以模板常量为准，避免轮询覆盖 #}
-      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="1.4.1">v1.4.1</span></div>
+      <div class="sys-row"><span class="sys-label">版本</span><span class="sys-value" data-app-version="{{ app_version }}">v{{ app_version }}</span></div>
       <div class="sys-row"><span class="sys-label">运行时长</span><span class="sys-value" data-system-bind="app.uptime_display">{{ appst.get("uptime_display") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">调度器</span><span class="sys-value" data-system-bind="app.scheduler.label">{{ (appst.get("scheduler") or {}).get("label") or "—" }}</span></div>
       <div class="sys-row"><span class="sys-label">今日播放</span><span class="sys-value"><span data-system-bind="app.playback.today_total">{{ (appst.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-system-bind="app.playback.hit_rate_display">{{ (appst.get("playback") or {}).get("hit_rate_display") or "—" }}</span></span></div>
@@ -157,15 +157,6 @@
       <span class="biz-num" data-status-bind="playback.today_total">{{ redia_stats.total }}</span>
       <span class="biz-sub">今日播放 · 直链命中率 <span data-status-bind="playback.hit_rate_display">{{ redia_stats.hit_rate_display }}</span> · 播放失败 <span data-status-bind="playback.today_failures">{{ redia_stats.failures }}</span></span>
     </a>
-  </div>
-  <div class="biz-links">
-    <a class="biz-chip" href="/mp/discover">发现</a>
-    <a class="biz-chip" href="/mp/subtitles">字幕补全</a>
-    <a class="biz-chip" href="/mp/downloads">下载</a>
-    <a class="biz-chip" href="/history">归档历史</a>
-    <a class="biz-chip" href="/settings#pan-accounts">账号中心</a>
-    <form method="post" action="/tesee/jobs/subs/run" class="js-scan biz-chip-form"><button class="biz-chip" type="submit">立即轮询订阅</button></form>
-    <form method="post" action="/tesee/jobs/checkin/run" class="js-scan biz-chip-form"><button class="biz-chip" type="submit">立即签到</button></form>
   </div>
   </div>
   </div>

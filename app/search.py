@@ -47,7 +47,7 @@ SETTINGS_SEARCH_INDEX: tuple[tuple[str, str, str, str], ...] = (
     ("p115_cookie", "115 网盘登录", "pan-accounts", "115 网盘 cookie 登录"),
     ("guangya_refresh_token", "光鸭云盘登录", "pan-accounts", "光鸭 网盘 登录"),
     ("p123_token", "123 云盘登录", "pan-accounts", "123 网盘 登录"),
-    ("hdhaven_access_token", "积分资源站 积分资源站 绑定", "pan-accounts", "hdhaven 积分资源站 解锁"),
+    ("hdhaven_access_token", "积分资源站 HDHaven 绑定", "pan-accounts", "hdhaven 积分资源站 解锁"),
     ("jying_token", "聚影登录", "pan-accounts", "聚影 登录"),
     ("poll_interval_sec", "归档轮询间隔", "system", "轮询 调度 间隔"),
     ("max_files_per_run", "每轮最大文件数", "system", "轮询 文件"),

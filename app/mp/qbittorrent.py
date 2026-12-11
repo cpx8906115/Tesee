@@ -161,14 +161,38 @@ class QBittorrentClient:
                 return torrent
         return None
 
+    @staticmethod
+    def _add_ok(resp: Any) -> bool:
+        """添加种子成功判定：4.x 返回 Ok./空体，5.x 返回 JSON
+        {"added_torrent_ids":[...],"success_count":1,"failure_count":0}
+        （2026-12-11 实测：只认 Ok. 会把 5.x 的成功误报失败）。"""
+        text = str(getattr(resp, "text", "") or "").strip()
+        if text in ("Ok.", ""):
+            return True
+        try:
+            data = resp.json()
+        except Exception:
+            return False
+        if isinstance(data, dict):
+            if int(data.get("success_count") or 0) >= 1:
+                return True
+            if data.get("added_torrent_ids"):
+                return True
+        return False
+
     async def add_magnet(
         self, url: str, *, category: str = TESEE_CATEGORY, savepath: str = ""
     ) -> None:
         data: dict[str, Any] = {"urls": url, "category": category}
         if savepath:
             data["savepath"] = savepath
-        resp = await self._call("POST", "/api/v2/torrents/add", data=data)
-        if resp.text.strip() not in ("Ok.", ""):
+        try:
+            resp = await self._call("POST", "/api/v2/torrents/add", data=data)
+        except QBError as exc:
+            if "HTTP 409" in str(exc):
+                return  # 种子已在 qB 中，视为已推送
+            raise
+        if not self._add_ok(resp):
             raise QBError(f"添加磁力失败：{resp.text.strip()[:120]}")
 
     async def add_torrent_file(
@@ -178,12 +202,17 @@ class QBittorrentClient:
         data: dict[str, Any] = {"category": category}
         if savepath:
             data["savepath"] = savepath
-        resp = await self._call(
-            "POST", "/api/v2/torrents/add",
-            data=data,
-            files={"torrents": (filename or "upload.torrent", content, "application/x-bittorrent")},
-        )
-        if resp.text.strip() not in ("Ok.", ""):
+        try:
+            resp = await self._call(
+                "POST", "/api/v2/torrents/add",
+                data=data,
+                files={"torrents": (filename or "upload.torrent", content, "application/x-bittorrent")},
+            )
+        except QBError as exc:
+            if "HTTP 409" in str(exc):
+                return  # 种子已在 qB 中，视为已推送
+            raise
+        if not self._add_ok(resp):
             raise QBError(f"添加种子失败：{resp.text.strip()[:120]}")
 
     async def pause(self, torrent_hash: str) -> None:

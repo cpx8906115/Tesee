@@ -1,7 +1,7 @@
-"""积分资源站（积分资源站，hdhaven.com）OPENAPI 客户端。
+"""HDHaven（积分资源站，hdhaven.com）OPENAPI 客户端。
 
-依据：~/workspace/goals/havencloud/hidden_files/research-hdhaven-api.md
-「OPENAPI 完整规格」（2026-12-07 经 站点自身客户端实测）。
+依据：~/workspace/goals/站点/hidden_files/research-hdhaven-api.md
+「OPENAPI 完整规格」（2026-12-07 经 站点 自身客户端实测）。
 
 鉴权：OAuth2 授权码 + PKCE(S256)。每个第三方应用有 APP_ID + App Key，
 用户令牌绑定签发应用。API 请求头：
@@ -254,7 +254,7 @@ def _format_size(n: int) -> str:
 
 
 class HDHavenClient:
-    """积分资源站 OPENAPI 客户端（OAuth2 + PKCE，令牌绑定应用）。"""
+    """HDHaven OPENAPI 客户端（OAuth2 + PKCE，令牌绑定应用）。"""
 
     def __init__(self, settings: Any, client: httpx.AsyncClient | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, timeout: float = 15.0) -> None:
@@ -317,7 +317,7 @@ class HDHavenClient:
             self._call_day, self._call_count = today, 0
         self._call_count += 1
         if self._call_count > self._daily_max():
-            raise ClientError("积分资源站 今日调用已达自设上限，已停止", kind="throttle",
+            raise ClientError("HDHaven 今日调用已达自设上限，已停止", kind="throttle",
                               retryable=False, provider=PROVIDER)
 
     # -- OAuth --------------------------------------------------------------
@@ -618,7 +618,7 @@ class HDHavenClient:
     async def unlock(self, candidate: Any, max_points: int | None = None) -> UnlockResult:
         slug = str(getattr(candidate, "slug", "") or getattr(candidate, "resource_id", "") or "")
         if not slug:
-            raise ClientError("积分资源站 候选缺少 slug，无法解锁", kind="invalid",
+            raise ClientError("HDHaven 候选缺少 slug，无法解锁", kind="invalid",
                               retryable=False, provider=PROVIDER)
         if max_points is None:
             price = _to_int(getattr(candidate, "points", 0), 0)

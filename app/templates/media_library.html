@@ -18,9 +18,13 @@
 
 <div class="card media-section">
   {% if items %}
-  <div class="media-grid">
+  <div class="media-grid" id="media-library-grid">
     {% for item in items %}{{ media_card(item) }}{% endfor %}
   </div>
+  <div class="media-load-status" id="media-load-status" role="status" aria-live="polite"></div>
+  <div class="media-load-sentinel" id="media-load-sentinel" data-media-infinite
+       data-library-id="{{ library.id }}" data-start="{{ loaded_count }}"
+       data-limit="{{ per_page }}" data-total="{{ total }}" data-q="{{ q }}"></div>
   {% set pager_base = pager_base %}
   {% set pager_query = pager_query %}
   {% include "_pager.html" %}
@@ -30,4 +34,149 @@
   {{ empty_state("本库暂无条目", "在设置中心对本库点「立即扫描」后，条目会显示在这里。", action_href="/settings#media-server", action_label="去扫描", icon="film") }}
   {% endif %}
 </div>
+<script>
+(function () {
+  "use strict";
+  var sentinel = document.getElementById("media-load-sentinel");
+  var grid = document.getElementById("media-library-grid");
+  var status = document.getElementById("media-load-status");
+  if (!sentinel || !grid || !status || !("IntersectionObserver" in window)) return;
+  document.documentElement.classList.add("js-infinite-scroll");
+  var libraryId = sentinel.dataset.libraryId;
+  var start = parseInt(sentinel.dataset.start, 10) || 0;
+  var limit = parseInt(sentinel.dataset.limit, 10) || 60;
+  var total = parseInt(sentinel.dataset.total, 10) || 0;
+  var q = sentinel.dataset.q || "";
+  var loading = false;
+  var done = start >= total;
+
+  function setStatus(text, retry) {
+    status.textContent = "";
+    if (text) {
+      var span = document.createElement("span");
+      span.textContent = text;
+      status.appendChild(span);
+    }
+    if (retry) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "重试";
+      btn.addEventListener("click", function () { load(); });
+      status.appendChild(btn);
+    }
+  }
+  function progressText() {
+    return "已加载 " + Math.min(start, total) + " / 共 " + total + " 个条目";
+  }
+  function buildCard(item) {
+    var article = document.createElement("article");
+    article.className = "media-card";
+    article.setAttribute("data-media-card", "");
+    var link = document.createElement("a");
+    link.className = "media-card-link";
+    link.href = "/media/items/" + item.id;
+    link.setAttribute("aria-label", item.name || "");
+    var wrap = document.createElement("span");
+    wrap.className = "media-poster-wrap";
+    var fallback = document.createElement("span");
+    fallback.className = "media-poster-fallback";
+    fallback.setAttribute("aria-hidden", "true");
+    fallback.textContent = (item.name || "?").slice(0, 1);
+    wrap.appendChild(fallback);
+    var img = document.createElement("img");
+    img.className = "media-poster";
+    img.src = item.poster_url || "";
+    img.alt = (item.name || "") + " 海报";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.width = 342;
+    img.height = 513;
+    img.addEventListener("error", function () { img.classList.add("is-broken"); });
+    wrap.appendChild(img);
+    var ps = item.playstate || {};
+    if (ps.played) {
+      var badge = document.createElement("span");
+      badge.className = "badge badge-ok media-played-badge";
+      badge.textContent = "已播";
+      wrap.appendChild(badge);
+    }
+    var pct = Number(ps.played_percentage) || 0;
+    if (pct > 0) {
+      var bar = document.createElement("span");
+      bar.className = "media-progress";
+      bar.setAttribute("aria-hidden", "true");
+      var fill = document.createElement("span");
+      fill.className = "media-progress-fill";
+      fill.style.width = Math.min(100, pct) + "%";
+      bar.appendChild(fill);
+      wrap.appendChild(bar);
+    }
+    link.appendChild(wrap);
+    var body = document.createElement("span");
+    body.className = "media-card-body";
+    var title = document.createElement("span");
+    title.className = "media-card-title";
+    title.textContent = item.name || "";
+    body.appendChild(title);
+    var meta = document.createElement("span");
+    meta.className = "media-card-meta";
+    var metaText = "";
+    if (item.type === "episode") {
+      metaText = "S" + (item.season_no == null ? "?" : item.season_no) +
+                 "E" + (item.episode_no == null ? "?" : item.episode_no);
+      if (item.series_name) metaText += " · " + item.series_name;
+    } else if (item.year) {
+      metaText = String(item.year);
+    }
+    if (item.community_rating != null) {
+      metaText += (metaText ? " · " : "") + "★ " + Number(item.community_rating).toFixed(1);
+    }
+    meta.textContent = metaText;
+    body.appendChild(meta);
+    link.appendChild(body);
+    article.appendChild(link);
+    return article;
+  }
+  function load() {
+    if (loading || done) return;
+    loading = true;
+    setStatus("正在加载…");
+    var url = "/media/api/libraries/" + encodeURIComponent(libraryId) +
+      "?start=" + start + "&limit=" + limit + "&sort=sort_name" +
+      (q ? "&search=" + encodeURIComponent(q) : "");
+    fetch(url, { headers: { "Accept": "application/json" }, credentials: "same-origin" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("http " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        var items = data.items || [];
+        total = Number(data.total) || total;
+        items.forEach(function (item) { grid.appendChild(buildCard(item)); });
+        start += items.length;
+        if (!items.length || start >= total) {
+          done = true;
+          observer.disconnect();
+          setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
+        } else {
+          setStatus(progressText());
+        }
+      })
+      .catch(function () {
+        setStatus("加载失败", true);
+      })
+      .finally(function () { loading = false; });
+  }
+  var observer = new IntersectionObserver(function (entries) {
+    if (entries.some(function (e) { return e.isIntersecting; })) load();
+  }, { rootMargin: "600px 0px" });
+  if (done) {
+    setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
+  } else {
+    setStatus(progressText());
+    observer.observe(sentinel);
+  }
+})();
+</script>
 {% endblock %}

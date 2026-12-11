@@ -1,7 +1,6 @@
 """MP 下载：qB 客户端 mock、tesee 分类写操作限定、完成自动归档。"""
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -44,7 +43,7 @@ def _qb_transport():
                 "save_path": "/dl", "content_path": "/dl/片名.mkv", "size": 1000, "eta": 60,
             }, {
                 "hash": "h2", "name": "MP的任务", "progress": 1.0, "dlspeed": 0,
-                "upspeed": 5, "state": "uploading", "category": "other-tool",
+                "upspeed": 5, "state": "uploading", "category": "下载整理工具",
                 "save_path": "/dl", "content_path": "/dl/x", "size": 10, "eta": 0,
             }])
         if path.endswith("/torrents/add") or path.endswith("/torrents/pause") \
@@ -82,7 +81,7 @@ async def test_qb_login_failure():
 async def test_guarded_write_category_and_confirm():
     qb = FakeQB(torrents=[
         make_torrent("h-tesee", category="tesee"),
-        make_torrent("h-mp", category="other-tool"),
+        make_torrent("h-mp", category="下载整理工具"),
     ])
     with pytest.raises(NotTeseeTask):
         await guarded_write(qb, "h-mp", "pause", confirm=True)

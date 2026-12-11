@@ -402,7 +402,9 @@ def test_feature_for_path():
 
 
 def _enforce_client(tmp_path, server, signer, clock, monkeypatch):
-    monkeypatch.setattr("app.license.DEFAULT_MODE", "enforce")
+    import app.license as _license_module
+
+    monkeypatch.setattr(_license_module, "DEFAULT_MODE", "enforce")
     from app.main import create_app
 
     application = create_app(tmp_path / "data", start_watcher=False)

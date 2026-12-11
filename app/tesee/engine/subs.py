@@ -64,7 +64,6 @@ try:
     from .episodes import (  # type: ignore
         extract_episodes,
         format_episode_range,
-        is_newer_episode,
         parse_episode_range,
         parse_season,
     )
@@ -112,9 +111,9 @@ except Exception:  # pragma: no cover
 
 # --- 链接工具 ---
 try:
-    from .links import ShareLink, parse_share_links, detect_pan  # type: ignore
+    from .links import parse_share_links, detect_pan  # type: ignore
 except Exception:  # pragma: no cover
-    from ..clients.radar import ShareLink, parse_share_links  # type: ignore
+    from ..clients.radar import parse_share_links  # type: ignore
 
     def detect_pan(url: str) -> str:  # type: ignore
         links = parse_share_links(url or "")
@@ -140,7 +139,7 @@ from .tracking import (  # noqa: E402
 )
 
 PAN_LABELS = {"guangya": "光鸭", "p115": "115", "p123": "123"}
-SOURCE_LABELS = {"hdhaven": "积分资源站", "jying": "聚影", "radar": "雷达"}
+SOURCE_LABELS = {"hdhaven": "积分资源站", "re0": "影巢", "jying": "聚影", "radar": "雷达"}
 
 
 # ---------------------------------------------------------------------------
@@ -1159,73 +1158,91 @@ class SubsEngine:
             facts["has_success"] = bool(cand)
         return facts
 
-    async def _emby_movie_in_library(self, sub: Any) -> bool | None:
-        """电影是否已在 Emby 入库：True/False；未配置/查询失败返回 None。
+    def _local_movie_in_library(self, sub: Any) -> bool | None:
+        """电影是否已在本地媒体库入库：True/False；无 TMDB/无库返回 None。
 
-        定位到条目时回填 emby_item_id。已有 emby_item_id 时仍按 TMDB
-        复查（条目被删后 id 失效，避免假入库）。
+        2026-12-11 起改查本地 ms_items（旧 Emby 已删除）：按 tmdb_id
+        找 type=movie 条目。查到时回填 emby_item_id 为本地条目 id
+        （字段沿用旧名，供详情跳转）。
         """
-        client = self._client("emby")
-        if client is None or not callable(getattr(client, "find_movie", None)):
+        if self.db is None:
             return None
-        configured = getattr(client, "configured", None)
-        try:
-            if callable(configured) and not configured():
-                return None
-        except Exception:
+        tmdb_raw = str(_g(sub, "tmdb_id", default="") or "").strip()
+        if not tmdb_raw:
             return None
         try:
-            found = await _await_maybe(
-                client.find_movie(
-                    tmdb_id=str(_g(sub, "tmdb_id", default="") or ""),
-                    title=str(_g(sub, "title", default="") or ""),
-                )
+            tmdb_id = int(tmdb_raw)
+        except (TypeError, ValueError):
+            return None
+        try:
+            row = self.db.query_one(
+                "SELECT id FROM ms_items WHERE type='movie' AND tmdb_id=? "
+                "ORDER BY id LIMIT 1",
+                (tmdb_id,),
             )
         except Exception as exc:
-            self._log("warning", f"Emby 电影入库查询失败 《{_g(sub, 'title', default='')}》：{exc}")
+            self._log("warning", f"本地库电影入库查询失败 《{_g(sub, 'title', default='')}》：{exc}")
             return None
-        if not found:
+        if not row:
             return False
-        emby_id = str(_g(found, "emby_id", "Id", "id", default="") or "")
-        if emby_id and emby_id != str(_g(sub, "emby_item_id", default="") or ""):
-            self._update_sub_fields(sub, {"emby_item_id": emby_id})
+        local_id = str(row.get("id") or "")
+        if local_id and local_id != str(_g(sub, "emby_item_id", default="") or ""):
+            self._update_sub_fields(sub, {"emby_item_id": local_id})
             try:
-                sub.emby_item_id = emby_id
+                sub.emby_item_id = local_id
             except Exception:
                 pass
         return True
 
-    async def _emby_owned(self, sub: Any) -> set | None:
-        """Emby 已入库集数；未配置/查询失败返回 None（回落推算）。"""
-        client = self._client("emby")
-        if client is None:
+    def _local_owned(self, sub: Any) -> set | None:
+        """本地媒体库已入库集数集合 {(season, episode)}。
+
+        2026-12-11 起改查本地 ms_items（旧 Emby 已删除）：按 series
+        的 tmdb_id 找剧行，再取其季/集子行（集行 parent 可能是季行
+        或直接挂剧行，两种都覆盖）。无 TMDB/无库返回 None（回落推算）。
+        """
+        if self.db is None:
             return None
-        configured = getattr(client, "configured", None)
-        try:
-            if callable(configured) and not configured():
-                return None
-        except Exception:
+        tmdb_raw = str(_g(sub, "tmdb_id", default="") or "").strip()
+        if not tmdb_raw:
             return None
-        emby_id = str(_g(sub, "emby_item_id", default="") or "")
         try:
-            if not emby_id and callable(getattr(client, "find_series", None)):
-                found = await _await_maybe(
-                    client.find_series(
-                        tmdb_id=str(_g(sub, "tmdb_id", default="") or ""),
-                        title=str(_g(sub, "title", default="") or ""),
-                    )
-                )
-                if found:
-                    emby_id = str(_g(found, "emby_id", "Id", "id", default="") or "")
-                    if emby_id:
-                        self._update_sub_fields(sub, {"emby_item_id": emby_id})
-            if not emby_id or not callable(getattr(client, "series_episodes", None)):
-                return None
-            pairs = await _await_maybe(client.series_episodes(emby_id))
-            return set(pairs or set())
+            tmdb_id = int(tmdb_raw)
+        except (TypeError, ValueError):
+            return None
+        try:
+            rows = _rows(
+                self.db,
+                "SELECT e.season_no AS s_no, e.episode_no AS e_no, "
+                "se.season_no AS season_s_no "
+                "FROM ms_items e "
+                "JOIN ms_items se ON e.parent_id = se.id "
+                "LEFT JOIN ms_items sr ON se.parent_id = sr.id "
+                "WHERE e.type='episode' AND ("
+                "(se.type='season' AND sr.type='series' AND sr.tmdb_id=?) "
+                "OR (se.type='series' AND se.tmdb_id=?))",
+                (tmdb_id, tmdb_id),
+            )
         except Exception as exc:
-            self._log("warning", f"Emby 已入库查询失败 《{_g(sub, 'title', default='')}》：{exc}")
+            self._log("warning", f"本地库已入库查询失败 《{_g(sub, 'title', default='')}》：{exc}")
             return None
+        owned: set = set()
+        for r in rows:
+            try:
+                ep = int(r.get("e_no") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ep <= 0:
+                continue
+            season_val = r.get("s_no")
+            if season_val in (None, ""):
+                season_val = r.get("season_s_no")
+            try:
+                season = int(season_val or 1)
+            except (TypeError, ValueError):
+                season = 1
+            owned.add((season, ep))
+        return owned
 
     async def _backfill_tmdb_total(self, sub: Any) -> None:
         """TMDB 总集数/状态回填：total_eps 为 0 或剧未完结时补查（失败不阻塞）。
@@ -1329,17 +1346,17 @@ class SubsEngine:
         extra_owned: set | None = None,
         notify_completion: bool = False,
     ) -> dict[str, Any]:
-        """刷新集数跟踪：已入库（Emby 优先，否则转存推算）→ 缺集 → 完成判定。
+        """刷新集数跟踪：已入库（本地库实查 ∪ 转存推算）→ 缺集 → 完成判定。
 
         落库 owned/missing/completed 等字段；状态变 done（已完结）且
         notify_completion 时发 TG 完成通知。返回跟踪字典。
         """
         season = self._sub_season(sub)
         media_type = str(_g(sub, "media_type", default="") or "").lower()
-        # 已入库综合判定：Emby 实查 ∪ 成功转存推算。转存成功后 Emby
-        # 尚未扫入时推算补位；Emby 未配置时纯推算（与旧口径一致）。
-        emby_owned = await self._emby_owned(sub)
-        owned = set(emby_owned or set()) | self._inferred_owned(sub)
+        # 已入库综合判定：本地 ms_items 实查 ∪ 成功转存推算。转存成功后
+        # 扫描尚未入库时推算补位；无 TMDB 时纯推算（与旧口径一致）。
+        local_owned = self._local_owned(sub)
+        owned = set(local_owned or set()) | self._inferred_owned(sub)
         if extra_owned:
             owned |= set(extra_owned)
         prev_candidate_max = 0
@@ -1366,16 +1383,16 @@ class SubsEngine:
         # 旧数据 total_eps 仅在 Ended 时写入：状态为空且总集数已知按已完结
         series_ended = tmdb_status in ("Ended", "Canceled") or (total_eps > 0 and not tmdb_status)
         if media_type == "movie":
-            # 电影完成判定综合两路事实：Emby 按 TMDB 查到条目（回填
-            # emby_item_id），或已有成功转存。state_reason 每轮按最新
-            # 事实重算，旧失败在成功后不再展示。
+            # 电影完成判定综合两路事实：本地库按 TMDB 查到条目（回填
+            # emby_item_id 为本地 id），或已有成功转存。state_reason
+            # 每轮按最新事实重算，旧失败在成功后不再展示。
             facts = self._transfer_facts(_g(sub, "id"))
-            in_library = await self._emby_movie_in_library(sub)
+            in_library = self._local_movie_in_library(sub)
             completed = bool(in_library) or bool(facts["has_success"])
             if in_library:
                 reason = "已入库"
             elif facts["has_success"]:
-                reason = "已转存，等待 Emby 入库"
+                reason = "已转存，等待入库"
             elif facts["latest_status"]:
                 reason = f"转存失败（{facts['latest_status']}）"
             else:
@@ -1599,10 +1616,19 @@ class SubsEngine:
         client = self._client(name)
         if client is None:
             return []
+        media_type = str(_g(sub, "media_type", default="") or "")
+        search_candidates = getattr(client, "search_candidates", None)
+        if callable(search_candidates):
+            tmdb_id = str(_g(sub, "tmdb_id", "tmdbId", default="") or "")
+            try:
+                result = await _await_maybe(search_candidates(
+                    tmdb_id=tmdb_id, media_type=media_type, title=title))
+                return list(result or [])
+            except TypeError:
+                pass
         fn = getattr(client, "search", None)
         if not callable(fn):
             return []
-        media_type = str(_g(sub, "media_type", default="") or "")
         attempts = [
             ((title,), {"media_type": media_type}),
             ((title, media_type), {}),
@@ -2222,7 +2248,7 @@ class SubsEngine:
                 # TMDB 总集数回填（防污染的硬上限来源，失败不阻塞本轮）
                 await self._backfill_tmdb_total(sub)
                 candidates: list[tuple[Any, str]] = []
-                for source_name in ("jying", "hdhaven"):
+                for source_name in ("jying", "hdhaven", "re0"):
                     if self._client(source_name) is None:
                         continue
                     try:
@@ -2355,7 +2381,7 @@ class SubsEngine:
                 elif isinstance(item, str) and item.strip():
                     channels.append({"name": item.strip().lstrip("@"), "label": item.strip(), "enabled": True})
         if not channels:
-            channels = [{"name": "resourcepd", "label": "resourcepd", "enabled": True}]
+            channels = [{"name": "hdhavenpd", "label": "hdhavenpd", "enabled": True}]
         return [c for c in channels if c.get("enabled", True)]
 
     def _radar_last_id(self, channel: str) -> int:
@@ -2389,6 +2415,49 @@ class SubsEngine:
             "ON CONFLICT(channel) DO UPDATE SET last_id = excluded.last_id, updated = excluded.updated",
             (channel, int(last_id), _now_iso()),
         )
+
+    def _radar_dead_map(self) -> dict:
+        raw = _setting(self.settings, "radar_dead_channels", None)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _radar_mark_dead(self, channel: str) -> None:
+        # 进程内记忆 + settings 落库双写：settings 回读异常时进程内
+        # 标记仍能保证当日不再重复抓取/刷日志
+        mem = getattr(self, "_radar_dead_mem", None)
+        if mem is None:
+            mem = self._radar_dead_mem = {}
+        mem[channel] = _now_iso()[:10]
+        dead = self._radar_dead_map()
+        dead[channel] = _now_iso()[:10]
+        try:
+            setter = getattr(self.settings, "set", None)
+            if callable(setter):
+                setter("radar_dead_channels", json.dumps(dead))
+        except Exception:
+            log.exception("radar_dead_channels 写入失败")
+
+    def _radar_channel_dead_today(self, channel: str) -> bool:
+        today = _now_iso()[:10]
+        mem = getattr(self, "_radar_dead_mem", None) or {}
+        if mem.get(channel) == today:
+            return True
+        return self._radar_dead_map().get(channel) == today
+
+    def _radar_log_error_once(self, channel: str, status: str, exc: Any) -> None:
+        """同一频道同一错误状态每天至多记一条 ERROR，避免轮询刷屏。"""
+        seen = getattr(self, "_radar_err_logged", None)
+        if seen is None:
+            seen = self._radar_err_logged = set()
+        key = (channel, status, _now_iso()[:10])
+        if key in seen:
+            return
+        seen.add(key)
+        self._log("error", f"雷达抓取失败 {channel}（{status}）：{exc}")
 
     def _make_candidate(self, **fields: Any) -> Any:
         if ResourceCandidate is not None:
@@ -2539,14 +2608,22 @@ class SubsEngine:
 
         for channel_cfg in self._radar_channels():
             channel = channel_cfg["name"]
+            if self._radar_channel_dead_today(channel):
+                continue  # 无公开预览的频道当日已确认，跳过（次日重试一次）
             summary["channels"] += 1
             last_id = self._radar_last_id(channel)
             try:
                 posts, max_id = await _await_maybe(radar_client.fetch_new(channel, last_id))
             except Exception as exc:
                 status = classify_error(exc)
-                summary["errors"].append(f"{channel}: {exc}")
-                self._log("error", f"雷达抓取失败 {channel}（{status}）：{exc}")
+                if status == "invalid":
+                    # 频道无公开预览属永久性问题：当日标记跳过，只记一条警告，避免每轮刷 ERROR
+                    self._radar_mark_dead(channel)
+                    summary["errors"].append(f"{channel}: {exc}（当日跳过）")
+                    self._log("warning", f"雷达频道不可用 {channel}：{exc}，当日跳过")
+                else:
+                    summary["errors"].append(f"{channel}: {exc}")
+                    self._radar_log_error_once(channel, status, exc)
                 continue  # 不推进 radar_state
             summary["posts"] += len(posts or [])
             batch_ok = True

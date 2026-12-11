@@ -17,7 +17,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -475,7 +475,7 @@ CREATE INDEX IF NOT EXISTS idx_clean_tasks_enabled ON clean_tasks(enabled);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_task ON clean_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_status ON clean_runs(status);
 
--- 媒体发现与下载联动（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
+-- 下载整理工具 同类功能（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
 CREATE TABLE IF NOT EXISTS mp_library_scan (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scanned_at TEXT NOT NULL DEFAULT '',
@@ -558,6 +558,76 @@ CREATE INDEX IF NOT EXISTS idx_mp_library_scan_at ON mp_library_scan(scanned_at)
 CREATE INDEX IF NOT EXISTS idx_mp_subtitle_records_created ON mp_subtitle_records(created);
 CREATE INDEX IF NOT EXISTS idx_mp_chat_created ON mp_chat_history(created);
 CREATE INDEX IF NOT EXISTS idx_mp_pending_status ON mp_pending_actions(status);
+CREATE TABLE IF NOT EXISTS pt_sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 100,
+    category TEXT NOT NULL DEFAULT 'tesee',
+    cat_movie TEXT NOT NULL DEFAULT '',
+    cat_tv TEXT NOT NULL DEFAULT '',
+    last_check_at TEXT NOT NULL DEFAULT '',
+    last_check_ok INTEGER NOT NULL DEFAULT 0,
+    last_check_msg TEXT NOT NULL DEFAULT '',
+    last_stats_json TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS pt_subs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT 'tv',
+    tmdb_id TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    season INTEGER NOT NULL DEFAULT 1,
+    total_eps INTEGER NOT NULL DEFAULT 0,
+    keywords TEXT NOT NULL DEFAULT '',
+    target_res TEXT NOT NULL DEFAULT '',
+    min_seeders INTEGER NOT NULL DEFAULT 0,
+    site_ids TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'following',
+    state_reason TEXT NOT NULL DEFAULT '',
+    missing_eps_json TEXT NOT NULL DEFAULT '[]',
+    owned_eps_json TEXT NOT NULL DEFAULT '[]',
+    last_check TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS pt_downloads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id INTEGER REFERENCES pt_subs(id) ON DELETE SET NULL,
+    site_id INTEGER NOT NULL DEFAULT 0,
+    torrent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    episodes_json TEXT NOT NULL DEFAULT '[]',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    free INTEGER NOT NULL DEFAULT 0,
+    seeders INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, torrent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pt_subs_enabled ON pt_subs(enabled);
+CREATE INDEX IF NOT EXISTS idx_pt_downloads_sub ON pt_downloads(sub_id);
+CREATE TABLE IF NOT EXISTS pt_checkins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER NOT NULL DEFAULT 0,
+    date TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    bonus TEXT NOT NULL DEFAULT '',
+    bonus_value REAL,
+    streak_days INTEGER,
+    message TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, date)
+);
+CREATE INDEX IF NOT EXISTS idx_pt_checkins_site_date ON pt_checkins(site_id, date);
 
 -- 常用查询列补索引（2026-12-08 复核）：全部 IF NOT EXISTS 幂等，
 -- 已有库在下次 init 时自动补齐，不改表结构与业务语义。
@@ -790,6 +860,21 @@ CREATE TABLE IF NOT EXISTS ms_subtitles (
     UNIQUE (item_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_ms_subtitles_item ON ms_subtitles(item_id);
+-- 真实媒体流（Emby MediaStreams2 导入或 ffprobe 探测）：streams_json 为
+-- Emby DTO 风格流数组；source=emby/ffprobe/probe_failed（失败标记，
+-- streams_json 为 []，probed_at 供 7 天重试间隔判定）。
+CREATE TABLE IF NOT EXISTS ms_media_streams (
+    item_id      INTEGER PRIMARY KEY,
+    streams_json TEXT NOT NULL DEFAULT '[]',
+    size_bytes   INTEGER,
+    container    TEXT NOT NULL DEFAULT '',
+    bitrate      INTEGER,
+    probed_at    TEXT,
+    source       TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ms_media_streams_probed
+    ON ms_media_streams(probed_at);
 CREATE TABLE IF NOT EXISTS ms_api_keys (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL DEFAULT '',
@@ -2386,9 +2471,6 @@ class Database:
             "DELETE FROM ms_api_keys WHERE id=?",
             (int(key_id),)) > 0
 
-    def ms_purge_revoked_api_keys(self) -> int:
-        return self.execute("DELETE FROM ms_api_keys WHERE revoked=1")
-
     def ms_api_key_valid(self, raw_key: str) -> dict | None:
         """校验 API Key：命中未吊销 key 时更新 last_used_at 并返回该行。"""
         if not raw_key:
@@ -2926,6 +3008,7 @@ class Database:
         "(SELECT COUNT(*) FROM ms_items c2 WHERE c2.parent_id=i.id) "
         "ELSE 0 END AS recursive_item_count, "
         "season.name AS season_name, season.poster_path AS season_poster_path, "
+        "season.season_no AS season_no_fb, "
         "series.id AS series_id, series.name AS series_name, "
         "series.poster_path AS series_poster_path, "
         "series.backdrop_path AS series_backdrop_path, "
@@ -2945,6 +3028,7 @@ class Database:
         "(SELECT COUNT(*) FROM ms_items c2 WHERE c2.parent_id=i.id) "
         "ELSE 0 END AS recursive_item_count, "
         "season.name AS season_name, season.poster_path AS season_poster_path, "
+        "season.season_no AS season_no_fb, "
         "series.id AS series_id, series.name AS series_name, "
         "series.poster_path AS series_poster_path, "
         "series.backdrop_path AS series_backdrop_path, "
@@ -2984,80 +3068,14 @@ class Database:
           DatePlayed（大小写不敏感），``sort_order`` 取
           Ascending/Descending。
         """
-        where: list[str] = []
-        params: list[Any] = []
-        if ids:
-            clean_ids = [int(i) for i in ids if str(i).isdigit() or isinstance(i, int)]
-            if not clean_ids:
-                return [], 0
-            marks = ", ".join("?" for _ in clean_ids)
-            where.append(f"i.id IN ({marks})")
-            params.extend(clean_ids)
-        elif parent_id is not None:
-            if recursive:
-                where.append(
-                    "i.id IN (WITH RECURSIVE sub(id) AS ("
-                    "SELECT id FROM ms_items WHERE parent_id=? "
-                    "UNION ALL SELECT c.id FROM ms_items c "
-                    "JOIN sub ON c.parent_id=sub.id) SELECT id FROM sub)")
-                params.append(int(parent_id))
-            else:
-                where.append("i.parent_id=?")
-                params.append(int(parent_id))
-        elif not recursive and not search:
-            where.append("i.parent_id IS NULL")
-        if library_id is not None:
-            where.append("i.library_id=?")
-            params.append(int(library_id))
-        if types:
-            clean_types = [str(t).lower() for t in types
-                           if str(t).lower() in self._MS_ITEM_TYPES]
-            if clean_types:
-                marks = ", ".join("?" for _ in clean_types)
-                where.append(f"i.type IN ({marks})")
-                params.extend(clean_types)
-        elif not ids:
-            # 未限定类型时人物条目不混入媒体列表（人物走 /Persons
-            # 或显式 IncludeItemTypes=Person）；按 Ids 查人物不受影响。
-            where.append("i.type != 'person'")
-        if search:
-            pattern = f"%{self._ms_escape_like(str(search))}%"
-            where.append(
-                "(i.name LIKE ? ESCAPE '\\' COLLATE NOCASE "
-                "OR i.sort_name LIKE ? ESCAPE '\\' COLLATE NOCASE)")
-            params.extend([pattern, pattern])
-        if user_id is not None:
-            if played is not None:
-                where.append("COALESCE(ps.played, 0)=?")
-                params.append(1 if played else 0)
-            if favorite is not None:
-                where.append("COALESCE(ps.favorite, 0)=?")
-                params.append(1 if favorite else 0)
-            if resumable is not None:
-                if resumable:
-                    where.append(
-                        "COALESCE(ps.position_ticks, 0)>0 "
-                        "AND COALESCE(ps.played, 0)=0")
-                else:
-                    where.append(
-                        "(COALESCE(ps.position_ticks, 0)=0 "
-                        "OR COALESCE(ps.played, 0)=1)")
-        sort_key = str(sort or "SortName").strip().lower()
-        descending = str(sort_order or "").strip().lower().startswith("desc")
-        direction = "DESC" if descending else "ASC"
-        if sort_key in ("datecreated", "date_created", "added"):
-            order = f"i.added_at {direction}, i.id {direction}"
-        elif sort_key in ("productionyear", "premiereDate".lower(), "year"):
-            order = (f"COALESCE(i.year, 0) {direction}, "
-                     f"i.sort_name COLLATE NOCASE {direction}, i.id {direction}")
-        elif sort_key in ("dateplayed", "lastplayed") and user_id is not None:
-            order = (f"COALESCE(ps.last_played_at, '') {direction}, "
-                     f"i.id {direction}")
-        else:  # SortName 及其余兜底
-            order = (f"i.sort_name COLLATE NOCASE {direction}, "
-                     f"COALESCE(i.season_no, 0) {direction}, "
-                     f"COALESCE(i.episode_no, 0) {direction}, i.id {direction}")
-        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        where_sql, params, order = self._ms_items_where(
+            library_id=library_id, parent_id=parent_id,
+            recursive=recursive, types=types, search=search,
+            sort=sort, sort_order=sort_order, user_id=user_id,
+            played=played, favorite=favorite, resumable=resumable,
+            ids=ids)
+        if where_sql is None:
+            return [], 0
         count_sql = (
             "SELECT COUNT(*) AS c FROM ms_items i "
             "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
@@ -3095,6 +3113,400 @@ class Database:
                 tuple(page_ids))
         by_id = {int(r["id"]): r for r in rows}
         return [by_id[i] for i in page_ids if i in by_id], total
+
+    def _ms_items_where(
+        self, *, library_id: int | None = None,
+        parent_id: int | None = None, recursive: bool = False,
+        types: Sequence[str] | None = None, search: str | None = None,
+        sort: str = "SortName", sort_order: str = "Ascending",
+        user_id: int | None = None, played: bool | None = None,
+        favorite: bool | None = None, resumable: bool | None = None,
+        ids: Sequence[int] | None = None,
+        include_ps_filters: bool = True,
+    ) -> tuple[str | None, list[Any], str]:
+        """条目查询 WHERE/ORDER 构建（行级与分组查询共用）。
+
+        返回 (where_sql, params, order)；ids 给出但无有效 id 时
+        where_sql 为 None（调用方直接返回空）。include_ps_filters
+        为 False 时不拼 played/favorite/resumable 条件（分组查询
+        在组级合并播放状态后过滤）。
+        """
+        where: list[str] = []
+        params: list[Any] = []
+        if ids:
+            clean_ids = [int(i) for i in ids if str(i).isdigit() or isinstance(i, int)]
+            if not clean_ids:
+                return None, [], ""
+            marks = ", ".join("?" for _ in clean_ids)
+            where.append(f"i.id IN ({marks})")
+            params.extend(clean_ids)
+        elif parent_id is not None:
+            if recursive:
+                where.append(
+                    "i.id IN (WITH RECURSIVE sub(id) AS ("
+                    "SELECT id FROM ms_items WHERE parent_id=? "
+                    "UNION ALL SELECT c.id FROM ms_items c "
+                    "JOIN sub ON c.parent_id=sub.id) SELECT id FROM sub)")
+                params.append(int(parent_id))
+            else:
+                where.append("i.parent_id=?")
+                params.append(int(parent_id))
+        elif not recursive and not search:
+            where.append("i.parent_id IS NULL")
+        if library_id is not None:
+            where.append("i.library_id=?")
+            params.append(int(library_id))
+        if types:
+            clean_types = [str(t).lower() for t in types
+                           if str(t).lower() in self._MS_ITEM_TYPES]
+            if clean_types:
+                marks = ", ".join("?" for _ in clean_types)
+                where.append(f"i.type IN ({marks})")
+                params.extend(clean_types)
+        elif not ids:
+            # 未限定类型时人物条目不混入媒体列表（人物走 /Persons
+            # 或显式 IncludeItemTypes=Person）；按 Ids 查人物不受影响。
+            where.append("i.type != 'person'")
+        if search:
+            pattern = f"%{self._ms_escape_like(str(search))}%"
+            where.append(
+                "(i.name LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR i.sort_name LIKE ? ESCAPE '\\' COLLATE NOCASE)")
+            params.extend([pattern, pattern])
+        if include_ps_filters and user_id is not None:
+            if played is not None:
+                where.append("COALESCE(ps.played, 0)=?")
+                params.append(1 if played else 0)
+            if favorite is not None:
+                where.append("COALESCE(ps.favorite, 0)=?")
+                params.append(1 if favorite else 0)
+            if resumable is not None:
+                if resumable:
+                    where.append(
+                        "COALESCE(ps.position_ticks, 0)>0 "
+                        "AND COALESCE(ps.played, 0)=0")
+                else:
+                    where.append(
+                        "(COALESCE(ps.position_ticks, 0)=0 "
+                        "OR COALESCE(ps.played, 0)=1)")
+        sort_key = str(sort or "SortName").strip().lower()
+        descending = str(sort_order or "").strip().lower().startswith("desc")
+        direction = "DESC" if descending else "ASC"
+        if sort_key in ("datecreated", "date_created", "added"):
+            order = f"i.added_at {direction}, i.id {direction}"
+        elif sort_key in ("productionyear", "premiereDate".lower(), "year"):
+            order = (f"COALESCE(i.year, 0) {direction}, "
+                     f"i.sort_name COLLATE NOCASE {direction}, i.id {direction}")
+        elif sort_key in ("dateplayed", "lastplayed") and user_id is not None:
+            order = (f"COALESCE(ps.last_played_at, '') {direction}, "
+                     f"i.id {direction}")
+        else:  # SortName 及其余兜底
+            order = (f"i.sort_name COLLATE NOCASE {direction}, "
+                     f"COALESCE(i.season_no, 0) {direction}, "
+                     f"COALESCE(i.episode_no, 0) {direction}, i.id {direction}")
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        return where_sql, params, order
+
+    # -- 多版本分组（双源同集/同片合并） --------------------------------
+    @staticmethod
+    def _ms_merged_ps(member_rows: Sequence[dict]) -> dict[str, Any]:
+        """组内播放状态合并：已看/收藏取或，进度取最近活动者。
+
+        写入统一落主条目后主条目即最近活动者；历史遗留副版本
+        进度以 last_played_at 最近者为准，避免进度丢失。
+        """
+        def _ps(row: dict) -> dict[str, Any]:
+            return {
+                "position": int(row.get("ps_position_ticks") or 0),
+                "count": int(row.get("ps_play_count") or 0),
+                "played": bool(row.get("ps_played")),
+                "favorite": bool(row.get("ps_favorite")),
+                "last": str(row.get("ps_last_played_at") or ""),
+            }
+
+        states = [_ps(r) for r in member_rows]
+        if not states:
+            return {
+                "ps_position_ticks": 0, "ps_play_count": 0,
+                "ps_played": 0, "ps_favorite": 0,
+                "ps_last_played_at": None}
+        latest = max(states, key=lambda s: (s["last"], s["position"]))
+        played = any(s["played"] for s in states)
+        return {
+            "ps_position_ticks": 0 if played else latest["position"],
+            "ps_play_count": max(s["count"] for s in states),
+            "ps_played": 1 if played else 0,
+            "ps_favorite": 1 if any(s["favorite"] for s in states) else 0,
+            "ps_last_played_at": latest["last"] or None,
+        }
+
+    def _ms_fetch_full_rows(
+        self, item_ids: Sequence[int], user_id: int | None = None,
+    ) -> dict[int, dict]:
+        clean = [int(i) for i in item_ids if i]
+        if not clean:
+            return {}
+        result: dict[int, dict] = {}
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            if user_id is not None:
+                rows = self.query_all(
+                    self._MS_ITEM_SELECT_WITH_PS
+                    + f"WHERE i.id IN ({marks})",
+                    tuple([int(user_id), *chunk]))
+            else:
+                rows = self.query_all(
+                    self._MS_ITEM_SELECT + f"WHERE i.id IN ({marks})",
+                    tuple(chunk))
+            for row in rows:
+                result[int(row["id"])] = row
+        return result
+
+    def ms_group_item_rows(
+        self, rows: Sequence[dict], user_id: int | None = None,
+    ) -> tuple[list[dict], dict[int, list[dict]]]:
+        """把完整条目行按多版本分组，返回 (主条目行列表, 版本映射)。
+
+        输入行顺序即组顺序（组取首次出现位置）；主条目行上的
+        ps_* 已替换为组内合并播放状态（user_id 给定时）。版本
+        映射 {主条目 id: [成员行...]}，成员按主版本优先排序，
+        主条目行与映射首行是同一 dict 对象。
+        """
+        from .mediaserver.versions import group_key, order_versions
+
+        groups: list[tuple[Any, list[dict]]] = []
+        index: dict[Any, int] = {}
+        for row in rows:
+            key = group_key(row)
+            if key is None:
+                key = ("single", int(row["id"]))
+            if key in index:
+                groups[index[key]][1].append(row)
+            else:
+                index[key] = len(groups)
+                groups.append((key, [row]))
+        multi_ids = [
+            int(r["id"]) for _key, members in groups if len(members) > 1
+            for r in members]
+        media_map = (
+            self.ms_get_media_streams_batch(multi_ids) if multi_ids else {})
+        primaries: list[dict] = []
+        version_map: dict[int, list[dict]] = {}
+        for _key, members in groups:
+            ordered = order_versions(members, media_map)
+            primary = ordered[0]
+            if user_id is not None and len(members) > 1:
+                primary.update(self._ms_merged_ps(members))
+            primaries.append(primary)
+            version_map[int(primary["id"])] = ordered
+        return primaries, version_map
+
+    def ms_query_items_grouped(
+        self, *, library_id: int | None = None,
+        parent_id: int | None = None, recursive: bool = False,
+        types: Sequence[str] | None = None, search: str | None = None,
+        sort: str = "SortName", sort_order: str = "Ascending",
+        start: int = 0, limit: int | None = 100,
+        user_id: int | None = None, played: bool | None = None,
+        favorite: bool | None = None, resumable: bool | None = None,
+        ids: Sequence[int] | None = None,
+    ) -> tuple[list[dict], int, dict[int, list[dict]]]:
+        """多版本分组条目查询：返回 (主条目页, 组总数, 版本映射)。
+
+        过滤/排序口径与 ms_query_items 一致，但分页与计数在
+        分组后进行；played/favorite/resumable 按组内合并播放
+        状态判定。版本映射仅含本页主条目的成员行（主版本优先）。
+        ids 给定时逐个解析为主条目并去重（保持请求顺序）。
+        """
+        from .mediaserver.versions import group_key, order_versions
+
+        if ids:
+            primaries: list[dict] = []
+            version_map: dict[int, list[dict]] = {}
+            seen: set[int] = set()
+            for raw_id in ids:
+                if not (str(raw_id).isdigit() or isinstance(raw_id, int)):
+                    continue
+                group = self.ms_version_group(int(raw_id), user_id=user_id)
+                if not group:
+                    continue
+                primary = group[0]
+                pid = int(primary["id"])
+                if pid in seen:
+                    continue
+                if types and str(primary.get("type")) not in (
+                        str(t).lower() for t in types):
+                    continue
+                seen.add(pid)
+                primaries.append(primary)
+                version_map[pid] = group
+            total = len(primaries)
+            page_start = max(0, int(start or 0))
+            page_limit = 10000 if limit is None else max(0, int(limit))
+            page = primaries[page_start:page_start + page_limit]
+            return page, total, {
+                int(p["id"]): version_map[int(p["id"])] for p in page}
+        where_sql, params, order = self._ms_items_where(
+            library_id=library_id, parent_id=parent_id,
+            recursive=recursive, types=types, search=search,
+            sort=sort, sort_order=sort_order, user_id=user_id,
+            include_ps_filters=False)
+        if where_sql is None:
+            return [], 0, {}
+        ps_select = (
+            "COALESCE(ps.position_ticks, 0) AS ps_position_ticks, "
+            "COALESCE(ps.play_count, 0) AS ps_play_count, "
+            "COALESCE(ps.played, 0) AS ps_played, "
+            "COALESCE(ps.favorite, 0) AS ps_favorite, "
+            "ps.last_played_at AS ps_last_played_at, "
+        ) if user_id is not None else ""
+        slim = self.query_all(
+            "SELECT i.id, i.type, i.library_id, i.tmdb_id, i.parent_id, "
+            "i.season_no, i.episode_no, i.path, i.source_path, "
+            "i.poster_path, i.name, i.sort_name, i.added_at, i.year, "
+            "season.season_no AS season_no_fb, series.id AS series_id, "
+            + ps_select + "i.id AS _sort_id "
+            "FROM ms_items i "
+            "LEFT JOIN ms_items season ON season.id=i.parent_id "
+            "AND i.type='episode' "
+            "LEFT JOIN ms_items series ON series.id=season.parent_id "
+            "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+            + where_sql + f" ORDER BY {order}",
+            tuple([int(user_id) if user_id is not None else -1, *params]))
+        if not slim:
+            return [], 0, {}
+        groups: list[tuple[Any, list[dict]]] = []
+        index: dict[Any, int] = {}
+        for row in slim:
+            key = group_key(row)
+            if key is None:
+                key = ("single", int(row["id"]))
+            if key in index:
+                groups[index[key]][1].append(row)
+            else:
+                index[key] = len(groups)
+                groups.append((key, [row]))
+        multi_ids = [
+            int(r["id"]) for _key, members in groups if len(members) > 1
+            for r in members]
+        media_map = (
+            self.ms_get_media_streams_batch(multi_ids) if multi_ids else {})
+        grouped: list[tuple[dict, list[dict], dict[str, Any]]] = []
+        for _key, members in groups:
+            ordered = order_versions(members, media_map)
+            merged_ps = self._ms_merged_ps(members)
+            if user_id is not None:
+                if played is not None and bool(
+                        merged_ps["ps_played"]) != played:
+                    continue
+                if favorite is not None and bool(
+                        merged_ps["ps_favorite"]) != favorite:
+                    continue
+                if resumable is not None:
+                    is_resumable = (
+                        merged_ps["ps_position_ticks"] > 0
+                        and not merged_ps["ps_played"])
+                    if is_resumable != resumable:
+                        continue
+            grouped.append((ordered[0], ordered, merged_ps))
+        total = len(grouped)
+        page_start = max(0, int(start or 0))
+        page_limit = 10000 if limit is None else max(0, int(limit))
+        page_groups = grouped[page_start:page_start + page_limit]
+        if not page_groups:
+            return [], total, {}
+        member_ids = [
+            int(r["id"]) for _p, ordered, _ps in page_groups
+            for r in ordered]
+        full = self._ms_fetch_full_rows(member_ids, user_id=user_id)
+        primaries: list[dict] = []
+        version_map: dict[int, list[dict]] = {}
+        for primary_slim, ordered, merged_ps in page_groups:
+            members = [
+                full[int(r["id"])] for r in ordered
+                if int(r["id"]) in full]
+            if not members:
+                continue
+            primary = members[0]
+            if user_id is not None and len(members) > 1:
+                primary.update(merged_ps)
+            primaries.append(primary)
+            version_map[int(primary["id"])] = members
+        return primaries, total, version_map
+
+    def ms_version_group(
+        self, item_id: int, user_id: int | None = None,
+    ) -> list[dict]:
+        """单条目的多版本组成员行列表（主版本在首位）。
+
+        成员为完整行（主版本优先），主条目行 ps_* 已合并
+        （user_id 给定时）。条目不存在返回空列表；不分组类型
+        （剧集/季/人物/无集号单集）组内仅自身。
+        """
+        from .mediaserver.versions import group_key, order_versions
+
+        item_id = int(item_id)
+        full = self._ms_fetch_full_rows([item_id], user_id=user_id)
+        row = full.get(item_id)
+        if row is None:
+            return []
+        key = group_key(row)
+        member_ids = [item_id]
+        if key is not None and key[0] == "ep":
+            _kind, series_id, season_no, episode_no = key
+            rows = self.query_all(
+                "SELECT e.id AS id FROM ms_items e "
+                "JOIN ms_items s ON s.id=e.parent_id "
+                "WHERE s.parent_id=? AND e.type='episode' "
+                "AND COALESCE(e.season_no, s.season_no, 0)=? "
+                "AND e.episode_no=? "
+                "UNION "
+                "SELECT e.id AS id FROM ms_items e "
+                "WHERE e.parent_id=? AND e.type='episode' "
+                "AND COALESCE(e.season_no, 0)=? AND e.episode_no=?",
+                (int(series_id), int(season_no), int(episode_no),
+                 int(series_id), int(season_no), int(episode_no)))
+            member_ids = sorted({int(r["id"]) for r in rows} | {item_id})
+        elif key is not None and key[0] == "mv":
+            _kind, library_id, tmdb_id = key
+            rows = self.query_all(
+                "SELECT id FROM ms_items WHERE library_id=? "
+                "AND tmdb_id=? AND type='movie'",
+                (int(library_id), int(tmdb_id)))
+            member_ids = sorted({int(r["id"]) for r in rows} | {item_id})
+        elif key is not None and key[0] == "mv-stem":
+            from .mediaserver.versions import normalized_stem
+
+            _kind, library_id, stem = key
+            rows = self.query_all(
+                "SELECT id, path, source_path FROM ms_items "
+                "WHERE library_id=? AND type='movie' "
+                "AND (tmdb_id IS NULL OR tmdb_id=0)",
+                (int(library_id),))
+            member_ids = sorted(
+                {int(r["id"]) for r in rows
+                 if normalized_stem(r) == stem} | {item_id})
+        if len(member_ids) > 1:
+            full = self._ms_fetch_full_rows(member_ids, user_id=user_id)
+        members = [full[i] for i in member_ids if i in full]
+        if not members:
+            return []
+        media_map = (
+            self.ms_get_media_streams_batch(member_ids)
+            if len(members) > 1 else {})
+        ordered = order_versions(members, media_map)
+        primary = ordered[0]
+        if user_id is not None and len(ordered) > 1:
+            primary.update(self._ms_merged_ps(ordered))
+        return ordered
+
+    def ms_version_primary_id(self, item_id: int) -> int:
+        """条目所属多版本组的主条目 id（不存在时原样返回）。"""
+        group = self.ms_version_group(int(item_id))
+        if not group:
+            return int(item_id)
+        return int(group[0]["id"])
 
     def ms_children(
         self, parent_id: int, user_id: int | None = None
@@ -3152,27 +3564,14 @@ class Database:
             conn.execute(
                 f"DELETE FROM ms_subtitles WHERE item_id IN ({marks})", chunk)
             conn.execute(
+                f"DELETE FROM ms_media_streams WHERE item_id IN ({marks})",
+                chunk)
+            conn.execute(
                 f"DELETE FROM ms_item_people WHERE item_id IN ({marks}) "
                 f"OR person_id IN ({marks})", (*chunk, *chunk))
             cur = conn.execute(
                 f"DELETE FROM ms_items WHERE id IN ({marks})", chunk)
             deleted += int(cur.rowcount)
-        return deleted
-
-    def ms_delete_item(self, item_id: int) -> bool:
-        with self.connection() as conn:
-            rows = conn.execute(
-                "WITH RECURSIVE sub(id) AS ("
-                "SELECT id FROM ms_items WHERE id=? "
-                "UNION ALL SELECT c.id FROM ms_items c "
-                "JOIN sub ON c.parent_id=sub.id) SELECT id FROM sub",
-                (int(item_id),)).fetchall()
-            ids = [int(r[0]) for r in rows]
-            if not ids:
-                return False
-            deleted = self._ms_delete_item_ids(conn, ids) > 0
-        if deleted:
-            self._ms_bump_generation()
         return deleted
 
     def ms_delete_items_not_seen(
@@ -3297,8 +3696,16 @@ class Database:
     def ms_recent(
         self, limit: int = 20, user_id: int | None = None,
         types: Sequence[str] | None = None, library_id: int | None = None,
-        start: int = 0,
+        start: int = 0, grouped: bool = False,
     ) -> list[dict]:
+        if grouped:
+            rows, _total, _vm = self.ms_query_items_grouped(
+                library_id=library_id, recursive=True,
+                types=types or ("movie", "series", "episode"),
+                sort="DateCreated", sort_order="Descending",
+                start=start, limit=max(1, int(limit or 20)),
+                user_id=user_id)
+            return rows
         rows, _total = self.ms_query_items(
             library_id=library_id, recursive=True,
             types=types or ("movie", "series", "episode"),
@@ -3307,8 +3714,27 @@ class Database:
         return rows
 
     def ms_resume(
-        self, user_id: int, limit: int = 12, start: int = 0
+        self, user_id: int, limit: int = 12, start: int = 0,
+        grouped: bool = False,
     ) -> list[dict]:
+        if grouped:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT_WITH_PS
+                + "WHERE ps.user_id=? AND ps.position_ticks>0 "
+                  "AND ps.played=0 AND i.type IN ('movie', 'episode') "
+                  "ORDER BY ps.last_played_at DESC, ps.item_id DESC "
+                  "LIMIT 10000",
+                (int(user_id), int(user_id)))
+            primaries, _vm = self.ms_group_item_rows(rows, user_id=user_id)
+            resumable = [
+                p for p in primaries
+                if int(p.get("ps_position_ticks") or 0) > 0
+                and not p.get("ps_played")]
+            resumable.sort(
+                key=lambda p: (str(p.get("ps_last_played_at") or ""),
+                               int(p["id"])), reverse=True)
+            page_start = max(0, int(start or 0))
+            return resumable[page_start:page_start + max(1, int(limit or 12))]
         rows = self.query_all(
             self._MS_ITEM_SELECT_WITH_PS
             + "WHERE ps.user_id=? AND ps.position_ticks>0 AND ps.played=0 "
@@ -3319,13 +3745,59 @@ class Database:
              max(0, int(start or 0))))
         return rows
 
-    def ms_next_up(self, user_id: int, limit: int = 12) -> list[dict]:
+    def ms_next_up(
+        self, user_id: int, limit: int = 12, grouped: bool = False,
+    ) -> list[dict]:
         """下一集：用户已开始的每部剧取第一集未看且不在续播中的集。
 
         按该剧最近播放时间倒序，每剧一集。先用 CTE 一次算出每剧
         活跃度，再窗口函数取每剧第一集，避免逐行相关子查询。
+        grouped 时按多版本组判定未看（组内任一版本已看/续播
+        即整集跳过），返回主条目。
         """
         uid = int(user_id)
+        if grouped:
+            activity = self.query_all(
+                "SELECT s.parent_id AS series_id, "
+                "MAX(p.last_played_at) AS last_activity "
+                "FROM ms_playstate p "
+                "JOIN ms_items e ON e.id=p.item_id "
+                "JOIN ms_items s ON s.id=e.parent_id "
+                "WHERE p.user_id=? AND e.type='episode' "
+                "AND (p.played=1 OR p.play_count>0 OR p.position_ticks>0) "
+                "GROUP BY s.parent_id", (uid,))
+            if not activity:
+                return []
+            series_ids = [int(r["series_id"]) for r in activity]
+            marks = ", ".join("?" for _ in series_ids)
+            episodes = self.query_all(
+                self._MS_ITEM_SELECT_WITH_PS
+                + f"WHERE i.type='episode' AND series.id IN ({marks})",
+                tuple([uid, *series_ids]))
+            primaries, _vm = self.ms_group_item_rows(
+                episodes, user_id=uid)
+            activity_map = {
+                int(r["series_id"]): str(r.get("last_activity") or "")
+                for r in activity}
+            by_series: dict[int, list[dict]] = {}
+            for ep in primaries:
+                by_series.setdefault(
+                    int(ep.get("series_id") or 0), []).append(ep)
+            picks: list[dict] = []
+            for series_id, eps in by_series.items():
+                eps.sort(key=lambda e: (
+                    int(e.get("season_no") or e.get("season_no_fb") or 0),
+                    int(e.get("episode_no") or 0), int(e["id"])))
+                for ep in eps:
+                    if not ep.get("ps_played") and not int(
+                            ep.get("ps_position_ticks") or 0):
+                        picks.append(ep)
+                        break
+            picks.sort(
+                key=lambda e: (
+                    activity_map.get(int(e.get("series_id") or 0), ""),
+                    int(e["id"])), reverse=True)
+            return picks[:max(1, int(limit or 12))]
         id_rows = self.query_all(
             "WITH activity AS ("
             "SELECT s.parent_id AS series_id, "
@@ -3366,19 +3838,6 @@ class Database:
         return self.query_one(
             "SELECT * FROM ms_playstate WHERE user_id=? AND item_id=?",
             (int(user_id), int(item_id)))
-
-    def ms_get_playstates(
-        self, user_id: int, item_ids: Sequence[int]
-    ) -> dict[int, dict]:
-        clean = [int(i) for i in item_ids]
-        if not clean:
-            return {}
-        marks = ", ".join("?" for _ in clean)
-        rows = self.query_all(
-            f"SELECT * FROM ms_playstate WHERE user_id=? "
-            f"AND item_id IN ({marks})",
-            (int(user_id), *clean))
-        return {int(r["item_id"]): r for r in rows}
 
     def ms_upsert_playstate(
         self, user_id: int, item_id: int, *,
@@ -3478,6 +3937,24 @@ class Database:
             "ORDER BY index_no, id",
             (int(item_id),))
 
+    def ms_list_subtitles_batch(
+        self, item_ids: Sequence[int],
+    ) -> dict[int, list[dict]]:
+        clean = [int(i) for i in item_ids or [] if i]
+        result: dict[int, list[dict]] = {i: [] for i in clean}
+        if not clean:
+            return result
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.query_all(
+                "SELECT * FROM ms_subtitles "
+                f"WHERE item_id IN ({marks}) ORDER BY index_no, id",
+                tuple(chunk))
+            for row in rows:
+                result.setdefault(int(row["item_id"]), []).append(row)
+        return result
+
     def ms_replace_subtitles(self, item_id: int, subs: Sequence[dict]) -> int:
         return self.ms_replace_subtitles_batch({int(item_id): list(subs)})
 
@@ -3520,6 +3997,167 @@ class Database:
             "JOIN ms_items i ON i.id=s.item_id WHERE i.library_id=?",
             (int(library_id),))
         return {int(r["item_id"]) for r in rows}
+
+    # -- ms_media_streams --------------------------------------------------
+    @staticmethod
+    def _ms_parse_streams_json(raw: Any) -> list[dict]:
+        if isinstance(raw, list):
+            return [s for s in raw if isinstance(s, dict)]
+        try:
+            parsed = json.loads(str(raw or "[]"))
+        except (TypeError, ValueError):
+            return []
+        if isinstance(parsed, list):
+            return [s for s in parsed if isinstance(s, dict)]
+        return []
+
+    @classmethod
+    def _ms_media_streams_row(cls, row: dict | None) -> dict | None:
+        if not row:
+            return None
+        out = dict(row)
+        out["streams"] = cls._ms_parse_streams_json(out.get("streams_json"))
+        return out
+
+    def ms_set_media_streams(
+        self, item_id: int, streams: Sequence[dict] | None,
+        size_bytes: int | None = None, container: str = "",
+        bitrate: int | None = None, probed_at: str | None = None,
+        source: str = "",
+    ) -> bool:
+        return self.ms_set_media_streams_batch([{
+            "item_id": int(item_id), "streams": list(streams or []),
+            "size_bytes": size_bytes, "container": container,
+            "bitrate": bitrate, "probed_at": probed_at, "source": source,
+        }]) > 0
+
+    def ms_set_media_streams_batch(self, entries: Sequence[dict]) -> int:
+        """批量写入真实媒体流（单事务，覆盖更新，幂等可重跑）。"""
+        written = 0
+        now = now_iso()
+        with self.connection() as conn:
+            for entry in entries or []:
+                try:
+                    item_id = int((entry or {}).get("item_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not item_id:
+                    continue
+                streams = [
+                    s for s in ((entry or {}).get("streams") or [])
+                    if isinstance(s, dict)]
+                size_raw = (entry or {}).get("size_bytes")
+                bitrate_raw = (entry or {}).get("bitrate")
+                try:
+                    size_bytes = int(size_raw) if size_raw else None
+                except (TypeError, ValueError):
+                    size_bytes = None
+                try:
+                    bitrate = int(bitrate_raw) if bitrate_raw else None
+                except (TypeError, ValueError):
+                    bitrate = None
+                conn.execute(
+                    "INSERT INTO ms_media_streams "
+                    "(item_id, streams_json, size_bytes, container, bitrate, "
+                    "probed_at, source, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(item_id) DO UPDATE SET "
+                    "streams_json=excluded.streams_json, "
+                    "size_bytes=excluded.size_bytes, "
+                    "container=excluded.container, "
+                    "bitrate=excluded.bitrate, "
+                    "probed_at=excluded.probed_at, "
+                    "source=excluded.source, "
+                    "updated_at=excluded.updated_at",
+                    (item_id,
+                     json.dumps(streams, ensure_ascii=False),
+                     size_bytes,
+                     str((entry or {}).get("container") or ""),
+                     bitrate,
+                     str((entry or {}).get("probed_at") or "") or now,
+                     str((entry or {}).get("source") or ""),
+                     now))
+                written += 1
+        return written
+
+    def ms_mark_media_streams_probe_failed(
+        self, item_id: int, probed_at: str | None = None
+    ) -> bool:
+        """探测失败标记：空流 + probe_failed + probed_at（7 天后重试）。"""
+        return self.ms_set_media_streams(
+            int(item_id), [], probed_at=probed_at or now_iso(),
+            source="probe_failed")
+
+    def ms_get_media_streams(self, item_id: int) -> dict | None:
+        row = self.query_one(
+            "SELECT * FROM ms_media_streams WHERE item_id=?",
+            (int(item_id),))
+        return self._ms_media_streams_row(row)
+
+    def ms_get_media_streams_batch(
+        self, item_ids: Sequence[int]
+    ) -> dict[int, dict]:
+        clean = [int(i) for i in item_ids or [] if i]
+        if not clean:
+            return {}
+        result: dict[int, dict] = {}
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.query_all(
+                f"SELECT * FROM ms_media_streams WHERE item_id IN ({marks})",
+                tuple(chunk))
+            for row in rows:
+                parsed = self._ms_media_streams_row(row)
+                if parsed is not None:
+                    result[int(parsed["item_id"])] = parsed
+        return result
+
+    def ms_items_missing_streams(
+        self, limit: int = 50, after_id: int = 0,
+        retry_before: str | None = None,
+    ) -> list[dict]:
+        """待探测条目：电影/单集且无真实流（失败标记满 7 天才重试）。
+
+        retry_before 为 ISO 时间界：probed_at 早于它（或为空）的
+        失败/空流记录重新入选；缺省按当前时间减 7 天计算。
+        """
+        if retry_before is None:
+            retry_before = (
+                datetime.now(timezone.utc) - timedelta(days=7)
+            ).isoformat(timespec="seconds")
+        return self.query_all(
+            "SELECT i.* FROM ms_items i "
+            "LEFT JOIN ms_media_streams s ON s.item_id=i.id "
+            "WHERE i.type IN ('movie', 'episode') AND i.id > ? "
+            "AND (s.item_id IS NULL "
+            "OR ((s.streams_json IS NULL OR s.streams_json IN ('', '[]')) "
+            "AND (s.probed_at IS NULL OR s.probed_at='' "
+            "OR s.probed_at < ?))) "
+            "ORDER BY i.id LIMIT ?",
+            (int(after_id or 0), str(retry_before),
+             max(1, int(limit or 50))))
+
+    def ms_media_streams_stats(self) -> dict[str, int]:
+        def _count(sql: str) -> int:
+            row = self.query_one(sql) or {}
+            return int(row.get("c") or 0)
+
+        playable = _count(
+            "SELECT COUNT(*) AS c FROM ms_items "
+            "WHERE type IN ('movie', 'episode')")
+        with_streams = _count(
+            "SELECT COUNT(*) AS c FROM ms_media_streams "
+            "WHERE streams_json NOT IN ('', '[]')")
+        failed = _count(
+            "SELECT COUNT(*) AS c FROM ms_media_streams "
+            "WHERE source='probe_failed'")
+        return {
+            "playable": playable,
+            "with_streams": with_streams,
+            "pending": max(playable - with_streams, 0),
+            "failed": failed,
+        }
 
     # -- TMDB 搜索缓存 ----------------------------------------------------
     def tmdb_cache_get(self, cache_key: str) -> dict | None:

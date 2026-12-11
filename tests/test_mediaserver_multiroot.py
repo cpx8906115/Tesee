@@ -268,7 +268,7 @@ def test_settings_multiroot_editing(app, client, tmp_path):
     assert roots == [str(root_a), "/media/光鸭云盘/电影"]
     # 光鸭根目录不存在（无运行时 API 检查时按目录查）-> 警告但已保存
     assert "msg=" in resp.headers["location"]
-    html = client.get("/settings").text
+    html = client.get("/media-server").text
     assert 'name="root_paths"' in html
     assert "/media/光鸭云盘/电影" in html
     # 相对路径被拒绝

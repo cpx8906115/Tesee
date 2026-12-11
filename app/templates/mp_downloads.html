@@ -26,41 +26,44 @@
     暂停/删除等操作仅限 tesee 分类任务且需二次确认。qB 地址与账号等配置在设置中心下载器分组修改，本页只读展示状态。</p>
   <div class="btn-row">
     <a class="btn btn-sm" href="/settings#downloader">去设置中心修改下载器配置</a>
+    <form method="post" action="/mp/downloads/monitor" class="js-scan">
+      <button class="btn btn-sm" type="submit">立即检查完成并归档</button>
+    </form>
   </div>
-  <form method="post" action="/mp/downloads/monitor" class="js-scan">
-    <button class="btn btn-sm" type="submit">立即检查完成并归档</button>
-  </form>
 </div>
 
 <div class="card">
   <h2>任务列表</h2>
   {% if error %}<p class="hint">{{ error }}</p>{% endif %}
   {% if torrents %}
-  <div class="table-wrap">
-    <table class="table">
-      <thead><tr><th>名称</th><th>进度</th><th>速度</th><th>状态</th><th>分类</th><th>归档</th><th>操作</th></tr></thead>
-      <tbody>
-        {% for t in torrents %}
-        <tr>
-          <td data-label="名称"><strong>{{ t.name }}</strong><div class="muted small">{{ t.content_path or t.save_path }}</div></td>
-          <td class="nowrap" data-label="进度">{{ t.progress_pct }}%</td>
-          <td class="nowrap" data-label="速度">↓{{ t.dlspeed }} ↑{{ t.upspeed }} B/s</td>
-          <td class="nowrap" data-label="状态"><span class="badge badge-{{ 'ok' if t.completed else 'warn' }}">{{ t.state_label }}</span></td>
-          <td class="nowrap" data-label="分类">{{ t.category or "—" }}{% if t.is_tesee %} <span class="badge badge-ok">Tesee</span>{% endif %}</td>
-          <td class="small" data-label="归档">{{ t.archive_status or "—" }}{% if t.archive_detail %}<div class="muted">{{ t.archive_detail }}</div>{% endif %}</td>
-          <td class="actions" data-label="操作">
-            {% if t.is_tesee %}
-            <form method="post" action="/mp/downloads/{{ t.hash }}/pause"><button class="btn btn-sm" type="submit">暂停</button></form>
-            <form method="post" action="/mp/downloads/{{ t.hash }}/resume"><button class="btn btn-sm" type="submit">继续</button></form>
-            <form method="post" action="/mp/downloads/{{ t.hash }}/delete"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
-            {% else %}
-            <span class="muted small">只读（非 Tesee 任务）</span>
-            {% endif %}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="dl-list">
+    {% for t in torrents %}
+    <article class="dl-item">
+      <div class="dl-item-main">
+        <div class="dl-item-name">{{ t.name }}</div>
+        <div class="dl-item-path muted small">{{ t.content_path or t.save_path }}</div>
+        <div class="dl-progress" role="progressbar" aria-valuenow="{{ t.progress_pct }}" aria-valuemin="0" aria-valuemax="100" aria-label="下载进度">
+          <span style="width: {{ t.progress_pct }}%"></span>
+        </div>
+        <div class="dl-meta">
+          <span class="badge badge-{{ 'ok' if t.completed else 'warn' }}">{{ t.state_label }}</span>
+          <span class="dl-pct">{{ t.progress_pct }}%</span>
+          <span>↓{{ t.dlspeed }} ↑{{ t.upspeed }} B/s</span>
+          <span>分类 {{ t.category or "—" }}{% if t.is_tesee %} <span class="badge badge-ok">Tesee</span>{% endif %}</span>
+          {% if t.archive_status %}<span>归档 {{ t.archive_status }}{% if t.archive_detail %} · {{ t.archive_detail }}{% endif %}</span>{% endif %}
+        </div>
+      </div>
+      <div class="dl-actions">
+        {% if t.is_tesee %}
+        <form method="post" action="/mp/downloads/{{ t.hash }}/pause"><button class="btn btn-sm" type="submit">暂停</button></form>
+        <form method="post" action="/mp/downloads/{{ t.hash }}/resume"><button class="btn btn-sm" type="submit">继续</button></form>
+        <form method="post" action="/mp/downloads/{{ t.hash }}/delete"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
+        {% else %}
+        <span class="muted small">只读（非 Tesee 任务）</span>
+        {% endif %}
+      </div>
+    </article>
+    {% endfor %}
   </div>
   {% elif not error %}
   {{ empty_state("qB 中暂无任务", "通过 Tesee 订阅或发现页添加下载后，任务会显示在这里。", icon="inbox", small=true) }}

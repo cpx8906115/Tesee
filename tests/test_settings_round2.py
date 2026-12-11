@@ -69,10 +69,14 @@ def test_search_data_attributes_and_js(client):
     # 分组与设置项均带 data-search（键名可搜）
     assert 'id="media" data-search=' in html
     for key in ("tmdb_api_key", "emby_api_key", "ai_api_key", "tg_bot_token",
-                "unlock_daily_max", "auto_unlock", "poll_interval_sec",
+                "poll_interval_sec",
                 "hdhaven_app_key", "jying_token", "tg_notify_archive"):
         assert f'data-search="{key}' in html or f' {key} ' in html or key in html
         assert key in html
+    # 解锁门控键已迁追更设置页，data-search 随之迁移
+    subs_html = client.get("/tesee/subs/settings").text
+    for key in ("unlock_daily_max", "auto_unlock"):
+        assert key in subs_html
     assert html.count("data-search=") > 60
 
     js = client.get("/static/settings.js").text
@@ -117,7 +121,8 @@ def test_completeness_empty_state(tmp_path):
             "hdhaven", "jying", "tg", "unlock", "qb"} <= pending_ids
     for item in result["items"]:
         assert item["anchor"] in ("security", "pan-accounts", "media",
-                                  "downloader", "notify", "playback", "subs", "system")
+                                  "downloader", "notify", "playback", "system",
+                                  "/tesee/subs/settings")
         assert isinstance(item["required"], bool)
 
 

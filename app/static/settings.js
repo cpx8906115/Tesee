@@ -3,6 +3,24 @@
 (function () {
   "use strict";
 
+  /* 旧锚点兼容：订阅/PT 设置已迁出设置中心，旧书签自动跳转新页面 */
+  var LEGACY_HASH_REDIRECTS = {
+    "subs": "/tesee/subs/settings",
+    "group-subs": "/tesee/subs/settings",
+    "pt-sites": "/pt/settings"
+  };
+  function legacyHashRedirect() {
+    var hash = (window.location.hash || "").slice(1);
+    var target = LEGACY_HASH_REDIRECTS[hash];
+    if (target) {
+      window.location.replace(target + window.location.search);
+      return true;
+    }
+    return false;
+  }
+  if (legacyHashRedirect()) return;
+  window.addEventListener("hashchange", legacyHashRedirect);
+
   var COLLAPSE_KEY = "tesee-settings-collapse-v1";
   var sections = Array.prototype.slice.call(
     document.querySelectorAll(".settings-section[data-search]"));
