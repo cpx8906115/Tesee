@@ -1,4 +1,4 @@
-"""播放 Web 层：反代服务器 / 播放记录 / 直链缓存 / 播放设置（/playback）。
+"""播放 Web 层：播放记录 / 直链缓存 / 播放设置（/playback）。
 
 复用主应用的登录守卫、会话与模板环境；运行时句柄取 ``app.state.redia``。
 115 登录入口在主应用 /p115（与秒传同一会话），本页只显示状态；
@@ -19,7 +19,6 @@ from fastapi.responses import RedirectResponse
 
 from ..notify import tg_send
 from .drives.base import DriveError
-from .strm import DRIVES, default_mappings, parse_mappings
 
 logger = logging.getLogger("mymedia.redia.web")
 
@@ -37,8 +36,6 @@ TG_EVENT_FIELDS = (
     ("tg_notify_unlock", "解锁"),
     ("tg_notify_transfer", "转存"),
     ("tg_notify_checkin", "签到"),
-    ("tg_notify_fail_302", "直链失败"),
-    ("tg_notify_proxy_start", "反代启动"),
 )
 
 
@@ -101,187 +98,10 @@ def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
     return templates.TemplateResponse(request, name, base, status_code=status_code)
 
 
-def _mappings_to_text(mappings_json: str) -> str:
-    lines = []
-    for rule in parse_mappings(mappings_json):
-        right = f"{rule.to_prefix} @{rule.drive}" if rule.to_prefix else rule.drive
-        lines.append(f"{rule.from_prefix} => {right}")
-    return "\n".join(lines)
-
-
-def _parse_mappings_text(text: str) -> tuple[list[dict], str]:
-    """每行 ``from => [to] drive``；返回 (规则列表, 错误信息)。"""
-    rules: list[dict] = []
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if "=>" not in line:
-            return [], f"映射行格式不正确：{line}（应为「源前缀 => 网盘」，如 /CloudNAS/115open/ => 115）"
-        from_part, right = line.split("=>", 1)
-        from_prefix = from_part.strip()
-        right = right.strip()
-        drive = ""
-        to_prefix = ""
-        if "@" in right:
-            to_prefix, drive = right.rsplit("@", 1)
-            to_prefix = to_prefix.strip()
-            drive = drive.strip()
-        elif right in DRIVES:
-            drive = right
-        else:
-            parts = right.rsplit(None, 1)
-            if len(parts) == 2 and parts[1] in DRIVES:
-                to_prefix, drive = parts[0].strip(), parts[1]
-        if not from_prefix or drive not in DRIVES:
-            return [], f"映射行格式不正确：{line}（网盘须为 115 或 guangya）"
-        rules.append({"from": from_prefix, "to": to_prefix, "drive": drive})
-    return rules, ""
-
-
-# ---------------------------------------------------------------------------
-# 反代服务器
-# ---------------------------------------------------------------------------
-
 @router.get("")
-async def servers_page(request: Request):
-    runtime = _runtime(request)
-    servers: list[dict[str, Any]] = []
-    if runtime is not None:
-        manager = runtime.manager
-        for server in _db(request).list_redia_servers():
-            entry = dict(server)
-            entry["listen_status"] = manager.status.get(int(server["id"]), "未启动")
-            entry["mappings_text"] = _mappings_to_text(
-                str(server.get("mappings_json") or "[]"))
-            servers.append(entry)
-    return _render(request, "redia_servers.html", servers=servers,
-                   redia_ready=runtime is not None)
-
-
-@router.get("/servers/new")
-async def server_new_page(request: Request):
-    return _render(request, "redia_server_form.html", server=None,
-                   mappings_text=_mappings_to_text(json.dumps(default_mappings())))
-
-
-@router.get("/servers/{server_id}/edit")
-async def server_edit_page(request: Request, server_id: int):
-    server = _db(request).get_redia_server(server_id)
-    if server is None:
-        return _redirect("/playback", err="服务器不存在")
-    return _render(request, "redia_server_form.html", server=server,
-                   mappings_text=_mappings_to_text(str(server.get("mappings_json") or "[]")))
-
-
-async def _save_server(request: Request, server_id: int | None, form: dict) -> Any:
-    runtime = _runtime(request)
-    if runtime is None:
-        return _redirect("/playback", err="播放模块未就绪")
-    db = _db(request)
-    name = str(form.get("name") or "").strip()
-    backend_url = str(form.get("backend_url") or "").strip().rstrip("/")
-    kind = str(form.get("kind") or "emby")
-    if kind not in ("emby", "generic"):
-        kind = "generic"
-    try:
-        listen_port = int(float(form.get("listen_port") or 0))
-    except (TypeError, ValueError):
-        listen_port = 0
-    if not name or not backend_url:
-        return _redirect("/playback", err="名称与后端地址不能为空")
-    if not backend_url.startswith(("http://", "https://")):
-        return _redirect("/playback", err="后端地址须以 http:// 或 https:// 开头")
-    if not (1 <= listen_port <= 65535):
-        return _redirect("/playback", err="监听端口须在 1-65535 之间")
-    for other in db.list_redia_servers():
-        if int(other.get("listen_port") or 0) == listen_port \
-                and int(other["id"]) != (server_id or 0):
-            return _redirect(
-                "/playback",
-                err=f"端口 {listen_port} 已被「{other.get('name')}」占用")
-    mappings, error = _parse_mappings_text(str(form.get("mappings_text") or ""))
-    if error:
-        return _redirect("/playback", err=error)
-    data: dict[str, Any] = {
-        "name": name,
-        "kind": kind,
-        "backend_url": backend_url,
-        "listen_port": listen_port,
-        "mappings_json": mappings,
-        "direct_enabled": 1 if form.get("direct_enabled") else 0,
-        "fallback_proxy": 1 if form.get("fallback_proxy") else 0,
-        "enabled": 1 if form.get("enabled") else 0,
-    }
-    api_key = str(form.get("emby_api_key") or "").strip()
-    if api_key:
-        data["emby_api_key"] = api_key
-    elif server_id is None:
-        data["emby_api_key"] = ""
-    if server_id is None:
-        server_id = db.create_redia_server(data)
-    else:
-        db.update_redia_server(server_id, data)
-    manager = runtime.manager
-    ok = await manager.restart_server(int(server_id))
-    status = manager.status.get(int(server_id), "")
-    if data["enabled"] and not ok:
-        return _redirect("/playback", err=f"服务器已保存，但监听启动失败：{status}")
-    return _redirect("/playback", msg=f"服务器已保存（{status or '未启用'}）")
-
-
-@router.post("/servers/new")
-async def server_create(request: Request, name: str = Form(""), kind: str = Form("emby"),
-                        backend_url: str = Form(""), listen_port: str = Form(""),
-                        emby_api_key: str = Form(""), mappings_text: str = Form(""),
-                        direct_enabled: str | None = Form(None),
-                        fallback_proxy: str | None = Form(None),
-                        enabled: str | None = Form(None)):
-    return await _save_server(request, None, {
-        "name": name, "kind": kind, "backend_url": backend_url,
-        "listen_port": listen_port, "emby_api_key": emby_api_key,
-        "mappings_text": mappings_text, "direct_enabled": direct_enabled,
-        "fallback_proxy": fallback_proxy, "enabled": enabled,
-    })
-
-
-@router.post("/servers/{server_id}/edit")
-async def server_update(request: Request, server_id: int, name: str = Form(""),
-                        kind: str = Form("emby"), backend_url: str = Form(""),
-                        listen_port: str = Form(""), emby_api_key: str = Form(""),
-                        mappings_text: str = Form(""),
-                        direct_enabled: str | None = Form(None),
-                        fallback_proxy: str | None = Form(None),
-                        enabled: str | None = Form(None)):
-    if _db(request).get_redia_server(server_id) is None:
-        return _redirect("/playback", err="服务器不存在")
-    return await _save_server(request, server_id, {
-        "name": name, "kind": kind, "backend_url": backend_url,
-        "listen_port": listen_port, "emby_api_key": emby_api_key,
-        "mappings_text": mappings_text, "direct_enabled": direct_enabled,
-        "fallback_proxy": fallback_proxy, "enabled": enabled,
-    })
-
-
-@router.post("/servers/{server_id}/delete")
-async def server_delete(request: Request, server_id: int):
-    runtime = _runtime(request)
-    if runtime is not None:
-        await runtime.manager.stop_server(server_id)
-    _db(request).delete_redia_server(server_id)
-    return _redirect("/playback", msg="服务器已删除")
-
-
-@router.post("/servers/{server_id}/restart")
-async def server_restart(request: Request, server_id: int):
-    runtime = _runtime(request)
-    if runtime is None:
-        return _redirect("/playback", err="播放模块未就绪")
-    ok = await runtime.manager.restart_server(server_id)
-    status = runtime.manager.status.get(server_id, "")
-    if ok:
-        return _redirect("/playback", msg=f"监听已重启（{status}）")
-    return _redirect("/playback", err=f"监听重启失败：{status or '服务器未启用'}")
+async def playback_root(request: Request):
+    """旧反代服务器页入口：反代链已删除，跳转播放记录。"""
+    return _redirect("/playback/records")
 
 
 # ---------------------------------------------------------------------------
@@ -412,8 +232,7 @@ async def settings_save(request: Request, url_cache_expire: str = Form("1800"),
                         tg_notify_unlock: str | None = Form(None),
                         tg_notify_transfer: str | None = Form(None),
                         tg_notify_checkin: str | None = Form(None),
-                        tg_notify_fail_302: str | None = Form(None),
-                        tg_notify_proxy_start: str | None = Form(None)):
+):
     settings = _settings(request)
     try:
         expire = max(0, int(float(url_cache_expire or 1800)))
@@ -432,8 +251,6 @@ async def settings_save(request: Request, url_cache_expire: str = Form("1800"),
         "tg_notify_unlock": tg_notify_unlock,
         "tg_notify_transfer": tg_notify_transfer,
         "tg_notify_checkin": tg_notify_checkin,
-        "tg_notify_fail_302": tg_notify_fail_302,
-        "tg_notify_proxy_start": tg_notify_proxy_start,
     }
     for key, _label in TG_EVENT_FIELDS:
         settings.set(key, "1" if form_values.get(key) else "0")

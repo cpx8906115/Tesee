@@ -136,6 +136,7 @@ def _discover_params(request: Request) -> tuple[str, str, str]:
 @router.get("/discover")
 async def discover_page(request: Request):
     media_type, board, requested_source = _discover_params(request)
+    requested_board = board
     settings = _settings(request)
     source = requested_source
     notice = ""
@@ -178,7 +179,17 @@ async def discover_page(request: Request):
         )
     refreshing = discover_refreshing(request)
     if should_refresh:
-        refreshing = schedule_discover_refresh(request) or refreshing
+        # 只刷当前榜（含豆瓣降级时的 TMDB 榜），不连带全部榜单
+        targets = [(requested_source, media_type, requested_board)]
+        if requested_source == "douban":
+            # 豆瓣失败时靠 TMDB 降级展示，TMDB 对应榜一并刷新
+            _, tmdb_board, _ = normalize_discover_params(
+                media_type, requested_board, "tmdb")
+            targets.append(("tmdb", media_type, tmdb_board))
+        elif source != requested_source:
+            targets.append((source, media_type, board))
+        refreshing = schedule_discover_refresh(
+            request, targets=targets) or refreshing
 
     items = await enrich_cached_items(
         _db(request), list(cache.get("items") or []), emby=_emby(request)

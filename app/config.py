@@ -140,7 +140,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "log_retention_days": "90",
     "maintenance_last_run": "",
     "maintenance_last_summary": "",
-    # ---- MyRedia 融入：播放反代 ----
+    # ---- MyRedia 融入：播放（直链） ----
     # 直链缓存（秒）；与 Redia 的 url_cache_expire=1800 对应
     "url_cache_expire": "1800",
     # 直链 UA 策略：client=用播放客户端 UA 取直链；fixed=用固定 UA。
@@ -286,8 +286,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "tg_link_bot_last_poll_at": "",
     "tg_link_bot_last_message_at": "",
     "tg_link_bot_recent": "[]",
-    # TG 分事件开关（tg_notify_archive/unlock/transfer/checkin/fail_302/
-    # proxy_start）不在此预置：未单独设置时回落 tg_notify_enabled 总开关，
+    # TG 分事件开关（tg_notify_archive/unlock/transfer/checkin 等）
+    # 不在此预置：未单独设置时回落 tg_notify_enabled 总开关，
     # 见 app.notify.tg_event_enabled；设置页保存后才落库。
 }
 
@@ -336,9 +336,6 @@ class SettingsStore:
         self._cache_ts = now
         return self._cache
 
-    def invalidate_cache(self) -> None:
-        self._cache = None
-        self._cache_ts = 0.0
 
     def _raw(self, key: str) -> str | None:
         try:

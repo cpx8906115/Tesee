@@ -415,27 +415,12 @@ def _tesee_status(db: Any, settings: Any, tesee_runtime: Any,
 
 def _playback_status(db: Any, redia_runtime: Any,
                      proxies_enabled: bool = True) -> dict[str, Any]:
+    """播放状态：今日播放计数与直链命中（反代监听已删除，无监听项）。"""
     stats = today_play_stats(db)
-    listeners: list[dict[str, Any]] = []
-    if redia_runtime is not None:
-        try:
-            listeners = redia_runtime.listener_statuses()
-        except Exception:
-            listeners = []
-    enabled_failed = proxies_enabled and any(
-        item.get("enabled") and not item.get("listening") for item in listeners)
-    any_listening = any(item.get("listening") for item in listeners)
-    if enabled_failed:
-        level = "error"
-    elif int(stats.get("failures") or 0) > 0:
-        level = "warn"
-    elif any_listening:
-        level = "running"
-    else:
-        level = "ok"
+    level = "warn" if int(stats.get("failures") or 0) > 0 else "ok"
     return {
         "level": level,
-        "listeners": listeners,
+        "listeners": [],
         "today_total": int(stats.get("total") or 0),
         "today_redirect": int(stats.get("redirect") or 0),
         "today_proxy": int(stats.get("proxy") or 0),
@@ -445,7 +430,6 @@ def _playback_status(db: Any, redia_runtime: Any,
         "hit_rate": stats.get("hit_rate"),
         "hit_rate_display": stats.get("hit_rate_display"),
     }
-
 
 def build_status(db: Any, settings: Any, *, watcher_enabled: bool = False,
                  tesee_runtime: Any = None, redia_runtime: Any = None,

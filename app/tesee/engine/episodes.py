@@ -111,8 +111,6 @@ class EpisodeRange:
     def is_empty(self) -> bool:
         return not self.episodes and not self.complete
 
-    def covers(self, episode: int) -> bool:
-        return episode in self.episodes
 
 
 def _build(

@@ -125,10 +125,6 @@ def order_versions(
         reverse=True)
 
 
-def pick_primary(
-    members: list[dict], media_map: dict[int, dict] | None = None,
-) -> dict:
-    return order_versions(members, media_map)[0]
 
 
 def _resolution_label(row: dict, media_info: dict | None) -> str:

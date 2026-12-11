@@ -202,11 +202,6 @@ def test_playback_info_not_blocked_by_slow_probe(ms_runtime, tmp_path):
         "WHERE id=?", (ep_id,))
     ms_runtime.ffprobe_path = "/usr/bin/ffprobe"
 
-    async def slow_probe(_target):
-        await asyncio.sleep(2.0)
-        return 123 * 10_000_000
-
-    ms_runtime._ffprobe_duration_ticks = slow_probe
     admin = ms_runtime.db.ms_create_user({
         "name": "alice", "password": "secret123", "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:

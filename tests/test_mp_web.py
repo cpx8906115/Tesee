@@ -185,9 +185,9 @@ def test_discover_poster_grid_and_friendly_meta(app, client):
 
     css = (Path(__file__).resolve().parents[1] / "app/static/app.css").read_text(
         encoding="utf-8")
+    assert "grid-template-columns: repeat(7, minmax(0, 1fr))" in css
     assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in css
-    assert "grid-template-columns: repeat(4, minmax(0, 1fr))" in css
-    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in css
+    assert "grid-template-columns: repeat(3, minmax(0, 1fr))" in css
     assert ".discover-filters" in css and "overflow-x: auto" in css
     assert ".discover-card .discover-poster" in css and "aspect-ratio: 2 / 3" in css
     assert "-webkit-line-clamp: 3" in css and "-webkit-line-clamp: 2" in css
@@ -236,7 +236,7 @@ def test_subtitles_scan_and_fill(app, client, tmp_path):
 def test_downloads_add_and_guarded_actions(app, client):
     qb = FakeQB(torrents=[
         make_torrent("h-tesee", name="Tesee任务", category="tesee", progress=0.5),
-        make_torrent("h-mp", name="MP任务", category="下载整理工具", progress=0.5),
+        make_torrent("h-mp", name="MP任务", category="moviepilot", progress=0.5),
     ])
     app.state.mp_qb = qb
     page = client.get("/mp/downloads")

@@ -1,1 +1,1 @@
-"""播放反代子包（MyRedia 后端融入 Tesee）：Emby 反代 + STRM 直链 302。"""
+"""播放子包（MyRedia 后端融入 Tesee）：STRM 直链解析与播放记录。"""

@@ -1,10 +1,12 @@
-"""播放（redia）测试共享 fixtures：临时 DB/设置、假网盘、假 Emby。
+"""播放（redia）测试共享 fixtures：临时 DB/设置、假网盘。
 
 由 MyRedia tests/conftest.py 移植：构造方式适配 Tesee 的
 Database/SettingsStore 与 app.redia 子包路径。
 """
 
 from __future__ import annotations
+
+import json
 
 import pytest
 
@@ -13,7 +15,7 @@ from app.crypto import CredentialCipher
 from app.db import Database
 from app.redia.cache import DirectUrlCache
 from app.redia.drives.base import DirectUrl, DriveEntry, DriveError, FileRef
-from app.redia.playback import PlaybackResolver
+from app.redia.strm import default_mappings
 
 
 @pytest.fixture()
@@ -64,38 +66,14 @@ class FakeDrive:
         return DirectUrl(url=self.files[ref.cloud_path], ttl_seconds=1800)
 
 
-class FakeEmby:
-    def __init__(self, item):
-        self.item = item
-
-    async def get_item(self, item_id):
-        return self.item
-
-    async def resolve_user(self, token):
-        return "alice" if token else ""
+@pytest.fixture()
+def mappings() -> str:
+    """默认 STRM 映射（115open / 光鸭云盘）的 JSON 串。"""
+    return json.dumps(default_mappings(), ensure_ascii=False)
 
 
 @pytest.fixture()
-def make_resolver(settings, db):
-    def _make(item, drives):
-        cache = DirectUrlCache(db, default_expire=1800)
-        return PlaybackResolver(settings, cache, drives=drives,
-                                emby_client_factory=lambda server: FakeEmby(item))
+def make_cache(db):
+    def _make():
+        return DirectUrlCache(db, default_expire=1800)
     return _make
-
-
-@pytest.fixture()
-def emby_server():
-    return {
-        "id": 1,
-        "name": "Emby",
-        "kind": "emby",
-        "backend_url": "http://127.0.0.1:8096",
-        "listen_port": 8131,
-        "emby_api_key": "test-key",
-        "mappings_json": '[{"from": "/CloudNAS/115open/", "to": "", "drive": "115"},'
-                         ' {"from": "/CloudNAS/光鸭云盘/", "to": "", "drive": "guangya"}]',
-        "direct_enabled": 1,
-        "fallback_proxy": 1,
-        "enabled": 1,
-    }

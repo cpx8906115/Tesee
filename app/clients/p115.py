@@ -40,7 +40,6 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
 
-Transport = Callable[..., tuple[int, dict, bytes]]
 
 _RETRY_BACKOFFS = (1, 2, 4)
 _RATE_LIMIT_BACKOFFS = (2, 5, 10)
@@ -892,17 +891,6 @@ class P115Client:
             "receive_code": str(data.get("receive_code") or payload.get("receive_code") or ""),
         }
 
-    def share_cancel(self, share_code: str) -> dict:
-        """取消自己的分享（POST /share/updateshare action=cancel）。"""
-        payload = self._request_json(
-            "POST",
-            "https://webapi.115.com/share/updateshare",
-            headers=self._headers(),
-            data={"share_code": share_code, "action": "cancel"},
-        )
-        if not self._state_ok(payload):
-            raise P115Error(_msg_of(payload) or "115 取消分享失败", errno=_errno_of(payload))
-        return {"ok": True}
 
     def ensure_dir_path(self, path: str) -> str:
         """按路径定位或逐级创建目录，返回 cid。"""

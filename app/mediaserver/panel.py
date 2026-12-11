@@ -28,7 +28,6 @@ logger = logging.getLogger("mymedia.mediaserver.panel")
 
 router = APIRouter()
 
-_TICKS_PER_SEC = 10_000_000
 
 # 图片目录统计缓存（60 秒）：面板请求不触发全目录遍历，过期时
 # 后台线程刷新、本次先回旧值。

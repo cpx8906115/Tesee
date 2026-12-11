@@ -29,13 +29,12 @@ Non-goals:
 
 ## 2. System overview
 
-Tesee is a Python application built on FastAPI. A single process serves three
+Tesee is a Python application built on FastAPI. A single process serves two
 HTTP listeners and runs all background schedulers:
 
 | Listener | Role |
 |---|---|
 | Administration (`8120` by default) | Login, dashboard, settings, task management, JSON status APIs, health check. |
-| Playback proxy (`8131` by default) | Reverse proxy in front of Emby; resolves cloud-drive direct links for STRM items and answers with a redirect, or proxies the stream as a fallback. |
 | Media server (`8140` by default) | Built-in Emby-protocol-compatible media server: libraries, items, images, playback info with direct-link streaming, progress, and refresh notifications for Emby clients. |
 
 All durable state lives in one data directory: a SQLite database plus a
@@ -64,7 +63,7 @@ and notification helpers.
 | STRM sync (`app/syncer.py`) | Recursive media scans, STRM mirroring and reuse, metadata copying, orphan detection, run records, and scheduling (manual, interval, archive-triggered). |
 | 115 rapid transfer (`app/rapid.py`, `app/clients/`, hashing and code helpers) | QR login session, streaming hash computation, rapid-upload checks, chunked-upload fallback, rapid-code import/export, recycle-bin and empty-folder cleanup. |
 | Subscriptions (`app/tesee/`) | Subscription and rule models, episode tracking, candidate scoring, source clients (resource sources, drives, radar, messaging), the unlock/transfer/check-in engines, retry handling, briefings, and its scheduler. |
-| Playback proxy (`app/redia/`) | Proxy server entries, the reverse-proxy listener, Emby item resolution, drive direct-link drivers, link caching, user-agent strategy, and playback records. |
+| Direct-link playback (`app/redia/`) | Drive direct-link drivers, link caching, user-agent strategy, next-episode prefetch, and playback records (consumed by the media server). |
 | Discovery and assistance (`app/mp/`) | Discovery charts and their cache, subtitle completion, qBittorrent integration and download archiving, missing-episode library scans, and the AI assistant with its tool allowlist. |
 | Media server (`app/mediaserver/`) | The Emby-protocol API and web poster wall, the multi-root library scanner (mount and drive-API roots with per-directory snapshot caches), TMDB metadata and cast scraping, image sizing/WebP maintenance, the Emby importer, and scheduled incremental scans. |
 | Drive-API archiving (`app/archive_trigger.py`, `app/p115_archive.py`, `app/guangya_archive.py`, `app/staging_uploader.py`, `app/hdhaven_direct.py`) | Archive triggering (webhook receiver plus API polling), API-native 115/Guangya archiving, staging-folder rapid upload, and resource-site direct unlock-and-transfer. |
@@ -148,25 +147,26 @@ successful transfer records. Candidate identity is stable across polls, so
 ignored candidates stay ignored and re-polled candidates update in place
 instead of duplicating.
 
-### 4.5 Playback proxy
+### 4.5 Direct-link playback
 
 ```text
-Emby client -> proxy listener -> Emby backend (browsing, metadata)
+Emby client -> media server (8140) (browsing, metadata)
 playback request for a STRM item
-  -> resolve the item and its media source via the Emby API
+  -> resolve the item and its media source in the local library
   -> map the STRM path to a drive driver
   -> look up the direct-link cache
        hit  -> 302 redirect to the cached link
        miss -> request a fresh link (user-agent per strategy),
                cache it, then 302
-  -> any failure -> proxy the stream from Emby (fallback)
   -> record the attempt and its outcome
 ```
 
-The proxy never fabricates playback: if a direct link cannot be produced,
-the client still gets a working stream through Emby. Link fetching is
-rate-limited per drive, and requests for the same item are coalesced so a
-burst of clients does not multiply drive requests.
+Playback never fabricates a stream: if a direct link cannot be produced,
+the attempt is recorded as failed and the client sees the error. Link
+fetching is rate-limited per drive, and requests for the same item are
+coalesced so a burst of clients does not multiply drive requests. After a
+successful play, the next episode's link can be prefetched in the
+background.
 
 ### 4.6 Discovery, subtitles, downloads, assistant
 
@@ -298,8 +298,8 @@ request path:
   gzip-compressed above a small size threshold. Playback media streams
   bypass compression.
 - **Connection reuse.** A shared HTTP client pool keeps connections to
-  TMDB, Emby, and chart sources warm; the playback proxy's long-lived
-  streams are deliberately kept outside that pool.
+  TMDB, Emby, and chart sources warm; long-lived media streams are
+  deliberately kept outside that pool.
 - **Startup staggering.** The web listener and health check start first;
   background schedulers begin after a configurable delay (30 seconds by
   default), avoiding a boot-time burst of scans before mounts and
@@ -379,8 +379,8 @@ the tests.
   behaviour; session expiry and upstream changes surface as “not signed
   in” or failed-connection states that need a fresh login or a code
   update.
-- The playback proxy accelerates STRM items on supported drives; other
-  items play through Emby exactly as they would without Tesee.
+- Direct-link playback accelerates STRM items on supported drives;
+  other items play from local files through the media server.
 
 ## 12. Round 3: observability, security, backup, themes, and CI
 

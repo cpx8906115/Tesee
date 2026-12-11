@@ -1,7 +1,7 @@
 """HDHaven（积分资源站，hdhaven.com）OPENAPI 客户端。
 
-依据：~/workspace/goals/站点/hidden_files/research-hdhaven-api.md
-「OPENAPI 完整规格」（2026-12-07 经 站点 自身客户端实测）。
+依据：~/workspace/goals/havencloud/hidden_files/research-hdhaven-api.md
+「OPENAPI 完整规格」（2026-12-07 经其自身客户端实测）。
 
 鉴权：OAuth2 授权码 + PKCE(S256)。每个第三方应用有 APP_ID + App Key，
 用户令牌绑定签发应用。API 请求头：
@@ -501,20 +501,7 @@ class HDHavenClient:
         return data if isinstance(data, dict) else {}
 
     # 兼容旧接口名
-    async def unread(self) -> dict:
-        data = await self.notifications()
-        items = data.get("items") or []
-        return {"count": sum(1 for i in items if isinstance(i, dict) and not i.get("read")),
-                "items": items}
 
-    async def mark_read(self, notif_id: Any = "all") -> dict:
-        if str(notif_id) == "all":
-            data = await self.notifications()
-            for item in data.get("items") or []:
-                if isinstance(item, dict) and not item.get("read"):
-                    await self.mark_notification_read(item.get("id"))
-            return {"ok": True}
-        return await self.mark_notification_read(notif_id)
 
     # -- 资源 ---------------------------------------------------------------------
     async def resources(self, *, tmdb_id: str = "", media_type: str = "", query: str = "",

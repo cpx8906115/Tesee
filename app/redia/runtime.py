@@ -1,12 +1,13 @@
-"""播放反代运行时：装配网盘驱动/直链缓存/播放解析/反代监听管理。
+"""播放运行时：装配网盘驱动与直链缓存，供媒体服务端播放解析复用。
 
 与 Tesee 主应用的衔接：
 - 复用主应用的 Database（redia_* 表）与 SettingsStore（同一 settings 表）；
 - 115 直链读 ``p115_cookie``，与秒传/转存同一会话；
 - 光鸭优先复用 Tesee 运行时的 GuangyaClient 实例（同一令牌、同一刷新锁），
-  无 Tesee 运行时时自建客户端（仍读同一令牌键）；
-- 全新安装（redia_servers 为空）种入默认 Emby 条目：
-  后端 http://172.17.0.1:8096、监听 8131、115/光鸭两条默认映射。
+  无 Tesee 运行时时自建客户端（仍读同一令牌键）。
+
+历史上的 Emby 播放反代（8131 监听）已删除：播放统一走媒体服务端
+8140 直链解析，播放记录仍落 redia_play_records。
 """
 
 from __future__ import annotations
@@ -15,18 +16,11 @@ import logging
 from datetime import datetime, time, timezone
 from typing import Any
 
-from ..notify import tg_send
 from .cache import DirectUrlCache
 from .drives.guangya_drive import GuangyaDrive
 from .drives.p115_drive import P115Drive
-from .playback import PlaybackResolver
-from .proxy import ProxyContext, ProxyManager
-from .strm import default_mappings
 
 logger = logging.getLogger("mymedia.redia.runtime")
-
-DEFAULT_BACKEND_URL = "http://172.17.0.1:8096"
-DEFAULT_LISTEN_PORT = 8131
 
 
 def today_start_utc_iso() -> str:
@@ -56,33 +50,18 @@ def today_play_stats(db: Any) -> dict[str, Any]:
     return stats
 
 
-def seed_default_server(db: Any) -> None:
-    """redia_servers 为空时种入默认 Emby 条目（全新安装）。"""
-    if db.list_redia_servers():
-        return
-    db.create_redia_server({
-        "name": "Emby",
-        "kind": "emby",
-        "backend_url": DEFAULT_BACKEND_URL,
-        "listen_port": DEFAULT_LISTEN_PORT,
-        "emby_api_key": "",
-        "mappings_json": default_mappings(),
-        "direct_enabled": 1,
-        "fallback_proxy": 1,
-        "enabled": 1,
-    })
-    logger.info("已创建默认 Emby 播放条目（%s -> %s）", DEFAULT_BACKEND_URL, DEFAULT_LISTEN_PORT)
-
-
 class RediaRuntime:
-    """播放子系统运行时句柄（挂在 ``app.state.redia``）。"""
+    """播放子系统运行时句柄（挂在 ``app.state.redia``）。
+
+    只装配网盘驱动与直链缓存：媒体服务端经 ``url_cache``/``drives``
+    复用同一缓存与驱动实例。
+    """
 
     def __init__(self, db: Any, settings: Any, guangya_client: Any = None,
                  license_manager: Any = None) -> None:
         self.db = db
         self.settings = settings
         self.license_manager = license_manager
-        seed_default_server(db)
         self.p115 = P115Drive(settings)
         self.guangya = GuangyaDrive(settings, client=guangya_client)
         try:
@@ -90,50 +69,14 @@ class RediaRuntime:
         except Exception:
             expire = 1800.0
         self.url_cache = DirectUrlCache(db, default_expire=expire)
-        self.resolver = PlaybackResolver(
-            settings, self.url_cache,
-            drives={"115": self.p115, "guangya": self.guangya})
-
-        async def _tg_notify(text: str) -> bool:
-            return await tg_send(
-                settings.get_secret("tg_bot_token", ""),
-                settings.get("tg_chat_id", ""), text)
-
-        self.ctx = ProxyContext(
-            db=db, settings=settings, resolver=self.resolver, tg_notify=_tg_notify,
-            license_manager=license_manager)
-        self.manager = ProxyManager(self.ctx)
-
-    async def start(self) -> None:
-        await self.manager.start_all()
+        self.drives = {"115": self.p115, "guangya": self.guangya}
 
     async def stop(self) -> None:
-        await self.manager.stop_all()
         await self.guangya.aclose()
         try:
             self.p115.close()
         except Exception:
             pass
-
-    def listener_statuses(self) -> list[dict[str, Any]]:
-        """各条目监听状态（状态接口/播放页共用）。"""
-        out: list[dict[str, Any]] = []
-        for server in self.db.list_redia_servers():
-            sid = int(server.get("id") or 0)
-            enabled = bool(server.get("enabled"))
-            status = self.manager.status.get(sid, "已停用" if not enabled else "未启动")
-            listening = status.startswith("监听")
-            out.append({
-                "id": sid,
-                "name": str(server.get("name") or ""),
-                "kind": str(server.get("kind") or ""),
-                "backend_url": str(server.get("backend_url") or ""),
-                "listen_port": int(server.get("listen_port") or 0),
-                "enabled": enabled,
-                "listening": listening,
-                "status": status,
-            })
-        return out
 
 
 def build_runtime(db: Any, settings: Any, guangya_client: Any = None,

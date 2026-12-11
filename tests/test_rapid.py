@@ -12,11 +12,20 @@ from pathlib import Path
 
 import pytest
 
+def count_rapid_history(db, task_id=None):
+    """测试本地计数（生产侧同名函数已随死代码清理删除）。"""
+    if task_id is None:
+        row = db.query_one("SELECT COUNT(*) AS c FROM rapid_history")
+    else:
+        row = db.query_one(
+            "SELECT COUNT(*) AS c FROM rapid_history WHERE task_id=?",
+            (int(task_id),))
+    return int((row or {}).get("c") or 0)
+
 from app import rapid
 from app.db import (
     Database,
     add_rapid_history,
-    count_rapid_history,
     create_clean_task,
     create_rapid_task,
     get_clean_task,

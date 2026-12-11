@@ -354,6 +354,18 @@ def verify_response_signature(
     return hmac.compare_digest(expected, str(rsig or "").strip().lower())
 
 
+def encrypt_query_payload(enc_key: bytes, payload: Any) -> str:
+    """请求侧加密查询载荷：base64(nonce12 || AES-256-GCM(JSON))。
+
+    /api/customer/resources 的 query 参数是加密载荷（明文关键词
+    会被上游以「缺少查询参数」拒绝，base64 明文则报解密失败）。
+    """
+    plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    nonce = secrets.token_bytes(12)
+    ct = AESGCM(enc_key).encrypt(nonce, plain, None)
+    return base64.b64encode(nonce + ct).decode("ascii")
+
+
 def decrypt_response_body(enc_key: bytes, body: bytes) -> bytes:
     text = (body or b"").decode("utf-8", errors="replace").strip()
     if text.startswith('"'):
@@ -1102,8 +1114,6 @@ class Re0Client:
                         continue
             return resp
 
-    async def _request_raw(self, method: str, path: str, **kwargs: Any) -> _Response:
-        return await self._signed_request(method, path, **kwargs)
 
     def _raise_for_response(self, resp: _Response) -> None:
         if resp.ok:
@@ -1262,8 +1272,6 @@ class Re0Client:
             message=f"{name}（积分 {prof.get('points', 0)}）",
         )
 
-    async def account_status(self) -> AccountStatus:
-        return await self.status()
 
     # -- 资源 --
     @staticmethod
@@ -1352,6 +1360,24 @@ class Re0Client:
         page_size: int = 50,
     ) -> list[dict[str, Any]]:
         variants: list[dict[str, Any]] = []
+        if query:
+            # /resources 的 query 参数是加密载荷（2026-12-11 线上
+            # 探针：明文 q/keyword/title 均被以「缺少查询参数」拒绝，
+            # query=明文报解密失败，加密载荷可通过解密层）。
+            # 加密变体排最前；精度由 search_candidates 的 tmdb
+            # 不符丢弃兜底。
+            if not self._has_auth_cookie():
+                await self.login()
+            session = await self._ensure_session()
+            payload: dict[str, Any] = {
+                "keyword": query, "page": 1, "page_size": page_size}
+            if media_type:
+                payload["media_type"] = media_type
+            if tmdb_id:
+                payload["tmdb_id"] = tmdb_id
+            variants.append({
+                "query": encrypt_query_payload(session.enc_key, payload),
+                "page_size": page_size})
         if tmdb_id:
             base: dict[str, Any] = {"tmdb_id": tmdb_id, "page_size": page_size}
             if media_type:
@@ -1359,12 +1385,8 @@ class Re0Client:
                 variants.append({**base, "media_type": media_type})
             else:
                 variants.append(base)
-        else:
-            base = {"page_size": page_size}
-            if media_type:
-                base["type"] = media_type
-            for key in ("q", "query", "keyword", "title"):
-                variants.append({**base, key: query})
+        elif not query:
+            variants.append({"page_size": page_size})
         items: list[dict[str, Any]] = []
         chosen: dict[str, Any] | None = None
         for variant in variants:
@@ -1372,7 +1394,7 @@ class Re0Client:
                 data = await self._request("GET", _RESOURCES_PATH,
                                            params={**variant, "page": 1})
             except ClientError as exc:
-                if exc.kind == "invalid" and variant is not variants[-1]:
+                if exc.kind in ("invalid", "network") and variant is not variants[-1]:
                     continue
                 raise
             page_items = self._extract_items(data)
@@ -1558,7 +1580,15 @@ class Re0Client:
                 if exc.kind not in ("invalid", "not_implemented"):
                     raise
             if not items:
-                items = await self._resources_items(tmdb_id=tmdb_id, media_type=media_type)
+                try:
+                    items = await self._resources_items(
+                        tmdb_id=tmdb_id, media_type=media_type, query=title)
+                except ClientError as exc:
+                    # playlist 已是电影/剧集的权威候选源；resources
+                    # 回退失败（如上游 500）不应拖垮整轮搜索。
+                    if exc.kind not in ("invalid", "network"):
+                        raise
+                    items = []
         elif title:
             items = await self._resources_items(query=title, media_type=media_type)
         candidates: list[ResourceCandidate] = []

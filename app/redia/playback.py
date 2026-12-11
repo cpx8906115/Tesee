@@ -1,10 +1,9 @@
-"""播放直链解析：Emby 条目 -> STRM 源 -> 路径映射 -> 网盘直链。
+"""播放直链解析：STRM 源 -> 路径映射 -> 网盘直链。
 
 决策结果三类：
 - ``redirect``：拿到直链，302 跳转（客户端直连云盘播放）。
 - ``proxy``：本地文件 / 非 STRM / 未命中映射，直接代理转发 Emby 流。
-- ``failed``：STRM 已映射但直链获取失败，代理层按服务器开关回退转发
-  并发 TG 通知（fail_302）。
+- ``failed``：STRM 已映射但直链获取失败，调用方回退本地直出或报错。
 
 UA 策略（设置 ``ua_strategy``）：
 - ``client``（默认）：用播放客户端的真实 UA 取链。115 直链与取链 UA
@@ -16,7 +15,6 @@ UA 策略（设置 ``ua_strategy``）：
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -30,14 +28,11 @@ from .drives.base import (
     call_with_priority,
 )
 from .drives.p115_drive import BROWSER_UA
-from .emby import EmbyClient, EmbyError, item_display_name, pick_media_source
 from .strm import (
     default_mappings,
     is_http_url,
-    is_strm_path,
     map_source_path,
     parse_mappings,
-    read_strm_source,
 )
 
 
@@ -54,7 +49,7 @@ class PlayDecision:
 
 
 def effective_ua(settings: Any, client_ua: str) -> str:
-    """按 UA 策略计算实际取链 UA（播放反代与媒体服务端共用）。"""
+    """按 UA 策略计算实际取链 UA（媒体服务端播放解析使用）。"""
     try:
         strategy = str(settings.get("ua_strategy", "client") or "client").strip().lower()
     except Exception:
@@ -69,23 +64,12 @@ def effective_ua(settings: Any, client_ua: str) -> str:
 
 
 def mappings_json_for_db(db: Any) -> str:
-    """媒体服务端取映射规则：第一条启用 redia 服务器的 mappings_json。
+    """媒体服务端取映射规则：内置默认映射（115open / 光鸭云盘）。
 
-    无启用服务器或其映射为空/非法时回落默认映射（115open / 光鸭云盘），
-    保证媒体服务端在未配置播放反代时也能解析常见 STRM 源。
+    历史上曾取第一条启用反代服务器的 mappings_json；反代链删除后
+    统一使用默认映射，常见 STRM 源（/media、/CloudNAS 形态）均可解析。
     """
-    try:
-        servers = db.list_redia_servers()
-    except Exception:
-        servers = []
-    for server in servers or []:
-        if not server.get("enabled"):
-            continue
-        raw = str(server.get("mappings_json") or "")
-        if parse_mappings(raw):
-            return raw
     return json.dumps(default_mappings(), ensure_ascii=False)
-
 
 async def resolve_source_direct_url(
     source_path: str,
@@ -101,7 +85,7 @@ async def resolve_source_direct_url(
 ) -> PlayDecision:
     """共享直链解析：STRM 源路径 -> http 直出 / 网盘直链（走直链缓存）。
 
-    播放反代（PlaybackResolver）与媒体服务端共用同一实现与同一缓存：
+    媒体服务端播放解析与预热共用同一实现与同一缓存：
     - 源为 http(s) URL：直接 redirect（drive="http"）。
     - ``cloud_file_id`` 非空（光鸭 API 扫描回填）：优先按 file_id
       直接取链，跳过逐段路径解析（CD2 撤除后仍可用）；失败回落
@@ -233,117 +217,3 @@ async def resolve_source_direct_url(
                         cache_hit=cache_hit, prefetch_hit=prefetch_hit)
 
 
-class PlaybackResolver:
-    def __init__(self, settings: Any, cache: DirectUrlCache,
-                 drives: dict[str, DriveClient],
-                 emby_client_factory=None) -> None:
-        self.settings = settings
-        self.cache = cache
-        self.drives = drives
-        self._emby_client_factory = emby_client_factory or (
-            lambda server: EmbyClient(str(server.get("backend_url") or ""),
-                                      str(server.get("emby_api_key") or ""))
-        )
-        # 按服务器复用 EmbyClient 实例：其用户名缓存（10 分钟）与连接
-        # 复用才跨请求生效；键含 api_key 哈希，凭据轮换后自动换新实例。
-        self._emby_clients: dict[tuple[str, str], Any] = {}
-
-    def _emby_for(self, server: dict) -> Any:
-        backend = str(server.get("backend_url") or "")
-        key_hash = hashlib.sha256(
-            str(server.get("emby_api_key") or "").encode("utf-8")).hexdigest()[:12]
-        cache_key = (backend, key_hash)
-        client = self._emby_clients.get(cache_key)
-        if client is None:
-            if len(self._emby_clients) >= 16:
-                self._emby_clients.clear()
-            client = self._emby_client_factory(server)
-            self._emby_clients[cache_key] = client
-        return client
-
-    async def resolve_user(self, server: dict, token: str) -> str:
-        """用请求令牌解析 Emby 用户名（失败返回空串）。"""
-        try:
-            return await self._emby_for(server).resolve_user(token)
-        except Exception:
-            return ""
-
-    def _effective_ua(self, client_ua: str) -> str:
-        return effective_ua(self.settings, client_ua)
-
-    def _prefetch_enabled(self) -> bool:
-        try:
-            raw = str(self.settings.get("prefetch_next_episode", "1") or "1")
-        except Exception:
-            return True
-        return raw.strip().lower() not in ("0", "false", "no", "off", "")
-
-    async def prefetch_next(self, server: dict, item_id: str,
-                            client_ua: str) -> bool:
-        """播放预热：后台预取同剧下一集直链入直链缓存。失败静默返回 False。
-
-        仅对剧集条目生效（需 SeriesId 与集号）；下一集经 Emby
-        Shows/Episodes 查询定位（含跨季），取链走与正常播放相同的
-        STRM 映射与缓存路径，写入后标记为预热条目。
-        """
-        if not self._prefetch_enabled():
-            return False
-        try:
-            emby = self._emby_for(server)
-            get_next = getattr(emby, "get_next_episode", None)
-            if not callable(get_next):
-                return False
-            item = await emby.get_item(item_id)
-            next_item = await get_next(item)
-            if not isinstance(next_item, dict) or not next_item:
-                return False
-            decision = await self._resolve_item(
-                server, next_item, "", client_ua, priority=PRIORITY_BATCH)
-            if decision.action != "redirect" or not decision.drive \
-                    or decision.drive == "http" or decision.cache_hit:
-                return False
-            self.cache.mark_prefetched(
-                decision.drive, decision.cloud_path,
-                self._effective_ua(client_ua))
-            return True
-        except Exception:
-            return False
-
-    async def resolve(self, server: dict, item_id: str, media_source_id: str,
-                      client_ua: str) -> PlayDecision:
-        emby = self._emby_for(server)
-        try:
-            item = await emby.get_item(item_id)
-        except EmbyError as exc:
-            return PlayDecision(action="proxy", error=f"Emby 条目查询失败：{exc}")
-        return await self._resolve_item(server, item, media_source_id, client_ua)
-
-    async def _resolve_item(self, server: dict, item: dict, media_source_id: str,
-                            client_ua: str,
-                            priority: int = PRIORITY_PLAYBACK) -> PlayDecision:
-        item_name = item_display_name(item)
-        source = pick_media_source(item, media_source_id)
-        source_path = ""
-        if source is not None:
-            source_path = str(source.get("Path") or "")
-        item_path = str(item.get("Path") or "")
-        # Emby 对 STRM 条目：条目 Path 是 .strm 文件，MediaSources[].Path
-        # 已是 STRM 内容解析后的真实源路径。两者任一能确定源即可。
-        if is_strm_path(item_path):
-            strm_source = read_strm_source(item_path) or source_path
-        elif is_strm_path(source_path):
-            strm_source = read_strm_source(source_path)
-        else:
-            return PlayDecision(action="proxy", item_name=item_name)
-        if not strm_source:
-            return PlayDecision(action="proxy", item_name=item_name,
-                                error="STRM 文件不可读")
-        return await resolve_source_direct_url(
-            strm_source,
-            str(server.get("mappings_json") or "[]"),
-            self._effective_ua(client_ua),
-            item_name=item_name,
-            cache=self.cache,
-            drives=self.drives,
-            priority=priority,
-        )

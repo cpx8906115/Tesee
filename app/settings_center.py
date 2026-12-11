@@ -76,8 +76,6 @@ TG_EVENT_LABELS = (
     ("unlock", "解锁"),
     ("transfer", "转存"),
     ("checkin", "签到"),
-    ("fail_302", "直链失败"),
-    ("proxy_start", "反代启动"),
     ("new_candidate", "新候选汇总通知"),
     ("daily_briefing", "每日追更简报"),
     ("subtitle", "字幕补全"),
@@ -1083,6 +1081,9 @@ def ms_list_subtitles(db: Any, item_id: Any) -> list[dict[str, Any]]:
 
 def ms_library_item_count(db: Any, library_id: Any) -> int | None:
     try:
+        top_count = getattr(db, "ms_library_top_count", None)
+        if callable(top_count) and library_id is not None:
+            return int(top_count(int(library_id)))
         _items, total = ms_query_items(db, library_id=library_id, limit=1)
         if total is not None:
             return total
@@ -1114,7 +1115,7 @@ def compute_completeness(settings: Any, pan: dict[str, Any] | None = None) -> di
         "媒体识别、发现与订阅匹配依赖 TMDB")
     emby_done = bool(sget(settings, "emby_url", "").strip()) and is_set(settings, "emby_api_key")
     add("emby", "Emby 地址与 API Key", "media", True, emby_done,
-        "播放反代、缺集扫描与订阅联动需要 Emby 连接")
+        "缺集扫描与订阅联动需要 Emby 连接")
     pan_any = any(bool(st.get("ok")) for st in pan.values())
     add("pan-any", "至少绑定一个网盘", "pan-accounts", True, pan_any,
         "转存与播放直链至少需要一个已登录网盘")
@@ -1577,7 +1578,6 @@ def _settings_page_context(request: Request) -> dict[str, Any]:
              "enabled": tg_event_enabled(settings, event)}
             for event, label in TG_EVENT_LABELS
         ],
-        tg_notify_fail_302=tg_event_enabled(settings, "fail_302"),
         # 媒体服务端（自建）
         **_media_server_view(request, settings),
         # 归档触发（轮询）
@@ -3397,7 +3397,6 @@ async def settings_notify_tg_test(request: Request):
 async def settings_playback_save(request: Request, url_cache_expire: str = Form("1800"),
                                  ua_strategy: str = Form("client"), ua_fixed: str = Form(""),
                                  drive_min_interval_sec: str = Form("0.35"),
-                                 tg_notify_fail_302: str | None = Form(None),
                                  prefetch_next_episode: str | None = Form(None)):
     settings = _settings(request)
     try:
@@ -3412,7 +3411,6 @@ async def settings_playback_save(request: Request, url_cache_expire: str = Form(
     sset(settings, "ua_strategy", "fixed" if ua_strategy == "fixed" else "client")
     sset(settings, "ua_fixed", (ua_fixed or "").strip())
     sset(settings, "drive_min_interval_sec", str(max(0.3, interval)))
-    sset(settings, "tg_notify_fail_302", "1" if tg_notify_fail_302 else "0")
     sset(settings, "prefetch_next_episode", "1" if prefetch_next_episode else "0")
     runtime = getattr(request.app.state, "redia", None)
     if runtime is not None:

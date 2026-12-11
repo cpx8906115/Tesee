@@ -1539,9 +1539,6 @@ def _apply_latest_rapid_run(task: dict[str, Any], latest_raw: dict[str, Any] | N
     return task
 
 
-def _enrich_rapid_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
-    runs = _list_rapid_runs(db, int(task["id"]), limit=1)
-    return _apply_latest_rapid_run(task, runs[0] if runs else None, _rapid_running)
 
 
 def _enrich_rapid_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1551,9 +1548,6 @@ def _enrich_rapid_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, 
             for t in tasks]
 
 
-def _enrich_clean_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
-    runs = _list_clean_runs(db, int(task["id"]), limit=1)
-    return _apply_latest_rapid_run(task, runs[0] if runs else None, _clean_running)
 
 
 def _enrich_clean_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2115,9 +2109,6 @@ def _apply_latest_sync_run(task: dict[str, Any],
     return task
 
 
-def _enrich_sync_task(db: Any, task: dict[str, Any]) -> dict[str, Any]:
-    runs = _list_sync_runs(db, int(task["id"]), limit=1)
-    return _apply_latest_sync_run(task, runs[0] if runs else None)
 
 
 def _enrich_sync_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3179,6 +3170,7 @@ def _ms_item_view(row: dict[str, Any]) -> dict[str, Any]:
         "runtime_seconds": runtime,
         "progress_pct": pct,
         "played": played,
+        "recent_label": str(_ms_first(row, "recent_label", default="") or ""),
         "poster_url": f"/media/api/items/{item_id}/image/Primary",
         "backdrop_url": f"/media/api/items/{item_id}/image/Backdrop",
         "raw": row,
@@ -3412,28 +3404,35 @@ async def media_home(request: Request):
     resume: list[dict[str, Any]] = []
     recent: list[dict[str, Any]] = []
     ms_error = ""
-    try:
-        libraries = [_ms_library_view(
+
+    def _load() -> tuple[list, list, list]:
+        libs = [_ms_library_view(
             db, lib,
             runtime=getattr(request.app.state, "mediaserver", None))
             for lib in adapter.ms_list_libraries(db)]
-        resume = _ms_resume_items(db)
-        # 最近添加按多版本分组（双源同片/同集只出一张卡）
-        grouped_query = getattr(db, "ms_query_items_grouped", None)
-        if callable(grouped_query):
-            recent_rows, _rt, _vm = grouped_query(
-                recursive=True, types=("movie", "series", "episode"),
-                sort="DateCreated", sort_order="Descending",
-                start=0, limit=24)
-            recent = [_ms_item_view(r) for r in recent_rows]
+        resume_items = _ms_resume_items(db)
+        # 最近添加按剧集/电影聚合（一部剧一张卡，带「更新至 E#」）
+        aggregated = getattr(db, "ms_recent_aggregated", None)
+        if callable(aggregated):
+            recent_rows, recent_total, _vm = aggregated(start=0, limit=24)
+            recent_items = [_ms_item_view(r) for r in recent_rows]
         else:
-            recent = [_ms_item_view(r) for r in adapter.ms_recent(db, limit=24)]
-        recent = [v for v in recent if not v["is_season"]]
+            recent_items = [
+                _ms_item_view(r) for r in adapter.ms_recent(db, limit=24)]
+            recent_total = len(recent_items)
+        recent_items = [v for v in recent_items if not v["is_season"]]
+        return libs, resume_items, recent_items, int(recent_total)
+
+    recent_total = 0
+    try:
+        # 同步 DB 组装移线程池，避免冷缓存聚合查询阻塞事件循环
+        libraries, resume, recent, recent_total = await asyncio.to_thread(_load)
     except Exception as exc:
         logger.exception("媒体库首页数据读取失败")
         ms_error = f"媒体服务端数据读取失败：{exc}"
     return _render(request, "media_home.html", libraries=libraries,
-                   resume=resume, recent=recent, ms_error=ms_error,
+                   resume=resume, recent=recent, recent_total=recent_total,
+                   recent_loaded=len(recent), ms_error=ms_error,
                    ms_ready=getattr(request.app.state, "mediaserver", None) is not None)
 
 
@@ -5587,7 +5586,7 @@ def _startup_delay(explicit: float | None) -> float:
 def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                start_proxies: bool | None = None,
                startup_delay: float | None = None) -> FastAPI:
-    # start_proxies=None 时跟随 start_watcher（测试关 watcher 即不绑反代端口）
+    # start_proxies=None 时跟随 start_watcher（测试关 watcher 即不绑媒体服务端端口）
     if start_proxies is None:
         start_proxies = start_watcher
     data_path = Path(data_dir)
@@ -5678,14 +5677,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
 
         app.state.license_task = asyncio.create_task(
             license_reverify_loop(license_manager, settings))
-        # 播放反代监听立即启动（不延迟）：播放路径可用性优先
-        if redia_runtime is not None and start_proxies:
-            try:
-                await redia_runtime.start()
-                logger.info("播放反代监听已启动")
-            except Exception:
-                logger.exception("播放反代启动失败")
-        # 媒体服务端监听（默认 8140）与反代同级立即启动（不延迟）；
+        # 媒体服务端监听（默认 8140）立即启动（不延迟）；
         # 开关关闭时不绑定端口（保存后重启生效，与设置页提示一致）。
         if mediaserver_runtime is not None and start_proxies \
                 and sget_bool(settings, "media_server_enabled", True):
@@ -5738,7 +5730,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
             try:
                 await redia_runtime.stop()
             except Exception:
-                logger.exception("播放反代停止失败")
+                logger.exception("播放运行时停止失败")
         if app.state.background_started:
             if tesee_runtime is not None:
                 try:
@@ -5879,7 +5871,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
 
     app.add_middleware(PerfMiddleware)
     # 安全响应头（nosniff/Referrer-Policy/X-Frame-Options/CSP）：
-    # 位于 Auth 外层，登录重定向与错误页同样带头；播放反代为独立应用不受影响。
+    # 位于 Auth 外层，登录重定向与错误页同样带头。
     from .security import SecurityHeadersMiddleware
 
     app.add_middleware(SecurityHeadersMiddleware)

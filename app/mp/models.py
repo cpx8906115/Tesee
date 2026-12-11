@@ -98,15 +98,22 @@ CREATE INDEX IF NOT EXISTS idx_mp_pending_status ON mp_pending_actions(status);
 
 
 def ensure_tables(db: Any) -> None:
-    """幂等建表（IF NOT EXISTS）。"""
+    """幂等建表（IF NOT EXISTS）；同一 db 对象只执行一次整段脚本，
+    避免榜单读写路径每次都跑建表语句。"""
+    if getattr(db, "_mp_tables_ensured", False):
+        return
     fn = getattr(db, "executescript", None)
     if callable(fn):
         fn(SCHEMA)
-        return
-    for stmt in SCHEMA.split(";"):
-        stmt = stmt.strip()
-        if stmt:
-            db.execute(stmt)
+    else:
+        for stmt in SCHEMA.split(";"):
+            stmt = stmt.strip()
+            if stmt:
+                db.execute(stmt)
+    try:
+        db._mp_tables_ensured = True
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------

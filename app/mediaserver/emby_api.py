@@ -47,14 +47,6 @@ from . import versions as versions_mod
 logger = logging.getLogger("mymedia.mediaserver.emby_api")
 
 SERVER_VERSION = "4.8.0.0"
-_PUBLIC_PATHS = (
-    "/system/info/public",
-    "/users/public",
-    "/users/authenticatebyname",
-    "/system/ping",
-    "/branding/configuration",
-    "/system/endpoint",
-)
 _TYPE_FROM_EMBY = {
     "movie": "movie", "series": "series", "season": "season",
     "episode": "episode", "person": "person",
@@ -107,9 +99,6 @@ def _strip_emby_prefix(path: str) -> str:
     return path
 
 
-def _is_public(path: str) -> bool:
-    normalized = _strip_emby_prefix(path).lower().rstrip("/") or "/"
-    return normalized in _PUBLIC_PATHS
 
 
 def extract_token(request: Request) -> str:

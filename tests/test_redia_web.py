@@ -56,57 +56,19 @@ def test_login_guard(client):
     assert resp.status_code == 303
 
 
-def test_default_server_seeded(authed):
-    resp = authed.get("/playback")
-    assert "Emby" in resp.text
-    assert "8131" in resp.text
-    assert "172.17.0.1:8096" in resp.text
-
-
-def test_server_crud(authed):
-    resp = authed.post("/playback/servers/new", data={
-        "name": "fnOS", "kind": "generic", "backend_url": "http://127.0.0.1:56662",
-        "listen_port": "8132", "emby_api_key": "", "mappings_text": "",
-        "enabled": "",
-    }, follow_redirects=False)
-    assert resp.status_code == 303
-    resp = authed.get("/playback")
-    assert "fnOS" in resp.text
-    # 端口冲突被拒绝
-    resp = authed.post("/playback/servers/new", data={
-        "name": "冲突", "kind": "generic", "backend_url": "http://127.0.0.1:1",
-        "listen_port": "8132", "emby_api_key": "", "mappings_text": "", "enabled": "",
-    }, follow_redirects=False)
-    assert "err=" in resp.headers["location"]
-    # 删除
-    servers = authed.app.state.db.list_redia_servers()
-    target = next(s for s in servers if s["name"] == "fnOS")
-    authed.post(f"/playback/servers/{target['id']}/delete", follow_redirects=False)
-    assert "fnOS" not in authed.get("/playback").text
-
-
-def test_server_mappings_validation(authed):
-    resp = authed.post("/playback/servers/new", data={
-        "name": "坏映射", "kind": "emby", "backend_url": "http://127.0.0.1:8096",
-        "listen_port": "8133", "emby_api_key": "k",
-        "mappings_text": "没有箭头的一行", "enabled": "",
-    }, follow_redirects=False)
-    assert "err=" in resp.headers["location"]
-
-
 def test_settings_save_and_tg_test(authed):
     resp = authed.post("/playback/settings", data={
         "url_cache_expire": "900", "ua_strategy": "fixed", "ua_fixed": "FixedUA",
-        "tg_notify_fail_302": "1", "drive_min_interval_sec": "0.5",
+        "tg_notify_archive": "1", "drive_min_interval_sec": "0.5",
     }, follow_redirects=False)
     assert resp.status_code == 303
     settings = authed.app.state.settings
     assert settings.get("url_cache_expire") == "900"
     assert settings.get("ua_strategy") == "fixed"
     assert authed.app.state.redia.url_cache.default_expire == 900
-    # 分事件开关落库：fail_302 开、proxy_start 关（未勾选）
-    assert settings.get("tg_notify_fail_302") == "1"
-    assert settings.get("tg_notify_proxy_start") == "0"
+    # 分事件开关落库：archive 开、checkin 关（未勾选）
+    assert settings.get("tg_notify_archive") == "1"
+    assert settings.get("tg_notify_checkin") == "0"
 
 
 def test_cache_page_and_clear(authed):
@@ -135,7 +97,7 @@ def test_playback_settings_p115_status(authed):
 def test_records_page(authed):
     db = authed.app.state.db
     db.add_redia_play_record(server_id=1, item_id="42", item_name="测试电影",
-                             user_name="alice", client="Infuse", result="redirect",
+                             user_name="Alice", client="Infuse", result="redirect",
                              drive="115", cloud_path="媒体/x.mkv", duration_ms=120)
     resp = authed.get("/playback/records")
     assert "测试电影" in resp.text

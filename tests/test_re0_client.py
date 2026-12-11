@@ -202,6 +202,10 @@ class MockRe0Server:
             }, encrypt=True)
 
         if path == "/api/customer/playlists/resource-candidates":
+            if request.url.params.get("tmdb_id") == "1003596":
+                # 电影不在追剧播放列表里：空 items，迫使走 /resources 回退
+                return self._signed_response(session, path, {
+                    "success": True, "data": {"items": []}})
             assert request.url.params.get("tmdb_id") == "281538"
             return self._signed_response(session, path, {
                 "success": True,
@@ -217,6 +221,37 @@ class MockRe0Server:
                      "pan_type": "quark", "unlock_points": 5, "is_unlocked": False,
                      "share_size": "30 GB", "video_resolution": ["2160p"],
                      "user": {"nickname": "发布者乙"}, "hide_link": True},
+                ]},
+            })
+
+        if path == "/api/customer/resources":
+            # query 参数是加密载荷：无 query → 400 缺少查询参数；
+            # query 解密失败 → 400 数据解密失败（与线上行为一致）
+            params = request.url.params
+            raw_query = params.get("query") or ""
+            if not raw_query:
+                return self._signed_response(session, path, {
+                    "success": False, "code": "invalid",
+                    "message": "缺少查询参数"}, status=400)
+            try:
+                raw = base64.b64decode(raw_query)
+                plain = AESGCM(session["enc_key"]).decrypt(
+                    raw[:12], raw[12:], None)
+                payload = json.loads(plain.decode("utf-8"))
+            except Exception:
+                return self._signed_response(session, path, {
+                    "success": False, "code": "invalid",
+                    "message": "数据解密失败"}, status=400)
+            assert payload.get("keyword") == "复仇者联盟5"
+            return self._signed_response(session, path, {
+                "success": True,
+                "data": {"items": [
+                    {"slug": "avengers5-115", "title": "复仇者联盟5 2160p",
+                     "media_title": "复仇者联盟5", "tmdb_id": "1003596",
+                     "media_type": "movie", "pan_type": "115",
+                     "unlock_points": 0, "is_unlocked": False,
+                     "share_size": "40 GB", "video_resolution": ["2160p"],
+                     "user": {"nickname": "发布者丙"}, "hide_link": True},
                 ]},
             })
 
@@ -342,7 +377,7 @@ def test_re0_client_flow_login_search_unlock_checkin():
         assert session["bind_secret"] == "bind-123"
         assert session["cookies"]["hdh_uid"] == "4242"
 
-        status = await client.account_status()
+        status = await client.status()
         assert status.ok is True
         assert "测试用户" in status.message and "4032" in status.message
 
@@ -374,6 +409,21 @@ def test_re0_client_flow_login_search_unlock_checkin():
         prof2 = await client2.profile(fresh=True)
         assert prof2["points"] == 4040
         assert server.handshakes == handshakes
+
+    asyncio.run(_run())
+
+
+def test_re0_movie_search_falls_back_to_keyword_resources():
+    """电影订阅：playlist 无命中时回退 /resources 必须带 q 关键词，
+    否则上游 400「缺少查询参数」拖垮整轮订阅检查（sub4 实案）。"""
+    async def _run():
+        server = MockRe0Server()
+        client = server.client(_settings())
+        await client.login()
+        candidates = await client.search_candidates(
+            tmdb_id="1003596", media_type="movie", title="复仇者联盟5")
+        assert [c.slug for c in candidates] == ["avengers5-115"]
+        assert candidates[0].tmdb_id == "1003596"
 
     asyncio.run(_run())
 

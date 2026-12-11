@@ -40,10 +40,169 @@
 {% if recent %}
 <section class="card media-section" aria-label="最近添加">
   <h2>最近添加</h2>
-  <div class="media-grid">
+  <div class="media-grid" id="media-recent-grid">
     {% for item in recent %}{{ media_card(item) }}{% endfor %}
   </div>
+  <div class="media-load-status" id="media-recent-status" role="status" aria-live="polite"></div>
+  <div class="media-load-sentinel" id="media-recent-sentinel" data-media-infinite
+       data-start="{{ recent_loaded }}" data-limit="24"
+       data-total="{{ recent_total }}"></div>
 </section>
+<script>
+(function () {
+  "use strict";
+  var sentinel = document.getElementById("media-recent-sentinel");
+  var grid = document.getElementById("media-recent-grid");
+  var status = document.getElementById("media-recent-status");
+  if (!sentinel || !grid || !status || !("IntersectionObserver" in window)) return;
+  var start = parseInt(sentinel.dataset.start, 10) || 0;
+  var limit = parseInt(sentinel.dataset.limit, 10) || 24;
+  var total = parseInt(sentinel.dataset.total, 10) || 0;
+  var loading = false;
+  var done = start >= total;
+  var seen = {};
+  grid.querySelectorAll("[data-media-card] a").forEach(function (a) {
+    var m = /\/media\/items\/(\d+)/.exec(a.getAttribute("href") || "");
+    if (m) seen[m[1]] = true;
+  });
+
+  function setStatus(text, retry) {
+    status.textContent = "";
+    if (text) {
+      var span = document.createElement("span");
+      span.textContent = text;
+      status.appendChild(span);
+    }
+    if (retry) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "重试";
+      btn.addEventListener("click", function () { load(); });
+      status.appendChild(btn);
+    }
+  }
+  function progressText() {
+    return "已加载 " + Math.min(start, total) + " / 共 " + total + " 个条目";
+  }
+  function buildCard(item) {
+    var article = document.createElement("article");
+    article.className = "media-card";
+    article.setAttribute("data-media-card", "");
+    var link = document.createElement("a");
+    link.className = "media-card-link";
+    link.href = "/media/items/" + item.id;
+    link.setAttribute("aria-label", item.name || "");
+    var wrap = document.createElement("span");
+    wrap.className = "media-poster-wrap";
+    var fallback = document.createElement("span");
+    fallback.className = "media-poster-fallback";
+    fallback.setAttribute("aria-hidden", "true");
+    fallback.textContent = (item.name || "?").slice(0, 1);
+    wrap.appendChild(fallback);
+    var img = document.createElement("img");
+    img.className = "media-poster";
+    img.src = item.poster_url || "";
+    img.alt = (item.name || "") + " 海报";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.width = 342;
+    img.height = 513;
+    img.addEventListener("error", function () { img.classList.add("is-broken"); });
+    wrap.appendChild(img);
+    var ps = item.playstate || {};
+    if (ps.played) {
+      var badge = document.createElement("span");
+      badge.className = "badge badge-ok media-played-badge";
+      badge.textContent = "已播";
+      wrap.appendChild(badge);
+    }
+    var pct = Number(ps.played_percentage) || 0;
+    if (pct > 0) {
+      var bar = document.createElement("span");
+      bar.className = "media-progress";
+      bar.setAttribute("aria-hidden", "true");
+      var fill = document.createElement("span");
+      fill.className = "media-progress-fill";
+      fill.style.width = Math.min(100, pct) + "%";
+      bar.appendChild(fill);
+      wrap.appendChild(bar);
+    }
+    link.appendChild(wrap);
+    var body = document.createElement("span");
+    body.className = "media-card-body";
+    var title = document.createElement("span");
+    title.className = "media-card-title";
+    title.textContent = item.name || "";
+    body.appendChild(title);
+    var meta = document.createElement("span");
+    meta.className = "media-card-meta";
+    var metaText = "";
+    if (item.recent_label) {
+      metaText = item.recent_label + (item.year ? " · " + item.year : "");
+    } else if (item.year) {
+      metaText = String(item.year);
+    }
+    if (item.community_rating != null) {
+      metaText += (metaText ? " · " : "") + "★ " + Number(item.community_rating).toFixed(1);
+    }
+    meta.textContent = metaText;
+    body.appendChild(meta);
+    link.appendChild(body);
+    article.appendChild(link);
+    return article;
+  }
+  function load() {
+    if (loading || done) return;
+    loading = true;
+    setStatus("正在加载…");
+    fetch("/media/api/recent?start=" + start + "&limit=" + limit,
+          { headers: { "Accept": "application/json" }, credentials: "same-origin" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("http " + resp.status);
+        return resp.json();
+      })
+      .then(function (data) {
+        var items = data.items || [];
+        total = Number(data.total) || total;
+        var frag = document.createDocumentFragment();
+        items.forEach(function (item) {
+          if (seen[item.id]) return;
+          seen[item.id] = true;
+          frag.appendChild(buildCard(item));
+        });
+        grid.appendChild(frag);
+        start += items.length;
+        if (!items.length || start >= total) {
+          done = true;
+          observer.disconnect();
+          setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
+        } else {
+          setStatus(progressText());
+          var rect = sentinel.getBoundingClientRect();
+          if (rect.top < window.innerHeight + 1200) {
+            loading = false;
+            load();
+            return;
+          }
+        }
+      })
+      .catch(function () {
+        setStatus("加载失败", true);
+      })
+      .finally(function () { loading = false; });
+  }
+  var observer = new IntersectionObserver(function (entries) {
+    if (entries.some(function (e) { return e.isIntersecting; })) load();
+  }, { rootMargin: "1200px 0px" });
+  if (done) {
+    setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
+  } else {
+    setStatus(progressText());
+    observer.observe(sentinel);
+  }
+})();
+</script>
 {% elif libraries %}
 <section class="card media-section" aria-label="最近添加">
   <h2>最近添加</h2>

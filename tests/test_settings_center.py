@@ -78,7 +78,7 @@ def test_settings_center_renders_all_groups(client):
         "ai_model", "ai_api_key", "opensubtitles_api_key",
         "qb_url", "qb_username", "qb_password", "qb_archive_enabled",  # 下载器
         "tg_bot_token", "tg_chat_id", "tg_notify_enabled",           # 通知
-        "tg_notify_archive", "tg_notify_fail_302",
+        "tg_notify_archive",
         "ua_strategy", "url_cache_expire", "drive_min_interval_sec",  # 播放
         "tesee_scheduler_enabled", "poll_interval_sec", "log_level",  # 系统
         "hdhaven_app_id", "jying_username", "p123_username",         # 网盘账号
@@ -119,7 +119,7 @@ def test_settings_center_pan_login_entries(client):
     assert 'href="/oauth/hdhaven/start"' in html
     assert 'action="/settings/pan/jying/login"' in html
     # 网盘状态文案
-    for text in ("115 网盘", "光鸭云盘", "123 云盘", "积分资源站", "聚影"):
+    for text in ("115 网盘", "光鸭云盘", "123 云盘", "HDHaven", "聚影"):
         assert text in html
 
 
@@ -239,7 +239,6 @@ def test_notify_save_roundtrip(app, client):
         "tg_allowed_user_ids": "123456789",
         "tg_notify_enabled": "1",
         "tg_notify_archive": "1",
-        "tg_notify_fail_302": "1",
         # tg_notify_unlock 不传 = 关
     }, follow_redirects=False)
     assert resp.status_code == 303
@@ -259,7 +258,7 @@ def test_notify_save_roundtrip(app, client):
 def test_playback_save_roundtrip(app, client):
     resp = client.post("/settings/playback", data={
         "url_cache_expire": "900", "ua_strategy": "fixed", "ua_fixed": "FixedUA",
-        "drive_min_interval_sec": "0.5", "tg_notify_fail_302": "1",
+        "drive_min_interval_sec": "0.5",
     }, follow_redirects=False)
     assert resp.status_code == 303
     assert resp.headers["location"].endswith("#playback")
@@ -268,7 +267,6 @@ def test_playback_save_roundtrip(app, client):
     assert settings.get("ua_strategy") == "fixed"
     assert settings.get("ua_fixed") == "FixedUA"
     assert settings.get("drive_min_interval_sec") == "0.5"
-    assert settings.get("tg_notify_fail_302") == "1"
     # 运行时缓存时长同步（与旧播放设置保存一致）
     assert app.state.redia.url_cache.default_expire == 900
 

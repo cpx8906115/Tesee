@@ -21,7 +21,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-HISTORY_STATUSES = ("success", "skipped_conflict", "failed", "dry_run", "unmatched")
 
 RAPID_HISTORY_STATUSES = (
     "rapid_ok",
@@ -1055,34 +1054,6 @@ _REDIA_PLAY_FIELDS = (
 )
 
 
-def _normalize_redia_server_data(data: dict[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key in _REDIA_SERVER_FIELDS:
-        if key not in data:
-            continue
-        value = data[key]
-        if key in _REDIA_SERVER_FLAG_FIELDS:
-            if value is None:
-                continue
-            out[key] = _to_int_flag(value)
-        elif key == "listen_port":
-            try:
-                out[key] = int(float(value))
-            except (TypeError, ValueError):
-                out[key] = 0
-        elif key == "mappings_json":
-            if isinstance(value, (list, dict)):
-                out[key] = json.dumps(value, ensure_ascii=False)
-            elif value is None:
-                out[key] = "[]"
-            else:
-                out[key] = str(value)
-        elif key == "kind":
-            out[key] = str(value) if str(value) in REDIA_SERVER_KINDS else "generic"
-        else:
-            out[key] = "" if value is None else str(value)
-    return out
-
 
 def now_iso() -> str:
     """当前 UTC 时间的 ISO 字符串（秒精度），全库统一时间格式。"""
@@ -1577,8 +1548,6 @@ class Database:
     def latest_settings_snapshot(self) -> dict | None:
         return latest_settings_snapshot(self)
 
-    def list_settings_snapshots(self, limit: int = 10) -> list[dict]:
-        return list_settings_snapshots(self, limit=limit)
 
     # -- tasks / history CRUD（方法版，委托模块级函数） ------------------
     def list_tasks(self) -> list[dict]:
@@ -1731,13 +1700,7 @@ class Database:
             self, limit=limit, offset=offset, task_id=task_id, status=status
         )
 
-    def count_rapid_history(
-        self, task_id: int | None = None, status: str | None = None
-    ) -> int:
-        return count_rapid_history(self, task_id=task_id, status=status)
 
-    def get_rapid_history(self, history_id: int) -> dict | None:
-        return get_rapid_history(self, history_id)
 
     def get_rapid_state(self, task_id: int, rel_path: str) -> dict | None:
         return get_rapid_state(self, task_id, rel_path)
@@ -1745,8 +1708,6 @@ class Database:
     def upsert_rapid_state(self, task_id: int, rel_path: str, **kwargs: Any) -> None:
         return upsert_rapid_state(self, task_id, rel_path, **kwargs)
 
-    def list_rapid_states(self, task_id: int) -> list[dict]:
-        return list_rapid_states(self, task_id)
 
     def list_rapid_exportable(
         self, task_id: int | None = None, limit: int = 500
@@ -1786,54 +1747,7 @@ class Database:
     def get_running_clean_run(self, task_id: int) -> dict | None:
         return get_running_clean_run(self, task_id)
 
-    # -- redia_servers / redia_play_records / redia_url_cache（播放反代） --
-    def list_redia_servers(self) -> list[dict]:
-        return self.query_all("SELECT * FROM redia_servers ORDER BY id")
-
-    def get_redia_server(self, server_id: int) -> dict | None:
-        return self.query_one(
-            "SELECT * FROM redia_servers WHERE id=?", (int(server_id),))
-
-    def create_redia_server(self, data: dict | None = None, **kwargs: Any) -> int:
-        merged = dict(data or {})
-        merged.update(kwargs)
-        values = _normalize_redia_server_data(merged)
-        values.setdefault("name", "")
-        values.setdefault("kind", "emby")
-        values.setdefault("backend_url", "")
-        values.setdefault("listen_port", 0)
-        values.setdefault("emby_api_key", "")
-        values.setdefault("mappings_json", "[]")
-        values.setdefault("direct_enabled", 1)
-        values.setdefault("fallback_proxy", 1)
-        values.setdefault("enabled", 1)
-        values["created"] = now_iso()
-        values["updated"] = now_iso()
-        cols = ", ".join(values.keys())
-        marks = ", ".join("?" for _ in values)
-        return self.execute(
-            f"INSERT INTO redia_servers ({cols}) VALUES ({marks})",
-            tuple(values.values()))
-
-    def update_redia_server(
-        self, server_id: int, data: dict | None = None, **kwargs: Any
-    ) -> bool:
-        merged = dict(data or {})
-        merged.update(kwargs)
-        values = _normalize_redia_server_data(merged)
-        if not values:
-            return False
-        values["updated"] = now_iso()
-        assignments = ", ".join(f"{k}=?" for k in values)
-        changed = self.execute(
-            f"UPDATE redia_servers SET {assignments} WHERE id=?",
-            (*values.values(), int(server_id)))
-        return changed > 0
-
-    def delete_redia_server(self, server_id: int) -> bool:
-        return self.execute(
-            "DELETE FROM redia_servers WHERE id=?", (int(server_id),)) > 0
-
+    # -- redia_play_records / redia_url_cache（播放记录与直链缓存） --
     def add_redia_play_record(self, data: dict | None = None, **kwargs: Any) -> int:
         merged = dict(data or {})
         merged.update(kwargs)
@@ -2407,10 +2321,6 @@ class Database:
             (self._ms_token_hash(raw), int(user_id), now_iso(), now_iso()))
         return raw
 
-    def ms_touch_token(self, raw_token: str) -> bool:
-        return self.execute(
-            "UPDATE ms_tokens SET last_seen=? WHERE token_hash=?",
-            (now_iso(), self._ms_token_hash(raw_token))) > 0
 
     def ms_user_by_token(self, raw_token: str) -> dict | None:
         if not raw_token:
@@ -2442,10 +2352,6 @@ class Database:
                 pass
         return row
 
-    def ms_revoke_token(self, raw_token: str) -> bool:
-        return self.execute(
-            "DELETE FROM ms_tokens WHERE token_hash=?",
-            (self._ms_token_hash(raw_token),)) > 0
 
     # -- ms_api_keys（供 下载整理工具/既有归档工具 等外部系统调用刷新接口） ------
     def ms_create_api_key(self, name: str) -> tuple[int, str]:
@@ -2997,6 +2903,19 @@ class Database:
         return int(self._ms_count_cached(
             ("count_items", library_id, item_type), _compute))
 
+    def ms_library_top_count(self, library_id: int) -> int:
+        """库顶层条目数（parent_id IS NULL 且非人物，与
+        ms_query_items(library_id) 非递归口径一致），30 秒+代际缓存。"""
+        def _compute() -> int:
+            row = self.query_one(
+                "SELECT COUNT(*) AS c FROM ms_items "
+                "WHERE library_id=? AND parent_id IS NULL "
+                "AND type != 'person'", (int(library_id),))
+            return int((row or {}).get("c") or 0)
+
+        return int(self._ms_count_cached(
+            ("library_top_count", int(library_id)), _compute))
+
     _MS_ITEM_SELECT = (
         "SELECT i.*, "
         "(SELECT COUNT(*) FROM ms_items c WHERE c.parent_id=i.id) "
@@ -3294,7 +3213,9 @@ class Database:
         primaries: list[dict] = []
         version_map: dict[int, list[dict]] = {}
         for _key, members in groups:
-            ordered = order_versions(members, media_map)
+            ordered = (
+                members if len(members) == 1
+                else order_versions(members, media_map))
             primary = ordered[0]
             if user_id is not None and len(members) > 1:
                 primary.update(self._ms_merged_ps(members))
@@ -3361,71 +3282,87 @@ class Database:
             "COALESCE(ps.favorite, 0) AS ps_favorite, "
             "ps.last_played_at AS ps_last_played_at, "
         ) if user_id is not None else ""
-        slim = self.query_all(
-            "SELECT i.id, i.type, i.library_id, i.tmdb_id, i.parent_id, "
-            "i.season_no, i.episode_no, i.path, i.source_path, "
-            "i.poster_path, i.name, i.sort_name, i.added_at, i.year, "
-            "season.season_no AS season_no_fb, series.id AS series_id, "
-            + ps_select + "i.id AS _sort_id "
-            "FROM ms_items i "
-            "LEFT JOIN ms_items season ON season.id=i.parent_id "
-            "AND i.type='episode' "
-            "LEFT JOIN ms_items series ON series.id=season.parent_id "
-            "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
-            + where_sql + f" ORDER BY {order}",
-            tuple([int(user_id) if user_id is not None else -1, *params]))
-        if not slim:
-            return [], 0, {}
-        groups: list[tuple[Any, list[dict]]] = []
-        index: dict[Any, int] = {}
-        for row in slim:
-            key = group_key(row)
-            if key is None:
-                key = ("single", int(row["id"]))
-            if key in index:
-                groups[index[key]][1].append(row)
-            else:
-                index[key] = len(groups)
-                groups.append((key, [row]))
-        multi_ids = [
-            int(r["id"]) for _key, members in groups if len(members) > 1
-            for r in members]
-        media_map = (
-            self.ms_get_media_streams_batch(multi_ids) if multi_ids else {})
-        grouped: list[tuple[dict, list[dict], dict[str, Any]]] = []
-        for _key, members in groups:
-            ordered = order_versions(members, media_map)
-            merged_ps = self._ms_merged_ps(members)
-            if user_id is not None:
-                if played is not None and bool(
-                        merged_ps["ps_played"]) != played:
-                    continue
-                if favorite is not None and bool(
-                        merged_ps["ps_favorite"]) != favorite:
-                    continue
-                if resumable is not None:
-                    is_resumable = (
-                        merged_ps["ps_position_ticks"] > 0
-                        and not merged_ps["ps_played"])
-                    if is_resumable != resumable:
+
+        def _compute_grouped() -> tuple[int, list[tuple[int, list[int], dict[str, Any]]]]:
+            slim = self.query_all(
+                "SELECT i.id, i.type, i.library_id, i.tmdb_id, i.parent_id, "
+                "i.season_no, i.episode_no, i.path, i.source_path, "
+                "i.poster_path, i.name, i.sort_name, i.added_at, i.year, "
+                "season.season_no AS season_no_fb, series.id AS series_id, "
+                + ps_select + "i.id AS _sort_id "
+                "FROM ms_items i "
+                "LEFT JOIN ms_items season ON season.id=i.parent_id "
+                "AND i.type='episode' "
+                "LEFT JOIN ms_items series ON series.id=season.parent_id "
+                "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+                + where_sql + f" ORDER BY {order}",
+                tuple([int(user_id) if user_id is not None else -1, *params]))
+            if not slim:
+                return 0, []
+            groups: list[tuple[Any, list[dict]]] = []
+            index: dict[Any, int] = {}
+            for row in slim:
+                key = group_key(row)
+                if key is None:
+                    key = ("single", int(row["id"]))
+                if key in index:
+                    groups[index[key]][1].append(row)
+                else:
+                    index[key] = len(groups)
+                    groups.append((key, [row]))
+            multi_ids = [
+                int(r["id"]) for _key, members in groups if len(members) > 1
+                for r in members]
+            media_map = (
+                self.ms_get_media_streams_batch(multi_ids)
+                if multi_ids else {})
+            grouped: list[tuple[int, list[int], dict[str, Any]]] = []
+            for _key, members in groups:
+                # 单成员组跳过版本评分：评分含文件名流解析，对全库
+                # 5 万余行逐行执行曾占 18 秒以上；单成员主版本即其自身。
+                ordered = (
+                    members if len(members) == 1
+                    else order_versions(members, media_map))
+                merged_ps = self._ms_merged_ps(members)
+                if user_id is not None:
+                    if played is not None and bool(
+                            merged_ps["ps_played"]) != played:
                         continue
-            grouped.append((ordered[0], ordered, merged_ps))
-        total = len(grouped)
+                    if favorite is not None and bool(
+                            merged_ps["ps_favorite"]) != favorite:
+                        continue
+                    if resumable is not None:
+                        is_resumable = (
+                            merged_ps["ps_position_ticks"] > 0
+                            and not merged_ps["ps_played"])
+                        if is_resumable != resumable:
+                            continue
+                grouped.append((
+                    int(ordered[0]["id"]),
+                    [int(r["id"]) for r in ordered],
+                    merged_ps))
+            return len(grouped), grouped
+
+        # 分组结构缓存（30 秒 + 条目写代际失效，与计数缓存同口径）：
+        # 热请求只剩本页完整行取数；新入库经代际失效立即刷新。
+        total, grouped = self._ms_count_cached(
+            ("grouped", where_sql, tuple(params), order, user_id,
+             played, favorite, resumable),
+            _compute_grouped)
         page_start = max(0, int(start or 0))
         page_limit = 10000 if limit is None else max(0, int(limit))
         page_groups = grouped[page_start:page_start + page_limit]
         if not page_groups:
             return [], total, {}
         member_ids = [
-            int(r["id"]) for _p, ordered, _ps in page_groups
-            for r in ordered]
+            mid for _pid, ordered_ids, _ps in page_groups
+            for mid in ordered_ids]
         full = self._ms_fetch_full_rows(member_ids, user_id=user_id)
         primaries: list[dict] = []
         version_map: dict[int, list[dict]] = {}
-        for primary_slim, ordered, merged_ps in page_groups:
+        for _pid, ordered_ids, merged_ps in page_groups:
             members = [
-                full[int(r["id"])] for r in ordered
-                if int(r["id"]) in full]
+                full[mid] for mid in ordered_ids if mid in full]
             if not members:
                 continue
             primary = members[0]
@@ -3434,6 +3371,74 @@ class Database:
             primaries.append(primary)
             version_map[int(primary["id"])] = members
         return primaries, total, version_map
+
+    def ms_recent_aggregated(
+        self, *, start: int = 0, limit: int = 24,
+        user_id: int | None = None,
+    ) -> tuple[list[dict], int, dict[int, list[dict]]]:
+        """最近添加聚合：一部剧一张卡、一部电影一张卡。
+
+        剧集以其最新入库集的 added_at 排序（同剧多集同时入库
+        只出一张，带「更新至 S#E#」与集数）；电影按多版本组
+        合并。返回 (主条目页, 总数, 版本映射)，口径与
+        ms_query_items_grouped 一致；聚合序经 30 秒+代际缓存。
+        """
+        def _compute() -> list[tuple[int, str]]:
+            rows = self.query_all(
+                "WITH ep AS ("
+                " SELECT s.parent_id AS series_id, MAX(e.added_at) AS act"
+                " FROM ms_items e JOIN ms_items s ON e.parent_id = s.id"
+                " WHERE e.type='episode' AND s.type='season'"
+                " GROUP BY s.parent_id) "
+                "SELECT id, kind FROM ("
+                " SELECT i.id AS id, 'series' AS kind,"
+                " COALESCE(ep.act, i.added_at) AS act"
+                " FROM ms_items i LEFT JOIN ep ON ep.series_id = i.id"
+                " WHERE i.type='series'"
+                " UNION ALL"
+                " SELECT MIN(id) AS id, 'movie' AS kind,"
+                " MAX(added_at) AS act FROM ms_items"
+                " WHERE type='movie'"
+                " GROUP BY library_id,"
+                " CASE WHEN COALESCE(tmdb_id,0)>0 THEN tmdb_id ELSE -id END"
+                ") ORDER BY act DESC, id DESC")
+            return [(int(r["id"]), str(r["kind"])) for r in rows]
+
+        ordered = list(self._ms_count_cached("recent_aggregated", _compute))
+        total = len(ordered)
+        page_start = max(0, int(start or 0))
+        page_limit = max(0, int(limit or 0))
+        page = ordered[page_start:page_start + page_limit]
+        if not page:
+            return [], total, {}
+        rows, _t, version_map = self.ms_query_items_grouped(
+            ids=[pid for pid, _kind in page], user_id=user_id)
+        series_ids = [int(r["id"]) for r in rows
+                      if str(r.get("type")) == "series"]
+        labels: dict[int, tuple[str, int]] = {}
+        if series_ids:
+            marks = ",".join("?" * len(series_ids))
+            for r in self.query_all(
+                    "SELECT s.parent_id AS sid,"
+                    " MAX(e.season_no*100000+e.episode_no) AS mx,"
+                    " COUNT(*) AS c FROM ms_items e"
+                    " JOIN ms_items s ON e.parent_id = s.id"
+                    f" WHERE e.type='episode' AND s.parent_id IN ({marks})"
+                    " GROUP BY s.parent_id", tuple(series_ids)):
+                mx = int(r["mx"] or 0)
+                season_no, episode_no = divmod(mx, 100000)
+                label = (f"更新至 E{episode_no}" if season_no <= 1
+                         else f"更新至 S{season_no}E{episode_no}")
+                labels[int(r["sid"])] = (label, int(r["c"] or 0))
+        out: list[dict] = []
+        for r in rows:
+            row = dict(r)
+            hit = labels.get(int(row["id"]))
+            if hit:
+                row["recent_label"] = hit[0]
+                row["episode_count"] = hit[1]
+            out.append(row)
+        return out, total, version_map
 
     def ms_version_group(
         self, item_id: int, user_id: int | None = None,
@@ -4693,26 +4698,8 @@ def list_rapid_history(
     )
 
 
-def count_rapid_history(
-    db: Database, task_id: int | None = None, status: str | None = None
-) -> int:
-    """秒传历史计数（分页总页数用）；可按 task_id/status 过滤。"""
-    clauses: list[str] = []
-    params: list[Any] = []
-    if task_id is not None:
-        clauses.append("task_id=?")
-        params.append(int(task_id))
-    if status:
-        clauses.append("status=?")
-        params.append(str(status))
-    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-    row = db.query_one(f"SELECT COUNT(*) AS n FROM rapid_history{where}", tuple(params))
-    return int(row["n"]) if row else 0
 
 
-def get_rapid_history(db: Database, history_id: int) -> dict | None:
-    """按 id 取秒传历史记录，不存在返回 None。"""
-    return db.query_one("SELECT * FROM rapid_history WHERE id=?", (int(history_id),))
 
 
 def get_rapid_state(db: Database, task_id: int, rel_path: str) -> dict | None:
@@ -4759,12 +4746,6 @@ def upsert_rapid_state(
     )
 
 
-def list_rapid_states(db: Database, task_id: int) -> list[dict]:
-    """某秒传任务的全部增量状态，按 rel_path 升序。"""
-    return db.query_all(
-        "SELECT * FROM rapid_states WHERE task_id=? ORDER BY rel_path ASC",
-        (int(task_id),),
-    )
 
 
 def list_rapid_exportable(
@@ -5007,9 +4988,3 @@ def latest_settings_snapshot(db: Database) -> dict | None:
         "SELECT * FROM settings_snapshots ORDER BY id DESC LIMIT 1")
 
 
-def list_settings_snapshots(db: Database, limit: int = 10) -> list[dict]:
-    """快照元信息列表（不含 payload，最新在前）。"""
-    limit = max(1, int(limit))
-    return db.query_all(
-        "SELECT id, ts, source FROM settings_snapshots ORDER BY id DESC LIMIT ?",
-        (limit,))

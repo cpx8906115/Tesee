@@ -26,7 +26,7 @@ from app.main import create_app  # noqa: E402
 from app.settings_center import verify_password  # noqa: E402
 
 PASSWORD = "password123"
-STATIC_VERSION = "20261211-9"
+STATIC_VERSION = "20261211-10"
 TICKS = 10_000_000
 
 

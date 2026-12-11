@@ -199,45 +199,6 @@ class EmbyClient:
         })
         return parse_episode_items(body)
 
-    async def find_series(self, tmdb_id: Any = "", title: str = "") -> dict[str, Any] | None:
-        """按 TMDB id（优先）或标题在媒体库中定位剧集。"""
-        series = await self.list_series()
-        found = find_series_by_tmdb(series, tmdb_id)
-        if found:
-            return found
-        wanted = str(title or "").strip()
-        if wanted:
-            for item in series:
-                if str(item.get("title") or "") == wanted:
-                    return item
-        return None
 
-    async def list_movies(self, limit: int = 500) -> list[dict[str, Any]]:
-        """列媒体库电影（带 TMDB ProviderId 与年份），供电影订阅入库判定。"""
-        body = await self._get("/emby/Items", {
-            "IncludeItemTypes": "Movie",
-            "Recursive": "true",
-            "Fields": "ProviderIds,ProductionYear,Overview",
-            "SortBy": "SortName",
-            "Limit": int(limit),
-        })
-        return parse_series_items(body, media_type="movie")
 
-    async def find_movie(self, tmdb_id: Any = "", title: str = "") -> dict[str, Any] | None:
-        """按 TMDB id（优先）或标题在媒体库中定位电影。"""
-        movies = await self.list_movies()
-        found = find_series_by_tmdb(movies, tmdb_id)
-        if found:
-            return found
-        wanted = str(title or "").strip()
-        if wanted:
-            for item in movies:
-                if str(item.get("title") or "") == wanted:
-                    return item
-        return None
 
-    def poster_url(self, emby_id: str, poster_tag: str = "") -> str:
-        """Emby 海报 URL（不含 API Key；无 tag 时返回空串）。"""
-        if not emby_id or not poster_tag or not self._base():
-            return ""
-        return f"{self._base()}/emby/Items/{emby_id}/Images/Primary?tag={poster_tag}"

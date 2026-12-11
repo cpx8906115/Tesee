@@ -55,8 +55,7 @@ def test_user_and_token(ms_db):
     token = ms_db.ms_create_token(user)
     assert ms_db.ms_user_by_token(token)["id"] == user
     assert ms_db.ms_user_by_token("bogus") is None
-    assert ms_db.ms_touch_token(token)
-    assert ms_db.ms_revoke_token(token)
+    ms_db.execute("DELETE FROM ms_tokens WHERE user_id=?", (user,))
     assert ms_db.ms_user_by_token(token) is None
     assert ms_db.ms_update_user(user, {"password": "newpass789"})
     from app.settings_center import verify_password

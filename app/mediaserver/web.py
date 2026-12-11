@@ -13,6 +13,7 @@ POST /media/api/items/{id}/progress。
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -141,6 +142,8 @@ def _web_item(item: dict, user_id: int | None = None,
             "last_played_at": data.get("LastPlayedDate", ""),
         },
     }
+    if item.get("recent_label"):
+        out["recent_label"] = str(item["recent_label"])
     if item.get("community_rating") is not None:
         out["community_rating"] = float(item["community_rating"])
     if item.get("official_rating"):
@@ -204,17 +207,47 @@ async def media_home(request: Request) -> Any:
         [_web_item(item) for item in db.ms_resume(
             user_id, limit=20, grouped=True)]
         if user_id else [])
-    recent_rows, _rt, recent_versions = db.ms_query_items_grouped(
-        recursive=True, types=("movie", "series", "episode"),
-        sort="DateCreated", sort_order="Descending",
-        start=0, limit=20, user_id=user_id)
+    recent_rows, recent_total, recent_versions = db.ms_recent_aggregated(
+        start=0, limit=24, user_id=user_id)
     recent = [
         _web_item(item, versions=recent_versions.get(int(item["id"])),
                   db=db)
         for item in recent_rows]
-    payload = {"libraries": libraries, "resume": resume, "recent": recent}
+    payload = {"libraries": libraries, "resume": resume,
+               "recent": recent, "recent_total": recent_total}
     _list_cache_put(cache_key, payload)
     return _cached_json(payload, hit=False)
+
+
+@router.get("/media/api/recent")
+async def media_recent(request: Request) -> Any:
+    """最近添加聚合分页（首页无限滚动）：剧集/电影各一张卡。"""
+    runtime = _runtime(request)
+    db = runtime.db
+    user_id = _default_user_id(runtime)
+    query = {k.lower(): v for k, v in request.query_params.items()}
+    try:
+        start = max(0, int(query.get("start", 0) or 0))
+    except ValueError:
+        start = 0
+    try:
+        limit = int(query.get("limit", 24) or 24)
+    except ValueError:
+        limit = 24
+    limit = max(1, min(limit, 200))
+
+    def _load() -> dict[str, Any]:
+        rows, total, versions = db.ms_recent_aggregated(
+            start=start, limit=limit, user_id=user_id)
+        return {
+            "items": [
+                _web_item(item, versions=versions.get(int(item["id"])),
+                          db=db)
+                for item in rows],
+            "total": total, "start": start, "limit": limit,
+        }
+
+    return await asyncio.to_thread(_load)
 
 
 @router.get("/media/api/libraries/{library_id}/image")
@@ -440,10 +473,11 @@ async def media_item_image(
     request: Request, item_id: int, image_type: str
 ) -> Any:
     runtime = _runtime(request)
-    rows, _total = runtime.db.ms_query_items(ids=[item_id], limit=1)
-    if not rows:
+    # PK 直查（原 ms_query_items(ids) 每图跑 COUNT+分页+相关子查询全套）
+    row = runtime.db.ms_get_item(item_id)
+    if not row:
         return _error(404, "item_not_found", "条目不存在")
-    path = runtime.image_file(rows[0], image_type)
+    path = runtime.image_file(row, image_type)
     if path is None:
         return _error(404, "image_not_found", "无此图片")
     return _image_response(request, Path(path))

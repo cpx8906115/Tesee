@@ -214,27 +214,6 @@ def test_unlock_enrich_points_and_status_labels():
     assert failed["status_label"] == "链接失效" and failed["points_text"] == "—"
 
 
-def test_emby_find_movie_parses_provider_ids():
-    import httpx
-
-    from app.tesee.clients.emby import EmbyClient
-
-    def handler(request):
-        assert request.url.params.get("IncludeItemTypes") == "Movie"
-        return httpx.Response(200, json={"Items": [{
-            "Id": "m1", "Name": "致命弯道", "ProductionYear": 2021,
-            "ProviderIds": {"Tmdb": "630586"},
-        }]})
-
-    async def _run():
-        client = EmbyClient(
-            {"emby_url": "http://emby.local", "emby_api_key": "k"},
-            transport=httpx.MockTransport(handler),
-        )
-        found = await client.find_movie(tmdb_id="630586", title="致命弯道")
-        assert found and found["emby_id"] == "m1" and found["media_type"] == "movie"
-
-    asyncio.run(_run())
 
 
 def test_tesee_pages_use_compact_record_cards():

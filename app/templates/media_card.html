@@ -13,7 +13,8 @@
     <span class="media-card-body">
       <span class="media-card-title">{{ item.title }}</span>
       <span class="media-card-meta">
-        {% if item.is_episode %}S{{ item.season_number if item.season_number is not none else "?" }}E{{ item.episode_number if item.episode_number is not none else "?" }}{% if item.series_name %} · {{ item.series_name }}{% endif %}
+        {% if item.recent_label %}{{ item.recent_label }}{% if item.year %} · {{ item.year }}{% endif %}
+        {% elif item.is_episode %}S{{ item.season_number if item.season_number is not none else "?" }}E{{ item.episode_number if item.episode_number is not none else "?" }}{% if item.series_name %} · {{ item.series_name }}{% endif %}
         {% elif item.year %}{{ item.year }}{% endif %}
         {% if item.rating_display %} · ★ {{ item.rating_display }}{% endif %}
       </span>

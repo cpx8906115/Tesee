@@ -23,10 +23,8 @@ from app.db import Database
 from app.main import create_app
 from app.perf import RequestMetrics, perf_summary, record_slow_request, slow_count_1h
 from app.redia.cache import DirectUrlCache
-from app.redia.playback import PlaybackResolver
-from app.redia.proxy import ProxyContext, make_proxy_app
 from app.system_status import build_system_status, fetch_container_stats, parse_docker_stats
-from tests.redia_helpers import FakeDrive, db, emby_server, settings  # noqa: F401
+from tests.redia_helpers import FakeDrive, db, settings  # noqa: F401
 
 PASSWORD = "testpass123"
 NEW_PASSWORD = "newpass456"
@@ -131,7 +129,7 @@ def test_password_change_kicks_other_sessions(tmp_path):
         assert client_a.get("/", follow_redirects=False).status_code == 200
         # 登出删除当前会话行
         client_a.post("/logout", follow_redirects=False)
-        assert app.state.session_store.list_sessions() == []
+        assert app.state.db.query_all("SELECT id FROM sessions") == []
 
 
 # ---------------------------------------------------------------------------
@@ -294,16 +292,6 @@ async def test_container_stats_degrades_without_socket(tmp_path):
 # 连接池复用
 # ---------------------------------------------------------------------------
 
-async def test_proxy_shared_client_reuse(db, settings):
-    cache = DirectUrlCache(db)
-    resolver = PlaybackResolver(settings, cache, drives={})
-    ctx = ProxyContext(db=db, settings=settings, resolver=resolver)
-    first, owned_first = ctx.acquire_client()
-    second, owned_second = ctx.acquire_client()
-    assert first is second
-    assert owned_first is False and owned_second is False
-
-
 def test_p115_drive_session_reuse(settings):
     from app.redia.drives.p115_drive import P115Drive
 
@@ -312,103 +300,6 @@ def test_p115_drive_session_reuse(settings):
     assert drive._sync_client() is drive._sync_client()
     drive.close()
     assert drive._sync_client() is not None
-
-
-# ---------------------------------------------------------------------------
-# 播放预热
-# ---------------------------------------------------------------------------
-
-class _SeriesEmby:
-    def __init__(self, items: dict[str, dict]):
-        self.items = items
-
-    async def get_item(self, item_id):
-        return self.items[str(item_id)]
-
-    async def resolve_user(self, token):
-        return ""
-
-    async def get_next_episode(self, item):
-        ordered = sorted(
-            self.items.values(),
-            key=lambda e: (int(e.get("ParentIndexNumber") or 0),
-                           int(e.get("IndexNumber") or 0)))
-        current = (int(item.get("ParentIndexNumber") or 0),
-                   int(item.get("IndexNumber") or 0))
-        for ep in ordered:
-            key = (int(ep.get("ParentIndexNumber") or 0),
-                   int(ep.get("IndexNumber") or 0))
-            if key > current:
-                return ep
-        return None
-
-
-def _series_items(tmp_path: Path) -> dict[str, dict]:
-    items = {}
-    for ep in (1, 2):
-        strm = tmp_path / f"ep{ep}.strm"
-        strm.write_text(f"/CloudNAS/115open/媒体/剧/ep{ep}.mkv", encoding="utf-8")
-        items[str(ep)] = {
-            "Id": str(ep), "Name": f"第{ep}集", "SeriesName": "测试剧",
-            "SeriesId": "s1", "ParentIndexNumber": 1, "IndexNumber": ep,
-            "Type": "Episode", "Path": str(strm),
-            "MediaSources": [{"Id": f"ms{ep}", "Path": str(strm)}],
-        }
-    return items
-
-
-def test_prefetch_marks_next_episode_hit(db, settings, emby_server, tmp_path):
-    items = _series_items(tmp_path)
-    drive = FakeDrive(files={
-        "媒体/剧/ep1.mkv": "https://cdn.example/ep1.mkv?t=9999999999",
-        "媒体/剧/ep2.mkv": "https://cdn.example/ep2.mkv?t=9999999999",
-    })
-    cache = DirectUrlCache(db, default_expire=1800)
-    resolver = PlaybackResolver(
-        settings, cache, drives={"115": drive},
-        emby_client_factory=lambda server: _SeriesEmby(items))
-    ctx = ProxyContext(
-        db=db, settings=settings, resolver=resolver,
-        http_client_factory=lambda: httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda req: httpx.Response(200, content=b"X")),
-            follow_redirects=False))
-    with TestClient(make_proxy_app(emby_server, ctx),
-                    raise_server_exceptions=False) as client:
-        resp = client.get("/Videos/1/stream.mkv",
-                          headers={"User-Agent": "PlayerUA/1.0"},
-                          follow_redirects=False)
-        assert resp.status_code == 302
-        # 等待后台预热完成（下一集直链入缓存）
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if cache.get("115", "媒体/剧/ep2.mkv", "PlayerUA/1.0"):
-                break
-            time.sleep(0.05)
-        assert cache.get("115", "媒体/剧/ep2.mkv", "PlayerUA/1.0")
-        assert drive.url_calls == 2  # ep1 播放取链 + ep2 预热取链
-        resp2 = client.get("/Videos/2/stream.mkv",
-                           headers={"User-Agent": "PlayerUA/1.0"},
-                           follow_redirects=False)
-        assert resp2.status_code == 302
-        assert drive.url_calls == 2  # ep2 命中预热缓存，未再取链
-    records = db.list_redia_play_records()
-    ep2_record = [r for r in records if r["item_id"] == "2"][0]
-    assert ep2_record["prefetch_hit"] == 1
-    ep1_record = [r for r in records if r["item_id"] == "1"][0]
-    assert ep1_record["prefetch_hit"] == 0
-
-
-async def test_prefetch_disabled_by_setting(db, settings, emby_server, tmp_path):
-    settings.set("prefetch_next_episode", "0")
-    items = _series_items(tmp_path)
-    drive = FakeDrive(files={"媒体/剧/ep2.mkv": "https://cdn.example/ep2.mkv"})
-    cache = DirectUrlCache(db, default_expire=1800)
-    resolver = PlaybackResolver(
-        settings, cache, drives={"115": drive},
-        emby_client_factory=lambda server: _SeriesEmby(items))
-    assert await resolver.prefetch_next(emby_server, "1", "UA") is False
-    assert drive.url_calls == 0
 
 
 # ---------------------------------------------------------------------------

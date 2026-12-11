@@ -407,10 +407,26 @@ async def enrich_items(
     items: list[DiscoverItem],
     emby: Any | None = None,
 ) -> list[DiscoverItem]:
-    """标注是否已在库（Emby 按 tmdb_id 匹配）与是否已订阅（tesee_subs）。"""
+    """标注是否已在库（本地媒体库按 tmdb_id 匹配）与是否已订阅（tesee_subs）。
+
+    已在库索引优先走本地 ms_items（一条索引查询毫秒级）；旧路径
+    经 Emby API 全库分页扫描在 Emby 退役后既慢又不可靠，仅作
+    本地库不可用时的兜底。
+    """
     subs = subscribed_tmdb_keys(db)
     library: dict[tuple[str, str], dict] = {}
-    if emby is not None:
+    try:
+        rows = db.query_all(
+            "SELECT type, tmdb_id, name FROM ms_items "
+            "WHERE type IN ('movie', 'series') AND tmdb_id > 0")
+        for row in rows:
+            media_type = "movie" if row["type"] == "movie" else "tv"
+            library.setdefault(
+                (media_type, str(row["tmdb_id"])),
+                {"Name": row.get("name") or ""})
+    except Exception:
+        library = {}
+    if not library and emby is not None:
         try:
             library = await emby.tmdb_index()
         except Exception:
@@ -692,12 +708,16 @@ async def refresh_discover_cache(
     tasks: dict[asyncio.Task, tuple[str, str, str]] = {}
     results: dict[str, dict[str, Any]] = {}
 
+    semaphore = asyncio.Semaphore(3)
+
     async def run_one(source: str, media_type: str, board: str) -> list[DiscoverItem]:
         # 单 HTTP 请求超时由客户端控制（8s）；整榜多页合并用总预算。
-        return await asyncio.wait_for(
-            _fetch_one(source, media_type, board, tmdb=tmdb, douban=douban),
-            timeout=total_timeout,
-        )
+        # 并发上限 3：避免 17 个榜同刻齐发外部请求。
+        async with semaphore:
+            return await asyncio.wait_for(
+                _fetch_one(source, media_type, board, tmdb=tmdb, douban=douban),
+                timeout=total_timeout,
+            )
 
     for source, media_type, board in selected:
         key = models.discover_cache_key(source, media_type, board)
@@ -718,72 +738,76 @@ async def refresh_discover_cache(
         task = asyncio.create_task(run_one(source, media_type, board))
         tasks[task] = (source, media_type, board)
 
+    def _save_error(source: str, media_type: str, board: str,
+                    error: str) -> None:
+        now = _utc_now()
+        models.save_discover_cache(
+            db,
+            source=source,
+            media_type=media_type,
+            board=board,
+            status="error",
+            error=error,
+            attempted_at=_iso(now),
+            expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
+        )
+        results[models.discover_cache_key(source, media_type, board)] = {
+            "status": "error", "error": error, "count": 0}
+
+    def _save_ok(source: str, media_type: str, board: str,
+                 found: list[DiscoverItem]) -> None:
+        now = _utc_now()
+        payload = [item.to_dict() for item in found]
+        models.save_discover_cache(
+            db,
+            source=source,
+            media_type=media_type,
+            board=board,
+            items=payload,
+            status="ok",
+            error="",
+            fetched_at=_iso(now),
+            attempted_at=_iso(now),
+            expires_at=_iso(now + timedelta(seconds=DISCOVER_CACHE_TTL_SEC)),
+        )
+        results[models.discover_cache_key(source, media_type, board)] = {
+            "status": "ok", "error": "", "count": len(payload)}
+
     if tasks:
-        done, pending = await asyncio.wait(tasks.keys(), timeout=total_timeout)
+        # 完成即保存：先完成的榜先落库，status 轮询更早 ready，
+        # 不再等全部榜完成（或整轮超时）才保存。
+        pending = set(tasks.keys())
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + total_timeout + 5
+        while pending:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for task in done:
+                source, media_type, board = tasks[task]
+                try:
+                    found = task.result()
+                except asyncio.TimeoutError:
+                    _save_error(source, media_type, board,
+                                "榜单请求超时，暂时不可用")
+                except Exception as exc:
+                    _save_error(source, media_type, board,
+                                str(exc)[:300] or "榜单暂时不可用")
+                else:
+                    _save_ok(source, media_type, board, found)
         for task in pending:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        for task, (source, media_type, board) in tasks.items():
-            key = models.discover_cache_key(source, media_type, board)
-            now = _utc_now()
-            if task in pending:
-                error = "榜单请求超时，暂时不可用"
-                models.save_discover_cache(
-                    db,
-                    source=source,
-                    media_type=media_type,
-                    board=board,
-                    status="error",
-                    error=error,
-                    attempted_at=_iso(now),
-                    expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
-                )
-                results[key] = {"status": "error", "error": error, "count": 0}
-                continue
-            try:
-                found = task.result()
-            except asyncio.TimeoutError:
-                error = "榜单请求超时，暂时不可用"
-                models.save_discover_cache(
-                    db,
-                    source=source,
-                    media_type=media_type,
-                    board=board,
-                    status="error",
-                    error=error,
-                    attempted_at=_iso(now),
-                    expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
-                )
-                results[key] = {"status": "error", "error": error, "count": 0}
-            except Exception as exc:
-                error = str(exc)[:300] or "榜单暂时不可用"
-                models.save_discover_cache(
-                    db,
-                    source=source,
-                    media_type=media_type,
-                    board=board,
-                    status="error",
-                    error=error,
-                    attempted_at=_iso(now),
-                    expires_at=_iso(now + timedelta(seconds=DISCOVER_ERROR_RETRY_SEC)),
-                )
-                results[key] = {"status": "error", "error": error, "count": 0}
-            else:
-                payload = [item.to_dict() for item in found]
-                models.save_discover_cache(
-                    db,
-                    source=source,
-                    media_type=media_type,
-                    board=board,
-                    items=payload,
-                    status="ok",
-                    error="",
-                    fetched_at=_iso(now),
-                    attempted_at=_iso(now),
-                    expires_at=_iso(now + timedelta(seconds=DISCOVER_CACHE_TTL_SEC)),
-                )
-                results[key] = {"status": "ok", "error": "", "count": len(payload)}
+            for task in pending:
+                source, media_type, board = tasks[task]
+                _save_error(source, media_type, board,
+                            "榜单请求超时，暂时不可用")
     ok_count = sum(1 for item in results.values() if item.get("status") == "ok")
     return {
         "ok": ok_count > 0,
@@ -794,17 +818,30 @@ async def refresh_discover_cache(
     }
 
 
-def schedule_discover_refresh(request: Any, *, force: bool = False) -> bool:
-    """把刷新放入后台任务；同一应用只保留一个刷新任务。"""
+def schedule_discover_refresh(
+    request: Any, *, force: bool = False,
+    targets: list[tuple[str, str, str]] | None = None,
+) -> bool:
+    """把刷新放入后台任务；按榜单键去重（页面只刷当前榜，
+    不再看一个榜刷全部 17 个榜）。targets=None 时刷全部到期榜。"""
     state = request.app.state
     if getattr(state, "discover_loop_refreshing", False):
         return False
-    existing = getattr(state, "discover_refresh_task", None)
-    if existing is not None and not existing.done():
-        return False
-    if not force:
-        # 调用方已按缓存新鲜度判断；这里只负责去重。
-        pass
+    tasks_map: dict[str, asyncio.Task] = getattr(
+        state, "discover_refresh_tasks", None) or {}
+    state.discover_refresh_tasks = tasks_map
+    if targets:
+        keys = [models.discover_cache_key(*t) for t in targets]
+        todo = [t for t, k in zip(targets, keys)
+                if not (tasks_map.get(k) is not None
+                        and not tasks_map[k].done())]
+        if not todo:
+            return False
+    else:
+        if any(t is not None and not t.done() for t in tasks_map.values()):
+            return False
+        todo = None
+        keys = ["__all__"]
 
     async def runner() -> None:
         try:
@@ -815,6 +852,7 @@ def schedule_discover_refresh(request: Any, *, force: bool = False) -> bool:
                 _settings(request),
                 tmdb=_tmdb(request),
                 douban=_douban(request),
+                targets=todo,
             )
         except asyncio.CancelledError:
             raise
@@ -822,12 +860,17 @@ def schedule_discover_refresh(request: Any, *, force: bool = False) -> bool:
             logger.exception("发现榜单后台刷新失败")
 
     task = asyncio.create_task(runner())
+    for key in keys:
+        tasks_map[key] = task
     state.discover_refresh_task = task
     return True
 
 
 def discover_refreshing(request: Any) -> bool:
     if getattr(request.app.state, "discover_loop_refreshing", False):
+        return True
+    tasks_map = getattr(request.app.state, "discover_refresh_tasks", None) or {}
+    if any(t is not None and not t.done() for t in tasks_map.values()):
         return True
     task = getattr(request.app.state, "discover_refresh_task", None)
     return bool(task is not None and not task.done())

@@ -269,4 +269,3 @@ class TMDBClient:
         return f"{IMAGE_BASE}/{size}{text}"
 
 
-TmdbClient = TMDBClient

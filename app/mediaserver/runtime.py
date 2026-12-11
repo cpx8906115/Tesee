@@ -21,8 +21,8 @@ media_auto_scan_last_result（调度状态，供设置面板展示）。
 Media/Updated 在 30 秒防抖窗口内多次到达合并为一次触发。定时扫描
 执行前查 1 分钟负载，>4.0 跳过本轮（NAS CPU 约束）。
 
-播放解析与播放反代共用同一套直链缓存与网盘驱动：优先复用
-redia_runtime 的 resolver 依赖，未提供时自建（同一 DB 缓存表）。
+播放解析复用播放子系统同一套直链缓存与网盘驱动：优先复用
+redia_runtime 的直链缓存/驱动，未提供时自建（同一 DB 缓存表）。
 """
 
 from __future__ import annotations
@@ -1102,8 +1102,7 @@ class MediaServerRuntime:
         redia = self.redia_runtime
         if redia is not None:
             cache = getattr(redia, "url_cache", None)
-            resolver = getattr(redia, "resolver", None)
-            drives = getattr(resolver, "drives", None)
+            drives = getattr(redia, "drives", None)
             if cache is not None and drives is not None:
                 return cache, drives
         if self._own_cache is None:
@@ -1745,11 +1744,6 @@ class MediaServerRuntime:
         media = streams_from_ffprobe(data)
         return media if isinstance(data, dict) and data else None
 
-    async def _ffprobe_duration_ticks(self, target: str) -> int:
-        media = await self._ffprobe_media(target)
-        if media:
-            return int(media.get("duration_ticks") or 0)
-        return 0
 
     # -- 媒体流探测回填 --------------------------------------------------------
     def media_probe_status(self) -> dict:

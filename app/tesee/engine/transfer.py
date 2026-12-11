@@ -914,35 +914,3 @@ class TransferEngine:
                 summary["failed"] += 1
         return summary
 
-    async def transfer_candidate(self, candidate: Any, sub: Any = None, rule: Any = None) -> Any:
-        link = _g(candidate, "link", "share_link", "url", "href")
-        if link is None:
-            return _make_result(False, "invalid_link", "候选资源缺少链接")
-        access_code = str(_g(candidate, "access_code", "code", default="") or "")
-        if access_code and isinstance(link, str):
-            pan0 = normalize_pan(_g(candidate, "pan_type", "pan", default="") or "")
-            link = SimpleNamespace(
-                url=link, pan=pan0, pan_type=pan0, code=access_code,
-                access_code=access_code, password=access_code, raw=link,
-            )
-        target_pan = None
-        rule_pans = str(_g(rule, "pans", default="") or "") if rule is not None else ""
-        if rule_pans:
-            first = re.split(r"[,，\s]+", rule_pans.strip())[0]
-            if first:
-                target_pan = normalize_pan(first)
-        if not target_pan and sub is not None:
-            pref = _g(sub, "pan_pref", "pan")
-            if pref:
-                target_pan = normalize_pan(pref)
-        cand_pan = _link_pan(_normalize_link(link)) or normalize_pan(_g(candidate, "pan_type", "pan", default="") or "")
-        # 分享链接只能转存到其所属网盘；规则/订阅偏好仅对磁力等离线链接选盘有意义
-        if cand_pan in ("guangya", "p115", "p123"):
-            target_pan = cand_pan
-        return await self.transfer_link(
-            link,
-            target_pan=target_pan,
-            sub=sub,
-            source=str(_g(candidate, "source", default="tesee_subs") or "tesee_subs"),
-            unlock_id=_g(candidate, "unlock_id"),
-        )

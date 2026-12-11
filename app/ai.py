@@ -24,17 +24,6 @@ _SYSTEM_PROMPT = (
     "release_group（制作组或 null）。无法确定的字段填 null。"
 )
 
-_KNOWN_KEYS = (
-    "type",
-    "title",
-    "original_title",
-    "year",
-    "season",
-    "episode",
-    "resolution",
-    "source",
-    "release_group",
-)
 
 
 def _coerce_int(value: object) -> int | None:

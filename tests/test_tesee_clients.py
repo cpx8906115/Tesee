@@ -662,16 +662,6 @@ def test_p123_password_relogin_on_401():
     run(scenario())
 
 
-def test_p123_set_token_strips_bearer():
-    settings = make_settings()
-    client = P123Client(settings, transport=httpx.MockTransport(p123_handler({})))
-
-    async def scenario():
-        await client.set_token("Bearer abc.def.ghi")
-        assert settings.get_secret("p123_token") == "abc.def.ghi"
-        await client.aclose()
-
-    run(scenario())
 
 
 # ----------------------------------------------------------------------

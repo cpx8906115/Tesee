@@ -109,12 +109,7 @@ async def test_shared_direct_url_resolution(ms_db, ms_settings):
     assert unmapped.action == "proxy"
 
 
-def test_mappings_json_prefers_enabled_server(ms_db):
+def test_mappings_json_returns_defaults(ms_db):
     default = mappings_json_for_db(ms_db)
     assert "115open" in default
-    ms_db.create_redia_server({
-        "name": "Emby", "kind": "emby", "backend_url": "http://x",
-        "listen_port": 8131,
-        "mappings_json": '[{"from": "/mnt/115/", "to": "", "drive": "115"}]',
-        "enabled": 1})
-    assert "/mnt/115/" in mappings_json_for_db(ms_db)
+    assert "光鸭云盘" in default

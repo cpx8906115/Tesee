@@ -402,9 +402,7 @@ def test_feature_for_path():
 
 
 def _enforce_client(tmp_path, server, signer, clock, monkeypatch):
-    import app.license as _license_module
-
-    monkeypatch.setattr(_license_module, "DEFAULT_MODE", "enforce")
+    monkeypatch.setattr("app.license.DEFAULT_MODE", "enforce")
     from app.main import create_app
 
     application = create_app(tmp_path / "data", start_watcher=False)
@@ -578,39 +576,6 @@ def test_sync_scheduler_gated(tmp_path, server, signer, clock):
     stop.set()
     thread.join(timeout=5)
     assert db.list_sync_runs(task_id) == []
-
-
-def test_proxy_gated(tmp_path, server, signer, clock):
-    from app.db import Database
-    from app.redia.cache import DirectUrlCache
-    from app.redia.playback import PlaybackResolver
-    from app.redia.proxy import ProxyContext, make_proxy_app
-
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    db = Database(data_dir / "mymedia.db")
-    settings: dict = {}
-    resolver = PlaybackResolver(settings, DirectUrlCache(db), drives={})
-
-    def backend(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"ok": True})
-
-    manager = make_manager(tmp_path, server, signer, clock)
-    ctx = ProxyContext(
-        db=db, settings=settings, resolver=resolver,
-        http_client_factory=lambda: httpx.AsyncClient(
-            transport=httpx.MockTransport(backend), follow_redirects=False),
-        license_manager=manager)
-    server_row = {"id": 1, "name": "Emby", "kind": "emby",
-                  "backend_url": "http://backend", "direct_enabled": 1,
-                  "fallback_proxy": 1}
-    client = TestClient(make_proxy_app(server_row, ctx), raise_server_exceptions=False)
-    resp = client.get("/emby/System/Info")
-    assert resp.status_code == 403
-    assert resp.json()["error"] == "license_required"
-    manager.activate(GOOD_KEY)
-    resp = client.get("/emby/System/Info")
-    assert resp.status_code == 200
 
 
 def test_engines_gated(tmp_path, server, signer, clock):

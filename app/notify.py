@@ -2,7 +2,7 @@
 
 两者均失败返回 False 不抛异常；token 永不进日志/异常文本。
 
-TG 分事件开关：归档完成/解锁/转存/签到/直链失败/反代启动各有独立开关
+TG 分事件开关：归档完成/解锁/转存/签到等各有独立开关
 （``tg_notify_archive`` 等），判定走 :func:`tg_event_enabled`：
 分开关已落库时以分开关为准，未设置时回落旧总开关 ``tg_notify_enabled``
 （默认开）。迁移脚本会把旧总开关值映射写入各分开关。
@@ -21,8 +21,6 @@ TG_EVENT_KEYS = {
     "transfer": "tg_notify_transfer",
     "checkin": "tg_notify_checkin",
     "pt_checkin": "tg_notify_pt_checkin",
-    "fail_302": "tg_notify_fail_302",
-    "proxy_start": "tg_notify_proxy_start",
     "new_candidate": "tg_notify_new_candidate",
     "daily_briefing": "tg_notify_daily_briefing",
     "subtitle": "tg_notify_subtitle",
@@ -94,8 +92,8 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
 def tg_event_enabled(settings: Any, event: str, default: bool = True) -> bool:
     """某事件的 TG 通知是否开启。
 
-    ``event`` 可传事件名（archive/unlock/transfer/checkin/fail_302/
-    proxy_start）或完整设置键名。分开关落库非空时以分开关为准；
+    ``event`` 可传事件名（archive/unlock/transfer/checkin 等）
+    或完整设置键名。分开关落库非空时以分开关为准；
     否则回落总开关 ``tg_notify_enabled``；总开关也未落库时取 ``default``。
     """
     key = TG_EVENT_KEYS.get(str(event), str(event))

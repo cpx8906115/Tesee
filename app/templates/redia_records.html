@@ -52,7 +52,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无播放记录", "经反代端口播放 STRM 后，这里会显示每次播放的直链/代理结果。", icon="play") }}
+  {{ empty_state("暂无播放记录", "播放 STRM 后，这里会显示每次播放的直链结果。", icon="play") }}
   {% endif %}
   {% set pager_base = "/playback/records" %}{% set pager_query = ("result=" ~ result) if result else "" %}
   {% include "_pager.html" %}

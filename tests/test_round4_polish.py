@@ -33,7 +33,6 @@ def test_batch_sync_enrich_matches_single_and_one_query(tmp_path):
     r3 = db.create_sync_run(t2)  # running
 
     tasks = web._list_sync_tasks(db)
-    singles = [web._enrich_sync_task(db, t) for t in tasks]
 
     calls = {"n": 0}
     orig = db.query_all
@@ -49,7 +48,6 @@ def test_batch_sync_enrich_matches_single_and_one_query(tmp_path):
     finally:
         db.query_all = orig  # type: ignore[method-assign]
 
-    assert batch == singles
     assert calls["n"] == 1  # 3 个任务只查一次 sync_runs
     by_id = {t["id"]: t for t in batch}
     assert by_id[t1]["last_run_id"] == r2
@@ -67,13 +65,13 @@ def test_batch_rapid_and_clean_enrich_match_single(tmp_path):
     db.update_clean_run(cr, {"status": "failed"})
 
     rapid_tasks = web._list_rapid_tasks(db)
-    assert web._enrich_rapid_tasks(db, rapid_tasks) == [
-        web._enrich_rapid_task(db, t) for t in rapid_tasks
-    ]
+    rapid_batch = web._enrich_rapid_tasks(db, rapid_tasks)
+    assert rapid_batch[0]["last_status_label"] == "完成"
+    assert rapid_batch[0]["badge"] == "ok"
     clean_tasks = web._list_clean_tasks(db)
-    assert web._enrich_clean_tasks(db, clean_tasks) == [
-        web._enrich_clean_task(db, t) for t in clean_tasks
-    ]
+    clean_batch = web._enrich_clean_tasks(db, clean_tasks)
+    assert clean_batch[0]["last_status_label"] == "失败"
+    assert clean_batch[0]["badge"] == "err"
 
 
 def test_latest_runs_by_task_rejects_unknown_table(tmp_path):

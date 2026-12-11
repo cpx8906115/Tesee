@@ -111,13 +111,9 @@ except Exception:  # pragma: no cover
 
 # --- 链接工具 ---
 try:
-    from .links import parse_share_links, detect_pan  # type: ignore
+    from .links import parse_share_links  # type: ignore
 except Exception:  # pragma: no cover
     from ..clients.radar import parse_share_links  # type: ignore
-
-    def detect_pan(url: str) -> str:  # type: ignore
-        links = parse_share_links(url or "")
-        return getattr(links[0], "pan", "") if links else ""
 
 
 from .transfer import classify_error, normalize_pan  # noqa: E402
@@ -2257,7 +2253,14 @@ class SubsEngine:
                         if classify_error(exc) == "not_implemented":
                             self._log("info", f"{source_name} 搜索未实现，跳过")
                             continue
-                        raise
+                        # 单源隔离：任一源报错只记 warning 并继续其余源，
+                        # 不再整轮失败吞掉其他源已搜到的候选。
+                        kind = classify_error(exc)
+                        self._log("warning",
+                                  f"{source_name} 搜索失败（{kind}），跳过该源：{exc}")
+                        summary.setdefault("errors", []).append(
+                            f"{source_name}: {exc}")
+                        continue
                     for cand in found:
                         if not _g(cand, "source"):
                             try:

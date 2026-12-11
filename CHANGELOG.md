@@ -8,6 +8,58 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.7.0] - 2026-12-11
+
+### Removed / 移除
+
+- **Emby playback reverse proxy removed.** The 8131 listener, proxy
+  server management (CRUD and UI), and the PlaybackResolver/Emby
+  client chain are gone. Playback runs entirely through the built-in
+  media server (8140) with cloud-drive direct links. Playback
+  records, the direct-link cache, and the `redia_*` tables are kept,
+  so dashboard play statistics and history are unaffected. The
+  Telegram per-event switches "direct-link failure" and "proxy
+  started" are removed. **Upgrade note:** remove any `8131:8131`
+  port mapping from your Compose file and point Emby clients at the
+  media server (8140) instead of the old proxy address.
+- **删除 Emby 播放反代整链。** 8131 监听、反代服务器管理（CRUD
+  与 UI）、PlaybackResolver/Emby 客户端链全部移除，播放统一走
+  自建媒体服务端（8140）直链解析。播放记录、直链缓存与
+  `redia_*` 数据表保留，仪表盘今日播放/命中率不受影响。TG
+  分事件开关移除「直链失败」「反代启动」两项。**升级提示：**
+  请从 Compose 中删除 `8131:8131` 端口映射，并把 Emby 客户端
+  改连媒体服务端（8140），不再使用旧反代地址。
+
+### Fixed / 修复
+
+- **Subscription check "missing query parameter".** Movie
+  subscriptions could fail every poll when one source's fallback
+  search dropped the title keyword. The fallback now sends an
+  encrypted query payload, a single failing source no longer aborts
+  the whole round, and an unreleased movie correctly reports
+  "waiting for resources".
+- **订阅检查「缺少查询参数」。** 电影订阅在某来源回退搜索丢弃
+  标题关键词时整轮报错。回退搜索改用加密查询载荷，单源失败不
+  再拖垮整轮，未上映电影正确显示「等待资源」。
+
+### Changed / 优化
+
+- **Media home speed and layout.** The poster-wall home went from
+  ~23.5s to ~12ms hot (grouped-query optimisation plus a generation
+  cache). "Recently added" now aggregates episodes per series — one
+  card per show labelled with the latest episode — and loads more
+  as you scroll; the poster grid is more compact (9 columns on
+  desktop, 4 on mobile). Discovery pages dropped from ~6.5–11s to
+  ~0.3–0.9s via local library annotation and cache-first rendering.
+  Cold playback start improved to ~1.3s on both drives. About 300
+  lines of dead code were removed.
+- **媒体首页速度与版式。** 海报墙首页从约 23.5 秒降到热请求
+  约 12 毫秒（分组查询优化+代际缓存）。「最近添加」按剧聚合
+  ——一部剧一张卡并标注最新集——下滑无限加载；海报网格更紧凑
+  （桌面 9 列、移动端 4 列）。发现页从约 6.5–11 秒降到约
+  0.3–0.9 秒（本地库标注+缓存先行）。双网盘冷起播均约 1.3
+  秒。另清理约 300 行死代码。
+
 ## [1.6.0] - 2026-12-11
 
 ### Changed / 变更

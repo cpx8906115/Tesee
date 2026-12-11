@@ -317,32 +317,7 @@ async def test_emby_item_cache_failure_not_cached():
     assert calls["n"] == 2  # 失败不缓存
 
 
-async def test_redia_emby_get_item_cached():
-    from app.redia.emby import EmbyClient as RediaEmbyClient
-
-    calls = {"n": 0}
-
-    def handler(request):
-        calls["n"] += 1
-        return httpx.Response(200, json={"Items": [{
-            "Id": "42", "Name": "电影甲", "Path": "/media/a.strm",
-            "MediaSources": [{"Id": "ms1", "Path": "/media/a.strm"}],
-        }]})
-
-    client = RediaEmbyClient(
-        "http://emby-cache-test:8096", "k",
-        transport=httpx.MockTransport(handler))
-    first = await client.get_item("42")
-    second = await client.get_item("42")
-    assert calls["n"] == 1
-    assert first["Name"] == "电影甲" and second["Id"] == "42"
-    # 返回深拷贝：改动不污染缓存
-    first["Name"] = "改过"
-    third = await client.get_item("42")
-    assert third["Name"] == "电影甲"
-
-
-async def test_mp_emby_get_item_and_tmdb_index_cached():
+async def test_mp_emby_tmdb_index_cached():
     from app.mp.emby import EmbyClient as MpEmbyClient
 
     calls = {"item": 0, "list": 0}
@@ -370,11 +345,6 @@ async def test_mp_emby_get_item_and_tmdb_index_cached():
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     emby = MpEmbyClient("http://emby-cache-test:8096", "k", client=http_client)
-
-    item1 = await emby.get_item("42")
-    item2 = await emby.get_item("42")
-    assert calls["item"] == 1
-    assert item1["Id"] == item2["Id"] == "42"
 
     index1 = await emby.tmdb_index()
     index2 = await emby.tmdb_index()

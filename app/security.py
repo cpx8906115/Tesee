@@ -444,13 +444,3 @@ class SessionStore:
             now = self._clock()
             self._cache[sid] = (str(username or ""), now, now)
 
-    def list_sessions(self) -> list[dict[str, Any]]:
-        """全部会话（最近活跃在前），供账户安全分组展示。"""
-        try:
-            rows = self.db.query_all(
-                "SELECT id, username, created_at, ip, ua, last_seen "
-                "FROM sessions ORDER BY last_seen DESC, created_at DESC")
-        except Exception:
-            logger.exception("会话列表查询失败")
-            return []
-        return [dict(r) for r in rows or []]

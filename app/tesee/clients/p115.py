@@ -456,4 +456,3 @@ class P115Client:
         )
 
 
-Pan115Client = P115Client

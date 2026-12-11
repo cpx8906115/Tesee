@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261211-9"
+STATIC_VERSION = "20261211-10"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -102,11 +102,10 @@ def test_sidebar_all_group_pages_linked(tmp_path):
                  "/mp/subtitles", "/mp/downloads", "/sync", "/p115", "/rapid",
                  "/rapid/codes", "/clean", "/tesee/subs", "/pt/search",
                  "/tesee/transfers", "/tesee/checkins",
-                 "/playback",
                  "/playback/records", "/playback/cache",
                  "/mp/assistant", "/settings"):
         assert f'href="{href}"' in html, href
-    for old_href in ("/playback/settings", "/accounts", "/tesee/settings",
+    for old_href in ("/playback", "/playback/settings", "/accounts", "/tesee/settings",
                      "/mp/settings", "/settings#tg-notify",
                      # 侧边栏瘦身：设置分区锚点只在设置中心页内导航，不再占侧栏
                      # （顶栏网盘状态点 /settings#pan-accounts 是状态深链，保留）
@@ -130,7 +129,7 @@ def test_sidebar_current_page_highlight(tmp_path):
     # 播放记录子页：只高亮播放记录
     html = client.get("/playback/records").text
     assert 'class="active"' in _anchor(html, "/playback/records")
-    assert 'class="active"' not in _anchor(html, "/playback")
+    assert 'class="active"' not in _anchor(html, "/playback/cache")
     # 仪表盘：根路径高亮
     html = client.get("/").text
     assert 'class="active"' in _anchor(html, "/")
@@ -325,7 +324,7 @@ def test_brand_scan_all_templates_and_static_tag_stripped():
 def test_brand_rendered_pages_only_tesee(tmp_path):
     app, client = _client(tmp_path)
     _seed_status_data(app)
-    pages = ("/", "/tasks", "/tesee/subs", "/playback", "/mp/discover",
+    pages = ("/", "/tasks", "/tesee/subs", "/playback/records", "/mp/discover",
              "/mp/assistant", "/accounts", "/settings", "/rapid/codes")
     for page in pages:
         html = client.get(page).text

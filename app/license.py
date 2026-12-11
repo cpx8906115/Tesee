@@ -69,14 +69,14 @@ DEFAULT_MODE = "enforce"
 LICENSE_SERVER_ENV = "TESEE_LICENSE_SERVER"
 
 #: 功能位（§7）：archive 归档+STRM 同步；subs 订阅/解锁/转存/签到；
-#: proxy Emby 反代直链；rapid 115 秒传；mp 榜单/字幕/下载联动/AI 助手；
+#: proxy 云盘直链播放；rapid 115 秒传；mp 榜单/字幕/下载联动/AI 助手；
 #: media 媒体服务端（网页 /media/*、设置 /settings/media-server/*、
 #: 独立端口 8140 的 Emby 协议服务，8140 运行时自行检查本功能位）。
 FEATURES: tuple[str, ...] = ("archive", "subs", "proxy", "rapid", "mp", "media")
 FEATURE_LABELS = {
     "archive": "归档与 STRM 同步",
     "subs": "订阅追更",
-    "proxy": "播放反代与直链",
+    "proxy": "云盘直链播放",
     "rapid": "115 秒传",
     "mp": "发现与下载联动",
     "media": "媒体服务端",

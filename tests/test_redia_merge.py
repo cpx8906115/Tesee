@@ -1,4 +1,4 @@
-"""合并专项：115/光鸭单会话、迁移幂等与优先级、反代监听启停、播放页登录守卫。"""
+"""合并专项：115/光鸭单会话、迁移幂等与优先级、播放页登录守卫。"""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def _make_old_db(tmp_path):
     conn.execute(
         "INSERT INTO play_records (id, server_id, item_id, item_name, user_name,"
         " client, result, drive, cloud_path, duration_ms, error, created)"
-        " VALUES (3, 7, '42', '测试电影', 'alice', 'Infuse', 'redirect', '115',"
+        " VALUES (3, 7, '42', '测试电影', 'Alice', 'Infuse', 'redirect', '115',"
         " '媒体/x.mkv', 120, '', '2026-12-08T01:00:00+00:00')")
     settings_rows = {
         "p115_cookie": cipher.encrypt_value("UID=old; CID=2; SEID=3; KID=4"),
@@ -181,7 +181,7 @@ def test_migration_idempotent_and_priority(tmp_path):
     old_path, old_dir = _make_old_db(tmp_path)
     db_new, settings_new, counts, keys = _run_migrate(tmp_path, old_path, old_dir)
     assert counts == {"redia_servers": 1, "redia_play_records": 1, "redia_url_cache": 0}
-    server = db_new.get_redia_server(7)
+    server = db_new.query_one("SELECT * FROM redia_servers WHERE id=?", (7,))
     assert server is not None and server["name"] == "Emby"
     assert server["listen_port"] == 8131
     records = db_new.list_redia_play_records()
@@ -200,7 +200,7 @@ def test_migration_idempotent_and_priority(tmp_path):
     # 幂等：重跑行数不变、无重复行
     db_new2, _s2, counts2, _k2 = _run_migrate(tmp_path, old_path, old_dir)
     assert counts2 == counts
-    assert len(db_new2.list_redia_servers()) == 1
+    assert len(db_new2.query_all("SELECT * FROM redia_servers")) == 1
     assert len(db_new2.list_redia_play_records()) == 1
 
 
@@ -235,58 +235,8 @@ def test_migration_dry_run_writes_nothing(tmp_path):
         tmp_path, old_path, old_dir, dry_run=True)
     assert counts["redia_servers"] == 1
     assert "p115_cookie" in keys
-    assert db_new.list_redia_servers() == []
+    assert db_new.query_all("SELECT * FROM redia_servers") == []
     assert settings_new.get_secret("p115_cookie") == ""
-
-
-# ---------------------------------------------------------------------------
-# 反代监听随条目保存启停（真实端口）
-# ---------------------------------------------------------------------------
-
-def _free_port() -> int:
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
-def _can_connect(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
-            return True
-    except OSError:
-        return False
-
-
-def test_proxy_listener_start_stop_on_save(tmp_path):
-    app = create_app(tmp_path / "data", start_watcher=False, start_proxies=True)
-    # 先停用种子条目，避免占用 8131
-    seeded = app.state.db.list_redia_servers()[0]
-    app.state.db.update_redia_server(int(seeded["id"]), {"enabled": 0})
-    port = _free_port()
-    with TestClient(app, raise_server_exceptions=False) as client:
-        client.post("/setup", data={"username": "admin", "password": "password123",
-                                    "confirm": "password123"}, follow_redirects=False)
-        resp = client.post("/playback/servers/new", data={
-            "name": "测试反代", "kind": "generic",
-            "backend_url": "http://127.0.0.1:9", "listen_port": str(port),
-            "emby_api_key": "", "mappings_text": "", "enabled": "1",
-        }, follow_redirects=False)
-        assert resp.status_code == 303
-        assert "err=" not in resp.headers["location"]
-        assert _can_connect(port)
-        server = next(s for s in app.state.db.list_redia_servers()
-                      if s["name"] == "测试反代")
-        assert app.state.redia.manager.status[int(server["id"])].startswith("监听")
-        # 保存为停用后监听关闭
-        resp = client.post(f"/playback/servers/{server['id']}/edit", data={
-            "name": "测试反代", "kind": "generic",
-            "backend_url": "http://127.0.0.1:9", "listen_port": str(port),
-            "emby_api_key": "", "mappings_text": "", "enabled": "",
-        }, follow_redirects=False)
-        assert resp.status_code == 303
-        assert not _can_connect(port)
 
 
 # ---------------------------------------------------------------------------

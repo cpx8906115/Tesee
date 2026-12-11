@@ -17,7 +17,7 @@ from app.main import create_app
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 TEMPLATES = ROOT / "app" / "templates"
-STATIC_VERSION = "20261211-9"
+STATIC_VERSION = "20261211-10"
 
 
 def _client(tmp_path):
@@ -173,7 +173,7 @@ def test_keyboard_shortcuts(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_version_footer_and_system_card(tmp_path):
-    assert __version__ == "1.6.0"
+    assert __version__ == "1.7.0"
     init = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
     assert f'__version__ = "{__version__}"' in init
     _app, client = _client(tmp_path)

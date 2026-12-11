@@ -35,7 +35,15 @@ def test_home_and_library_items(web):
     data = home.json()
     assert len(data["libraries"]) == 2
     assert data["resume"] == []
-    assert len(data["recent"]) == 6  # 2 电影 + 1 剧 + 3 集
+    assert len(data["recent"]) == 3  # 聚合：2 电影 + 1 剧（3 集并一张卡）
+    assert data["recent_total"] == 3
+    series_card = [r for r in data["recent"] if r["type"] == "series"][0]
+    assert series_card["recent_label"] == "更新至 E3"
+    recent_page = client.get("/media/api/recent?start=1&limit=2").json()
+    assert recent_page["total"] == 3
+    assert len(recent_page["items"]) == 2
+    assert not ({r["id"] for r in recent_page["items"]}
+                & {data["recent"][0]["id"]})
 
     movie_lib = [lib for lib in data["libraries"]
                  if lib["lib_type"] == "movies"][0]

@@ -12,11 +12,8 @@ from starlette.testclient import TestClient
 
 from app.main import create_app
 from app.notify import tg_event_enabled
-from app.redia.cache import DirectUrlCache
-from app.redia.playback import PlaybackResolver
-from app.redia.proxy import ProxyContext, make_proxy_app
 from app.status import build_status, recent_timeline
-from tests.redia_helpers import FakeDrive, FakeEmby, db, emby_server, settings  # noqa: F401
+from tests.redia_helpers import db, settings  # noqa: F401
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -108,8 +105,7 @@ def test_api_status_endpoint(tmp_path):
                       "drives", "pending", "timeline"):
             assert group in payload, group
         assert payload["level"] in ("ok", "running", "warn", "error")
-        assert payload["playback"]["listeners"][0]["name"] == "Emby"
-        assert payload["playback"]["listeners"][0]["listen_port"] == 8131
+        assert payload["playback"]["listeners"] == []
         assert set(payload["drives"]["accounts"]) == {"p115", "guangya", "p123"}
 
 
@@ -120,7 +116,7 @@ def test_api_status_endpoint(tmp_path):
 def test_tg_event_enabled_fallback_matrix(settings):
     # 全未设置 -> 默认开
     assert tg_event_enabled(settings, "archive") is True
-    assert tg_event_enabled(settings, "fail_302") is True
+    assert tg_event_enabled(settings, "checkin") is True
     # 总开关关 -> 未单独设置的事件全关
     settings.set("tg_notify_enabled", "0")
     assert tg_event_enabled(settings, "archive") is False
@@ -135,7 +131,7 @@ def test_tg_event_enabled_fallback_matrix(settings):
     assert tg_event_enabled(settings, "transfer") is False
     assert tg_event_enabled(settings, "archive") is True
     # 完整键名亦可
-    assert tg_event_enabled(settings, "tg_notify_proxy_start") is True
+    assert tg_event_enabled(settings, "tg_notify_checkin") is True
 
 
 def test_unlock_and_transfer_notify_gates(db, settings):
@@ -161,42 +157,6 @@ def test_unlock_and_transfer_notify_gates(db, settings):
     asyncio.run(subs._notify("解锁通知2"))
     asyncio.run(transfer._notify("转存通知2"))
     assert calls == ["转存通知", "解锁通知2"]
-
-
-def test_fail_302_notify_gate(db, settings, emby_server, tmp_path):
-    strm = tmp_path / "x.strm"
-    strm.write_text("/CloudNAS/光鸭云盘/media/x.mkv", encoding="utf-8")
-    item = {"Name": "测试电影", "Path": str(strm),
-            "MediaSources": [{"Id": "ms1", "Path": str(strm)}]}
-    cache = DirectUrlCache(db, default_expire=1800)
-    resolver = PlaybackResolver(
-        settings, cache, drives={"guangya": FakeDrive(name="guangya", fail=True)},
-        emby_client_factory=lambda server: FakeEmby(item))
-    tg_calls: list[str] = []
-
-    async def tg_notify(text):
-        tg_calls.append(text)
-        return True
-
-    def backend(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"FULLBODY")
-
-    ctx = ProxyContext(
-        db=db, settings=settings, resolver=resolver,
-        http_client_factory=lambda: httpx.AsyncClient(
-            transport=httpx.MockTransport(backend), follow_redirects=False),
-        tg_notify=tg_notify)
-
-    settings.set("tg_notify_fail_302", "0")
-    client = TestClient(make_proxy_app(emby_server, ctx), raise_server_exceptions=False)
-    resp = client.get("/Videos/42/stream.mkv", follow_redirects=False)
-    assert resp.status_code == 200  # 回退代理
-    assert tg_calls == [], "fail_302 开关关闭时不应发 TG"
-
-    settings.set("tg_notify_fail_302", "1")
-    resp = client.get("/Videos/42/stream.mkv", follow_redirects=False)
-    assert resp.status_code == 200
-    assert tg_calls and "直链失败" in tg_calls[0]
 
 
 # ---------------------------------------------------------------------------

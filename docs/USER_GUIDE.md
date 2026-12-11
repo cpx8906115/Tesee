@@ -40,7 +40,7 @@ before the first real run:
 
 | Setting | What to check |
 |---|---|
-| `ports` | `8120` (administration), `8131` (playback proxy), and `8140` (built-in media server). If either port is taken on your host, change the host side, for example `"18120:8120"`, and use that port in your browser. |
+| `ports` | `8120` (administration) and `8140` (built-in media server). If either port is taken on your host, change the host side, for example `"18120:8120"`, and use that port in your browser. |
 | `volumes` — data | `./data:/data` by default. Point the host side at a backed-up location if you prefer, for example `/srv/tesee/data:/data`. |
 | `volumes` — media | Add mounts for every directory Tesee must read or write: watch folders, archive targets, STRM output, media trees for sync, and rapid-transfer sources. Example: `/srv/media:/media`, `/srv/cloud/115:/media/115`. Task paths are container paths (`/media/...`), not host paths. |
 | `restart` | `unless-stopped` is recommended so Tesee returns after host reboots. |
@@ -87,8 +87,9 @@ upgrades never touch it.
    the preview in History. Only then disable dry-run and enable it.
 5. If you use subscriptions, keep unlock gating paused until you have
    watched a few polls (see README Section 8).
-6. If you use the playback proxy, add the proxy server entry and test
-   one STRM item from an Emby client (see Section 4.4).
+6. Create a media library and a media user on the **Media server**
+   page, scan, and test one STRM item from an Emby-compatible client
+   (see Section 4.4).
 7. Take a first backup of the data directory (Section 5).
 
 ## 2. Reverse proxy and HTTPS
@@ -100,7 +101,6 @@ two proxy routes — typically two hostnames:
 | Hostname (example) | Forwards to | Used by |
 |---|---|---|
 | `tesee.example.com` | `http://127.0.0.1:8120` | Browsers (administration) |
-| `play.example.com` | `http://127.0.0.1:8131` | Emby clients (playback) |
 | `media.example.com` | `http://127.0.0.1:8140` | Emby clients (built-in media server) |
 
 ### 2.1 Caddy example
@@ -110,13 +110,13 @@ tesee.example.com {
     reverse_proxy 127.0.0.1:8120
 }
 
-play.example.com {
-    reverse_proxy 127.0.0.1:8131
+media.example.com {
+    reverse_proxy 127.0.0.1:8140
 }
 ```
 
 Caddy obtains and renews certificates automatically. Emby clients then
-connect to `https://play.example.com` with no port.
+connect to `https://media.example.com` with no port.
 
 ### 2.2 Nginx example
 
@@ -137,11 +137,11 @@ server {
 
 server {
     listen 443 ssl;
-    server_name play.example.com;
+    server_name media.example.com;
     # ssl_certificate / ssl_certificate_key: your certificate paths
 
     location / {
-        proxy_pass http://127.0.0.1:8131;
+        proxy_pass http://127.0.0.1:8140;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -155,12 +155,12 @@ server {
 
 ### 2.3 Guidance
 
-- **Do not expose 8120 or 8131 directly to the internet.** Publish only
+- **Do not expose 8120 or 8140 directly to the internet.** Publish only
   the proxy's 443, and bind Tesee's ports to localhost or your LAN in
   Compose (for example `"127.0.0.1:8120:8120"`) when the proxy runs on
   the same host.
-- **Keep the Emby backend private.** Clients should reach Emby only
-  through the playback proxy; the Emby port itself does not need to be
+- **Keep any separate Emby backend private.** Clients connect to
+  Tesee's built-in media server; a legacy Emby port does not need to be
   published.
 - **Add a second layer for the admin hostname** if it is reachable from
   the internet: your proxy's basic auth, an identity-aware proxy, or a
@@ -170,11 +170,10 @@ server {
   needed for that leg.
 - **WebSockets/long polls:** Tesee's pages poll JSON endpoints; no
   special proxy handling is required. If you add timeouts, keep them
-  generous on the playback hostname so proxied fallback streams are not
-  cut off.
+  generous on the media hostname so long-lived streams are not cut off.
 - After setting up HTTPS, re-test three paths: admin login, an Emby
-  client sign-in via the playback hostname, and one STRM playback
-  (direct link and, if possible, fallback).
+  client sign-in via the media hostname, and one STRM playback via
+  direct link.
 
 ## 3. Configuration reference
 
@@ -320,19 +319,18 @@ configuration.
 5. Optionally export rapid codes for the transferred files, or import
    codes you received into a target folder.
 
-### 4.4 Playback through the proxy
+### 4.4 Playback through the media server
 
-1. **Playback → Servers → New.** Backend: your Emby URL. Port: `8131`
-   (or your chosen listener port). Save and confirm the listener shows
-   as running.
-2. In the Emby client, add a server: `http://localhost:8131` on LAN,
-   or your HTTPS playback hostname (Section 2). Sign in with Emby
-   credentials.
+1. **Media server → Libraries.** Add a library over your STRM tree,
+   create a media user, and run a scan.
+2. In the Emby-compatible client, add a server:
+   `http://localhost:8140` on LAN, or your HTTPS media hostname
+   (Section 2). Sign in with the media user.
 3. Play a STRM item from a bound drive. In Tesee, **Playback →
    Records** shows the attempt and whether a direct link was used.
-4. If everything falls back to proxying, check: drive bound, STRM path
-   resolvable to that drive, client connected via 8131 (not Emby's own
-   port), and UA strategy set to `client`.
+4. If direct links are not used, check: drive bound, STRM path
+   resolvable to that drive, client connected to the Tesee media
+   server (8140), and UA strategy set to `client`.
 
 ### 4.5 Subscriptions from zero to automated
 
@@ -510,7 +508,7 @@ rollback for quick undo.
 - Do not publish port 8120 to the internet directly. Use HTTPS via a
   reverse proxy (Section 2), and consider an extra access layer
   (proxy auth, identity-aware proxy, or VPN) for the admin hostname.
-- Publish the playback proxy over HTTPS as well; Emby credentials and
+- Publish the media server over HTTPS as well; media credentials and
   session tokens travel over it.
 
 ### 7.2 Handle secrets carefully
@@ -693,7 +691,7 @@ configuration issues.
 |---|---|
 | Administration UI | `http://localhost:8120` |
 | Health check | `GET /healthz` on 8120 |
-| Playback proxy | `http://localhost:8131` |
+| Built-in media server | `http://localhost:8140` |
 | First setup | `/setup` (redirected automatically on first visit) |
 | Settings Center | `/settings` with anchors `#security`, `#pan-accounts`, `#media`, `#downloader`, `#notify`, `#playback`, `#subs`, `#system` |
 | Data directory (container) | `/data` (set by `MYMEDIA_DATA_DIR`) |

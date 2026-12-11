@@ -20,7 +20,6 @@ import httpx
 from ..emby_item_cache import item_cache_key, shared_item_cache
 from .common import sget, sget_secret
 
-GET_ITEM_FIELDS = "ProviderIds,Path,MediaSources,ProductionYear"
 TMDB_INDEX_FIELDS = "ProviderIds,Path,ProductionYear"
 
 
@@ -39,12 +38,15 @@ def tmdb_id_of(item: dict) -> str:
 
 
 def media_type_of(item: dict) -> str:
-    kind = str(item.get("Type") or "")
-    if kind == "Series":
-        return "tv"
-    if kind == "Movie":
+    """Emby Type -> 发现页 media_type（Movie->movie，Series->tv）。"""
+    item_type = str(item.get("Type") or "").lower()
+    if item_type == "movie":
         return "movie"
+    if item_type == "series":
+        return "tv"
     return ""
+
+
 
 
 class EmbyClient:
@@ -147,16 +149,6 @@ class EmbyClient:
                 break
         return out
 
-    async def get_item(self, item_id: str) -> dict | None:
-        async def _fetch() -> dict | None:
-            data = await self._get(
-                f"/emby/Items/{item_id}",
-                {"Fields": GET_ITEM_FIELDS},
-            )
-            return data if isinstance(data, dict) and data.get("Id") else None
-
-        key = item_cache_key(self.base_url, str(item_id), GET_ITEM_FIELDS)
-        return await shared_item_cache.get_or_fetch(key, _fetch)
 
     async def series_episodes(self, series_id: str) -> list[dict]:
         data = await self._get(

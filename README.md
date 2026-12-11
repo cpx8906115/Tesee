@@ -4,9 +4,9 @@
 
 ## 1. Overview
 
-Tesee is a self-hosted, single-user media automation tool for a personal media library. It brings archiving, STRM synchronisation, cloud-drive transfer, subscription tracking, Emby playback proxying, and a built-in Emby-compatible media server into one web application, so a typical personal workflow — *discover → obtain → archive → generate STRM → play* — can be managed from a single dashboard.
+Tesee is a self-hosted, single-user media automation tool for a personal media library. It brings archiving, STRM synchronisation, cloud-drive transfer, subscription tracking, cloud-drive direct-link playback, and a built-in Emby-compatible media server into one web application, so a typical personal workflow — *discover → obtain → archive → generate STRM → play* — can be managed from a single dashboard.
 
-Tesee is designed for a home server, NAS, or small VPS. It stores its data in a local SQLite database, encrypts secrets at rest, and runs as a single container with three HTTP listeners: an administration UI, an Emby playback proxy, and the built-in media server. It is a personal-learning project; see [Section 14](#14-acknowledgements-disclaimer-and-license) for the disclaimer.
+Tesee is designed for a home server, NAS, or small VPS. It stores its data in a local SQLite database, encrypts secrets at rest, and runs as a single container with two HTTP listeners: an administration UI and the built-in media server. It is a personal-learning project; see [Section 14](#14-acknowledgements-disclaimer-and-license) for the disclaimer.
 
 > This README contains no screenshots. The interface is described in words in [Section 9](#9-user-interface-tour). For step-by-step operating detail, see the [User Guide](docs/USER_GUIDE.md).
 
@@ -46,12 +46,11 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 - Transfers go to the cloud drive you bound (115, Guangya, or 123). Failed transfers retry with exponential backoff up to a configurable limit, without unlocking — and therefore without spending points — a second time.
 - Supporting tools include a channel radar, daily check-in where supported, a missing-episode library scan with CSV export, and a daily briefing message.
 
-### 2.5 Emby reverse proxy and direct links
+### 2.5 Direct-link playback
 
-- A second listener acts as a reverse proxy in front of your Emby server. Emby clients connect to Tesee instead of Emby directly.
-- For STRM items backed by a supported cloud drive, Tesee resolves a direct link and answers with an HTTP 302 redirect, so the client streams from the drive. If a direct link cannot be obtained, playback falls back to proxying through Emby.
-- Direct links are cached for a configurable period. For drives whose links are bound to the requesting user-agent, the proxy can fetch links using the playback client's own user-agent (recommended) or a fixed one.
-- Playback records show each attempt, its result, and whether a direct link was used. See [Section 7](#7-emby-reverse-proxy-client-setup) for client setup.
+- Playback runs through the built-in media server (Section 2.8): for STRM items backed by a supported cloud drive, Tesee resolves a direct link and answers with an HTTP 302 redirect, so the client streams from the drive.
+- Direct links are cached for a configurable period. For drives whose links are bound to the requesting user-agent, Tesee can fetch links using the playback client's own user-agent (recommended) or a fixed one.
+- Playback records show each attempt, its result, and whether a direct link was used. See [Section 7](#7-media-server-client-setup) for client setup.
 
 ### 2.6 Discovery charts, subtitles, and downloads
 
@@ -67,7 +66,7 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 
 ### 2.8 Built-in media server and cast metadata
 
-- A built-in media server (port 8140) speaks the Emby protocol, so SenPlayer, Infuse, and Emby clients can connect directly without a separate Emby server. It covers authentication, libraries with multiple root paths (for example a 115 tree and a Guangya tree merged into one library), item queries, resume/next-up, images, subtitles, and direct-link 302 playback. A web poster wall with detail and playback pages is included, and an importer migrates an existing Emby library (items, play states, intro markers, images) in one pass.
+- A built-in media server (port 8140) speaks the Emby protocol, so SenPlayer, Infuse, and Emby clients can connect directly without a separate Emby server. It covers authentication, libraries with multiple root paths (for example a 115 tree and a Guangya tree merged into one library), item queries, resume/next-up, images, subtitles, and direct-link 302 playback. A web poster wall with detail and playback pages is included — the home page's recently-added row aggregates episodes per series (one card per show, labelled with the latest episode) and loads more as you scroll, in a compact poster grid — and an importer migrates an existing Emby library (items, play states, intro markers, images) in one pass.
 - Scraping fills title, synopsis, year, rating, genres, poster/backdrop (stored at display sizes), and cast/crew from TMDB: top-billed cast plus directors, writers, creators, and producers. Item details expose Emby-style `People`, episodes inherit their series' people, and person pages list filmographies. Existing libraries backfill in the background.
 - Scanning and archiving run over the 115 and Guangya APIs with per-directory snapshot caches, so no FUSE mount is required: unchanged subtrees are skipped with zero requests, downloads organised into a local staging folder are rapid-uploaded automatically, and archive triggering polls the drive APIs. Scheduled incremental scans run every 6 hours by default.
 - Archive completion notifications are grouped per series/season or film and sent as a poster photo with a rich caption over Telegram, falling back to plain text if needed. Image maintenance (orphan cleanup, WebP conversion, compact size tier) and log/data cleanup live in the Settings Center.
@@ -122,7 +121,7 @@ Browser / Emby client
         |
         +-- :8120  Administration UI (login, dashboard, settings, tasks)
         |
-        +-- :8131  Emby playback proxy (direct-link 302 or proxied fallback)
+        +-- :8140  Built-in media server (Emby protocol, direct-link 302)
         |
    Tesee process
         +-- Archiving: watcher -> recognition (rules -> TMDB -> optional AI) -> rename + STRM
@@ -160,7 +159,7 @@ The default Compose file publishes two ports and mounts a data directory:
 | Port | Purpose |
 |---|---|
 | `8120` | Administration UI and API |
-| `8131` | Emby playback proxy listener |
+| `8140` | Built-in media server listener |
 
 | Mount | Purpose |
 |---|---|
@@ -185,7 +184,7 @@ python3 -m venv .venv
 MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8120
 ```
 
-Open `http://127.0.0.1:8120` and follow the same first-time setup. The playback proxy listener (8131) starts with the application when a playback server is configured.
+Open `http://127.0.0.1:8120` and follow the same first-time setup. The media server listener (8140) starts with the application.
 
 ## 镜像拉取 / Pull the prebuilt image (GHCR)
 
@@ -194,7 +193,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.6.0
+docker pull ghcr.io/cpx8906115/tesee:v1.7.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -207,7 +206,7 @@ services:
     restart: unless-stopped
     ports:
       - "8120:8120"
-      - "8131:8131"
+      - "8140:8140"
       - "8140:8140"
     volumes:
       - ./data:/data
@@ -227,7 +226,7 @@ All configuration lives on one page, `/settings`, organised into eight groups. A
 | 3 | Media services | `/settings#media` | TMDB API key (required for recognition and discovery); optional AI gateway (base URL, model, API key) using an OpenAI-compatible chat API; Emby server URL and API key. |
 | 4 | Downloader | `/settings#downloader` | qBittorrent connection (URL, username, password); whether completed `tesee`-category downloads are archived automatically; subtitle completion (OpenSubtitles API key and optional account credentials, preferred languages, daily-run switch and caps). |
 | 5 | Notifications | `/settings#notify` | Telegram bot token and chat ID (for example `123456789`), optional allowlist of Telegram user IDs for bot commands, per-event notification switches (archive, unlock, transfer, new candidate, subtitle, download, library scan, playback), a test-send button, and the daily briefing time. |
-| 6 | Playback | `/settings#playback` | Direct-link cache lifetime, user-agent strategy (`client` recommended, or `fixed` with a fixed UA string), the minimum interval between cloud-drive requests, and the playback prefetch switch (after a successful play, the next episode's direct link is prefetched in the background). The playback proxy server entries themselves are managed on the Playback page (`/playback`). |
+| 6 | Playback | `/settings#playback` | Direct-link cache lifetime, user-agent strategy (`client` recommended, or `fixed` with a fixed UA string), the minimum interval between cloud-drive requests, and the playback prefetch switch (after a successful play, the next episode's direct link is prefetched in the background). Playback records and the direct-link cache are on the Playback page (`/playback`). |
 | 7 | Subscriptions | `/settings#subs` | Unlock gating (`auto_unlock`, per-run cap, daily cap, per-item point cap); candidate scoring weights and source priority; transfer retry limits and backoff; radar channels; check-in switch and time; polling intervals. |
 | 8 | System | `/settings#system` | Archive polling interval and maximum files per run; the master switch for subscription schedulers; log level and retention days; data backup (export/restore and daily automatic backups); and the performance panel (requests in the last hour, average latency, slow requests). |
 
@@ -259,23 +258,23 @@ Practical advice:
 - If a session expires, the status badges in the top bar and the account group show it. Sign in again from the same place; existing tasks and subscriptions keep their configuration.
 - Never paste cookies, tokens, or passwords into chat logs, issues, or screenshots. Enter them only into Tesee's own settings page, over a connection you trust (see the HTTPS guidance in the User Guide).
 
-## 7. Emby reverse-proxy client setup
+## 7. Media server client setup
 
-Tesee's playback proxy lets Emby clients stream cloud-drive-backed STRM items via direct links, with an automatic proxied fallback.
+Tesee's built-in media server speaks the Emby protocol, so Emby-compatible clients (SenPlayer, Infuse, and similar) can browse and play your library, with cloud-drive-backed items streamed via direct links.
 
-1. In Tesee, open the **Playback** page (`/playback`) and add a proxy server entry: give it a name, set the backend to your Emby server (for example `http://localhost:8096` if Emby runs on the same host, or your Emby LAN address), and keep the default listen port `8131`.
-2. Make sure the relevant cloud drive is bound (Section 6) and that your Emby libraries contain STRM items whose paths Tesee can resolve to that drive.
-3. In your Emby client, add a server using the Tesee proxy address instead of the Emby address:
-   - On the same machine or LAN: `http://localhost:8131` (or `http://<server-lan-address>:8131`).
-   - Through your own reverse proxy with HTTPS: `https://tesee.example.com` with no port, if you publish the proxy that way (see the User Guide).
-4. Sign in with your normal Emby username and password. Browsing, metadata, and non-STRM playback behave as usual; STRM items on supported drives are redirected to a direct link when one is available.
-5. Play something and check **Playback → Records** in Tesee: each attempt shows whether a direct link was used or the proxied fallback served it.
+1. In Tesee, open **Media server** (`/media-server`) and create your media libraries and a media user; run a scan so the libraries fill in.
+2. Make sure the relevant cloud drive is bound (Section 6) and that the library contains STRM items whose paths Tesee can resolve to that drive.
+3. In your client, add a server using the Tesee media server address:
+   - On the same machine or LAN: `http://localhost:8140` (or `http://<server-lan-address>:8140`), HTTPS off.
+   - Through your own reverse proxy with HTTPS: `https://tesee.example.com` with no port, if you publish it that way (see the User Guide).
+4. Sign in with the media user you created. Browsing, metadata, resume and next-up behave as usual; cloud-drive items are redirected to a direct link when one is available.
+5. Play something and check **Playback → Records** in Tesee: each attempt shows whether a direct link was used.
 
 Notes:
 
 - Keep the user-agent strategy on `client` unless you have a specific reason not to: some drives bind a direct link to the user-agent that requested it, and the `client` strategy avoids 403 responses after the redirect.
-- Do not point the proxy backend at Tesee itself; the backend must be the real Emby server.
-- If clients outside your LAN will use the proxy, publish it over HTTPS and do not expose the Emby backend port directly. See the User Guide for reverse-proxy examples.
+- Migrating from an existing Emby server: the media server panel can import libraries, play states, and media-stream info from an Emby `library.db`.
+- If clients outside your LAN will connect, publish the media server over HTTPS. See the User Guide for reverse-proxy examples.
 
 ## 8. Subscription gating and points safety
 
@@ -291,11 +290,11 @@ Recommended rollout: bind your accounts, create subscriptions with gating still 
 
 ## 9. User interface tour
 
-Tesee uses a single layout everywhere. On desktop, a left sidebar groups the pages: Overview (Dashboard), Discovery, Archiving (tasks, history, recognition test, subtitles, downloads), Sync, 115 Rapid (account, tasks, codes, cleanup), Subscriptions (subscriptions, rules, unlock ledger, transfers, check-ins, radar, missing-episode scan, accounts, logs), Playback (proxy servers, records, link cache, settings), Assistant, and Settings. A coloured dot beside each group summarises its health: green for normal, blue for running, yellow for attention, red for a problem. The sidebar can collapse to icons, and the choice is remembered by the browser.
+Tesee uses a single layout everywhere. On desktop, a left sidebar groups the pages: Overview (Dashboard), Discovery, Archiving (tasks, history, recognition test, subtitles, downloads), Sync, 115 Rapid (account, tasks, codes, cleanup), Subscriptions (subscriptions, rules, unlock ledger, transfers, check-ins, radar, missing-episode scan, accounts, logs), Playback (records, link cache, settings), Assistant, and Settings. A coloured dot beside each group summarises its health: green for normal, blue for running, yellow for attention, red for a problem. The sidebar can collapse to icons, and the choice is remembered by the browser.
 
 A status bar stays at the top of every page. It shows the current location (group / page), your resource-source point balance, today's playback count and direct-link hit rate, a pending-items counter that highlights when something needs attention, and small badges for each cloud drive's login state. It refreshes itself every 30 seconds without reloading the page.
 
-The dashboard leads with one system card (host load and memory, storage, container state where available, extraction progress where available, proxy connectivity, and Tesee's own runtime summary), followed by compact counters for archiving, sync, rapid transfer, subscriptions, and playback, and a merged timeline of recent archive, unlock, transfer, and playback activity.
+The dashboard leads with one system card (host load and memory, storage, container state where available, extraction progress where available, and Tesee's own runtime summary), followed by compact counters for archiving, sync, rapid transfer, subscriptions, and playback, and a merged timeline of recent archive, unlock, transfer, and playback activity.
 
 The right side of the status bar also carries the theme toggle (dark/light), the global search box, and the shortcuts entry point: search returns grouped results across subscriptions, archives, tasks, settings, and playback records, with `↑`/`↓` to select and `Enter` to jump; `g d` / `g s` / `g p` jump to the dashboard, Settings Center, and playback records, `/` focuses search, and `?` opens the shortcut help overlay (also linked in the footer).
 
@@ -325,7 +324,7 @@ Only STRM files whose referenced source no longer exists, and only when orphan c
 Check the gates first: `auto_unlock` must be on and both caps must be above zero. Then open the subscription detail page: each candidate shows its rule explanation (for example quality below floor, points above cap, or episode already owned).
 
 **Playback works but never uses a direct link. Why?**
-Confirm the drive is bound, the item is a STRM that resolves to that drive, and the client is connected through the proxy port (8131), not directly to Emby. The playback records page shows the reason for each attempt.
+Confirm the drive is bound, the item is a STRM that resolves to that drive, and the client is connected to the Tesee media server (8140). The playback records page shows the reason for each attempt.
 
 **I forgot the administrator password.**
 There is no email reset. Stop the container, back up the data directory, and follow the recovery note in the User Guide's troubleshooting section.
@@ -356,7 +355,7 @@ The tests are fully mocked: they need no network access and no real credentials,
 
 CI (GitHub Actions) runs the full pytest suite on Python 3.12 for every push and pull request and validates the workflow YAML syntax; pushing a `v*` tag builds `linux/amd64` and `linux/arm64` images and publishes them to GHCR (see “Pull the prebuilt image”). Versions follow Semantic Versioning; see [CHANGELOG.md](CHANGELOG.md).
 
-Useful entry points when reading the code: `app/main.py` (web layer and startup), `app/watcher.py` and `app/recognize.py` (archiving pipeline), `app/syncer.py` (STRM sync), `app/rapid.py` (115 rapid transfer), `app/tesee/` (subscriptions), `app/redia/` (playback proxy), `app/mp/` (discovery, subtitles, downloads, assistant), and `app/settings_center.py` (the eight settings groups). See [DESIGN.md](DESIGN.md) for how these fit together.
+Useful entry points when reading the code: `app/main.py` (web layer and startup), `app/watcher.py` and `app/recognize.py` (archiving pipeline), `app/syncer.py` (STRM sync), `app/rapid.py` (115 rapid transfer), `app/tesee/` (subscriptions), `app/redia/` (direct-link cache and playback records), `app/mp/` (discovery, subtitles, downloads, assistant), and `app/settings_center.py` (the eight settings groups). See [DESIGN.md](DESIGN.md) for how these fit together.
 
 ## 12. Documentation
 
@@ -368,7 +367,7 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 
 ## 13. Licensing
 
-**From v1.6.0, Tesee ships with a built-in community license: install and go.** Every feature (archiving and STRM sync, subscription tracking, the playback proxy, the built-in media server, 115 rapid transfer, and discover/downloads) works immediately after installation — no activation key, no account, and no connection to any license server, ever. The release embeds an offline Ed25519-signed community token (permanent, all features, not bound to any machine); Tesee verifies it locally at startup with the embedded public key. Reinstalling, moving machines, or migrating the data volume needs no re-activation, and the license keeps working in fully offline environments.
+**From v1.6.0, Tesee ships with a built-in community license: install and go.** Every feature (archiving and STRM sync, subscription tracking, direct-link playback, the built-in media server, 115 rapid transfer, and discover/downloads) works immediately after installation — no activation key, no account, and no connection to any license server, ever. The release embeds an offline Ed25519-signed community token (permanent, all features, not bound to any machine); Tesee verifies it locally at startup with the embedded public key. Reinstalling, moving machines, or migrating the data volume needs no re-activation, and the license keeps working in fully offline environments.
 
 Upgrading from v1.1.0–v1.5.0: the built-in community license takes over automatically. Previously activated installs, expired keys, and even revoked states are superseded — nothing gets locked. The license page (`/license`, also under *Settings → License*) simply shows the built-in status: *Community license built in · permanent · all features*.
 

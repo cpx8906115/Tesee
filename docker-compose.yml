@@ -5,7 +5,6 @@ services:
     restart: unless-stopped
     ports:
       - "8120:8120"
-      - "8131:8131"
       - "8140:8140"
     volumes:
       - ./data:/data

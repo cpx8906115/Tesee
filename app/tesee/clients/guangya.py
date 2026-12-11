@@ -1162,26 +1162,6 @@ class GuangyaClient:
         return {"task_id": task_id, "status": "created", "status_text": "已创建",
                 "target_dir": target_text, "url": url, "name": resolved_name}
 
-    async def poll_cloud_task(self, task_id: str) -> dict:
-        """查询云添加任务状态，返回归一 dict。"""
-        await self.ensure_token()
-        payload = await self._api_post("/cloudcollection/v1/list_task", {"taskIds": [str(task_id)]})
-        items = _extract_list(payload)
-        for item in items:
-            item_id = str(_first(item, "taskId", "task_id", "id", default="") or "")
-            if item_id == str(task_id) or len(items) == 1:
-                status = _as_int(_first(item, "status", "state", default=0), 0)
-                return {
-                    "task_id": item_id or str(task_id),
-                    "status": status,
-                    "status_text": _CLOUD_STATUS_TEXT.get(status, f"状态 {status}"),
-                    "done": status == 2,
-                    "failed": status in (3, 5),
-                    "file_id": str(_first(item, "fileId", "file_id", default="") or ""),
-                    "name": str(_first(item, "fileName", "name", "newName", default="") or ""),
-                    "raw": item,
-                }
-        raise _err("invalid", "未找到该云添加任务")
 
     # -- 状态 -------------------------------------------------------------
     async def status(self) -> AccountStatus:
@@ -1213,4 +1193,3 @@ class GuangyaClient:
                                      needs_manual=exc2.kind == "manual")
 
 
-GuangYaClient = GuangyaClient

@@ -77,7 +77,6 @@ IMAGE_OVERSIZE_BYTES_COMPACT = {
     "profile": 80 * 1024,
 }
 
-IMAGE_SIZE_MODES = ("sized", "compact", "original")
 
 MOVIE_GENRES = {
     28: "动作", 12: "冒险", 16: "动画", 35: "喜剧", 80: "犯罪",
@@ -857,18 +856,6 @@ async def download_image_result(
     }
 
 
-async def download_image(
-    tmdb_path: str, dest: Path, size: str = POSTER_SIZE,
-    downloader: Callable[[str], Awaitable[bytes | None] | bytes | None] | None = None,
-    kind: str | None = None, image_size_mode: str = "sized",
-    replace_oversized: bool = False, webp: bool = False,
-) -> bool:
-    """下载 TMDB 图片到 dest（已存在则跳过）；成功返回 True。"""
-    result = await download_image_result(
-        tmdb_path, dest, size=size, downloader=downloader, kind=kind,
-        image_size_mode=image_size_mode,
-        replace_oversized=replace_oversized, webp=webp)
-    return bool(result["ok"])
 
 
 async def fetch_poster_backdrop(

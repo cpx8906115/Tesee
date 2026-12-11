@@ -662,4 +662,3 @@ def _cand_get(candidate: Any, *names: str) -> Any:
     return None
 
 
-JYingClient = JyingClient

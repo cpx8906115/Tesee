@@ -836,8 +836,6 @@ def test_share_create_and_cancel():
     assert created == {"share_code": "swtest123", "receive_code": "ab12"}
     assert calls[0]["data"]["file_ids"] == "111,222"
     assert calls[0]["data"]["ignore_warn"] == 1
-    assert client.share_cancel("swtest123") == {"ok": True}
-    assert calls[1]["data"] == {"share_code": "swtest123", "action": "cancel"}
 
     def failing(call):
         return _json_response({"state": False, "errno": 0, "error": "服务器开小差了"})

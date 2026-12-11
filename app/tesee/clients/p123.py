@@ -597,15 +597,6 @@ class P123Client:
         return QRSession(session_id=str(session_id), qr_content=qr_content, status="waiting",
                          message="等待扫码", expires_at=expires_at)
 
-    async def set_token(self, token: str) -> bool:
-        """粘贴 token 登录（自动剥 Bearer 前缀）。"""
-        cleaned = str(token or "").strip()
-        if cleaned.lower().startswith("bearer "):
-            cleaned = cleaned[7:].strip()
-        if not cleaned:
-            raise _err("invalid", "123 token 为空")
-        self._persist_token(cleaned)
-        return True
 
     async def _ensure_auth(self, probe: bool = True) -> None:
         token = self._token()
@@ -723,11 +714,6 @@ class P123Client:
                 out.extend(await self._walk_share(share_key, code, _as_int(entry.id, 0), child_rel))
         return out
 
-    async def list_share_recursive(self, share_key: str, code: str = "",
-                                   parent_id: int | str = 0) -> list[FileEntry]:
-        """递归列分享全部条目（文件夹+文件平铺）。"""
-        walked = await self._walk_share(share_key, code, _as_int(parent_id, 0))
-        return [entry for entry, _ in walked]
 
     # -- 转存 -------------------------------------------------------------
     async def _instant_transfer(self, entry: FileEntry, target_id: int) -> bool:
@@ -864,4 +850,3 @@ class P123Client:
                                  needs_login=exc.kind == "auth", needs_manual=exc.kind == "manual")
 
 
-Pan123Client = P123Client

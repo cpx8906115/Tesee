@@ -147,19 +147,6 @@ def canonical_guid(value: Any) -> str:
     return text
 
 
-def _guid_forms(value: Any) -> list[str]:
-    """同一 GUID 的目录名候选形态（无连字符/带连字符/原样/大小写）。"""
-    canon = canonical_guid(value)
-    forms: list[str] = []
-    if canon:
-        forms.append(canon)
-        if re.fullmatch(r"[0-9a-f]{32}", canon):
-            forms.append(str(uuid.UUID(hex=canon)))
-            forms.append(canon.upper())
-    raw = str(value or "").strip()
-    if raw and raw not in forms:
-        forms.append(raw)
-    return forms
 
 
 def _parse_json_blob(value: Any) -> dict:

@@ -153,7 +153,9 @@
       .then(function (data) {
         var items = data.items || [];
         total = Number(data.total) || total;
-        items.forEach(function (item) { grid.appendChild(buildCard(item)); });
+        var frag = document.createDocumentFragment();
+        items.forEach(function (item) { frag.appendChild(buildCard(item)); });
+        grid.appendChild(frag);
         start += items.length;
         if (!items.length || start >= total) {
           done = true;
@@ -161,6 +163,13 @@
           setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
         } else {
           setStatus(progressText());
+          // 追加后哨兵仍在预取距离内时链式续载（IO 未必再触发）
+          var rect = sentinel.getBoundingClientRect();
+          if (rect.top < window.innerHeight + 1200) {
+            loading = false;
+            load();
+            return;
+          }
         }
       })
       .catch(function () {
@@ -170,7 +179,7 @@
   }
   var observer = new IntersectionObserver(function (entries) {
     if (entries.some(function (e) { return e.isIntersecting; })) load();
-  }, { rootMargin: "600px 0px" });
+  }, { rootMargin: "1200px 0px" });
   if (done) {
     setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
   } else {
