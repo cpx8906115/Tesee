@@ -26,7 +26,7 @@ from app.main import create_app  # noqa: E402
 from app.settings_center import verify_password  # noqa: E402
 
 PASSWORD = "password123"
-STATIC_VERSION = "20261211-10"
+STATIC_VERSION = "20261211-12"
 TICKS = 10_000_000
 
 
@@ -58,7 +58,7 @@ def make_library(app, name: str = "电影", path: str = "/media/电影",
         {"name": name, "path": path, "lib_type": lib_type}))
 
 
-def make_user(app, name: str = "alice", password: str = "secret123") -> int:
+def make_user(app, name: str = "davide", password: str = "secret123") -> int:
     from app.settings_center import hash_password
 
     return int(app.state.db.ms_create_user(
@@ -255,18 +255,18 @@ def test_media_library_crud(app, client):
 def test_media_user_crud_and_password(app, client):
     resp = client.post(
         "/settings/media-server/users",
-        data={"name": "alice", "password": "secret123"},
+        data={"name": "davide", "password": "secret123"},
         follow_redirects=False)
     assert resp.status_code == 303
     users = app.state.db.ms_list_users()
     assert len(users) == 1
     user = users[0]
-    assert user["name"] == "alice"
+    assert user["name"] == "davide"
     assert verify_password("secret123", user["password_hash"])
     assert not verify_password("wrong-pass", user["password_hash"])
 
     html = client.get("/media-server").text
-    assert "alice" in html
+    assert "davide" in html
     assert "secret123" not in html
     assert user["password_hash"] not in html  # 页面不回显哈希
 
@@ -429,7 +429,7 @@ def test_emby_import_runs_in_background(app, client, tmp_path):
         "/settings/media-server/import",
         data={"emby_db_path": str(emby_db),
               "metadata_dir": str(tmp_path / "metadata"),
-              "target_user": "alice"},
+              "target_user": "davide"},
         follow_redirects=False)
     assert resp.status_code == 303
     assert "err=" not in resp.headers["location"]
@@ -442,7 +442,7 @@ def test_emby_import_runs_in_background(app, client, tmp_path):
         time.sleep(0.1)
     assert status.get("has_report") is True
     assert fake.import_calls and fake.import_calls[0]["dry_run"] is False
-    assert fake.import_calls[0]["target_user"] == "alice"
+    assert fake.import_calls[0]["target_user"] == "davide"
     html = client.get("/media-server").text
     assert "导入结果报告" in html
     assert "导入的用户无密码" in html

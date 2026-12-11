@@ -103,11 +103,11 @@ def test_system_status_endpoint_and_dashboard(tmp_path):
 
 def test_known_stopped_overrides_stale_unhealthy():
     from app.system_status import _container_view
-    summary = {"Names": ["/下载整理工具-v3"], "State": "exited", "Id": "x"}
-    inspect = {"Name": "/下载整理工具-v3",
+    summary = {"Names": ["/moviepilot-v3"], "State": "exited", "Id": "x"}
+    inspect = {"Name": "/moviepilot-v3",
                "State": {"Status": "exited", "Health": {"Status": "unhealthy"}},
                "HostConfig": {}}
-    view = _container_view(summary, inspect, 6, {"下载整理工具-v3"})
+    view = _container_view(summary, inspect, 6, {"moviepilot-v3"})
     assert view["level"] == "ok"
     view2 = _container_view(summary, inspect, 6, set())
     assert view2["level"] == "error"

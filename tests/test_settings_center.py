@@ -268,7 +268,7 @@ def test_playback_save_roundtrip(app, client):
     assert settings.get("ua_fixed") == "FixedUA"
     assert settings.get("drive_min_interval_sec") == "0.5"
     # 运行时缓存时长同步（与旧播放设置保存一致）
-    assert app.state.redia.url_cache.default_expire == 900
+    assert app.state.playback.url_cache.default_expire == 900
 
 
 def test_system_save_roundtrip(app, client):
@@ -383,23 +383,23 @@ def test_subs_gate_semantics_unchanged(app, client):
 
 def test_security_change_username_and_password(app, client):
     bad = client.post("/settings/security", data={
-        "new_username": "alice", "current_password": "wrong-pass",
+        "new_username": "davide", "current_password": "wrong-pass",
     }, follow_redirects=False)
     assert "err=" in bad.headers["location"]
     assert app.state.settings.get("web_username") == "admin"
 
     ok = client.post("/settings/security", data={
-        "new_username": "alice", "current_password": PASSWORD,
+        "new_username": "davide", "current_password": PASSWORD,
         "new_password": "newpass456", "confirm_password": "newpass456",
     }, follow_redirects=False)
     assert ok.status_code == 303
     assert "err=" not in ok.headers["location"]
-    assert app.state.settings.get("web_username") == "alice"
+    assert app.state.settings.get("web_username") == "davide"
 
     client.post("/logout", follow_redirects=False)
     fresh = TestClient(app)
     login = fresh.post("/login", data={
-        "username": "alice", "password": "newpass456", "next": "/",
+        "username": "davide", "password": "newpass456", "next": "/",
     }, follow_redirects=False)
     assert login.status_code == 303
     assert fresh.get("/settings").status_code == 200

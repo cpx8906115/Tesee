@@ -389,14 +389,14 @@ def test_maybe_probe_media_streams_due_logic(ms_runtime):
 def emby(ms_runtime, tmp_path):
     scan_sample_libraries(ms_runtime, tmp_path)
     admin = ms_runtime.db.ms_create_user({
-        "name": "alice", "password": "secret123", "is_admin": 1})
+        "name": "davide", "password": "secret123", "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime, admin
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "alice", "Pw": "secret123"})
+                       json={"Username": "davide", "Pw": "secret123"})
     assert resp.status_code == 200, resp.text
     return resp.json()["AccessToken"]
 

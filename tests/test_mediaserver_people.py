@@ -70,14 +70,14 @@ def people_env(ms_runtime, tmp_path, fake_meta):
     _seed_people(fake_meta)
     scan_sample_libraries(ms_runtime, tmp_path)
     ms_runtime.db.ms_create_user({
-        "name": "alice", "password": PASSWORD, "is_admin": 1})
+        "name": "davide", "password": PASSWORD, "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "alice", "Pw": PASSWORD})
+                       json={"Username": "davide", "Pw": PASSWORD})
     assert resp.status_code == 200, resp.text
     return {"X-Emby-Token": resp.json()["AccessToken"]}
 

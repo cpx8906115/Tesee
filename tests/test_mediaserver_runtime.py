@@ -7,9 +7,9 @@ import socket
 import httpx
 
 from app.mediaserver import build_runtime
-from app.redia.cache import DirectUrlCache
-from app.redia.playback import mappings_json_for_db, resolve_source_direct_url
-from tests.redia_helpers import FakeDrive
+from app.playback.cache import DirectUrlCache
+from app.playback.resolve import mappings_json_for_db, resolve_source_direct_url
+from tests.playback_helpers import FakeDrive
 from tests.test_mediaserver_helpers import (  # noqa: F401
     fake_meta,
     ms_db,

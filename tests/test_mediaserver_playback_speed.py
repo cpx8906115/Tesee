@@ -11,11 +11,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.mediaserver.emby_api import make_emby_app
-from app.redia.cache import DirectUrlCache, cache_key
-from app.redia.drives.base import DirectUrl, DriveEntry, DriveError, FileRef
-from app.redia.drives.guangya_drive import GuangyaDrive
-from app.redia.drives.p115_drive import P115Drive
-from app.redia.playback import resolve_source_direct_url
+from app.playback.cache import DirectUrlCache, cache_key
+from app.playback.drives.base import DirectUrl, DriveEntry, DriveError, FileRef
+from app.playback.drives.guangya_drive import GuangyaDrive
+from app.playback.drives.p115_drive import P115Drive
+from app.playback.resolve import resolve_source_direct_url
 from tests.test_mediaserver_helpers import (  # noqa: F401
     fake_image_downloader,
     fake_meta,
@@ -86,15 +86,15 @@ def _make_episodes(runtime, tmp_path, count=3):
 def test_cache_ttl_unknown_defaults_20min_and_caps_30min(ms_db):
     cache = DirectUrlCache(ms_db, default_expire=1800)
     cache.set("guangya", "a.mkv", "UA", DirectUrl(url="https://cdn/a"))
-    row = ms_db.redia_cache_get(cache_key("guangya", "a.mkv", "UA"))
+    row = ms_db.url_cache_get(cache_key("guangya", "a.mkv", "UA"))
     assert 1100 < float(row["expires_at"]) - time.time() <= 1200
     cache.set("guangya", "b.mkv", "UA",
               DirectUrl(url="https://cdn/b", ttl_seconds=99999))
-    row = ms_db.redia_cache_get(cache_key("guangya", "b.mkv", "UA"))
+    row = ms_db.url_cache_get(cache_key("guangya", "b.mkv", "UA"))
     assert float(row["expires_at"]) - time.time() <= 1800
     cache.set("guangya", "c.mkv", "UA",
               DirectUrl(url="https://cdn/c", ttl_seconds=60))
-    row = ms_db.redia_cache_get(cache_key("guangya", "c.mkv", "UA"))
+    row = ms_db.url_cache_get(cache_key("guangya", "c.mkv", "UA"))
     assert 0 < float(row["expires_at"]) - time.time() <= 60
 
 
@@ -177,7 +177,7 @@ async def test_guangya_second_stream_within_ttl_zero_calls(
     # 缓存过期后重新解析
     key = cache_key("guangya", "media/剧集/测试剧/Season 1/E01.mkv", "TestUA")
     ms_runtime.db.execute(
-        "UPDATE redia_url_cache SET expires_at=? WHERE cache_key=?",
+        "UPDATE url_cache SET expires_at=? WHERE cache_key=?",
         (time.time() - 1, key))
     third = await ms_runtime.resolve_stream(ep1, "TestUA")
     assert third.kind == "redirect"
@@ -203,10 +203,10 @@ def test_playback_info_not_blocked_by_slow_probe(ms_runtime, tmp_path):
     ms_runtime.ffprobe_path = "/usr/bin/ffprobe"
 
     admin = ms_runtime.db.ms_create_user({
-        "name": "alice", "password": "secret123", "is_admin": 1})
+        "name": "davide", "password": "secret123", "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         auth = client.post("/Users/AuthenticateByName",
-                           json={"Username": "alice", "Pw": "secret123"})
+                           json={"Username": "davide", "Pw": "secret123"})
         token = auth.json()["AccessToken"]
         start = time.monotonic()
         resp = client.post(f"/Items/{ep_id}/PlaybackInfo", json={},

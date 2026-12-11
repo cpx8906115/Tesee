@@ -37,8 +37,8 @@ from app.p115_archive import (
     scan_candidates_api,
 )
 from app.recognize import Recognition
-from app.redia.drives.base import DirectUrl, FileRef
-from app.redia.playback import resolve_source_direct_url
+from app.playback.drives.base import DirectUrl, FileRef
+from app.playback.resolve import resolve_source_direct_url
 from app.tesee.clients.common import FileEntry
 from app.tmdb import TMDBMatch
 
@@ -566,7 +566,7 @@ class FakeCache:
         self.keys: list[tuple] = []
 
     async def get_or_fetch(self, drive, cloud_path, ua, fetch,
-                           timeout=None):
+                           timeout=None, prefetch=False):
         self.keys.append((drive, cloud_path))
         result = await fetch()
         return result.url, False

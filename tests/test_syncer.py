@@ -461,7 +461,7 @@ def test_archive_triggers_sync_and_skips_existing_strm(tmp_path):
 # 沿用 既有归档工具 现成 STRM 树（内容判定）
 # ---------------------------------------------------------------------------
 
-def test_既有归档工具_existing_strm_tree_reused(tmp_path):
+def test_symedia_existing_strm_tree_reused(tmp_path):
     """预置内容正确的 STRM 树 → 全部沿用：created=0、updated=0、mtime 不变。"""
     db = _make_db(tmp_path)
     media = tmp_path / "media"
@@ -492,7 +492,7 @@ def test_既有归档工具_existing_strm_tree_reused(tmp_path):
         assert p.read_bytes() == before[p][1]
 
 
-def test_既有归档工具_strm_old_path_updated(tmp_path):
+def test_symedia_strm_old_path_updated(tmp_path):
     """镜像 STRM 内容指向旧路径（已不存在）→ 更新为当前源路径，不算孤儿删除。"""
     db = _make_db(tmp_path)
     media = tmp_path / "media"

@@ -12,8 +12,8 @@ from app.clients import p115 as p115_module
 from app.clients.p115 import PRIORITY_BATCH as SYNC_BATCH
 from app.clients.p115 import PRIORITY_PLAYBACK as SYNC_PLAYBACK
 from app.clients.p115 import P115Client as SyncP115Client
-from app.redia.cache import DirectUrlCache
-from app.redia.drives.base import DirectUrl, SerialThrottle
+from app.playback.cache import DirectUrlCache
+from app.playback.drives.base import DirectUrl, SerialThrottle
 from app.tesee.clients.common import (
     PRIORITY_BATCH,
     PRIORITY_PLAYBACK,
@@ -403,8 +403,8 @@ def test_cache_prefetch_and_stream_join_single_flight(tmp_path):
 def test_resolve_source_prefetch_stream_same_cache_key(tmp_path):
     """预解析与 stream 经 resolve_source_direct_url 同键合并（fetch 只跑一次）。"""
     from app.db import Database
-    from app.redia.drives.base import FileRef
-    from app.redia.playback import resolve_source_direct_url
+    from app.playback.drives.base import FileRef
+    from app.playback.resolve import resolve_source_direct_url
 
     db = Database(str(tmp_path / "t.db"))
     cache = DirectUrlCache(db)

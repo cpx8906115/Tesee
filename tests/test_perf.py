@@ -240,7 +240,7 @@ async def test_docker_inspect_cache():
 def test_static_immutable_cache_and_gzip(tmp_path):
     app = _make_app(tmp_path)
     with TestClient(app, raise_server_exceptions=False) as client:
-        resp = client.get("/static/app.css?v=20261211-10",
+        resp = client.get("/static/app.css?v=20261211-12",
                           headers={"Accept-Encoding": "gzip"})
         assert resp.status_code == 200
         cache_control = resp.headers.get("cache-control", "")
@@ -259,9 +259,9 @@ def test_static_immutable_cache_and_gzip(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_startup_delay_defers_background(tmp_path):
-    app = create_app(tmp_path / "data", start_watcher=False, startup_delay=0.3)
+    app = create_app(tmp_path / "data", start_watcher=False, startup_delay=3.0)
     with TestClient(app, raise_server_exceptions=False) as client:
         assert client.get("/healthz").status_code == 200
         assert app.state.background_started is False
-        time.sleep(0.6)
+        time.sleep(3.6)
         assert app.state.background_started is True

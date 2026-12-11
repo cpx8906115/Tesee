@@ -52,10 +52,13 @@ def test_subs_settings_page_renders(client):
     # 保存表单与关键字段（键名不变）
     assert 'action="/settings/subs"' in html
     for field in ("auto_unlock", "unlock_daily_max", "unlock_max_per_run",
-                  "daily_briefing_time", "checkin_time", "checkin_enabled",
+                  "daily_briefing_time", "checkin_enabled",
                   "p115_checkin_enabled", "subs_interval_minutes",
                   "candidate_score_weight_size"):
         assert f'name="{field}"' in html, field
+    # 签到时间入口在签到页，不在设置页：此处只留指引链接
+    assert 'name="checkin_time"' not in html
+    assert 'href="/tesee/checkins#checkin-time"' in html
     # 立即触发按钮
     for action in ("/tesee/jobs/subs/run", "/tesee/jobs/checkin/run",
                    "/tesee/jobs/briefing/run"):
@@ -93,9 +96,12 @@ def test_pt_settings_page_renders(client):
     assert 'href="/pt/settings"' in html
     for action in ("/settings/pt/save", "/settings/pt/sites/save"):
         assert f'action="{action}"' in html, action
-    for field in ("pt_enabled", "pt_checkin_enabled", "pt_checkin_time",
+    for field in ("pt_enabled", "pt_checkin_enabled",
                   "pt_min_seeders", "pt_max_per_run"):
         assert f'name="{field}"' in html, field
+    # PT 签到时间唯一编辑入口在签到页：PT 设置只读回显 + 指引链接
+    assert 'name="pt_checkin_time"' not in html
+    assert 'href="/tesee/checkins#pt-checkin-time"' in html
 
 
 def test_pt_save_redirects_to_new_page(app, client):

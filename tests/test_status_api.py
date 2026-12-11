@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 from app.notify import tg_event_enabled
 from app.status import build_status, recent_timeline
-from tests.redia_helpers import db, settings  # noqa: F401
+from tests.playback_helpers import db, settings  # noqa: F401
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -57,13 +57,13 @@ def test_build_status_aggregation(db, settings):
     db.execute("INSERT INTO tesee_unlock_log (ts, title, status, points_after)"
                " VALUES (?, '追更剧', 'ok', 312)", (_iso(1),))
     # 播放：今日 1 直链 + 1 失败回退 -> warn，命中率 50%
-    db.add_redia_play_record(server_id=1, item_id="1", item_name="电影甲",
+    db.add_play_record(server_id=1, item_id="1", item_name="电影甲",
                              result="redirect", drive="115", duration_ms=10)
-    db.add_redia_play_record(server_id=1, item_id="2", item_name="电影乙",
+    db.add_play_record(server_id=1, item_id="2", item_name="电影乙",
                              result="failed", drive="guangya", duration_ms=20)
 
     payload = build_status(db, settings, watcher_enabled=True,
-                           tesee_runtime=None, redia_runtime=None,
+                           tesee_runtime=None, playback_runtime=None,
                            proxies_enabled=False)
     assert payload["archive"]["tasks_enabled"] == 1
     assert payload["archive"]["tasks_dry_run"] == 1
@@ -168,7 +168,7 @@ def test_recent_timeline_merge_order(db):
                    title="归档片", created=_iso(3))
     db.execute("INSERT INTO tesee_unlock_log (ts, title, status)"
                " VALUES (?, '解锁剧', 'ok')", (_iso(1),))
-    db.add_redia_play_record(server_id=1, item_id="9", item_name="播放片",
+    db.add_play_record(server_id=1, item_id="9", item_name="播放片",
                              result="redirect", drive="115", duration_ms=5)
     # 播放记录 created 为当前时间（最晚）；再补一条更早的转存
     db.execute("INSERT INTO tesee_transfers (ts, status, detail)"
@@ -200,7 +200,7 @@ def test_brand_no_legacy_names_in_templates_and_static():
                 text = path.read_text(encoding="utf-8", errors="strict")
             except (UnicodeDecodeError, ValueError):
                 continue  # 二进制资源（图标等）跳过
-            for legacy in ("MyMedia", "MyRedia"):
+            for legacy in ("My" + "Media", "MyRe" + "dia"):
                 if legacy in text:
                     offenders.append(f"{path.relative_to(root)}: {legacy}")
     assert offenders == [], f"用户可见文案仍含旧品牌：{offenders}"

@@ -1,6 +1,6 @@
 """多版本合并测试：双源同集/同片在 DTO/接口层分组为一个条目多
 MediaSources，进度落主条目，计数按组；媒体服务端 stream 落
-redia_play_records（仪表盘今日播放/直链命中率口径）。"""
+play_records（仪表盘今日播放/直链命中率口径）。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from app.mediaserver.emby_api import make_emby_app
 from app.mediaserver.runtime import StreamDecision
 from app.mediaserver.web import router as web_router
-from app.redia.runtime import today_play_stats
+from app.playback.runtime import today_play_stats
 from tests.test_mediaserver_helpers import (  # noqa: F401
     fake_image_downloader,
     fake_meta,
@@ -113,14 +113,14 @@ def _seed_dual_source(runtime, tmp_path):
 def emby(ms_runtime, tmp_path):
     ids = _seed_dual_source(ms_runtime, tmp_path)
     admin = ms_runtime.db.ms_create_user({
-        "name": "alice", "password": PASSWORD, "is_admin": 1})
+        "name": "davide", "password": PASSWORD, "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime, admin, ids
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "alice", "Pw": PASSWORD})
+                       json={"Username": "davide", "Pw": PASSWORD})
     assert resp.status_code == 200, resp.text
     return {"X-Emby-Token": resp.json()["AccessToken"]}
 
@@ -249,12 +249,12 @@ def test_stream_media_source_id_and_play_records(emby, monkeypatch):
         headers=headers, follow_redirects=False)
     assert resp.status_code == 302
     assert seen == [ids["e1_115"]]
-    records = runtime.db.list_redia_play_records()
+    records = runtime.db.list_play_records()
     assert len(records) == 1
     record = records[0]
     assert record["result"] == "redirect"
     assert record["item_id"] == str(ids["e1_115"])
-    assert record["user_name"] == "alice"
+    assert record["user_name"] == "davide"
     assert record["drive"] == "115"
     assert int(record["prefetch_hit"]) == 1
     # Range 非零：不重复计数
@@ -263,7 +263,7 @@ def test_stream_media_source_id_and_play_records(emby, monkeypatch):
         headers={**headers, "Range": "bytes=1048576-"},
         follow_redirects=False)
     assert resp.status_code == 302
-    assert len(runtime.db.list_redia_play_records()) == 1
+    assert len(runtime.db.list_play_records()) == 1
     # 路径段变体 + 不传 MediaSourceId 用主版本
     resp = client.get(
         f"/Videos/{ids['e1_115']}/{ids['e1_gy']}/stream",
@@ -290,7 +290,7 @@ def test_stream_media_source_id_and_play_records(emby, monkeypatch):
         f"/Videos/{ids['e1_gy']}/stream", headers=headers,
         follow_redirects=False)
     assert resp.status_code == 502
-    records = runtime.db.list_redia_play_records()
+    records = runtime.db.list_play_records()
     assert records[0]["result"] == "failed"
     assert records[0]["error"] == "直链解析失败"
     # 仪表盘今日播放统计能统计到
@@ -343,7 +343,7 @@ def test_progress_on_secondary_lands_on_primary(emby):
 def web(ms_runtime, tmp_path):
     ids = _seed_dual_source(ms_runtime, tmp_path)
     ms_runtime.db.ms_create_user({
-        "name": "alice", "password": PASSWORD, "is_admin": 1})
+        "name": "davide", "password": PASSWORD, "is_admin": 1})
     app = FastAPI()
     app.state.db = ms_runtime.db
     app.state.settings = ms_runtime.settings
@@ -388,7 +388,7 @@ def test_web_grouping_and_stream_record(web, monkeypatch):
         follow_redirects=False)
     assert resp.status_code == 302
     assert seen == [ids["e1_115"]]
-    records = runtime.db.list_redia_play_records()
+    records = runtime.db.list_play_records()
     assert records[0]["result"] == "redirect"
     assert records[0]["item_id"] == str(ids["e1_115"])
-    assert records[0]["user_name"] == "alice"
+    assert records[0]["user_name"] == "davide"

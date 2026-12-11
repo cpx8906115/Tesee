@@ -462,13 +462,16 @@ def test_checkin_engine_success_and_same_day_dedup(app, client):
     summary2 = asyncio.run(engine.run_once())
     assert fake.calls == 1
     assert summary2["ok"] == 1 and summary2["details"][0]["skipped"] is True
-    # force 可重跑（脚本已耗尽 → failed 后重试一次仍 failed，记录被覆盖为 failed）
+    # 当日成功即停：force 也不重跑，成功记录不被覆盖
     summary3 = asyncio.run(engine.run_once(force=True))
-    assert fake.calls == 3
-    assert summary3["failed"] == 1
+    assert fake.calls == 1
+    assert summary3["ok"] == 1 and summary3["failed"] == 0
+    assert pt_models.get_checkin(app.state.db, sid)["status"] == "ok"
 
 
 def test_checkin_engine_retry_once_then_ok(app, client):
+    from datetime import datetime, timedelta
+
     sid = _make_site(app)
     fake = FakeCheckinClient([
         PTError("站点网络请求失败"),
@@ -476,9 +479,42 @@ def test_checkin_engine_retry_once_then_ok(app, client):
          "streak_days": 6, "message": "今日已签到"}])
     engine = _checkin_engine(app, fake)
     summary = asyncio.run(engine.run_once())
-    assert fake.calls == 2  # 失败重试一次
-    assert summary["already"] == 1 and summary["failed"] == 0
+    assert fake.calls == 1  # 真失败不立即重试，间隔 ≥30 分钟
+    assert summary["failed"] == 1
+    row = pt_models.get_checkin(app.state.db, sid)
+    assert row["status"] == "failed" and row["attempts"] == 1
+    # 间隔未到：第二轮跳过，不发请求
+    summary2 = asyncio.run(engine.run_once(force=True))
+    assert fake.calls == 1
+    assert summary2["details"][0]["skipped"] is True
+    # 间隔已到：重试成功（already）
+    old = (datetime.now() - timedelta(minutes=31)).isoformat()
+    app.state.db.execute(
+        "UPDATE pt_checkins SET checked_at=? WHERE site_id=?", (old, sid))
+    summary3 = asyncio.run(engine.run_once())
+    assert fake.calls == 2
+    assert summary3["already"] == 1 and summary3["failed"] == 0
     assert pt_models.get_checkin(app.state.db, sid)["status"] == "already"
+
+
+def test_checkin_engine_failure_daily_cap(app, client):
+    from datetime import datetime, timedelta
+
+    sid = _make_site(app)
+    fake = FakeCheckinClient([])  # 脚本耗尽后恒 failed
+    engine = _checkin_engine(app, fake)
+    for _ in range(3):
+        asyncio.run(engine.run_once())
+        old = (datetime.now() - timedelta(minutes=31)).isoformat()
+        app.state.db.execute(
+            "UPDATE pt_checkins SET checked_at=? WHERE site_id=?", (old, sid))
+    assert fake.calls == 3
+    # 当日已达 3 次上限：不再请求站点
+    summary = asyncio.run(engine.run_once(force=True))
+    assert fake.calls == 3
+    assert summary["details"][0]["skipped"] is True
+    assert "明日再试" in summary["details"][0]["message"]
+    assert pt_models.get_checkin(app.state.db, sid)["attempts"] == 3
 
 
 def test_checkin_engine_needs_login_notifies(app, client, monkeypatch):
@@ -537,12 +573,12 @@ def test_scheduler_pt_checkin_next_run(app):
                       pt_checkin_engine=_checkin_engine(app, FakeCheckinClient([])))
     after = datetime(2026, 12, 11, 6, 0, 0)
     nxt = sched._next_pt_checkin(after)
-    # 未设置时间：07:xx 随机分钟（确定性），且在当天 7 点档
-    assert nxt.date() == after.date() and nxt.hour == 7 and 3 <= nxt.minute <= 57
-    assert sched._next_pt_checkin(after) == nxt  # 同日计算稳定
+    # 未设置时间：明确默认 07:30（不再随机分钟）
+    assert nxt == datetime(2026, 12, 11, 7, 30)
+    assert sched._next_pt_checkin(after) == nxt  # 计算稳定
     # 已过今日时刻 → 次日
     nxt2 = sched._next_pt_checkin(datetime(2026, 12, 11, 23, 0, 0))
-    assert nxt2.date().isoformat() == "2026-12-12" and nxt2.hour == 7
+    assert nxt2 == datetime(2026, 12, 12, 7, 30)
     # 显式设置时间 → 精确执行
     from app.mp.common import sset
 

@@ -77,13 +77,15 @@ def _jwt(uid=4242):
 
 
 class MockRe0Server:
-    def __init__(self, *, accept_proof=True, password=FAKE_PASSWORD):
+    def __init__(self, *, accept_proof=True, password=FAKE_PASSWORD,
+                 resources_500=False):
         self.sessions = {}
         self.handshakes = 0
         self.points = 4032
         self.checked_in = False
         self.accept_proof = accept_proof
         self.password = password
+        self.resources_500 = resources_500
         self.challenge = {
             "algorithm_version": "ap-v1",
             "challenge_id": "chal-0001",
@@ -225,6 +227,11 @@ class MockRe0Server:
             })
 
         if path == "/api/customer/resources":
+            if self.resources_500:
+                # 线上现状：解密层之后恒 500 INTERNAL_ERROR
+                return self._signed_response(session, path, {
+                    "success": False, "code": "INTERNAL_ERROR",
+                    "message": "服务器内部错误"}, status=500)
             # query 参数是加密载荷：无 query → 400 缺少查询参数；
             # query 解密失败 → 400 数据解密失败（与线上行为一致）
             params = request.url.params
@@ -400,7 +407,7 @@ def test_re0_client_flow_login_search_unlock_checkin():
         assert unlocked.points_after == 4032
 
         checkin = await client.checkin()
-        assert checkin == {"points": 8, "message": "签到成功", "total": 4040, "already": False}
+        assert checkin == {"ok": True, "points": 8, "message": "签到成功", "total": 4040, "already": False}
         again = await client.checkin()
         assert again["already"] is True and again["points"] == 0
 
@@ -424,6 +431,24 @@ def test_re0_movie_search_falls_back_to_keyword_resources():
             tmdb_id="1003596", media_type="movie", title="复仇者联盟5")
         assert [c.slug for c in candidates] == ["avengers5-115"]
         assert candidates[0].tmdb_id == "1003596"
+
+    asyncio.run(_run())
+
+
+def test_re0_title_only_search_degrades_on_resources_500():
+    """无 tmdb 的纯标题搜索：/resources 上游 500 时降级为无候选，
+    不再向上抛 network 错误拖垮整轮订阅检查（2026-12-11 上游
+    INTERNAL_ERROR 实测）。"""
+    async def _run():
+        server = MockRe0Server(resources_500=True)
+        client = server.client(_settings())
+        await client.login()
+        candidates = await client.search_candidates(title="复仇者联盟5", media_type="movie")
+        assert candidates == []
+        # tmdb 分支同样降级（playlist 空 + resources 500）
+        candidates = await client.search_candidates(
+            tmdb_id="1003596", media_type="movie", title="复仇者联盟5")
+        assert candidates == []
 
     asyncio.run(_run())
 

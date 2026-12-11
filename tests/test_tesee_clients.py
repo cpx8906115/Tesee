@@ -138,7 +138,7 @@ def jying_handler(state: dict):
             assert body.get("pool_id") == 7
             return json_resp({"status": "success", "points": 3})
         if path == "/api/app/profile/":
-            return json_resp({"status": "success", "user": {"username": "alice", "points": 108}})
+            return json_resp({"status": "success", "user": {"username": "davide", "points": 108}})
         return json_resp({"status": "error", "message": f"unexpected {path}"}, status=404)
 
     return handler
@@ -557,7 +557,7 @@ def p123_handler(state: dict):
             auth = request.headers.get("authorization", "")
             if state.get("force_401") and auth != "Bearer new.token.here":
                 return json_resp({"code": 401, "message": "token invalid"})
-            return json_resp({"code": 0, "data": {"Nickname": "alice"}})
+            return json_resp({"code": 0, "data": {"Nickname": "davide"}})
         if path == "/b/api/file/list/new":
             parent = params.get("parentFileId", "0")
             if parent == "0":
