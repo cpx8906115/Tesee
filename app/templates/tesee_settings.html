@@ -28,11 +28,11 @@
   <div class="form-grid">
     <label>订阅轮询间隔（分钟）<input name="subs_interval_minutes" type="number" min="1" value="{{ s.subs_interval_minutes }}"></label>
     <label>雷达轮询间隔（分钟）<input name="radar_interval_minutes" type="number" min="1" value="{{ s.radar_interval_minutes }}"></label>
-    <label>每日签到时刻（HH:MM）<input name="checkin_time" value="{{ s.checkin_time }}" placeholder="06:13"></label>
     <label class="check"><input type="checkbox" name="checkin_enabled" value="1" {% if s.checkin_enabled %}checked{% endif %}> 每日自动签到</label>
     <label>每日简报时刻（HH:MM）<input name="daily_briefing_time" value="{{ s.daily_briefing_time }}" placeholder="09:00"></label>
     <label class="check"><input type="checkbox" name="tesee_scheduler_enabled" value="1" {% if s.tesee_scheduler_enabled %}checked{% endif %}> 启动时自动运行追更调度（重启后生效）</label>
   </div>
+  <p class="hint">每日签到时间（云盘源当前 {{ s.checkin_time }}、PT 与云盘源各自独立）在<a href="/tesee/checkins#checkin-time">签到页</a>设置，保存后约 30 秒内生效。</p>
   <div class="btn-row">
     <form method="post" action="/tesee/jobs/subs/run" class="js-scan"><button class="btn btn-sm" type="submit">立即轮询订阅</button></form>
     <form method="post" action="/tesee/jobs/radar/run" class="js-scan"><button class="btn btn-sm" type="submit">立即雷达扫描</button></form>

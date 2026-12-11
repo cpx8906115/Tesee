@@ -1159,7 +1159,11 @@ class GuangyaClient:
         payload = await self._api_post("/cloudcollection/v1/create_task", body)
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         task_id = str(_first(data, "taskId", "task_id", "id", default="") or "")
-        return {"task_id": task_id, "status": "created", "status_text": "已创建",
+        # 与 115 offline_add 同口径：任务创建成功即 ok（落盘由
+        # 归档轮询核实）。只返回 status=created 会被转存引擎
+        # 误判失败并反复重试创建重复任务（实测）。
+        return {"ok": True, "task_id": task_id, "status": "ok",
+                "status_text": "已创建", "message": "云添加任务已创建",
                 "target_dir": target_text, "url": url, "name": resolved_name}
 
 

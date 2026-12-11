@@ -10,80 +10,41 @@
 <div class="card">
   <h2>今日</h2>
   <div class="record-list">
+    {% for s in cloud_sites %}
     <article class="record-card">
       <div class="task-card-head">
-        <span class="record-title">115</span>
-        <span class="task-pills">
-          {% if not p115_checkin_enabled %}<span class="pill pill-muted">已关闭</span>
-          {% elif p115_today and p115_today.ok %}<span class="pill pill-ok">今日已签到</span>
-          {% elif p115_today and "登录" in (p115_today.message or "") %}<span class="pill pill-err">登录失效</span>
-          {% elif p115_today %}<span class="pill pill-err">签到失败</span>
-          {% else %}<span class="pill pill-muted">今日未签到</span>{% endif %}
-        </span>
+        <span class="record-title">{{ s.label }}</span>
+        <span class="task-pills"><span class="pill {{ s.badge_cls }}">{{ s.badge }}</span></span>
       </div>
       <div class="record-meta">
-        {% if p115_today and p115_today.points %}<span class="meta-item">+{{ p115_today.points }} 枫叶</span>{% endif %}
-        {% if p115_today and p115_today.total %}<span class="meta-item">余额 {{ p115_today.total }} 枫叶</span>{% endif %}
-        {% if p115_today and p115_today.message %}<span class="meta-item wrap">{{ p115_today.message }}</span>{% endif %}
-        {% if not p115_checkin_enabled %}<span class="meta-item">在<a href="/tesee/subs/settings">追更设置</a>开启</span>{% endif %}
+        {% if s.today and s.today.points %}<span class="meta-item">+{{ s.today.points }} {{ s.points_unit }}</span>{% endif %}
+        {% if s.today and s.today.total %}<span class="meta-item">{{ s.total_label }} {{ s.today.total }}{% if s.site == "p115" %} 枫叶{% endif %}</span>{% endif %}
+        {% if s.today and s.today.message %}<span class="meta-item wrap">{{ s.today.message }}</span>{% endif %}
+        {% if s.hint %}<span class="meta-item"><a href="{{ s.hint_href }}">{{ s.hint }}</a></span>{% endif %}
       </div>
-      {% if p115_checkin_enabled %}
+      {% if s.can_run %}
       <div class="btn-row">
-        <form method="post" action="/tesee/checkins/p115" class="js-scan"><button class="btn btn-sm" type="submit">立即签到</button></form>
+        <form method="post" action="{{ s.run_action }}" class="js-scan"><button class="btn btn-sm" type="submit">立即签到</button></form>
       </div>
       {% endif %}
-    </article>
-    <article class="record-card">
-      <div class="task-card-head">
-        <span class="record-title">影巢</span>
-        <span class="task-pills">
-          {% if not re0_bound %}<span class="pill pill-muted">未绑定</span>
-          {% elif not re0_checkin_enabled %}<span class="pill pill-muted">已关闭</span>
-          {% elif re0_today and re0_today.ok %}<span class="pill pill-ok">今日已签到</span>
-          {% elif re0_today and "登录" in (re0_today.message or "") %}<span class="pill pill-err">登录失效</span>
-          {% elif re0_today %}<span class="pill pill-err">签到失败</span>
-          {% else %}<span class="pill pill-muted">今日未签到</span>{% endif %}
-        </span>
-      </div>
-      <div class="record-meta">
-        {% if re0_today and re0_today.points %}<span class="meta-item">+{{ re0_today.points }} 积分</span>{% endif %}
-        {% if re0_today and re0_today.total %}<span class="meta-item">总积分 {{ re0_today.total }}</span>{% endif %}
-        {% if re0_today and re0_today.message %}<span class="meta-item wrap">{{ re0_today.message }}</span>{% endif %}
-        {% if not re0_bound %}<span class="meta-item">在<a href="/tesee/subs/settings#re0">追更设置</a>绑定影巢账号</span>{% elif not re0_checkin_enabled %}<span class="meta-item">在<a href="/tesee/subs/settings#re0">追更设置</a>开启</span>{% endif %}
-      </div>
-      {% if re0_bound and re0_checkin_enabled %}
-      <div class="btn-row">
-        <form method="post" action="/tesee/checkins/re0" class="js-scan"><button class="btn btn-sm" type="submit">立即签到</button></form>
-      </div>
-      {% endif %}
-    </article>
-  </div>
-  {% if today_rows %}
-  <div class="record-list">
-    {% for c in today_rows %}
-    <article class="record-card">
-      <div class="task-card-head">
-        <span class="record-title">{{ site_labels.get(c.site, c.site) }}</span>
-        <span class="task-pills">{% if c.ok %}<span class="pill pill-ok">成功</span>{% else %}<span class="pill pill-err">失败</span>{% endif %}</span>
-      </div>
-      <div class="record-meta">
-        {% if c.points %}<span class="meta-item">+{{ c.points }} 分</span>{% endif %}
-        {% if c.total %}<span class="meta-item">总积分 {{ c.total }}</span>{% endif %}
-        {% if c.message %}<span class="meta-item wrap">{{ c.message }}</span>{% endif %}
-      </div>
     </article>
     {% endfor %}
   </div>
-  {% elif not p115_today %}
+  {% if not today_rows %}
   <p class="muted">今日尚未签到（每日 {{ checkin_time }} 自动签到，也可点右上角手动触发）。</p>
   {% endif %}
-  <dl class="detail-meta">
-    <div><dt>自动签到</dt><dd>{% if checkin_enabled %}<span class="pill pill-ok">已开启</span>{% else %}<span class="pill pill-muted">已关闭</span>{% endif %} 每日 {{ checkin_time }}（在<a href="/tesee/subs/settings">追更设置</a>调整）</dd></div>
-    {% if task %}
-    <div><dt>上次运行</dt><dd>{{ task.last_run|ts }}{% if task.message %} · {{ task.message }}{% endif %}</dd></div>
-    <div><dt>下次运行</dt><dd>{{ task.next_run|ts }}</dd></div>
-    {% endif %}
-  </dl>
+  <div class="checkin-auto" id="checkin-time">
+    <div class="task-card-head">
+      <span class="record-title">自动签到</span>
+      <span class="task-pills">{% if checkin_enabled %}<span class="pill pill-ok">已开启</span>{% else %}<span class="pill pill-muted">已关闭</span>{% endif %}</span>
+    </div>
+    <p class="muted">每日 {{ checkin_time }} 自动签到 · 下次运行 {{ checkin_next_run|ts }}{% if task and task.last_run %} · 上次运行 {{ task.last_run|ts }}{% if task.message %}（{{ task.message }}）{% endif %}{% endif %}</p>
+    <form method="post" action="/tesee/checkins/checkin-time" class="form time-inline-form">
+      <input type="time" name="checkin_time" value="{{ checkin_time }}" required aria-label="云盘签到时间">
+      <button class="btn btn-sm btn-primary" type="submit">保存</button>
+    </form>
+    <p class="hint">聚影 / 积分资源站 / 影巢 / 115 共用此时间；保存后约 30 秒内生效，改到今日已过时刻则次日签到，当日已签到的不会重复签。</p>
+  </div>
 </div>
 
 <div class="card">
@@ -116,33 +77,21 @@
     </article>
     {% endfor %}
   </div>
-  <p class="muted">每日自动签到{% if pt_checkin_enabled %}已开启{% else %}已关闭{% endif %}，站点管理在<a href="/pt/settings">PT 站点设置</a>。</p>
   {% else %}
   {{ empty_state("暂无 PT 站点", "在设置添加 PT 站点后，这里会显示每站的签到状态。", icon="check", small=true) }}
   {% endif %}
+  <div class="checkin-auto" id="pt-checkin-time">
+    <div class="task-card-head">
+      <span class="record-title">PT 自动签到</span>
+      <span class="task-pills">{% if pt_checkin_enabled %}<span class="pill pill-ok">已开启</span>{% else %}<span class="pill pill-muted">已关闭</span>{% endif %}</span>
+    </div>
+    <p class="muted">每日 {{ pt_checkin_time }} 自动签到 · 下次运行 {{ pt_next_run|ts }}{% if pt_task and pt_task.last_run %} · 上次运行 {{ pt_task.last_run|ts }}{% if pt_task.message %}（{{ pt_task.message }}）{% endif %}{% endif %}</p>
+    <form method="post" action="/tesee/checkins/pt-checkin-time" class="form time-inline-form">
+      <input type="time" name="pt_checkin_time" value="{{ pt_checkin_time }}" required aria-label="PT 签到时间">
+      <button class="btn btn-sm btn-primary" type="submit">保存</button>
+    </form>
+    <p class="hint">保存后约 30 秒内生效，改到今日已过时刻则次日签到，当日已签到的不会重复签。站点管理在<a href="/pt/settings">PT 站点设置</a>。</p>
+  </div>
 </div>
 
-<div class="card">
-  <h2>历史</h2>
-  {% if checkins %}
-  <div class="record-list">
-    {% for c in checkins %}
-    <article class="record-card">
-      <div class="task-card-head">
-        <span class="record-title">{{ site_labels.get(c.site, c.site) }}</span>
-        <span class="task-pills">{% if c.ok %}<span class="pill pill-ok">成功</span>{% else %}<span class="pill pill-err">失败</span>{% endif %}</span>
-      </div>
-      <div class="record-meta">
-        <span class="meta-item">{{ c.day or (c.ts|ts) }}</span>
-        {% if c.points %}<span class="meta-item">+{{ c.points }} {% if c.site == "p115" %}枫叶{% else %}分{% endif %}</span>{% endif %}
-        {% if c.total %}<span class="meta-item">{% if c.site == "p115" %}余额{% else %}总{% endif %} {{ c.total }}</span>{% endif %}
-        {% if c.message %}<span class="meta-item wrap">{{ c.message }}</span>{% endif %}
-      </div>
-    </article>
-    {% endfor %}
-  </div>
-  {% else %}
-  {{ empty_state("暂无签到记录", "每日签到执行后，积分变化会记录在这里。", icon="check", small=true) }}
-  {% endif %}
-</div>
 {% endblock %}

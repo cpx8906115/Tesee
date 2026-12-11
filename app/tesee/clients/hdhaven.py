@@ -1,7 +1,7 @@
 """HDHaven（积分资源站，hdhaven.com）OPENAPI 客户端。
 
 依据：~/workspace/goals/havencloud/hidden_files/research-hdhaven-api.md
-「OPENAPI 完整规格」（2026-12-07 经其自身客户端实测）。
+「OPENAPI 完整规格」（2026-12-07 经 HavenCloud 自身客户端实测）。
 
 鉴权：OAuth2 授权码 + PKCE(S256)。每个第三方应用有 APP_ID + App Key，
 用户令牌绑定签发应用。API 请求头：

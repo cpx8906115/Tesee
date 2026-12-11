@@ -12,8 +12,9 @@
       <label data-search="pt_savepath_tv 剧集保存路径">剧集保存路径（qB 侧）<input name="pt_savepath_tv" value="{{ pt_savepath_tv }}" placeholder="/downloads/tv"></label>
       <label data-search="pt_savepath_movie 电影保存路径">电影保存路径（qB 侧）<input name="pt_savepath_movie" value="{{ pt_savepath_movie }}" placeholder="/downloads/movies"></label>
       <label class="check" data-search="pt_checkin_enabled PT 每日签到"><input type="checkbox" name="pt_checkin_enabled" value="1" {% if pt_checkin_enabled %}checked{% endif %}> 每日自动签到</label>
-      <label data-search="pt_checkin_time PT 签到时间">签到时间（留空=早上 7 点随机分钟）<input name="pt_checkin_time" value="{{ pt_checkin_time }}" placeholder="07:30"></label>
+      <label data-search="pt_checkin_time PT 签到时间">PT 签到时间<input value="{{ pt_checkin_time }}" readonly></label>
     </div>
+    <p class="hint">PT 签到时间在<a href="/tesee/checkins#pt-checkin-time">签到页</a>修改（此处只读回显）。</p>
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存 PT 设置</button>
       <a class="btn btn-sm" href="/pt/search">站点搜索</a>
