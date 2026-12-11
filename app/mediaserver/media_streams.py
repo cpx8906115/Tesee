@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -68,8 +69,14 @@ def parse_filename_streams(item: dict) -> list[dict]:
 
     解析不到的字段不写；完全解析不到时返回 h264/aac 占位两流，
     与历史行为一致。DisplayTitle 供播放器直接展示（如 1080p HEVC）。
+    结果按文件名文本缓存（调用方会改写流字典，故返回副本）。
     """
-    text = _filename_text(item)
+    return [dict(s) for s in _parse_filename_streams_text(
+        _filename_text(item))]
+
+
+@lru_cache(maxsize=8192)
+def _parse_filename_streams_text(text: str) -> list[dict]:
     width = height = 0
     res_label = ""
     dim = re.search(r"(?<![0-9])(\d{3,4})x(\d{3,4})(?![0-9])", text)

@@ -51,6 +51,158 @@ def _list_cache_put(key: tuple, payload: Any) -> None:
     _list_cache[key] = (time.monotonic(), payload)
 
 
+# ---------------------------------------------------------------------------
+# 启动预热与跨重启快照（缓存初始化）：主应用预热时预建首屏列表响应，
+# 并可把已建响应导出落盘、重启时按条目代际校验后回填，避免首击冷建。
+# ---------------------------------------------------------------------------
+
+async def _await_warm(request: Request) -> None:
+    """首击有界等待：启动预热未完成时至多等 300ms，超时直接走正常路径。
+
+    预热事件由主应用 lifespan 挂在 app.state.warm_done_event；无事件
+    （独立挂载/测试）时立即返回。等待不取消预热本身。
+    """
+    event = getattr(request.app.state, "warm_done_event", None)
+    if event is None or event.is_set():
+        return
+    try:
+        await asyncio.wait_for(event.wait(), timeout=0.3)
+    except TimeoutError:
+        pass
+
+
+def _home_payload(db: Any, user_id: int | None) -> dict[str, Any]:
+    """媒体首页响应组装（libraries/resume/recent），处理器与预热共用。"""
+    libraries = []
+    for library in db.ms_list_libraries():
+        lid = int(library["id"])
+        libraries.append({
+            "id": lid,
+            "name": str(library.get("name") or ""),
+            "path": str(library.get("path") or ""),
+            "lib_type": str(library.get("lib_type") or "mixed"),
+            "item_count": db.ms_count_items(library_id=lid),
+            "top_count": db.ms_library_top_count(lid),
+            "poster_url": f"/media/api/libraries/{lid}/image",
+        })
+    resume = (
+        [_web_item(item) for item in db.ms_resume(
+            user_id, limit=20, grouped=True)]
+        if user_id else [])
+    recent_rows, recent_total, recent_versions = db.ms_recent_aggregated(
+        start=0, limit=24, user_id=user_id)
+    recent_media = _multi_media_map(db, recent_versions)
+    recent = [
+        _web_item(item, versions=recent_versions.get(int(item["id"])),
+                  db=db, media_map=recent_media)
+        for item in recent_rows]
+    return {"libraries": libraries, "resume": resume,
+            "recent": recent, "recent_total": recent_total}
+
+
+def _library_payload(db: Any, library: dict, *, start: int, limit: int,
+                     sort: str, search: str | None,
+                     type_filter: str, types: list | None,
+                     user_id: int | None) -> dict[str, Any]:
+    """单库列表响应组装，处理器与预热共用。"""
+    items, total, version_map = db.ms_query_items_grouped(
+        library_id=int(library["id"]), recursive=bool(search),
+        types=types, search=search, sort=sort, start=start, limit=limit,
+        user_id=user_id)
+    media_map = _multi_media_map(db, version_map)
+    return {
+        "library": {
+            "id": int(library["id"]),
+            "name": str(library.get("name") or ""),
+            "path": str(library.get("path") or ""),
+            "lib_type": str(library.get("lib_type") or "mixed"),
+        },
+        "items": [
+            _web_item(item, versions=version_map.get(int(item["id"])),
+                      db=db, media_map=media_map)
+            for item in items],
+        "total": total,
+        "start": start,
+        "limit": limit,
+    }
+
+
+def warm_list_cache(db: Any, user_id: int | None = None) -> dict[str, float]:
+    """预建首页与各库首屏列表响应并填入短时缓存（同步，调用方放线程池）。
+
+    返回各步耗时毫秒（供启动日志/预热报告）；单步失败跳过不中断。
+    """
+    timings: dict[str, float] = {}
+    generation = db.ms_items_generation()
+    started = time.monotonic()
+    try:
+        _list_cache_put(("home", user_id, generation),
+                        _home_payload(db, user_id))
+    except Exception:
+        logger.exception("媒体首页列表预热失败（不影响服务）")
+    timings["web_home_ms"] = round((time.monotonic() - started) * 1000, 1)
+    started = time.monotonic()
+    try:
+        for library in db.ms_list_libraries():
+            lid = int(library["id"])
+            key = ("library", lid, 0, 60, "SortName", "", "", user_id,
+                   generation)
+            if _list_cache_get(key) is None:
+                _list_cache_put(key, _library_payload(
+                    db, library, start=0, limit=60, sort="SortName",
+                    search=None, type_filter="", types=None,
+                    user_id=user_id))
+    except Exception:
+        logger.exception("媒体库首屏列表预热失败（不影响服务）")
+    timings["web_libraries_ms"] = round(
+        (time.monotonic() - started) * 1000, 1)
+    return timings
+
+
+def export_list_cache() -> list[tuple[tuple, Any]]:
+    """导出首屏列表缓存条目（home/各库第一页）供落盘快照。
+
+    只导出无搜索词的第一页条目；键末尾的代际元素在导入时按当前
+    代际重写，调用方负责跨重启数据一致性校验（指纹）后才导入。
+    """
+    out: list[tuple[tuple, Any]] = []
+    for key, (_ts, payload) in list(_list_cache.items()):
+        if not isinstance(key, tuple) or not key:
+            continue
+        if key[0] == "home" and len(key) == 3:
+            out.append((key, payload))
+        elif (key[0] == "library" and len(key) == 9
+              and key[2] == 0 and not key[5] and not key[6]):
+            out.append((key, payload))
+    return out
+
+
+def import_list_cache(entries: Any, generation: int) -> int:
+    """回填落盘快照导出的列表缓存（代际元素重写为当前代际）。
+
+    返回实际回填条数；条目形态不符时跳过（不抛错）。
+    """
+    imported = 0
+    for entry in entries or []:
+        try:
+            key, payload = entry
+            if not isinstance(key, tuple) or not key:
+                continue
+            if key[0] == "home" and len(key) == 3:
+                new_key = (key[0], key[1], int(generation))
+            elif key[0] == "library" and len(key) == 9:
+                new_key = key[:8] + (int(generation),)
+            else:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            _list_cache_put(new_key, payload)
+            imported += 1
+        except Exception:
+            continue
+    return imported
+
+
 def _cached_json(payload: Any, hit: bool) -> JSONResponse:
     return JSONResponse(payload, headers={
         "Cache-Control": "private, max-age=30",
@@ -86,7 +238,7 @@ def _runtime(request: Request) -> Any:
     runtime = build_runtime(
         state.db, state.settings, getattr(state, "data_dir", "./data"),
         license_manager=getattr(state, "license_manager", None),
-        redia_runtime=getattr(state, "redia", None))
+        playback_runtime=getattr(state, "playback", None))
     state.mediaserver = runtime
     return runtime
 
@@ -96,10 +248,25 @@ def _error(status: int, code: str, message: str = "") -> JSONResponse:
         {"error": code, "message": message or code}, status_code=status)
 
 
+def _multi_media_map(db: Any, version_map: dict | None) -> dict[int, dict]:
+    """多版本成员媒体流整页预取（供 _web_item 复用，免逐组查询）。"""
+    member_ids = [
+        int(member["id"])
+        for members in (version_map or {}).values() if len(members) > 1
+        for member in members]
+    if not member_ids:
+        return {}
+    try:
+        return db.ms_get_media_streams_batch(member_ids)
+    except Exception:
+        return {}
+
+
 def _web_item(item: dict, user_id: int | None = None,
               playstate: dict | None = None,
               versions: list[dict] | None = None,
-              db: Any = None) -> dict:
+              db: Any = None,
+              media_map: dict[int, dict] | None = None) -> dict:
     item_id = int(item.get("id") or 0)
     item_type = str(item.get("type") or "movie")
     data = user_data(item, playstate)
@@ -154,13 +321,14 @@ def _web_item(item: dict, user_id: int | None = None,
     if len(members) > 1:
         from . import versions as versions_mod
 
-        media_map: dict[int, dict] = {}
-        if db is not None:
-            try:
-                media_map = db.ms_get_media_streams_batch(
-                    [int(m["id"]) for m in members])
-            except Exception:
-                media_map = {}
+        if media_map is None:
+            media_map = {}
+            if db is not None:
+                try:
+                    media_map = db.ms_get_media_streams_batch(
+                        [int(m["id"]) for m in members])
+                except Exception:
+                    media_map = {}
         out["versions"] = [
             {
                 "id": int(m["id"]),
@@ -183,6 +351,7 @@ def _default_user_id(runtime: Any) -> int | None:
 
 @router.get("/media/api/home")
 async def media_home(request: Request) -> Any:
+    await _await_warm(request)
     runtime = _runtime(request)
     db = runtime.db
     user_id = _default_user_id(runtime)
@@ -190,31 +359,7 @@ async def media_home(request: Request) -> Any:
     cached = _list_cache_get(cache_key)
     if cached is not None:
         return _cached_json(cached, hit=True)
-    libraries = []
-    for library in db.ms_list_libraries():
-        lid = int(library["id"])
-        _top, top_total = db.ms_query_items(library_id=lid, limit=0)
-        libraries.append({
-            "id": lid,
-            "name": str(library.get("name") or ""),
-            "path": str(library.get("path") or ""),
-            "lib_type": str(library.get("lib_type") or "mixed"),
-            "item_count": db.ms_count_items(library_id=lid),
-            "top_count": top_total,
-            "poster_url": f"/media/api/libraries/{lid}/image",
-        })
-    resume = (
-        [_web_item(item) for item in db.ms_resume(
-            user_id, limit=20, grouped=True)]
-        if user_id else [])
-    recent_rows, recent_total, recent_versions = db.ms_recent_aggregated(
-        start=0, limit=24, user_id=user_id)
-    recent = [
-        _web_item(item, versions=recent_versions.get(int(item["id"])),
-                  db=db)
-        for item in recent_rows]
-    payload = {"libraries": libraries, "resume": resume,
-               "recent": recent, "recent_total": recent_total}
+    payload = _home_payload(db, user_id)
     _list_cache_put(cache_key, payload)
     return _cached_json(payload, hit=False)
 
@@ -239,10 +384,11 @@ async def media_recent(request: Request) -> Any:
     def _load() -> dict[str, Any]:
         rows, total, versions = db.ms_recent_aggregated(
             start=start, limit=limit, user_id=user_id)
+        media_map = _multi_media_map(db, versions)
         return {
             "items": [
                 _web_item(item, versions=versions.get(int(item["id"])),
-                          db=db)
+                          db=db, media_map=media_map)
                 for item in rows],
             "total": total, "start": start, "limit": limit,
         }
@@ -261,6 +407,7 @@ async def media_library_image(request: Request, library_id: int) -> Any:
 
 @router.get("/media/api/libraries/{library_id}")
 async def media_library_items(request: Request, library_id: int) -> Any:
+    await _await_warm(request)
     runtime = _runtime(request)
     db = runtime.db
     library = db.ms_get_library(library_id)
@@ -293,25 +440,9 @@ async def media_library_items(request: Request, library_id: int) -> Any:
     cached = _list_cache_get(cache_key)
     if cached is not None:
         return _cached_json(cached, hit=True)
-    items, total, version_map = db.ms_query_items_grouped(
-        library_id=library_id, recursive=bool(search), types=types,
-        search=search, sort=sort, start=start, limit=limit,
-        user_id=user_id)
-    payload = {
-        "library": {
-            "id": int(library["id"]),
-            "name": str(library.get("name") or ""),
-            "path": str(library.get("path") or ""),
-            "lib_type": str(library.get("lib_type") or "mixed"),
-        },
-        "items": [
-            _web_item(item, versions=version_map.get(int(item["id"])),
-                      db=db)
-            for item in items],
-        "total": total,
-        "start": start,
-        "limit": limit,
-    }
+    payload = _library_payload(
+        db, library, start=start, limit=limit, sort=sort, search=search,
+        type_filter=type_filter, types=types, user_id=user_id)
     _list_cache_put(cache_key, payload)
     return _cached_json(payload, hit=False)
 
@@ -373,9 +504,10 @@ async def media_item_detail(request: Request, item_id: int) -> Any:
             grouped_eps.sort(key=lambda e: (
                 int(e.get("episode_no") or 0), int(e["id"])))
             season_dict = _web_item(season)
+            ep_media = _multi_media_map(db, ep_versions)
             season_dict["episodes"] = [
                 _web_item(ep, versions=ep_versions.get(int(ep["id"])),
-                          db=db)
+                          db=db, media_map=ep_media)
                 for ep in grouped_eps]
             seasons.append(season_dict)
         seasons.sort(key=lambda s: int(s.get("season_no") or 0))
@@ -386,8 +518,10 @@ async def media_item_detail(request: Request, item_id: int) -> Any:
             episodes, user_id=user_id)
         grouped_eps.sort(key=lambda e: (
             int(e.get("episode_no") or 0), int(e["id"])))
+        ep_media = _multi_media_map(db, ep_versions)
         result["episodes"] = [
-            _web_item(ep, versions=ep_versions.get(int(ep["id"])), db=db)
+            _web_item(ep, versions=ep_versions.get(int(ep["id"])), db=db,
+                      media_map=ep_media)
             for ep in grouped_eps]
     elif item_type == "episode":
         siblings = []
@@ -407,9 +541,10 @@ async def media_item_detail(request: Request, item_id: int) -> Any:
                         versions=sibling_versions.get(
                             int(siblings[idx + 1]["id"])), db=db)
                     break
+        sibling_media = _multi_media_map(db, sibling_versions)
         result["episodes"] = [
             _web_item(ep, versions=sibling_versions.get(int(ep["id"])),
-                      db=db)
+                      db=db, media_map=sibling_media)
             for ep in siblings]
     if item_type in ("movie", "episode"):
         # 打开详情即后台预解析直链（+下一集），点播放时直接命中缓存
@@ -458,11 +593,12 @@ async def media_person_detail(request: Request, person_id: int) -> Any:
         items = [by_id.get(int(r["id"]), r) for r in items]
         items, version_map = db.ms_group_item_rows(
             items, user_id=_default_user_id(runtime))
+    media_map = _multi_media_map(db, version_map)
     return {
         "person": _web_item(person),
         "items": [
             _web_item(item, versions=version_map.get(int(item["id"])),
-                      db=db)
+                      db=db, media_map=media_map)
             for item in items],
         "total": len(items),
     }
@@ -480,6 +616,11 @@ async def media_item_image(
     path = runtime.image_file(row, image_type)
     if path is None:
         return _error(404, "image_not_found", "无此图片")
+    # 网页端尺寸档位：?w=185|342|780 返回缓存的 WebP 变体，
+    # 移动端海报墙不再下载 w500 原图；无参数行为不变。
+    width_raw = request.query_params.get("w") or ""
+    if width_raw.isdigit() and hasattr(runtime, "image_variant"):
+        path = runtime.image_variant(Path(path), int(width_raw))
     return _image_response(request, Path(path))
 
 
@@ -545,6 +686,10 @@ async def media_stream(request: Request, item_id: int) -> Any:
     if decision.kind == "file":
         return FileResponse(decision.path)
     if decision.kind == "redirect":
+        # 起播即重置下一集预取窗口（与 Emby stream 同口径）
+        runtime.prefetch_playback(
+            target, request.headers.get("user-agent", ""),
+            include_current=False)
         return RedirectResponse(
             decision.url, status_code=302,
             headers={"Cache-Control": "no-store"})
@@ -556,7 +701,7 @@ async def media_stream(request: Request, item_id: int) -> Any:
 def _record_web_play(
         request: Request, runtime: Any, item: dict, decision: Any,
         duration_ms: int) -> None:
-    """网页播放落 redia_play_records（与 Emby stream 同口径）。
+    """网页播放落 play_records（与 Emby stream 同口径）。
 
     成功类仅无 Range 或 Range 起始 0 时记录；失败每次记录；
     落库失败只记日志。
@@ -578,7 +723,7 @@ def _record_web_play(
                 return
     try:
         user = runtime.default_media_user() or {}
-        runtime.db.add_redia_play_record(
+        runtime.db.add_play_record(
             server_id=None,
             item_id=str(item.get("id") or ""),
             item_name=str(item.get("name") or ""),
@@ -591,6 +736,8 @@ def _record_web_play(
             error=str(getattr(decision, "error", "") or ""),
             prefetch_hit=1 if getattr(
                 decision, "prefetch_hit", False) else 0,
+            cache_hit=1 if getattr(
+                decision, "cache_hit", False) else 0,
         )
     except Exception:
         logger.exception("播放记录落库失败")

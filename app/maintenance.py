@@ -9,7 +9,7 @@
   staging_uploads（仅 done/failed 终态）：按 log_retention_days
   （默认 90）删除保留期之前的行；保留天数 <=0 时不删历史类；
 - 发现页缓存 mp_discover_cache：删过期行（expires_at 已过）；
-- 直链缓存 redia_url_cache：删过期行；
+- 直链缓存 url_cache：删过期行；
 - 孤儿删除清单 manifest：删超过保留期的
   media-images-orphan-manifest-*.json。
 
@@ -134,13 +134,13 @@ def cleanup_inventory(
         "detail": "expires_at 已过期的榜单缓存行",
         "count": discover_expired, "bytes": 0,
     })
-    redia_expired = _count(
-        db, "SELECT COUNT(*) c FROM redia_url_cache "
+    url_cache_expired = _count(
+        db, "SELECT COUNT(*) c FROM url_cache "
             "WHERE expires_at IS NOT NULL AND expires_at<?", (now_ts,))
     items.append({
-        "key": "redia_cache", "label": "直链缓存（过期行）",
+        "key": "url_cache", "label": "直链缓存（过期行）",
         "detail": "已过期的网盘直链缓存行",
-        "count": redia_expired, "bytes": 0,
+        "count": url_cache_expired, "bytes": 0,
     })
     manifests = sorted(Path(data_dir).glob(
         "media-images-orphan-manifest-*.json"))
@@ -248,9 +248,9 @@ def run_cleanup(
             db, "DELETE FROM mp_discover_cache "
                 "WHERE expires_at<>'' AND expires_at<?", (now_iso,)),
             "bytes": 0}
-    if take("redia_cache"):
+    if take("url_cache"):
         deleted = 0
-        prune = getattr(db, "redia_cache_prune_expired", None)
+        prune = getattr(db, "url_cache_prune_expired", None)
         if callable(prune):
             try:
                 deleted = int(prune(now_ts) or 0)
@@ -258,10 +258,10 @@ def run_cleanup(
                 deleted = 0
         else:
             deleted = _delete(
-                db, "DELETE FROM redia_url_cache "
+                db, "DELETE FROM url_cache "
                     "WHERE expires_at IS NOT NULL AND expires_at<?",
                 (now_ts,))
-        results["redia_cache"] = {"deleted": deleted, "bytes": 0}
+        results["url_cache"] = {"deleted": deleted, "bytes": 0}
     if take("orphan_manifests") and cutoff:
         deleted = 0
         freed = 0
@@ -291,10 +291,22 @@ def maintenance_daily(
     summary["cleanup"] = run_cleanup(
         db, data_dir, settings,
         keys=["history", "transfers", "staging", "discover_cache",
-              "redia_cache", "orphan_manifests"], now=now)
+              "url_cache", "orphan_manifests"], now=now)
     try:
-        from .mediaserver.image_maint import refresh_image_stats_cache
+        from .mediaserver.image_maint import (
+            prune_variants, refresh_image_stats_cache)
 
+        # 变体缓存容量治理：超上限按 mtime LRU 淘汰（可关），
+        # 淘汰后刷新统计使缓存与磁盘一致
+        variant_result = prune_variants(db, data_dir, settings, now=now)
+        summary["image_variants"] = {
+            "files": variant_result.get("variant_files_before", 0),
+            "bytes_before": variant_result.get("bytes_before", 0),
+            "deleted": variant_result.get("deleted", 0),
+            "bytes_reclaimed": variant_result.get("bytes_reclaimed", 0),
+            "bytes_after": variant_result.get("bytes_after", 0),
+            "cap_bytes": variant_result.get("cap_bytes", 0),
+        }
         stats = refresh_image_stats_cache(db, data_dir, settings)
         summary["image_orphans"] = {
             "files": stats.get("orphan_files", 0),

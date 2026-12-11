@@ -63,7 +63,7 @@ and notification helpers.
 | STRM sync (`app/syncer.py`) | Recursive media scans, STRM mirroring and reuse, metadata copying, orphan detection, run records, and scheduling (manual, interval, archive-triggered). |
 | 115 rapid transfer (`app/rapid.py`, `app/clients/`, hashing and code helpers) | QR login session, streaming hash computation, rapid-upload checks, chunked-upload fallback, rapid-code import/export, recycle-bin and empty-folder cleanup. |
 | Subscriptions (`app/tesee/`) | Subscription and rule models, episode tracking, candidate scoring, source clients (resource sources, drives, radar, messaging), the unlock/transfer/check-in engines, retry handling, briefings, and its scheduler. |
-| Direct-link playback (`app/redia/`) | Drive direct-link drivers, link caching, user-agent strategy, next-episode prefetch, and playback records (consumed by the media server). |
+| Direct-link playback (`app/playback/`) | Drive direct-link drivers, link caching (`url_cache`), user-agent strategy, next-episode prefetch with keep-alive, and playback records (`play_records`, consumed by the media server). |
 | Discovery and assistance (`app/mp/`) | Discovery charts and their cache, subtitle completion, qBittorrent integration and download archiving, missing-episode library scans, and the AI assistant with its tool allowlist. |
 | Media server (`app/mediaserver/`) | The Emby-protocol API and web poster wall, the multi-root library scanner (mount and drive-API roots with per-directory snapshot caches), TMDB metadata and cast scraping, image sizing/WebP maintenance, the Emby importer, and scheduled incremental scans. |
 | Drive-API archiving (`app/archive_trigger.py`, `app/p115_archive.py`, `app/guangya_archive.py`, `app/staging_uploader.py`, `app/hdhaven_direct.py`) | Archive triggering (webhook receiver plus API polling), API-native 115/Guangya archiving, staging-folder rapid upload, and resource-site direct unlock-and-transfer. |
@@ -292,7 +292,14 @@ request path:
   all). Emby item lookups use a short in-memory cache shared by playback
   resolution and annotations, with concurrent-request coalescing.
 - **Direct-link cache.** Playback links are cached per item/drive until
-  their configured expiry; expired entries are pruned by index.
+  their configured expiry (capped at 24 h; Guangya keys are
+  user-agent-independent); expired entries are pruned by index.
+  Next-episode prefetch refreshes links before they expire during
+  playback, and play records note cache hits.
+- **Search index.** Media search runs on an in-memory index built in
+  the background at startup (title prefix/substring plus pinyin
+  initials), so hot searches answer in milliseconds; the first
+  search after startup waits briefly for the initial build.
 - **Static assets.** Versioned URLs with immutable year-long cache
   headers; HTML and JSON are never long-cached. Text responses are
   gzip-compressed above a small size threshold. Playback media streams
@@ -417,8 +424,7 @@ core pipelines:
 - **Security headers**: page responses send `X-Content-Type-Options:
   nosniff`, `Referrer-Policy`, `X-Frame-Options`, and a tightened CSP
   (`script-src` still allows inline scripts for the existing inline
-  snippets; everything else is locked down). The playback proxy listener
-  is a separate app and is unaffected.
+  snippets; everything else is locked down).
 - **Backup and restore** (`app/backup.py`): a `.tesee-backup` package
   bundles a consistent SQLite snapshot, a redacted settings export, and
   a manifest; with a backup passphrase set, the whole package is

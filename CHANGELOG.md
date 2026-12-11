@@ -8,6 +8,88 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.0] - 2026-12-11
+
+### Changed / 优化
+
+- **Player API and page speed.** Emby-compatible endpoints used by
+  players (items, search, resume, next-up, playback info) dropped
+  from seconds to roughly 100–200 ms hot (batched cast queries,
+  DTO/JSON fragment caching, grouping decoupled from play-state
+  writes). Dashboard and media-home first hits after a restart are
+  now under 500 ms (parallel warm-up plus a cross-restart warm
+  snapshot). Search runs on an in-memory index with pinyin-initial
+  matching (e.g. `dxsmr` finds the show), answering in 3–15 ms hot.
+- **播放器接口与页面提速。** 播放器使用的 Emby 兼容接口（条目、
+  搜索、继续观看、下一集、播放信息）热请求从秒级降到约
+  100–200 毫秒（演职员批量查询、DTO/JSON 片段缓存、分组与
+  播放状态解耦）。重启后仪表盘与媒体首页首击均在 500 毫秒内
+  （并行预热+跨重启预热快照）。搜索改内存索引，支持拼音首字母
+  （如 `dxsmr`），热请求 3–15 毫秒。
+- **Direct-link cache hit rate.** The cache TTL cap rose to 24 h so
+  long-lived 115 links are no longer truncated, Guangya cache keys
+  no longer vary by user-agent, next-episode prefetch keeps links
+  alive during playback, and play records now note cache hits.
+- **直链缓存命中率。** 缓存 TTL 上限提至 24 小时（长效 115 链
+  不再被截断），光鸭缓存键不再随 UA 变化，连播时下一集预取
+  持续续命，播放记录新增缓存命中标记。
+- **Subscription request volume.** Candidate matching now hard-vetoes
+  year and sequel-number mismatches (a 2012 prequel can no longer
+  be mistaken for its sequel). Search backs off exponentially when
+  the missing-episode set is unchanged (steady-state search
+  requests down from ~288/day to ~24–36/day) and returns to the
+  fast cadence when new episodes or candidates appear. A failing
+  RE0 fallback search no longer aborts the whole check round.
+- **订阅请求量与匹配。** 候选匹配新增硬否决（年份不一致、续作
+  序号缺失直接拒绝，前作不会再误配续作）。缺集集合未变时搜索
+  指数退避（稳态请求约 288 次/天降到 24–36 次/天），有新集或
+  新候选自动恢复快节奏。影巢回退搜索失败不再拖垮整轮检查。
+- **Image governance.** Poster endpoints serve responsive WebP
+  variants (`?w=185|342|780`) with `srcset`, cutting first-screen
+  image weight by roughly 15×. Orphan images are pruned with a
+  manifest, and the variant cache is capped at 2 GiB with daily
+  LRU eviction.
+- **图片治理。** 海报端点支持响应式 WebP 变体
+  （`?w=185|342|780`）与 `srcset`，首屏图片体积约降 15 倍。
+  孤儿图片带清单清理，变体缓存上限 2 GiB、每日 LRU 淘汰。
+
+### Fixed / 修复
+
+- **Daily check-in idempotency.** "Already checked in" replies
+  (notably from RE0) are now treated as success instead of being
+  retried all day. Once a site succeeds, it is not retried that
+  day; genuine failures retry at most 3 times daily. Check-in
+  times are customizable on the check-in page itself — cloud-drive
+  sources (default 06:30) and PT sites (default 07:30) each have
+  their own control with a next-run readout, no settings detour.
+  The check-in page shows one status card per site; the history
+  section is removed (records are still kept internally).
+- **每日签到幂等。**「已经签到过了」类回复（影巢）改为按成功
+  处理，不再整日重试；当日成功后不再重复签到，真失败每日最多
+  重试 3 次。签到时间可在签到页直接自定义——云盘源（默认
+  06:30）与 PT 站点（默认 07:30）各一个控件并回显下次运行
+  时间，不再跳转设置。签到页每站只留一张今日状态卡，历史栏
+  已删除（后端记录仍保留）。
+- **Guangya scan freshness.** Directory snapshots expire after 1 h
+  (was effectively 24 h) and archive events invalidate the affected
+  show's snapshot, so newly archived episodes no longer wait for
+  the next full scan to appear.
+- **光鸭扫描新鲜度。** 目录快照有效期收紧为 1 小时（此前实际
+  24 小时），归档事件会失效对应剧集的快照，新归档单集不再
+  等下一轮全量扫描才出现。
+
+### Changed / 变更
+
+- **Playback module renamed.** The playback package is now
+  `app/playback/`; the playback-record and direct-link-cache tables
+  are renamed to `play_records` / `url_cache` (automatic in-place
+  migration on startup, all data kept), and the empty legacy
+  proxy-server table is dropped. No user-visible behavior changes.
+- **播放模块改名清理。** 播放包改为 `app/playback/`；播放记录与
+  直链缓存表改名为 `play_records` / `url_cache`（启动时自动
+  原地迁移，数据全保留），空置的旧反代服务器表删除。用户可见
+  行为无变化。
+
 ## [1.7.0] - 2026-12-11
 
 ### Removed / 移除
@@ -16,7 +98,7 @@ Tesee 的重要变更记录于此文件。格式遵循
   server management (CRUD and UI), and the PlaybackResolver/Emby
   client chain are gone. Playback runs entirely through the built-in
   media server (8140) with cloud-drive direct links. Playback
-  records, the direct-link cache, and the `redia_*` tables are kept,
+  records, the direct-link cache, and their tables are kept,
   so dashboard play statistics and history are unaffected. The
   Telegram per-event switches "direct-link failure" and "proxy
   started" are removed. **Upgrade note:** remove any `8131:8131`
@@ -25,7 +107,7 @@ Tesee 的重要变更记录于此文件。格式遵循
 - **删除 Emby 播放反代整链。** 8131 监听、反代服务器管理（CRUD
   与 UI）、PlaybackResolver/Emby 客户端链全部移除，播放统一走
   自建媒体服务端（8140）直链解析。播放记录、直链缓存与
-  `redia_*` 数据表保留，仪表盘今日播放/命中率不受影响。TG
+  其数据表保留，仪表盘今日播放/命中率不受影响。TG
   分事件开关移除「直链失败」「反代启动」两项。**升级提示：**
   请从 Compose 中删除 `8131:8131` 端口映射，并把 Emby 客户端
   改连媒体服务端（8140），不再使用旧反代地址。
@@ -62,453 +144,44 @@ Tesee 的重要变更记录于此文件。格式遵循
   0.3–0.9 秒（本地库标注+缓存先行）。双网盘冷起播均约 1.3
   秒。另清理约 300 行死代码。
 
-## [1.6.0] - 2026-12-11
 
-### Changed / 变更
-
-- **Built-in community license — install and go.** The release now
-  embeds an offline Ed25519-signed community token (permanent, all
-  features, not bound to any machine). Tesee verifies it locally at
-  startup and never contacts a license server: no activation key, no
-  daily re-verification, no grace countdown. Upgrades from
-  v1.1.0–v1.5.0 are covered automatically, including previously
-  expired or revoked states. The license page now shows the built-in
-  status. The online activation path remains only for builds without
-  the bundled token and an explicitly configured
-  `TESEE_LICENSE_SERVER`; the license server stays up for older
-  installs.
-- **内置社区授权，安装即用。** 发布包内嵌离线 Ed25519 签名的社区
-  授权令牌（永久、全功能、不绑定机器），启动时本地验签，永远不
-  连接授权服务器：无需激活码、无每日复验、无宽限倒计时。从
-  v1.1.0–v1.5.0 升级自动覆盖，包括此前已过期或被吊销的状态。
-  授权页改为展示内置状态。在线激活路径仅保留给无内置令牌且
-  显式配置 `TESEE_LICENSE_SERVER` 的构建；授权服务器保持运行，
-  旧版本复验不受影响。
-
-## [1.5.0] - 2026-12-11
+## [1.2.0] - 2026-12-10
 
 ### Added / 新增
 
-- **PT site module.** NexusPHP site management (cookie stored
-  encrypted), multi-site search with free-first ranking and one-click
-  push to qBittorrent, PT subscriptions that compute missing episodes
-  against the local library and TMDB totals, and daily automatic
-  check-in per site (failures notify via Telegram). Site domains are
-  user-configured; none are baked in.
-- **PT 站点模块。** NexusPHP 站点管理（Cookie 加密保存）、多站
-  搜索（免费优先排序、一键推送 qBittorrent）、PT 订阅（按本地库
-  与 TMDB 总集数算缺集）、每日自动签到（失败才通知）。站点域名
-  由用户自行配置，代码不写死任何站点。
-- **RE0 （影巢） source.** A fourth subscription source with the same
-  unlock gating, points ledger and transfer pipeline as the existing
-  sources; account binding in subscription settings, daily check-in,
-  and Telegram/web direct transfer for RE0 links.
-- **影巢 RE0 来源。** 第四条订阅来源，解锁门控、积分台账与转存
-  链路与既有来源一致；追更设置中绑定账号，每日自动签到，TG 与
-  网页均可直达转存影巢链接。
-- **115 daily check-in.** Automatic points check-in for 115 alongside
-  the existing site check-ins, with a status card and manual button.
-- **115 自动签到。** 与既有站点签到并列的 115 积分签到，含状态
-  卡与手动按钮。
-- **Real media info.** Media streams (video/audio/subtitle tracks,
-  size, bitrate) are imported from an existing Emby library and
-  lazily probed with ffprobe for new items; item details and
-  playback sources expose the real streams instead of filename
-  guesses.
-- **真实媒体信息。** 从既有 Emby 库导入媒体流（视频/音频/字幕轨、
-  大小、码率），新条目以 ffprobe 懒探测补齐；详情与播放源展示
-  真实流信息，不再靠文件名猜测。
-- **Multi-version merging.** The same episode or movie from multiple
-  drives is merged into one item with multiple selectable media
-  sources; progress, resume and search operate on the merged item.
-- **多版本合并。** 同集/同片的多个网盘版本合并为一个条目、多个
-  可选播放源；进度、继续观看与搜索按合并条目工作。
-- **Library covers.** Each library gets a generated 2×2 poster
-  montage cover shown on the media home page and via the image API.
-- **库封面。** 每库自动生成 2×2 海报拼贴封面，媒体首页与图片
-  接口均可取用。
-
-### Changed / 变更
-
-- **Settings consolidation.** Subscription settings move into the
-  subscriptions area, PT site settings into the PT area, and media
-  management (libraries, users, keys, import, comparison) into the
-  media-server panel; the settings center keeps service configuration
-  only. The sidebar is slimmed accordingly.
-- **设置整合。** 订阅设置归入追更区、PT 站点设置归入 PT 区、
-  媒体管理（库/用户/API Key/导入/对照）归入媒体服务端面板；设置
-  中心只保留服务配置，侧边栏同步瘦身。
-- **Poster walls.** The dashboard shows 36 posters in two
-  horizontally scrolling rows; library pages load posters with
-  infinite scroll.
-- **海报墙。** 仪表盘 36 部双排横向滑动；库页面无限滚动加载。
-- **Legacy mount-tool removal.** The old mount webhook receiver
-  and its settings are gone; archive triggering is API-listing
-  polling plus manual runs only.
-- **移除旧挂载工具。** 删除其 webhook 接收端与相关设置；归档
-  触发只走 API 列举轮询与手动运行。
-- **Performance pass.** Settings reads are bulk-cached, the settings
-  page and dashboard assemble off the event loop / in parallel,
-  system status uses stale-while-revalidate caching, PT search runs
-  sites in parallel with per-site timeouts, and subscription
-  in-library checks read the local database instead of a legacy
-  external server. Dashboard, settings and health endpoints drop
-  from seconds to well under a second on warm requests.
-- **性能优化。** 设置读取批量缓存；设置页与仪表盘移出事件循环/
-  并行组装；系统状态 stale-while-revalidate 缓存；PT 搜索多站
-  并行+单站超时；订阅入库判定改查本地库。热请求下仪表盘、设置
-  页与健康检查由秒级降至亚秒级。
-
-### Fixed / 修复
-
-- Cast (`People`) is always included on item/season/episode lists,
-  so players that send explicit `Fields` still show cast; duplicate
-  season rows are merged.
-- 演员表在条目/季/集列表恒带 `People`，带显式 Fields 的播放器
-  也能显示演职员；重复季行合并。
-- Playback through the built-in media server now records play
-  statistics, so dashboard today/ hit-rate counters are correct.
-- 内置媒体服务端的播放计入播放统计，仪表盘今日播放/命中率恢复
-  正确计数。
-- qBittorrent 5.x JSON add-torrent responses are recognised as
-  success (409 treated as already pushed).
-- 识别 qBittorrent 5.x 添加种子的 JSON 成功响应（409 视为已
-  推送）。
-- PT search result subtitles no longer leak raw SVG/JS markup, and
-  long torrent titles no longer overflow mobile cards.
-- PT 搜索副标题不再泄漏 SVG/JS 标记，长标题不再冲出移动端卡片。
-- Radar channels without a public preview are marked dead for the
-  day and log at most one warning; repeated radar errors are
-  deduplicated per day.
-- 无公开预览的雷达频道当日标记跳过、至多一条警告；雷达重复
-  错误按日去重。
-- People backfill treats TMDB 404s as terminal instead of retrying
-  the same dead ids every round.
-- 演职员回填对 TMDB 404 终局标记，不再每轮重试失效 id。
-
-## [1.4.1] - 2026-12-11
-
-### Added / 新增
-
-- **One-click delete for archive history and playback records.**
-  Each row gains a delete button and the page header a "clear all"
-  action (record-only deletion with confirmation; playback-record
-  clearing respects the active result filter).
-- **归档历史与播放记录一键删除。** 每行新增删除按钮，页头新增
-  「一键清空」（只删记录、带确认；播放记录清空按当前结果筛选）。
-
-### Changed / 变更
-
-- **Dashboard poster wall.** The "recent activity" card is replaced
-  by a media poster wall showing the 12 most recently added movies
-  and series, linking into the media library.
-- **首页海报墙。** 「最近活动」卡片替换为媒体库海报墙，展示最近
-  入库的 12 部电影与剧集，点击进入媒体库详情。
-- **Collapsible drawers.** The dashboard's three cards (system
-  status, business overview, media library) and the sidebar
-  navigation groups (Overview, Archive, Sync, Rapid upload,
-  Subscriptions, Playback, Media, Settings) collapse and expand
-  by clicking their headers; open state persists across visits,
-  and the group containing the current page opens automatically.
-- **抽屉式折叠。** 首页三块卡片（系统情况、业务概览、媒体库）
-  与侧边栏目录分组（概览、归档、同步、115 秒传、追更、播放、
-  媒体、设置）可点击标题折叠/展开，开合状态跨访问保留，当前
-  页面所在分组自动展开。
-- **Tighter mobile lists.** Archive history, playback records,
-  cleanup/rapid history, sync runs, direct-link cache and code
-  lists use compact cards on narrow screens.
-- **移动端列表收紧。** 归档历史、播放记录、清理/秒传历史、
-  同步记录、直链缓存与秒传码列表在窄屏下改用紧凑卡片。
-
-## [1.4.0] - 2026-12-10
-
-### Added / 新增
-
-- **Dedicated media-server panel.** A new admin page
-  (`/media-server`, sidebar "Media server") gathers media-server
-  operations on one screen: library root-path editing with coverage
-  warnings, one-click scans (per library or all) with live progress,
-  cast/crew backfill progress with a manual trigger, playback
-  activity (recent plays, resume/played/favourite counts), media
-  user management (create, change password, delete with last-user
-  protection), API key management (plaintext shown once, revoke
-  deletes), and image maintenance entry points (directory stats,
-  orphan cleanup with manifest, WebP batch conversion). The
-  Settings Center media-server section keeps the configuration
-  options and links to the panel.
-- **媒体服务端单独面板。** 新增管理页（`/media-server`，侧边栏
-  「媒体服务端」）：媒体库根目录编辑与覆盖警告、一键扫描
-  （单库/全部，带实时进度）、演职员回填进度与手动触发、
-  播放活动（最近播放、继续观看/已播/收藏计数）、媒体用户
-  管理（新建/改密/删除，删最后一个用户被拦截）、API Key
-  管理（明文只显示一次、吊销即删）、图片维护入口（目录
-  统计、孤儿清理+manifest、WebP 批量转换）。设置中心
-  「媒体服务端」一节保留配置项并与面板互通链接。
-
-### Performance / 性能
-
-- **Poster wall and detail speed.** Poster-wall list and home JSON
-  responses carry a 30-second in-memory cache keyed by item
-  generation (writes invalidate immediately; cast backfill marks
-  use a separate generation so they no longer flush list caches).
-  Series detail assembly now batches season/episode queries
-  (`ms_children_batch`) and cast inheritance resolves through a
-  recursive CTE — a representative detail dropped from 67 queries
-  to 5. Pagination totals and panel counters are cached for
-  30 seconds, new indexes cover library/type/sort, parent/episode,
-  people-fetch and play-state lookups, and library root-coverage
-  counting runs as SQL range counts over the path index instead of
-  loading every path into memory.
-- **Image caching.** Image endpoints (web API and Emby API) now
-  send `Cache-Control: public, max-age=604800` with ETag
-  revalidation (304), so players and browsers stop refetching
-  posters on every view. Scan-status polling reads in-memory state
-  plus cached counters, and image-directory statistics refresh in
-  a background thread instead of blocking panel requests.
-- **海报墙与详情提速。** 海报墙列表与首页 JSON 增加 30 秒
-  内存缓存（键含条目代际，写操作立即失效；演职员回填标记
-  走独立代际，不再冲掉列表缓存）。剧集详情季集组装改
-  批量查询（`ms_children_batch`），演职员继承改递归 CTE，
-  代表性详情查询数 67→5。分页总数与面板计数 30 秒缓存，
-  补齐库/类型/排序、父级/集号、人物回填与播放状态索引，
-  库根覆盖统计改 SQL 区间计数（走路径索引），不再把全库
-  路径拉进内存。
-- **图片缓存。** 图片端点（网页 API 与 Emby API）统一
-  `Cache-Control: public, max-age=604800` + ETag 条件请求
-  （304），播放器与浏览器不再每次回源海报。扫描状态轮询
-  只读内存状态与缓存计数，图片目录统计后台线程刷新，
-  面板请求不阻塞。
-
-## [1.3.1] - 2026-12-10
-
-### Fixed / 修复
-
-- **Playback cold-start latency.** Drive requests now go through a
-  playback priority lane: stream resolution preempts batch work
-  (scans, backfills) while overall request rates stay capped, so a
-  cold start no longer queues behind library scans. Guangya scan
-  results now map video files to their `.strm` logical paths and
-  record direct-link file IDs, so Guangya playback resolves in one
-  request instead of walking directories per play; duplicate
-  entries from the old mapping are merged. The Guangya directory
-  snapshot reuse window for entries without version signals is now
-  24 hours (was 1 hour, shorter than the scan interval, which
-  forced full relists every round).
-- **Database lock stalls.** SQLite `busy_timeout` raised from 5s to
-  30s, and direct-link cache writes are now asynchronous and
-  non-blocking (a failed cache read is treated as a miss), so batch
-  writers can no longer stall playback resolution.
-- **Client IP trust boundary.** Forwarding headers
-  (`CF-Connecting-IP`, `X-Forwarded-For`) are now trusted only when
-  the direct peer is loopback or a private-network proxy. With
-  direct public exposure, spoofed forwarding headers previously
-  let callers rotate their apparent IP and bypass the login
-  lockout.
-- **Settings and dashboard cleanup.** The login-session section is
-  removed from the settings centre (changing the password still
-  signs out other sessions); revoking an API key now deletes the
-  record instead of leaving revoked rows in the list; the obsolete
-  Emby extraction card and the tunnel status card are removed from
-  the dashboard, and intentionally stopped containers listed in
-  `system_known_stopped_containers` no longer count as anomalies
-  (the CPU-cap total now sums running containers only).
-- **CI test stability.** A timing-sensitive discover-to-subscribe
-  test now polls with a wider window, removing an intermittent CI
-  failure.
-
-- **播放冷起播延迟。** 网盘请求新增播放优先级通道：播放取链
-  优先于扫描、回填等批处理，总量请求率仍封顶，冷起播不再排在
-  媒体库扫描后面。光鸭扫描结果现在把视频文件映射为同名 `.strm`
-  逻辑路径并记录直链文件 ID，光鸭播放一次请求即可取链，不再
-  逐段翻目录；旧映射产生的重复条目已合并。光鸭目录快照对无
-  版本信号条目的复用窗口由 1 小时改为 24 小时（原窗口短于扫描
-  间隔，导致每轮全量重列）。
-- **数据库锁阻塞。** SQLite `busy_timeout` 由 5 秒提高到 30 秒，
-  直链缓存写入改为异步非阻塞（缓存读失败按未命中处理），批处理
-  写库不再拖慢播放解析。
-- **客户端 IP 信任边界。** 转发头（`CF-Connecting-IP`、
-  `X-Forwarded-For`）现在仅当直连对端为回环或内网代理时才
-  采信。公网直连时伪造转发头此前可轮换表观 IP、绕过登录锁定。
-- **设置与仪表盘清理。** 设置中心删除登录会话栏（改密码仍自动
-  踢下线其他会话）；吊销 API Key 改为直接删除记录，不再在列表
-  留下已吊销行；仪表盘删除已过时的 Emby 提取卡与隧道状态卡，
-  `system_known_stopped_containers` 中有意停用的容器不再计入
-  异常（CPU 上限合计只统计运行中的容器）。
-- **CI 测试稳定性。** 一个时序敏感的发现页订阅测试放宽轮询
-  窗口，消除 CI 偶发失败。
-
-## [1.3.0] - 2026-12-10
-
-### Added / 新增
-
-- **Built-in media server (Emby-protocol compatible).** Tesee now ships
-  its own media server on port 8140: existing Emby clients (SenPlayer,
-  Infuse, Emby apps) can connect directly. It covers authentication,
-  libraries and views, item queries with paging/sorting/search,
-  seasons/episodes, resume and next-up, images with ETag caching,
-  playback info with direct-link 302 streaming, progress reporting,
-  played/favourite flags, subtitles, and library refresh
-  notifications. Libraries support multiple root paths (for example a
-  115 tree and a Guangya tree merged into one library, with the same
-  series merged across roots). A web poster wall with detail and
-  playback pages is included, plus a one-time importer that migrates
-  an existing Emby library (items, play states, intro markers, and
-  images) into Tesee. Scheduled incremental scans run every 6 hours
-  by default and skip themselves under high system load; external
-  tools can trigger scans through API keys. The media server is
-  gated by a new `media` license feature bit (existing licenses are
-  backfilled automatically).
-  **自建媒体服务端（Emby 协议兼容）**。Tesee 新增 8140 端口的自有
-  媒体服务端，SenPlayer、Infuse、Emby 客户端可直接连接：覆盖鉴权、
-  媒体库与视图、条目查询（分页/排序/搜索）、季/集、继续观看与下一集、
-  带 ETag 缓存的图片、播放信息与直链 302 出流、进度上报、已播/收藏、
-  字幕与媒体库刷新通知。媒体库支持多根目录（115 与光鸭两棵树并入一库、
-  跨根同剧合并）。附网页海报墙（详情与播放页）与 Emby 数据一键迁移
-  （条目、播放状态、片头标记、图片）。定时增量扫描默认 6 小时一轮、
-  系统负载过高自动跳过；外部工具可用 API Key 触发扫描。媒体服务端
-  由新增的 `media` 授权功能位门控（存量授权自动回填）。
-
-- **Cast and crew metadata.** Scraping now also pulls TMDB credits:
-  top-billed cast (up to 20) plus directors, writers, creators, and
-  producers, with person records deduplicated across titles and
-  profile photos cached locally. Item details expose Emby-style
-  `People`, episodes inherit their series' people, `/Persons` search
-  and person filmographies are available, and the poster wall shows
-  a cast strip linking to person pages. Existing libraries are
-  backfilled in the background with rate limiting and resumable
-  progress shown in the Settings Center.
-  **演职员信息**。刮削新增 TMDB credits：演员前 20 位与导演/编剧/
-  主创/制片，人物跨作品去重、头像本地缓存。条目详情提供 Emby 风格
-  `People`，单集继承所属剧集人物；支持 `/Persons` 搜索与人物作品
-  列表；海报墙详情页有演职员横排并可点进人物页。存量库在后台限速
-  回填，断点续跑，进度在设置中心可见。
-
-- **API-native cloud operation (no FUSE mount required).** Scanning
-  and archiving for 115 and Guangya now run over the drives' APIs
-  with per-directory snapshot caches: unchanged subtrees are skipped
-  with zero requests, so steady-state scans cost a handful of
-  requests per library root. Downloads organised into a local
-  staging folder are rapid-uploaded to 115 automatically (stability
-  gate, landing verification, space guard), so the whole
-  download → archive → scan chain works without a cloud-drive mount.
-  Archive triggering polls the drives' APIs directly, with the
-  existing webhook receiver kept for compatibility.
-  **云盘 API 原生化（无需 FUSE 挂载）**。115 与光鸭的扫描和归档改走
-  网盘 API，带逐目录快照缓存：未变化的子树零请求跳过，稳态扫描每库
-  根仅个位数请求。下载整理到本地暂存目录后自动秒传上云（稳定性门、
-  落盘核实、空间守卫），下载→归档→扫描全链不再依赖云盘挂载。归档
-  触发改为 API 轮询，原 webhook 接收保留兼容。
-
-- **Direct transfer from resource-site links and posts.** Paste a
-  resource-site resource link, a bare resource slug, or a whole post
-  text (with TMDB id and drive hints) into the Telegram bot or the
-  web transfer page: Tesee picks the best matching resource, unlocks
-  it, transfers it to the bound drive, and triggers archiving.
-  Unlocks at or under a configurable point cap run automatically
-  (default: free resources only); anything above asks for
-  confirmation first, showing the cost and balance. Already-unlocked
-  resources are reused without spending points twice.
-  **资源站链接直达转存**。把资源站的资源链接、裸 slug 或整段帖子
-  文本（含 TMDB id 与网盘提示）发给 TG 机器人或贴到网页转存页：
-  Tesee 自动选最优资源、解锁、转存到已绑定网盘并触发归档。解锁积分
-  不超过可配置上限时自动执行（默认仅免费资源），超过先报积分与余额
-  请确认；已解锁资源复用链接，不重复扣分。
-
-- **Archive notifications with poster images.** Archive completion
-  notifications are now grouped per series/season or film and sent
-  as a poster photo with a rich caption (title, episode range,
-  rating, category, quality, size, storage, TMDB id, elapsed time,
-  synopsis, and a 4K hint where applicable), falling back to plain
-  text if the photo send fails.
-  **归档通知带海报图**。归档完成通知按同剧同季/同片合并，改为海报图
-  + 富文本说明（标题、集数范围、评分、归类、质量、大小、存储、
-  TMDB ID、用时、简介，4K 内容附提示），发图失败自动回落纯文本。
-
-- **Image maintenance and log cleanup.** A new image-maintenance
-  section reports image totals by kind and format, scans for orphan
-  images (files no longer referenced by any item), and deletes them
-  directly with an on-disk manifest. New downloads can be stored as
-  WebP (quality 80, only kept when smaller) with a resumable batch
-  conversion for existing images, and a compact size tier
-  (w342/w780) joins the existing sized tier. A log-and-data cleanup
-  section shows reclaimable rows/bytes per category (app logs,
-  archive/transfer/staging history, expired caches) with one-click
-  and daily automatic cleanup under a configurable retention period.
-  **图片维护与日志清理**。新增图片维护小节：按类型/格式统计图片、
-  扫描孤儿图片（无任何条目引用的文件）并直接删除（清单落盘备查）；
-  新下载可转 WebP（质量 80，更小才保留），存量可批量转换（断点
-  续跑）；新增「省空间」尺寸档（w342/w780）。新增日志与数据清理
-  小节：按类别显示可回收行数/字节（应用日志、归档/转存/暂存历史、
-  过期缓存），支持一键清理与按保留天数的每日自动清理。
-
-### Changed / 优化
-
-- **Discovery charts upgraded.** 17 boards (TMDB movies ×6, series
-  ×5, Douban ×6), roughly 60–100 items per board, a 10-minute cache
-  TTL with background refresh, per-board item counts, and a manual
-  refresh button.
-  **发现页榜单升级**。17 个榜单（TMDB 电影 6、剧集 5、豆瓣 6），
-  每榜约 60–100 条，缓存 TTL 10 分钟并后台刷新，显示每榜条数与
-  更新时间，可手动刷新。
-
-- **Settings Center streamlined.** The 12 flat sections are grouped
-  into 6 top-level groups (Common, Notifications, Media Server,
-  Drives & Transfers, Subscriptions & Discovery, System &
-  Maintenance) with rarely used options folded into native
-  collapsible "Advanced" areas; every existing option remains
-  reachable, and settings search auto-expands folded groups.
-  **设置中心精简**。原 12 个平级节重组为 6 个顶层分组（常用、通知、
-  媒体服务端、网盘与转存、订阅与发现、系统与维护），低频项收进
-  原生「高级」折叠区；原有选项全部保留可达，设置搜索命中折叠项时
-  自动展开。
-
-- **Playback startup and scan efficiency.** PlaybackInfo
-  pre-resolves the current and next episode's direct links;
-  Guangya direct-link resolution gains paging early-stop and
-  directory caches, and cold resolution tolerates slow large-folder
-  lookups. Library scans run as a per-root pipeline so fast roots
-  ingest immediately instead of waiting for the slowest root.
-  **起播与扫描效率**。PlaybackInfo 预解析本集与下一集直链；光鸭
-  直链解析加分页早停与目录缓存，冷解析可容忍大目录慢查；媒体库
-  扫描改为逐根流水线，快根先入库，不等最慢的根。
-
-### Fixed / 修复
-
-- Guangya archive moves used a wrong target-field name that the API
-  silently ignored (files landed in the drive root); the correct
-  field is now used and verified by listing.
-  光鸭归档移动用了接口忽略的目标字段名（文件落到网盘根目录），
-  已改用正确字段并以列表核实。
-- Guangya directory snapshots never hit because the API reports
-  zero modification times; snapshot reuse now falls back to entry
-  signatures with a one-hour TTL when no version signal exists.
-  光鸭目录快照因接口返回的修改时间恒为 0 而永不命中；无版本信号
-  时改用条目签名复用 + 1 小时 TTL 兜底。
-- A shared cloud-client lock could be bound to the wrong event loop
-  when playback and transfer ran concurrently, failing transfers;
-  locks are now created per running loop.
-  播放与转存并发时共用客户端锁可能绑定到错误的事件循环导致转存
-  失败；锁改为按运行循环惰性创建。
-- Guangya video files were misclassified as folders, degrading
-  playback to proxy streaming; classification now uses the correct
-  entry field.
-  光鸭视频文件曾被误判为文件夹导致播放退化为代理出流；已按正确
-  字段判定。
-- Oversized stock images from imports are replaced with sized
-  variants (poster w500, backdrop w1280, stills w300) when the
-  replacement is smaller.
-  导入的超尺寸存量图片会被缩图版本替换（海报 w500、背景 w1280、
-  剧照 w300），仅当新图更小时替换。
-
-### Security / 安全
-
-- The environment-variable license bypass (`mode=off` via env)
-  has been removed from production code. License mode is decided
-  only by constructor parameters (default: enforce); tests inject
-  the bypass through a module-level constant instead.
-  已移除生产代码中的环境变量授权旁路。
-  授权模式仅由构造参数决定（默认 enforce），测试改经模块级常量
-  注入旁路。
+- Built-in media server (Emby-protocol compatible) so Tesee can replace a
+  standalone Emby container: a dedicated listener on port 8140 (configurable
+  in Settings → 媒体服务端（自建）, restart to apply), media libraries over
+  the existing STRM library with TMDB scraping, direct-link playback
+  (115/Guangya, no transcoding), resume/next-up, images, and a new `media`
+  license feature bit (existing licenses are backfilled server-side).
+  Docker deployments must map the new port (`8140:8140` in compose).
+  内置媒体服务端（Emby 协议兼容），可替代独立 Emby 容器：独立监听
+  8140 端口（设置中心「媒体服务端（自建）」可改，重启生效），媒体库
+  复用现有 STRM 库与 TMDB 刮削，播放走 115/光鸭直链（无转码），
+  支持断点续播/下一集/图片，并新增授权功能位 `media`（存量授权由
+  服务器回填）。Docker 部署需在 compose 中同步映射 `8140:8140`。
+- Media web UI: library home with continue-watching and recently-added
+  poster walls, library grids with search and pagination, item detail
+  pages (genres, rating, season/episode lists with played markers), and an
+  HTML5 web player with resume seeking, periodic progress reporting, and
+  subtitle tracks (SRT/ASS converted to WebVTT on the fly, served
+  same-origin under `/media/subtitles/...`). Settings gain media library
+  and media user management plus per-library scan triggers.
+  媒体网页端：媒体库首页（继续观看/最近添加海报墙）、媒体库海报
+  网格（搜索+分页）、条目详情（流派/评分/季集列表与已播标记）、
+  HTML5 网页播放器（断点续播、周期进度上报、字幕轨，SRT/ASS
+  即时转 WebVTT 并经 `/media/subtitles/...` 同源下发）。设置中心
+  新增媒体库与媒体用户管理及逐库扫描。
+- Emby data migration importer: dry-run preflight report (per-library
+  item counts, play-state counts, image hit rate, unmapped items,
+  warnings) and a background formal import from an Emby `library.db`
+  plus optional `metadata` directory, mapping play states onto an
+  existing media user or auto-creating users by Emby username.
+  Emby 数据迁移导入器：dry-run 预检报告（各库条目数、播放状态数、
+  图片命中率、无法映射清单、警告）与后台正式导入，数据源为 Emby
+  的 `library.db` 与可选 `metadata` 目录，播放状态可归入现有媒体
+  用户或按 Emby 用户名自动建用户。
 
 ## [1.1.1] - 2026-12-09
 
@@ -572,32 +245,13 @@ Tesee 的重要变更记录于此文件。格式遵循
   加品牌头（钥匙图标 + 授权说明列表）。移动端：粘性操作栏底部
   安全区、卡片间距统一、顶栏饱和毛玻璃。
 
-### Fixed / 修复
-
-- Machine fingerprint stability: the license machine fingerprint now
-  derives only from the persisted data-volume UUID. Previously it also
-  mixed in the hostname and machine-id, so recreating the Docker
-  container (new hostname) changed the fingerprint and invalidated
-  the activated token. After upgrading, an install activated under
-  the old fingerprint shows "token does not match this machine" —
-  simply re-activate with the same key; the new fingerprint is
-  stable across container recreations. If re-activation reports the
-  seat limit, release the stale activation in the license admin
-  first.
-  机器指纹稳定性：授权机器指纹改为只用数据卷持久化 UUID。此前还
-  混入 hostname 与 machine-id，Docker 容器重建（hostname 变化）
-  会让指纹漂移、已激活令牌失效。升级后，旧指纹下激活的实例会
-  提示「令牌与本机指纹不匹配」，用同一个 key 重新激活即可，新
-  指纹在容器重建后保持稳定；若重新激活提示名额已满，先在授权
-  后台释放旧的失效激活记录。
-
 ## [1.1.0] - 2026-12-09
 
 ### Added / 新增
 
 - License activation (client side): Tesee now requires a license key
-  verified online by the license server (overridable via
-  `TESEE_LICENSE_SERVER`).
+  verified online by the license server (default
+  the official license server, overridable via `TESEE_LICENSE_SERVER`).
   Activation binds a machine fingerprint (persisted UUID plus hostname
   and machine-id hash); the server issues an Ed25519-signed token that
   Tesee verifies locally and re-verifies daily. Core features (archive
@@ -612,7 +266,8 @@ Tesee 的重要变更记录于此文件。格式遵循
   License section in Settings. License state changes can notify via
   Telegram (new "license" event toggle).
   新增授权激活（客户端）：Tesee 核心功能需授权 key 联网验证后使用
-  （可用环境变量 TESEE_LICENSE_SERVER 覆盖授权服务器地址）。激活绑定机器指纹（持久化 UUID +
+  （默认官方授权服务器，可用环境变量
+  TESEE_LICENSE_SERVER 覆盖）。激活绑定机器指纹（持久化 UUID +
   hostname 与 machine-id 哈希），服务器签发 Ed25519 签名令牌，本地
   验签、每日复验；归档与 STRM 同步、订阅追更、播放反代、115 秒传、
   发现与下载联动按功能位在中间件、调度器与播放反代三层门控。
@@ -747,13 +402,13 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 - **Unified media console (round 1)**: archiving (watch → recognize → rename +
   STRM → Emby refresh + Telegram push), STRM sync, 115 rapid transfer,
-  subscription tracking (resource-site/Juying polling, unlock-and-transfer audit,
+  subscription tracking (HDHaven/Juying polling, unlock-and-transfer audit,
   channel radar, daily check-ins), and an Emby playback reverse proxy with
   cloud-drive direct-link redirects, merged into a single application with a
   sidebar, live status bar, and a dashboard with one system card, business
   metrics, and a merged activity timeline.
   **统一媒体控制台（第一轮）**：归档（监控 → 识别 → 改名并生成 STRM → Emby 刷新
-  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（资源站/聚影轮询、解锁转存
+  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（积分资源站/聚影轮询、解锁转存
   审计、频道雷达、每日签到）与 Emby 播放反代（网盘直链 302）合并为单一应用，
   带侧边栏、实时状态栏，以及系统单卡 + 业务指标 + 合并活动时间线的仪表盘。
 - **Performance & settings round (round 2)**: status API ETag/304 caching,

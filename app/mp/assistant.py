@@ -150,7 +150,7 @@ def _tool_get_play_records(ctx: AssistantContext, args: dict) -> dict:
     try:
         rows = ctx.db.query_all(
             "SELECT item_name, user_name, client, result, drive, created "
-            "FROM redia_play_records ORDER BY id DESC LIMIT ?",
+            "FROM play_records ORDER BY id DESC LIMIT ?",
             (limit,),
         )
     except Exception:

@@ -3398,6 +3398,7 @@ def _ms_subtitle_views(db: Any, item_id: Any) -> list[dict[str, Any]]:
 
 @router.get("/media")
 async def media_home(request: Request):
+    await _await_warm(request)
     adapter = _ms_adapter()
     db = _db(request)
     libraries: list[dict[str, Any]] = []
@@ -3438,6 +3439,7 @@ async def media_home(request: Request):
 
 @router.get("/media/libraries/{library_id}")
 async def media_library(request: Request, library_id: str):
+    await _await_warm(request)
     adapter = _ms_adapter()
     db = _db(request)
     lib = adapter.ms_get_library(db, _ms_id(library_id))
@@ -3841,41 +3843,57 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
     recent = [_enrich_history(h) for h in _list_history(db, limit=10, offset=0)]
     rapid_counts_data = _rapid_counts(db)
     p115_state = _p115_dashboard_state(settings)
-    redia_stats: dict[str, Any] = {
+    play_stats: dict[str, Any] = {
         "total": 0, "redirect": 0, "proxy": 0, "failed": 0, "error": 0,
         "failures": 0, "hit_rate": None, "hit_rate_display": "—",
     }
     timeline: list[dict[str, Any]] = []
     try:
-        from .redia.runtime import today_play_stats
+        from .playback.runtime import today_play_stats
         from .status import recent_timeline
 
-        redia_stats = today_play_stats(db)
+        play_stats = today_play_stats(db)
         timeline = recent_timeline(db, limit=10)
     except Exception:
         logger.exception("播放仪表盘统计失败（不影响页面）")
     poster_wall: list[dict[str, Any]] = []
     try:
-        rows = db.query_all(
-            "SELECT * FROM ms_items WHERE type IN ('movie','series') "
-            "AND poster_path IS NOT NULL AND poster_path <> '' "
-            "ORDER BY added_at DESC, id DESC LIMIT 72")
-        # 多版本去重：双源同片只出一张卡（取 72 去重后截 36）
-        from .mediaserver.versions import group_key as _version_key
+        # 海报墙按条目代际缓存：仅条目写操作（入库/删除）才失效，
+        # 避免每次打开仪表盘都跑全表排序查询（曾约 300ms）。
+        generation = db.ms_items_generation() \
+            if hasattr(db, "ms_items_generation") else None
+        cached_wall = getattr(db, "_poster_wall_cache", None)
+        if generation is not None and isinstance(cached_wall, tuple) \
+                and cached_wall[0] == generation:
+            poster_wall = cached_wall[1]
+            rows = []
+        else:
+            rows = db.query_all(
+                "SELECT id, type, name, year, community_rating, "
+                "library_id, tmdb_id, parent_id, path, poster_path, "
+                "added_at, genres_json, overview, runtime_ticks "
+                "FROM ms_items WHERE type IN ('movie','series') "
+                "AND poster_path IS NOT NULL AND poster_path <> '' "
+                "ORDER BY added_at DESC, id DESC LIMIT 72")
+        if rows:
+            # 多版本去重：双源同片只出一张卡（取 72 去重后截 36）
+            from .mediaserver.versions import group_key as _version_key
 
-        seen_keys: set = set()
-        deduped: list[dict[str, Any]] = []
-        for r in rows:
-            row = dict(r)
-            key = _version_key(row)
-            if key is not None:
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-            deduped.append(row)
-            if len(deduped) >= 36:
-                break
-        poster_wall = [_ms_item_view(r) for r in deduped]
+            seen_keys: set = set()
+            deduped: list[dict[str, Any]] = []
+            for r in rows:
+                row = dict(r)
+                key = _version_key(row)
+                if key is not None:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                deduped.append(row)
+                if len(deduped) >= 36:
+                    break
+            poster_wall = [_ms_item_view(r) for r in deduped]
+            if generation is not None:
+                db._poster_wall_cache = (generation, poster_wall)
     except Exception:
         logger.exception("仪表盘海报墙查询失败（不影响页面）")
     return {
@@ -3884,7 +3902,7 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
         "recent": recent,
         "rapid_counts_data": rapid_counts_data,
         "p115_state": p115_state,
-        "redia_stats": redia_stats,
+        "play_stats": play_stats,
         "timeline": timeline,
         "poster_wall": poster_wall,
         "today_success": _today_success_count(db),
@@ -3919,6 +3937,7 @@ async def _dashboard_system_status(request: Request) -> dict[str, Any]:
 
 @router.get("/")
 async def dashboard(request: Request):
+    await _await_warm(request)
     db = _db(request)
     settings = _settings(request)
     # 三路数据并行：本地同步组装（线程池）/ 追更统计 / 系统状态，
@@ -3932,10 +3951,23 @@ async def dashboard(request: Request):
     recent = sync_data["recent"]
     rapid_counts_data = sync_data["rapid_counts_data"]
     p115_state = sync_data["p115_state"]
-    redia_stats = sync_data["redia_stats"]
+    play_stats = sync_data["play_stats"]
     timeline = sync_data["timeline"]
     tesee_stats = await tesee_task
-    system_status = await system_task
+    warm_event = getattr(request.app.state, "warm_done_event", None)
+    system_pending = not getattr(
+        request.app.state, "_warm_system_done", True)
+    if (warm_event is not None and not warm_event.is_set()) \
+            or system_pending:
+        # 预热未完成窗口：系统状态冷建（docker stats 数秒）不拖住
+        # 首屏，竞速超时先渲染占位，30 秒轮询补齐真实值。
+        try:
+            system_status = await asyncio.wait_for(
+                asyncio.shield(system_task), timeout=WARM_SYSTEM_RACE_SEC)
+        except TimeoutError:
+            system_status = {}
+    else:
+        system_status = await system_task
     return _render(
         request, "dashboard.html",
         tasks_total=len(tasks),
@@ -3961,7 +3993,7 @@ async def dashboard(request: Request):
         tmdb_configured=bool(sget_secret(settings, "tmdb_api_key")),
         core_ready=CORE_READY,
         tesee_stats=tesee_stats,
-        redia_stats=redia_stats,
+        play_stats=play_stats,
         timeline=timeline,
         poster_wall=sync_data.get("poster_wall") or [],
         system_status=system_status,
@@ -5478,9 +5510,9 @@ def _build_tesee_runtime(db: Any, settings: Any, license_manager: Any = None) ->
     return None
 
 
-def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None,
+def _build_playback_runtime(db: Any, settings: Any, tesee_runtime: Any = None,
                          license_manager: Any = None) -> Any:
-    """构建播放运行时（app.state.redia）；失败返回 None，不阻断主应用。
+    """构建播放运行时（app.state.playback）；失败返回 None，不阻断主应用。
 
     光鸭客户端优先复用 Tesee 运行时的同一实例（同一令牌、同一刷新锁）。
     """
@@ -5490,8 +5522,8 @@ def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None,
         guangya_client = clients.get("guangya")
     candidates: list[tuple[str, str | None]] = []
     if __package__:
-        candidates.append((".redia.runtime", __package__))
-    candidates.append(("app.redia.runtime", None))
+        candidates.append((".playback.runtime", __package__))
+    candidates.append(("app.playback.runtime", None))
     for cand, pkg in candidates:
         try:
             mod = importlib.import_module(cand, pkg) if pkg else importlib.import_module(cand)
@@ -5505,11 +5537,11 @@ def _build_redia_runtime(db: Any, settings: Any, tesee_runtime: Any = None,
 
 def _build_mediaserver_runtime(db: Any, settings: Any, data_dir: Any,
                                license_manager: Any = None,
-                               redia_runtime: Any = None) -> Any:
+                               playback_runtime: Any = None) -> Any:
     """构建媒体服务端运行时（app.state.mediaserver）；失败返回 None，不阻断主应用。
 
     契约：app.mediaserver.runtime.build_runtime(db, settings, data_dir,
-    license_manager=None, redia_runtime=None)；runtime 有 async start()/stop()、
+    license_manager=None, playback_runtime=None)；runtime 有 async start()/stop()、
     port 属性、scan_library_async(library_id)、scan_status()。
     """
     candidates: list[tuple[str, str | None]] = []
@@ -5524,7 +5556,7 @@ def _build_mediaserver_runtime(db: Any, settings: Any, data_dir: Any,
         try:
             return mod.build_runtime(
                 db, settings, data_dir,
-                license_manager=license_manager, redia_runtime=redia_runtime)
+                license_manager=license_manager, playback_runtime=playback_runtime)
         except TypeError:
             try:
                 return mod.build_runtime(db, settings, data_dir)
@@ -5583,6 +5615,549 @@ def _startup_delay(explicit: float | None) -> float:
     return STARTUP_DELAY_SEC
 
 
+# ---------------------------------------------------------------------------
+# 启动预热与跨重启快照（第四轮 B：重启首击再压）
+#
+# 旧预热的问题：系统状态（docker stats 冷建约 1.7s）串行排在媒体
+# 预热之前，首击与预热竞跑且在 DB 共享连接锁上排队；预热的分组
+# 参数（无 types/无 user）与 /media 库页、网页 API 的实际缓存键
+# 不一致；状态聚合、模板编译、续播、库计数均未预热。
+#
+# 新策略：
+# 1) 首屏关键项最先预热（状态聚合、海报墙、最近添加聚合、各库
+#    分组首屏、续播、库计数/封面 tag、模板编译），与系统状态
+#    并行（其耗时主要是 docker IO 等待）；
+# 2) 关键预热在监听就绪前完成（lifespan 内有界等待，预算默认
+#    3s），未完成时首击再有界等待 ≤300ms，仪表盘对系统状态另
+#    有 250ms 竞速兜底（页面先渲染，轮询补齐）；搜索索引预建
+#    移出关键路径（关键预热后后台构建，只读连接+分片让步+
+#    单飞，首击/首搜均不被构建拖住）；预热长取数（分组/聚合
+#    冷建、指纹）走独立只读连接，不占共享连接锁，300ms 有界
+#    等待后的渲染查询不被预热长事务堵住；
+# 3) 预热结果落盘为轻量 gzip JSON 快照（data/warm_snapshot.json.gz，
+#    原子替换，不占 DB 写锁）：DB 分组/聚合缓存条目、海报墙、
+#    网页列表响应、系统状态 stale。重启时先算数据指纹（条目/
+#    播放状态/库/用户/流的聚合校验值）——指纹一致按新鲜种子
+#    回填；不一致时分组/聚合按 SWR 旧值回填（首击先行、后台
+#    重建），海报墙与列表响应改为现场重算。快照在预热完成后
+#    保存、运行期代际变化时节流重存、关机时补存。
+# ---------------------------------------------------------------------------
+
+WARM_SNAPSHOT_VERSION = 1
+WARM_SNAPSHOT_NAME = "warm_snapshot.json.gz"
+#: 首击对未完成预热的有界等待秒数。
+WARM_FIRST_HIT_WAIT_SEC = 0.3
+#: 仪表盘首击对系统状态冷建的竞速上限秒数（预热未完成时）。
+WARM_SYSTEM_RACE_SEC = 0.25
+#: 快照最大可信年龄：超龄只作 SWR 旧值种子，不作新鲜种子。
+WARM_SNAPSHOT_FRESH_MAX_AGE_SEC = 7 * 24 * 3600
+#: 系统状态 stale 种子的最大年龄（超龄宁可冷建）。
+WARM_SYSTEM_SEED_MAX_AGE_SEC = 3600
+#: 快照节流重存检查间隔秒（代际变化才真正重写）。
+WARM_SNAPSHOT_REFRESH_SEC = 60.0
+
+
+def _warm_prelisten_budget() -> float:
+    raw = os.environ.get("TESEE_WARM_PRELISTEN_BUDGET_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 3.0
+
+
+def _warm_snapshot_path(data_dir: Any) -> Path:
+    return Path(data_dir) / WARM_SNAPSHOT_NAME
+
+
+def _encode_cache_key(value: Any) -> Any:
+    """缓存键的无损 JSON 编码（tuple/str/int/bool/float/None/list）。"""
+    if isinstance(value, tuple):
+        return ["tuple", [_encode_cache_key(v) for v in value]]
+    if isinstance(value, list):
+        return ["list", [_encode_cache_key(v) for v in value]]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, float):
+        return ["float", value]
+    if isinstance(value, str):
+        return ["str", value]
+    if value is None:
+        return ["none"]
+    return ["str", str(value)]
+
+
+def _decode_cache_key(encoded: Any) -> Any:
+    tag = encoded[0]
+    if tag == "tuple":
+        return tuple(_decode_cache_key(v) for v in encoded[1])
+    if tag == "list":
+        return [_decode_cache_key(v) for v in encoded[1]]
+    if tag == "none":
+        return None
+    return encoded[1]
+
+
+def _jsonify(value: Any) -> Any:
+    """缓存值的 JSON 化（tuple 转 list；消费者均按序列解包，兼容）。"""
+    if isinstance(value, dict):
+        return {str(k): _jsonify(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonify(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _warm_fingerprint(db: Any) -> dict[str, Any] | None:
+    """跨重启数据指纹：聚合校验值，任一相关写入都会改变它。
+
+    条目（含 updated_at/名称与海报长度和，覆盖原地更新）、播放
+    状态、媒体库清单、默认用户、媒体流计数。任一查询失败返回
+    None（快照禁用，预热现场重算）。
+
+    聚合查询走只读连接（全表 SUM/COUNT 不占共享连接锁，运行期
+    节流重存时不堵播放进度等写操作）。
+    """
+    query_one = getattr(db, "query_one_ro", db.query_one)
+    query_all = getattr(db, "query_all_ro", db.query_all)
+    try:
+        items = query_one(
+            "SELECT COUNT(*) AS c, MAX(id) AS mx, MAX(added_at) AS ma,"
+            " MAX(updated_at) AS mu, SUM(COALESCE(tmdb_id,0)) AS st,"
+            " SUM(LENGTH(name)) AS ln,"
+            " SUM(LENGTH(COALESCE(poster_path,''))) AS lp FROM ms_items")
+        if items is None:
+            return None
+        fingerprint: dict[str, Any] = {
+            "items": [items.get(k) for k in
+                      ("c", "mx", "ma", "mu", "st", "ln", "lp")],
+        }
+        try:
+            ps = query_one(
+                "SELECT COUNT(*) AS c, MAX(last_played_at) AS ml,"
+                " SUM(COALESCE(position_ticks,0)) AS sp,"
+                " SUM(COALESCE(play_count,0)) AS sc,"
+                " SUM(COALESCE(played,0)) AS sd,"
+                " SUM(COALESCE(favorite,0)) AS sf FROM ms_playstate")
+            fingerprint["playstate"] = [
+                (ps or {}).get(k) for k in
+                ("c", "ml", "sp", "sc", "sd", "sf")]
+        except Exception:
+            fingerprint["playstate"] = None
+        libs = query_all(
+            "SELECT id, name, path, lib_type FROM ms_libraries ORDER BY id")
+        fingerprint["libraries"] = [
+            [row.get("id"), row.get("name"), row.get("path"),
+             row.get("lib_type")] for row in (libs or [])]
+        users = query_one(
+            "SELECT COUNT(*) AS c, MIN(id) AS first_id FROM ms_users")
+        fingerprint["users"] = [(users or {}).get("c"),
+                                (users or {}).get("first_id")]
+        try:
+            streams = query_one(
+                "SELECT COUNT(*) AS c, MAX(id) AS mx FROM ms_media_streams")
+            fingerprint["streams"] = [(streams or {}).get("c"),
+                                      (streams or {}).get("mx")]
+        except Exception:
+            fingerprint["streams"] = None
+        return _jsonify(fingerprint)
+    except Exception:
+        logger.debug("预热指纹计算失败（快照禁用）", exc_info=True)
+        return None
+
+
+def _is_swr_cache_key(key: Any) -> bool:
+    """DB 缓存键是否为 SWR 重计算条目（分组结构/最近聚合序）。"""
+    if not isinstance(key, tuple) or len(key) != 2 or key[0] != "items":
+        return False
+    inner = key[1]
+    return inner == "recent_aggregated" or (
+        isinstance(inner, tuple) and bool(inner) and inner[0] == "grouped")
+
+
+def _export_db_cache(db: Any) -> list[dict[str, Any]]:
+    """导出 DB 进程内缓存条目（键编码 + 值 JSON 化，超大条目跳过）。"""
+    cache = getattr(db, "_ms_count_cache", None)
+    if not isinstance(cache, dict):
+        return []
+    entries: list[dict[str, Any]] = []
+    for key, entry in list(cache.items()):
+        try:
+            _ts, _gen, value = entry
+            encoded_value = _jsonify(value)
+            if len(json.dumps(encoded_value, ensure_ascii=False)) > 6_000_000:
+                continue
+            entries.append({"key": _encode_cache_key(key),
+                            "value": encoded_value})
+        except Exception:
+            continue
+    return entries
+
+
+def _seed_db_cache(db: Any, entries: Any, *, fresh: bool) -> int:
+    """回填 DB 缓存：新鲜种子按当前代际命中；非新鲜仅 SWR 条目
+    以旧代际回填（首击返回旧值并后台重建，与既有 SWR 语义一致）。"""
+    cache = getattr(db, "_ms_count_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            db._ms_count_cache = cache
+        except Exception:
+            return 0
+    generation_fn = getattr(db, "ms_items_generation", None)
+    generation = int(generation_fn()) if callable(generation_fn) else 0
+    now = time.monotonic()
+    seeded = 0
+    for entry in entries or []:
+        try:
+            key = _decode_cache_key(entry["key"])
+            if fresh:
+                cache[key] = (now, generation, entry["value"])
+            elif _is_swr_cache_key(key):
+                # 年龄置 31 秒：越过 30 秒新鲜窗、未满 300 秒
+                # SWR 上限，首击走旧值先行 + 后台重建。
+                cache[key] = (now - 31.0, generation - 1, entry["value"])
+            else:
+                continue
+            seeded += 1
+        except Exception:
+            continue
+    return seeded
+
+
+def _export_poster_wall(db: Any) -> list[Any] | None:
+    cached = getattr(db, "_poster_wall_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 \
+            and isinstance(cached[1], list):
+        try:
+            wall = _jsonify(cached[1])
+            json.dumps(wall, ensure_ascii=False)
+            return wall
+        except Exception:
+            return None
+    return None
+
+
+def _system_cache_key(state: Any) -> tuple:
+    from . import system_status as ss
+
+    return (
+        getattr(state, "db", None),
+        str(getattr(state, "system_status_proc_root", ss.DEFAULT_PROC_ROOT)),
+        str(getattr(state, "system_status_hostvol1", ss.DEFAULT_HOSTVOL1)),
+        str(getattr(state, "system_status_docker_socket",
+                    ss.DEFAULT_DOCKER_SOCKET)),
+        getattr(state, "system_status_docker_client", None),
+    )
+
+
+def _seed_system_stale(state: Any, payload: Any) -> bool:
+    """把落盘的系统状态种入 stale 缓存：首击立即返回旧值并
+    触发后台刷新，不再同步等 docker stats 冷建。"""
+    if not isinstance(payload, dict) or not payload:
+        return False
+    try:
+        import copy as _copy
+
+        from . import system_status as ss
+
+        with ss._store_lock:
+            ss._system_stale_store[_system_cache_key(state)] = \
+                _copy.deepcopy(payload)
+        return True
+    except Exception:
+        logger.debug("系统状态 stale 种子回填失败", exc_info=True)
+        return False
+
+
+def _read_system_payload(state: Any) -> dict[str, Any] | None:
+    try:
+        import copy as _copy
+
+        from . import system_status as ss
+
+        key = _system_cache_key(state)
+        payload = ss._cache_get(ss._system_store, key)
+        if payload is not None:
+            return _jsonify(payload)
+        with ss._store_lock:
+            stale = ss._system_stale_store.get(key)
+        return _jsonify(_copy.deepcopy(stale)) if stale else None
+    except Exception:
+        return None
+
+
+def _load_warm_snapshot(data_dir: Any) -> dict[str, Any] | None:
+    path = _warm_snapshot_path(data_dir)
+    try:
+        if not path.is_file():
+            return None
+        import gzip as _gzip
+
+        data = json.loads(_gzip.decompress(path.read_bytes()))
+    except Exception:
+        logger.debug("预热快照读取失败（现场重算）", exc_info=True)
+        return None
+    if not isinstance(data, dict) \
+            or data.get("version") != WARM_SNAPSHOT_VERSION:
+        return None
+    return data
+
+
+def _save_warm_snapshot(app: FastAPI) -> bool:
+    """把当前已预热的缓存导出落盘（gzip JSON，原子替换）。
+
+    只读内存缓存 + 一次指纹聚合查询，不触发重算、不占 DB 写锁。
+    """
+    state = app.state
+    db = getattr(state, "db", None)
+    if db is None:
+        return False
+    fingerprint = _warm_fingerprint(db)
+    if fingerprint is None:
+        return False
+    try:
+        from .mediaserver import web as media_web
+
+        web_entries = [
+            {"key": _encode_cache_key(key), "value": _jsonify(payload)}
+            for key, payload in media_web.export_list_cache()]
+    except Exception:
+        web_entries = []
+    generation_fn = getattr(db, "ms_items_generation", None)
+    generation = int(generation_fn()) if callable(generation_fn) else 0
+    payload = {
+        "version": WARM_SNAPSHOT_VERSION,
+        "saved_at": time.time(),
+        "fingerprint": fingerprint,
+        "generation": generation,
+        "db_cache": _export_db_cache(db),
+        "poster_wall": _export_poster_wall(db),
+        "web_list": web_entries,
+        "system_status": _read_system_payload(state),
+    }
+    try:
+        import gzip as _gzip
+
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        blob = _gzip.compress(raw, compresslevel=6)
+        path = _warm_snapshot_path(state.data_dir)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(blob)
+        os.replace(tmp, path)
+    except Exception:
+        logger.exception("预热快照落盘失败（不影响服务）")
+        return False
+    state._warm_snapshot_saved = (generation, fingerprint)
+    logger.info("预热快照已落盘：%d 条 DB 缓存，%.0fKB",
+                len(payload["db_cache"]), len(blob) / 1024)
+    return True
+
+
+def _save_warm_snapshot_if_changed(app: FastAPI) -> bool:
+    """代际变化才重存快照（运行期节流与关机补存共用）。"""
+    db = getattr(app.state, "db", None)
+    generation_fn = getattr(db, "ms_items_generation", None)
+    generation = int(generation_fn()) if callable(generation_fn) else 0
+    saved = getattr(app.state, "_warm_snapshot_saved", None)
+    if saved is not None and saved[0] == generation:
+        return False
+    return _save_warm_snapshot(app)
+
+
+def _seed_from_snapshot(app: FastAPI) -> dict[str, Any]:
+    """启动时回填快照种子，返回种子报告（供预热日志与后续决策）。"""
+    state = app.state
+    db = state.db
+    report: dict[str, Any] = {
+        "snapshot": "miss", "db_seeded": 0, "poster_seeded": False,
+        "web_seeded": 0, "system_seeded": False, "fingerprint_ms": 0.0,
+        "load_ms": 0.0,
+    }
+    started = time.monotonic()
+    snapshot = _load_warm_snapshot(state.data_dir)
+    report["load_ms"] = round((time.monotonic() - started) * 1000, 1)
+    if snapshot is None:
+        return report
+    started = time.monotonic()
+    fingerprint = _warm_fingerprint(db)
+    report["fingerprint_ms"] = round(
+        (time.monotonic() - started) * 1000, 1)
+    saved_at = float(snapshot.get("saved_at") or 0)
+    age = max(0.0, time.time() - saved_at) if saved_at else float("inf")
+    fresh = bool(fingerprint) \
+        and snapshot.get("fingerprint") == fingerprint \
+        and age <= WARM_SNAPSHOT_FRESH_MAX_AGE_SEC
+    report["snapshot"] = "hit" if fresh else "stale"
+    report["db_seeded"] = _seed_db_cache(
+        db, snapshot.get("db_cache"), fresh=fresh)
+    if fresh:
+        wall = snapshot.get("poster_wall")
+        if isinstance(wall, list):
+            generation_fn = getattr(db, "ms_items_generation", None)
+            generation = int(generation_fn()) \
+                if callable(generation_fn) else 0
+            try:
+                db._poster_wall_cache = (generation, wall)
+                report["poster_seeded"] = True
+            except Exception:
+                pass
+        try:
+            from .mediaserver import web as media_web
+
+            entries = [
+                (_decode_cache_key(entry["key"]), entry["value"])
+                for entry in (snapshot.get("web_list") or [])]
+            generation_fn = getattr(db, "ms_items_generation", None)
+            generation = int(generation_fn()) \
+                if callable(generation_fn) else 0
+            report["web_seeded"] = media_web.import_list_cache(
+                entries, generation)
+        except Exception:
+            logger.debug("网页列表快照回填失败", exc_info=True)
+        # 指纹一致且种子已回填：视为已保存状态（记本进程代际，
+        # 节流重存据此判断；无写入的纯重启不重复落盘）
+        generation_fn = getattr(db, "ms_items_generation", None)
+        state._warm_snapshot_saved = (
+            int(generation_fn()) if callable(generation_fn) else 0,
+            fingerprint)
+    if age <= WARM_SYSTEM_SEED_MAX_AGE_SEC:
+        report["system_seeded"] = _seed_system_stale(
+            state, snapshot.get("system_status"))
+    state._warm_system_seeded = bool(report["system_seeded"])
+    return report
+
+
+def _warm_status_sync(app: FastAPI) -> dict[str, float]:
+    """状态聚合预热（同步，调用方放线程池；与媒体预热并行）。"""
+    started = time.monotonic()
+    try:
+        from .status import warm_status_cache
+
+        # 关键预热只建当前（后台未启动）变体；另一变体次要预热补齐
+        warm_status_cache(app.state, variants=(False,))
+    except Exception:
+        logger.exception("状态预热失败（不影响服务）")
+    return {"status_ms": round((time.monotonic() - started) * 1000, 1)}
+
+
+def _warm_media_sync(app: FastAPI,
+                     seed_report: dict[str, Any] | None = None,
+                     warm_status: bool = True) -> dict[str, Any]:
+    """首屏关键预热（同步，调用方放线程池；顺序即优先级）。
+
+    快照种子（可由调用方预先完成）-> 状态聚合 -> 最近添加聚合
+    -> 各库计数/封面 tag/分组首屏（库页实际缓存键）-> 续播
+    -> 仪表盘组装（海报墙）。返回各步耗时毫秒；单步失败只记
+    日志继续下一步。
+
+    搜索索引预建不在此列：20 万级构建在低 CPU 容器约数秒，
+    曾把关键预热拖过监听预算、首击与构建竞跑 DB 锁/CPU 而
+    慢至数秒。索引改为关键预热完成后的后台任务（见
+    _warm_search_index_sync），构建走独立只读连接并分片让步，
+    首搜撞上构建中时经单飞等同一份结果。
+    """
+    state = app.state
+    db = state.db
+    settings = state.settings
+    timings: dict[str, Any] = {}
+
+    def _step(name: str, fn: Any) -> Any:
+        started = time.monotonic()
+        try:
+            return fn()
+        except Exception:
+            logger.exception("预热步骤失败：%s（继续其余预热）", name)
+            return None
+        finally:
+            timings[name] = round((time.monotonic() - started) * 1000, 1)
+
+    if seed_report is None:
+        seed_report = _step("seed", lambda: _seed_from_snapshot(app)) or {}
+    timings.update({f"seed_{k}": v for k, v in seed_report.items()
+                    if isinstance(v, (int, float))})
+    timings["snapshot"] = seed_report.get("snapshot", "miss")
+
+    if warm_status:
+        timings.update(_warm_status_sync(app))
+
+    libraries: list[dict[str, Any]] = []
+    if hasattr(db, "ms_recent_aggregated"):
+        _step("recent_ms", lambda: db.ms_recent_aggregated(
+            start=0, limit=24))
+
+    def _warm_libraries() -> None:
+        nonlocal libraries
+        runtime = getattr(state, "mediaserver", None)
+        if hasattr(db, "ms_list_libraries"):
+            libraries = list(db.ms_list_libraries() or [])
+        for lib in libraries:
+            lib_id = lib.get("id") if isinstance(lib, dict) else None
+            if lib_id is None:
+                continue
+            # 库视图：顶层计数缓存 + 封面 tag（过期封面在此排程）
+            _ms_library_view(db, lib, runtime=runtime)
+            # 库页首屏分组（与 /media/libraries/{id} 实际参数一致）
+            if hasattr(db, "ms_query_items_grouped"):
+                db.ms_query_items_grouped(
+                    library_id=int(lib_id), recursive=False,
+                    types=["movie", "series"], search=None,
+                    sort="SortName", start=0, limit=_MS_PER_PAGE)
+
+    _step("libraries_ms", _warm_libraries)
+    _step("resume_ms", lambda: _ms_resume_items(db))
+    _step("dashboard_ms", lambda: _dashboard_sync_data(db, settings))
+    return timings
+
+
+def _warm_search_index_sync(app: FastAPI) -> dict[str, float]:
+    """搜索索引后台预建（同步，调用方放线程池；关键预热之后）。
+
+    构建走 DB 独立只读连接并分片让步，不占共享连接锁、不抢
+    首击 CPU 配额；首搜若撞上构建中，经 _ms_count_cached
+    单飞等同一份构建结果（不重复全量构建）。失败只记日志：
+    首搜现场构建兜底。
+    """
+    db = app.state.db
+    started = time.monotonic()
+    try:
+        if hasattr(db, "_ms_search_index"):
+            db._ms_search_index()
+    except Exception:
+        logger.exception("搜索索引后台预建失败（首搜现场构建）")
+    return {"search_index_ms": round(
+        (time.monotonic() - started) * 1000, 1)}
+
+
+def _warm_templates(templates: Any) -> dict[str, float]:
+    """预编译首屏模板（Jinja 首次渲染的编译成本前移至预热）。"""
+    timings: dict[str, float] = {}
+    started = time.monotonic()
+    for name in ("base.html", "dashboard.html", "media_home.html",
+                 "media_library.html", "login.html"):
+        try:
+            templates.get_template(name)
+        except Exception:
+            logger.debug("模板预编译失败：%s", name, exc_info=True)
+    timings["templates_ms"] = round((time.monotonic() - started) * 1000, 1)
+    return timings
+
+
+async def _await_warm(request: Request) -> None:
+    """首击有界等待：关键预热未完成时至多等 300ms。"""
+    event = getattr(request.app.state, "warm_done_event", None)
+    if event is None or event.is_set():
+        return
+    try:
+        await asyncio.wait_for(event.wait(), timeout=WARM_FIRST_HIT_WAIT_SEC)
+    except TimeoutError:
+        pass
+
+
 def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                start_proxies: bool | None = None,
                startup_delay: float | None = None) -> FastAPI:
@@ -5604,10 +6179,10 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
 
     license_manager = build_license_manager(settings, data_path)
     tesee_runtime = _build_tesee_runtime(db, settings, license_manager)
-    redia_runtime = _build_redia_runtime(db, settings, tesee_runtime, license_manager)
+    playback_runtime = _build_playback_runtime(db, settings, tesee_runtime, license_manager)
     mp_runtime = _build_mp_runtime(db, settings, license_manager)
     mediaserver_runtime = _build_mediaserver_runtime(
-        db, settings, data_path, license_manager, redia_runtime)
+        db, settings, data_path, license_manager, playback_runtime)
 
     delay = _startup_delay(startup_delay)
 
@@ -5672,6 +6247,132 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
             _start_background()
 
         delayed_task = asyncio.create_task(_delayed_background())
+
+        # 启动预热（第四轮 B）：关键项（快照种子/状态/海报墙/最近
+        # 聚合/各库分组首屏/模板）与系统状态并行，监听就绪前
+        # 有界等待关键项完成；次要项（网页列表响应、快照落盘与
+        # 节流重存）在后台续跑。warm_done_event 置位即关键项就绪，
+        # 首击未就绪时有界等待（见 _await_warm）。
+        app.state.warm_done_event = asyncio.Event()
+        app.state.warm_timings = {}
+        app.state._warm_system_seeded = False
+        app.state._warm_system_done = False
+        app.state._warm_system_task = None
+
+        async def _warm_system_track() -> None:
+            # 系统状态轨道：快照已种入 stale 时跳过冷建（首个请求
+            # 走 SWR 立即返回并后台刷新）；未种入才现场构建。
+            try:
+                if getattr(app.state, "_warm_system_seeded", False):
+                    return
+                from .system_status import warm_system_status_cache
+
+                await warm_system_status_cache(app.state)
+            except Exception:
+                logger.exception("系统状态缓存预热失败（不影响服务）")
+            finally:
+                app.state._warm_system_done = True
+
+        async def _warm_caches() -> None:
+            started = time.monotonic()
+            # 先回填快照种子（系统轨道据此决定是否跳过冷建），
+            # 再让媒体/模板/系统三轨并行。
+            try:
+                seed_report = await asyncio.to_thread(
+                    _seed_from_snapshot, app)
+            except Exception:
+                logger.exception("预热快照种子回填失败（现场重算）")
+                seed_report = {"snapshot": "miss"}
+            system_task = asyncio.create_task(_warm_system_track())
+            app.state._warm_system_task = system_task
+            try:
+                media_timings, status_timings, template_timings = \
+                    await asyncio.gather(
+                        asyncio.to_thread(
+                            _warm_media_sync, app, seed_report,
+                            warm_status=False),
+                        asyncio.to_thread(_warm_status_sync, app),
+                        asyncio.to_thread(
+                            _warm_templates, app.state.templates))
+                app.state.warm_timings = {
+                    **(media_timings or {}), **(status_timings or {}),
+                    **(template_timings or {})}
+            except Exception:
+                logger.exception("关键预热失败（首击走正常路径）")
+            finally:
+                app.state.warm_done_event.set()
+            critical_ms = round((time.monotonic() - started) * 1000, 1)
+            app.state.warm_timings["critical_ms"] = critical_ms
+            logger.info(
+                "启动关键预热完成 %.0fms：%s", critical_ms,
+                app.state.warm_timings)
+            # 搜索索引后台预建：关键预热完成后立即启动（与次要
+            # 预热的延后窗口并行）。构建走只读连接+分片让步，
+            # 不堵首击；首搜撞上时单飞等同一份结果。
+            async def _warm_search_index_track() -> None:
+                try:
+                    timings = await asyncio.to_thread(
+                        _warm_search_index_sync, app)
+                    app.state.warm_timings.update(timings)
+                    logger.info("搜索索引后台预建完成：%s", timings)
+                except Exception:
+                    logger.exception(
+                        "搜索索引后台预建失败（首搜现场构建）")
+
+            app.state._warm_search_index_task = asyncio.create_task(
+                _warm_search_index_track())
+            # 次要预热：网页列表响应预建（顺带算齐 API 分组变体）、
+            # 海报墙复核（种子来自快照时强制重算
+            # 一次，纠正关机前未及落盘的原地更新）、快照落盘。
+            # 延后数秒启动：次要分组重算会占 DB 共享连接锁，
+            # 先让首击窗口独占（关机补存兜底快照落盘）。
+            await asyncio.sleep(3.0)
+            try:
+                def _warm_secondary() -> None:
+                    runtime = getattr(app.state, "mediaserver", None)
+                    user_id = None
+                    if runtime is not None:
+                        try:
+                            user = runtime.default_media_user()
+                            user_id = int(user["id"]) if user else None
+                        except Exception:
+                            user_id = None
+                    from .mediaserver import web as media_web
+
+                    app.state.warm_timings.update(
+                        media_web.warm_list_cache(db, user_id))
+                    if app.state.warm_timings.get("snapshot") == "hit":
+                        if hasattr(db, "_poster_wall_cache"):
+                            del db._poster_wall_cache
+                        _dashboard_sync_data(db, settings)
+
+                await asyncio.to_thread(_warm_secondary)
+            except Exception:
+                logger.exception("次要预热失败（不影响服务）")
+            try:
+                await system_task
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(_save_warm_snapshot, app)
+            except Exception:
+                logger.exception("预热快照落盘失败（不影响服务）")
+
+        app.state.warm_task = asyncio.create_task(_warm_caches())
+
+        async def _warm_snapshot_refresh_loop() -> None:
+            # 运行期节流重存：条目代际变化后把已刷新的缓存再落盘，
+            # 使下一次重启大概率命中新鲜种子。
+            while True:
+                await asyncio.sleep(WARM_SNAPSHOT_REFRESH_SEC)
+                try:
+                    await asyncio.to_thread(
+                        _save_warm_snapshot_if_changed, app)
+                except Exception:
+                    logger.exception("预热快照节流重存失败")
+
+        app.state.warm_snapshot_task = asyncio.create_task(
+            _warm_snapshot_refresh_loop())
         # 授权复验：启动 60 秒后首验，之后每 24 小时（±30 分钟抖动）
         from .license import license_reverify_loop
 
@@ -5687,7 +6388,62 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                             getattr(mediaserver_runtime, "port", None))
             except Exception:
                 logger.exception("媒体服务端启动失败")
+        # 关键预热在监听就绪前完成（有界）：快照命中时约数百
+        # 毫秒；未命中时预算内现场算齐，首击不再与预热竞跑。
+        # 超预算则先放行监听，首击再有界等待（_await_warm）。
+        budget = _warm_prelisten_budget()
+        if budget > 0:
+            deadline = time.monotonic() + budget
+            if not app.state.warm_done_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        app.state.warm_done_event.wait(), timeout=budget)
+                except TimeoutError:
+                    logger.info(
+                        "关键预热未在监听预算 %.1fs 内完成，先放行监听"
+                        "（首击有界等待）", budget)
+            # 预算内再等系统状态轨道（与媒体并行，通常已完成；
+            # 未完成也不超预算放行，仪表盘首击另有竞速兜底）
+            system_task = getattr(app.state, "_warm_system_task", None)
+            remaining = deadline - time.monotonic()
+            if system_task is not None and not system_task.done() \
+                    and remaining > 0:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(system_task), timeout=remaining)
+                except TimeoutError:
+                    pass
         yield
+        # 关机补存预热快照：代际有变化才重写，使下次重启命中
+        # 新鲜种子（有界 2 秒，失败不阻塞关机）。
+        warm_snapshot_task = getattr(app.state, "warm_snapshot_task", None)
+        if warm_snapshot_task is not None and not warm_snapshot_task.done():
+            warm_snapshot_task.cancel()
+            try:
+                await warm_snapshot_task
+            except asyncio.CancelledError:
+                pass
+        warm_task = getattr(app.state, "warm_task", None)
+        if warm_task is not None and not warm_task.done():
+            warm_task.cancel()
+            try:
+                await warm_task
+            except asyncio.CancelledError:
+                pass
+        index_task = getattr(app.state, "_warm_search_index_task", None)
+        if index_task is not None and not index_task.done():
+            index_task.cancel()
+            try:
+                await index_task
+            except asyncio.CancelledError:
+                pass
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(_save_warm_snapshot_if_changed, app),
+                timeout=2.0)
+        except Exception:
+            logger.debug("关机补存预热快照未完成（下次启动现场重算）",
+                         exc_info=True)
         if not delayed_task.done():
             delayed_task.cancel()
             try:
@@ -5726,9 +6482,9 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                 await mediaserver_runtime.stop()
             except Exception:
                 logger.exception("媒体服务端停止失败")
-        if redia_runtime is not None:
+        if playback_runtime is not None:
             try:
-                await redia_runtime.stop()
+                await playback_runtime.stop()
             except Exception:
                 logger.exception("播放运行时停止失败")
         if app.state.background_started:
@@ -5772,7 +6528,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.last_scan = None
     app.state.rapid_import_result = None
     app.state.tesee = tesee_runtime
-    app.state.redia = redia_runtime
+    app.state.playback = playback_runtime
     app.state.mp = mp_runtime
     app.state.mediaserver = mediaserver_runtime
     # 归档触发协调器：定时轮询 / 手动运行统一入口
@@ -5811,6 +6567,15 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app.state.discover_refresh_task = None
     app.state.background_started = False
     app.state.startup_delay = _startup_delay(startup_delay)
+    # 启动预热状态（lifespan 内置位事件；未进 lifespan 时首击不等）
+    app.state.warm_done_event = None
+    app.state.warm_timings = {}
+    app.state.warm_task = None
+    app.state.warm_snapshot_task = None
+    app.state._warm_system_seeded = False
+    app.state._warm_system_done = True
+    app.state._warm_system_task = None
+    app.state._warm_snapshot_saved = None
 
     # 性能观测 / 登录限流 / 服务端会话（表幂等创建，兼容兜底 DB）
     from .perf import RequestMetrics, ensure_perf_tables
@@ -5897,11 +6662,11 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     # 播放（/playback）+ 账号中心（/accounts）+ 全局状态（/api/status）
     try:
         from .accounts import router as _accounts_router
-        from .redia.web import router as _redia_router
+        from .playback.web import router as _playback_router
         from .status import router as _status_router
         from .system_status import router as _system_status_router
 
-        app.include_router(_redia_router)
+        app.include_router(_playback_router)
         app.include_router(_accounts_router)
         app.include_router(_status_router)
         app.include_router(_system_status_router)

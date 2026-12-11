@@ -74,13 +74,13 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 
 ### 2.9 PT sites and additional sources
 
-- A built-in PT module manages NexusPHP sites you configure (cookies encrypted at rest): multi-site search with free-first ranking, one-click push to qBittorrent under the `tesee` category, PT subscriptions that compute missing episodes against the local library and TMDB totals with greedy episode coverage, and daily automatic check-in per site (only failures notify). No site domains are baked in.
-- Subscription sources include RE0 （影巢） alongside the existing points-based sources, sharing the same unlock gating, points ledger, transfer engine and daily check-in. 115 accounts also get an automatic daily points check-in.
+- A built-in PT module manages NexusPHP sites you configure (cookies encrypted at rest): multi-site search with free-first ranking, one-click push to qBittorrent under the `tesee` category, PT subscriptions that compute missing episodes against the local library and TMDB totals with greedy episode coverage, and daily automatic check-in per site (only failures notify; "already checked in" counts as success and a site is never retried after a same-day success). No site domains are baked in.
+- Subscription sources include RE0 （影巢） alongside the existing points-based sources, sharing the same unlock gating, points ledger, transfer engine and daily check-in. 115 accounts also get an automatic daily points check-in. Check-in times are set right on the Check-ins page — one control for the cloud-drive sources (default 06:30) and one for PT sites (default 07:30), each showing its next run; the page shows one status card per source.
 - The built-in media server exposes real media streams (imported from an existing Emby library, then lazily probed with ffprobe), merges multi-drive copies of the same episode or movie into one item with selectable sources, and generates a 2×2 poster-montage cover per library. Playback through the media server feeds the dashboard play statistics.
 
 ### 2.10 Themes, global search, and keyboard shortcuts
 
-The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
+The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation; media search also matches pinyin initials, e.g. `dxsmr`), and keyboard shortcuts (`g d` dashboard, `g s` Settings, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
 
 ## Screenshots
 
@@ -193,7 +193,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.7.0
+docker pull ghcr.io/cpx8906115/tesee:v1.8.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -227,7 +227,7 @@ All configuration lives on one page, `/settings`, organised into eight groups. A
 | 4 | Downloader | `/settings#downloader` | qBittorrent connection (URL, username, password); whether completed `tesee`-category downloads are archived automatically; subtitle completion (OpenSubtitles API key and optional account credentials, preferred languages, daily-run switch and caps). |
 | 5 | Notifications | `/settings#notify` | Telegram bot token and chat ID (for example `123456789`), optional allowlist of Telegram user IDs for bot commands, per-event notification switches (archive, unlock, transfer, new candidate, subtitle, download, library scan, playback), a test-send button, and the daily briefing time. |
 | 6 | Playback | `/settings#playback` | Direct-link cache lifetime, user-agent strategy (`client` recommended, or `fixed` with a fixed UA string), the minimum interval between cloud-drive requests, and the playback prefetch switch (after a successful play, the next episode's direct link is prefetched in the background). Playback records and the direct-link cache are on the Playback page (`/playback`). |
-| 7 | Subscriptions | `/settings#subs` | Unlock gating (`auto_unlock`, per-run cap, daily cap, per-item point cap); candidate scoring weights and source priority; transfer retry limits and backoff; radar channels; check-in switch and time; polling intervals. |
+| 7 | Subscriptions | `/settings#subs` | Unlock gating (`auto_unlock`, per-run cap, daily cap, per-item point cap); candidate scoring weights and source priority; transfer retry limits and backoff; radar channels; check-in switch (times are set on the Check-ins page); polling intervals. |
 | 8 | System | `/settings#system` | Archive polling interval and maximum files per run; the master switch for subscription schedulers; log level and retention days; data backup (export/restore and daily automatic backups); and the performance panel (requests in the last hour, average latency, slow requests). |
 
 Older bookmarks still work: legacy settings URLs redirect (HTTP 303) to the matching group above, preserving status messages.

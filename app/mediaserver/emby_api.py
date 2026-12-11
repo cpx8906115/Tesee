@@ -34,6 +34,7 @@ from fastapi.responses import (
 from .dto import (
     image_media_type,
     item_dto,
+    item_dto_json_bytes,
     library_dto,
     library_view_id,
     media_source,
@@ -245,74 +246,21 @@ def make_emby_app(runtime: Any) -> FastAPI:
         target = db().ms_get_user(int(raw))
         return (target or user), None
 
-    def get_item_or_404(item_id: str) -> dict | None:
+    def get_item_or_404(
+            item_id: str, user_id: int | None = None) -> dict | None:
+        # 单查完整行（一次 PK 查询+计数聚合），替代
+        # ms_query_items 的 COUNT+id 页+完整行三段式
         text = str(item_id or "").strip()
         if not text.isdigit():
             return None
-        rows, _total = db().ms_query_items(ids=[int(text)], limit=1)
-        return rows[0] if rows else None
+        return db().ms_get_item_full(int(text), user_id=user_id)
 
     def _batch_effective_people(
             items: list[dict]) -> dict[int, list[dict]]:
-        """批量求有效演职员（与 ms_get_item_people_effective 同口径）。
-
-        先批量查哪些条目/祖先有演职员链接，再按最近有链接的祖先
-        取人物并按 owner 缓存：同剧多集只查一次剧集演职员，避免
-        逐集重复查询。返回 {item_id: people}，仅含可带 People 的类型。
-        """
-        targets = [
-            it for it in items
-            if str(it.get("type")) in ("movie", "series", "season",
-                                       "episode")]
-        if not targets:
-            return {}
-        # 祖先链：自身 -> 父级 -> 祖父级（单集: 季 -> 剧集）
-        chain: dict[int, list[int]] = {}
-        frontier = {int(it["id"]): it for it in targets}
-        known: dict[int, dict] = dict(frontier)
-        for _depth in range(3):
-            parent_ids = {
-                int(it["parent_id"]) for it in frontier.values()
-                if it.get("parent_id")
-                and str(it.get("type")) in ("episode", "season")}
-            parent_ids -= set(known)
-            if not parent_ids:
-                break
-            rows, _t = db().ms_query_items(
-                ids=sorted(parent_ids), limit=len(parent_ids))
-            frontier = {int(r["id"]): r for r in rows}
-            known.update(frontier)
-        for it in targets:
-            ids = [int(it["id"])]
-            current = it
-            for _depth in range(3):
-                pid = current.get("parent_id")
-                if not pid or str(current.get("type")) not in (
-                        "episode", "season"):
-                    break
-                ids.append(int(pid))
-                parent = known.get(int(pid))
-                if parent is None:
-                    break
-                current = parent
-            chain[int(it["id"])] = ids
-        all_ids = sorted({i for ids in chain.values() for i in ids})
-        marks = ", ".join("?" for _ in all_ids)
-        linked = {
-            int(r["item_id"]) for r in db().query_all(
-                "SELECT DISTINCT item_id FROM ms_item_people "
-                f"WHERE item_id IN ({marks})", tuple(all_ids))}
-        owner_people: dict[int, list[dict]] = {}
-        result: dict[int, list[dict]] = {}
-        for item_id, ids in chain.items():
-            owner = next((i for i in ids if i in linked), None)
-            if owner is None:
-                result[item_id] = []
-                continue
-            if owner not in owner_people:
-                owner_people[owner] = db().ms_get_item_people(owner)
-            result[item_id] = owner_people[owner]
-        return result
+        """批量求有效演职员（db 层一次批量查询，见
+        ms_effective_people_batch）：同剧多集只查一次剧集
+        演职员，整页 3 次查询替代逐条目查询。"""
+        return db().ms_effective_people_batch(items)
 
     def _dedupe_season_rows(
             seasons: list[dict], uid: int) -> list[dict]:
@@ -392,10 +340,12 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
     # -- 多版本（双源同集/同片合并） ---------------------------------------
     def _version_group(
-            item_id: int, uid: int | None = None) -> list[dict]:
+            item_id: int, uid: int | None = None,
+            row: dict | None = None) -> list[dict]:
         """条目所在多版本组（主版本在首位）；不可分组返回 [自身]。"""
         try:
-            group = db().ms_version_group(int(item_id), user_id=uid)
+            group = db().ms_version_group(
+                int(item_id), user_id=uid, row=row)
         except Exception:
             logger.exception("多版本分组查询失败 item=%s", item_id)
             return []
@@ -405,12 +355,15 @@ def make_emby_app(runtime: Any) -> FastAPI:
         """解析条目所属组主条目行（无组时自身）。"""
         if str(item.get("type")) not in ("movie", "episode"):
             return item
-        group = _version_group(int(item["id"]), uid)
+        group = _version_group(int(item["id"]), uid, row=item)
         return group[0] if group else item
 
-    def _merged_subtitles(member_ids: list[int]) -> list[dict]:
+    def _merged_subtitles(
+            member_ids: list[int],
+            subs_map: dict[int, list[dict]] | None = None) -> list[dict]:
         """组内全部外挂字幕按路径去重（主版本优先顺序）。"""
-        batch = db().ms_list_subtitles_batch(member_ids)
+        batch = subs_map if subs_map is not None else (
+            db().ms_list_subtitles_batch(member_ids))
         merged: list[dict] = []
         seen_paths: set[str] = set()
         for member_id in member_ids:
@@ -437,7 +390,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         for index, member in enumerate(members):
             member_id = int(member["id"])
             if index == 0 and len(members) > 1:
-                subtitles = _merged_subtitles(member_ids)
+                subtitles = _merged_subtitles(member_ids, subs_map)
             else:
                 subtitles = subs_map.get(member_id, [])
             payload.append({
@@ -462,7 +415,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
             request: Request, item: dict, user: dict, result: str,
             duration_ms: int, decision: Any = None,
             error: str = "") -> None:
-        """媒体服务端播放落 redia_play_records（仪表盘今日播放统计）。
+        """媒体服务端播放落 play_records（仪表盘今日播放统计）。
 
         成功类（redirect/proxy）仅无 Range 或 Range 起始 0 时记录，
         避免同一播放多次 Range 重复计数；failed/error 每次记录。
@@ -474,7 +427,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
             client = (
                 request.headers.get("x-emby-client")
                 or request.headers.get("user-agent") or "")[:200]
-            db().add_redia_play_record(
+            db().add_play_record(
                 server_id=None,
                 item_id=str(item.get("id") or ""),
                 item_name=str(item.get("name") or ""),
@@ -487,33 +440,50 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 error=error or str(getattr(decision, "error", "") or ""),
                 prefetch_hit=1 if getattr(
                     decision, "prefetch_hit", False) else 0,
+                cache_hit=1 if getattr(
+                    decision, "cache_hit", False) else 0,
             )
         except Exception:
             logger.exception("播放记录落库失败")
 
     _MEDIA_UNSET = object()
 
-    def dto_for(item: dict, user_id: int | None,
-                token: str = "", detail: bool = False,
-                include_people: bool = False,
-                people: list[dict] | None = None,
-                media_info: Any = _MEDIA_UNSET,
-                include_media_streams: bool = False,
-                versions: list[dict] | None = None) -> dict:
+    def _resolve_dto_args(item: dict, user_id: int | None,
+                          token: str = "", detail: bool = False,
+                          include_people: bool = False,
+                          people: list[dict] | None = None,
+                          media_info: Any = _MEDIA_UNSET,
+                          include_media_streams: bool = False,
+                          versions: list[dict] | None = None,
+                          versions_media_map: dict[int, dict] | None = None,
+                          versions_subs_map: dict[int, list[dict]] | None = None,
+                          playstate_map: dict[int, dict] | None = None
+                          ) -> tuple[dict, dict]:
+        """解析 DTO 组装输入（版本组/播放状态/字幕/演职员/真实流），
+        返回 (条目行, item_dto 关键字参数)。dict 与 JSON 片段
+        两条组装路径共用，保证输出同源。playstate_map 为列表
+        整页预取的播放状态（键为条目 id，缺键=无记录），给出时
+        不再逐条查询。"""
         versions_payload: list[dict] | None = None
         if detail and str(item.get("type")) in ("movie", "episode"):
             # 详情传组内任一 id 返回主条目 DTO（含全部 MediaSources，
             # 字幕合并组内全部外挂字幕，People 按主条目）
-            group = _version_group(int(item["id"]), user_id)
+            group = _version_group(int(item["id"]), user_id, row=item)
             if group:
                 item = group[0]
                 if len(group) > 1:
                     versions_payload = _versions_payload(group)
         elif versions and len(versions) > 1:
-            versions_payload = _versions_payload(versions)
+            versions_payload = _versions_payload(
+                versions, media_map=versions_media_map,
+                subs_map=versions_subs_map)
         playstate = None
-        if user_id is not None and "ps_position_ticks" not in item:
-            playstate = db().ms_get_playstate(int(user_id), int(item["id"]))
+        if "ps_position_ticks" not in item:
+            if playstate_map is not None:
+                playstate = playstate_map.get(int(item["id"]))
+            elif user_id is not None:
+                playstate = db().ms_get_playstate(
+                    int(user_id), int(item["id"]))
         playable = str(item.get("type")) in ("movie", "episode")
         subtitles = None
         if detail and playable:
@@ -540,38 +510,123 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 probe = getattr(runtime, "maybe_probe_media_streams", None)
                 if callable(probe):
                     probe(item, resolved_media_info)
-        return item_dto(
-            item, server_id(), playstate=playstate, token=token,
-            subtitles=subtitles,
-            include_media_sources=detail or bool(versions_payload),
-            people=people, media_info=resolved_media_info,
-            include_media_streams=include_media_streams,
-            versions=versions_payload)
+        return item, {
+            "playstate": playstate, "token": token,
+            "subtitles": subtitles,
+            "include_media_sources": detail or bool(versions_payload),
+            "people": people, "media_info": resolved_media_info,
+            "include_media_streams": include_media_streams,
+            "versions": versions_payload,
+        }
 
-    def items_response(items: list[dict], total: int, start: int,
-                       user_id: int | None, token: str = "",
-                       include_people: bool = False,
-                       include_media_streams: bool = False,
-                       version_map: dict[int, list[dict]] | None = None
-                       ) -> dict:
+    def dto_for(item: dict, user_id: int | None,
+                token: str = "", detail: bool = False,
+                include_people: bool = False,
+                people: list[dict] | None = None,
+                media_info: Any = _MEDIA_UNSET,
+                include_media_streams: bool = False,
+                versions: list[dict] | None = None,
+                versions_media_map: dict[int, dict] | None = None,
+                versions_subs_map: dict[int, list[dict]] | None = None,
+                playstate_map: dict[int, dict] | None = None
+                ) -> dict:
+        resolved_item, kwargs = _resolve_dto_args(
+            item, user_id, token, detail=detail,
+            include_people=include_people, people=people,
+            media_info=media_info,
+            include_media_streams=include_media_streams,
+            versions=versions, versions_media_map=versions_media_map,
+            versions_subs_map=versions_subs_map,
+            playstate_map=playstate_map)
+        return item_dto(resolved_item, server_id(), **kwargs)
+
+    def dto_fragment_for(item: dict, user_id: int | None,
+                         token: str = "",
+                         include_people: bool = False,
+                         people: list[dict] | None = None,
+                         media_info: Any = _MEDIA_UNSET,
+                         include_media_streams: bool = False,
+                         versions: list[dict] | None = None,
+                         versions_media_map: dict[int, dict] | None = None,
+                         versions_subs_map: dict[int, list[dict]] | None = None,
+                         playstate_map: dict[int, dict] | None = None
+                         ) -> bytes:
+        """列表用单条 JSON 片段（与 dto_for 同源解析，片段缓存）。"""
+        resolved_item, kwargs = _resolve_dto_args(
+            item, user_id, token, detail=False,
+            include_people=include_people, people=people,
+            media_info=media_info,
+            include_media_streams=include_media_streams,
+            versions=versions, versions_media_map=versions_media_map,
+            versions_subs_map=versions_subs_map,
+            playstate_map=playstate_map)
+        return item_dto_json_bytes(resolved_item, server_id(), **kwargs)
+
+    def _list_fragments(items: list[dict], user_id: int | None,
+                        token: str = "",
+                        include_people: bool = False,
+                        include_media_streams: bool = False,
+                        version_map: dict[int, list[dict]] | None = None
+                        ) -> list[bytes]:
+        """整页批量预取（演职员/真实流/版本流字幕/播放状态）后
+        逐条取 JSON 片段，消除残余逐条查询。"""
         people_map = _batch_effective_people(items) if include_people else {}
         media_map: dict[int, dict] = {}
         if include_media_streams:
             media_map = db().ms_get_media_streams_batch(
                 [int(item["id"]) for item in items
                  if str(item.get("type")) in ("movie", "episode")])
-        return {
-            "Items": [
-                dto_for(item, user_id, token,
-                        include_people=include_people,
-                        people=people_map.get(int(item["id"])),
-                        media_info=media_map.get(int(item["id"])),
-                        include_media_streams=include_media_streams,
-                        versions=(version_map or {}).get(int(item["id"])))
-                for item in items],
-            "TotalRecordCount": int(total),
-            "StartIndex": int(start),
-        }
+        # 多版本成员的流/字幕整页预取，避免逐组重复批量查询
+        versions_media_map: dict[int, dict] | None = None
+        versions_subs_map: dict[int, list[dict]] | None = None
+        multi_member_ids = [
+            int(member["id"])
+            for members in (version_map or {}).values() if len(members) > 1
+            for member in members]
+        if multi_member_ids:
+            versions_media_map = db().ms_get_media_streams_batch(
+                multi_member_ids)
+            versions_subs_map = db().ms_list_subtitles_batch(
+                multi_member_ids)
+        # 未带 ps_* 的行（如 /Persons 人物行）整页批量补播放状态
+        playstate_map: dict[int, dict] | None = None
+        if user_id is not None:
+            missing_ids = [
+                int(item["id"]) for item in items
+                if "ps_position_ticks" not in item]
+            if missing_ids:
+                playstate_map = db().ms_get_playstates_batch(
+                    int(user_id), missing_ids)
+        return [
+            dto_fragment_for(
+                item, user_id, token,
+                include_people=include_people,
+                people=people_map.get(int(item["id"])),
+                media_info=media_map.get(int(item["id"])),
+                include_media_streams=include_media_streams,
+                versions=(version_map or {}).get(int(item["id"])),
+                versions_media_map=versions_media_map,
+                versions_subs_map=versions_subs_map,
+                playstate_map=playstate_map)
+            for item in items]
+
+    def items_response(items: list[dict], total: int, start: int,
+                       user_id: int | None, token: str = "",
+                       include_people: bool = False,
+                       include_media_streams: bool = False,
+                       version_map: dict[int, list[dict]] | None = None
+                       ) -> Response:
+        """Items 列表响应：逐条 JSON 片段拼接（字节与整包
+        JSONResponse 渲染一致，热路径免重复序列化）。"""
+        fragments = _list_fragments(
+            items, user_id, token, include_people=include_people,
+            include_media_streams=include_media_streams,
+            version_map=version_map)
+        body = (
+            b'{"Items":[' + b",".join(fragments)
+            + b'],"TotalRecordCount":' + str(int(total)).encode("ascii")
+            + b',"StartIndex":' + str(int(start)).encode("ascii") + b"}")
+        return Response(content=body, media_type="application/json")
 
     def parse_types(query: dict[str, str]) -> tuple[list[str], bool]:
         raw_types = _split_csv(_q(query, "IncludeItemTypes"))
@@ -587,7 +642,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
     def query_items_for(
         user_id: int, query: dict[str, str], token: str = ""
-    ) -> dict:
+    ) -> Any:
         """GET Items 通用查询（/Users/{id}/Items 与 /Items 共用）。"""
         types, wants_folder = parse_types(query)
         if wants_folder and not types:
@@ -720,9 +775,9 @@ def make_emby_app(runtime: Any) -> FastAPI:
         views = []
         for library in db().ms_list_libraries():
             lid = int(library["id"])
-            _top, top_total = db().ms_query_items(library_id=lid, limit=0)
             views.append(library_dto(
-                library, server_id(), child_count=top_total,
+                library, server_id(),
+                child_count=db().ms_library_top_count(lid),
                 recursive_count=db().ms_count_items(library_id=lid),
                 cover_tag=_library_cover_tag(lid)))
         return views
@@ -938,9 +993,12 @@ def make_emby_app(runtime: Any) -> FastAPI:
         query = _query(request)
         start = max(0, _q_int(query, "StartIndex", 0))
         limit = _q_int(query, "Limit", 12) or 12
-        items = db().ms_resume(
-            int(user_id), limit=limit, start=start, grouped=True)
-        total = len(db().ms_resume(int(user_id), limit=10000, grouped=True))
+        # 一次取全部续播组（内部本就全量分组后切片），
+        # 总数与分页同源，避免旧路径同查询跑两遍
+        resumable = db().ms_resume(
+            int(user_id), limit=10000, start=0, grouped=True)
+        total = len(resumable)
+        items = resumable[start:start + limit]
         return items_response(
             items, total, start, int(user_id), extract_token(request))
 
@@ -962,10 +1020,11 @@ def make_emby_app(runtime: Any) -> FastAPI:
             sort="DateCreated", sort_order="Descending",
             start=0, limit=limit, user_id=int(user_id))
         token = extract_token(request)
-        return [
-            dto_for(item, int(user_id), token,
-                    versions=version_map.get(int(item["id"])))
-            for item in items]
+        fragments = _list_fragments(
+            items, int(user_id), token, version_map=version_map)
+        return Response(
+            content=b"[" + b",".join(fragments) + b"]",
+            media_type="application/json")
 
     @router.get("/Users/{user_id}/Items/{item_id}")
     async def user_item_detail(
@@ -984,7 +1043,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 return _error(404, "item_not_found", "条目不存在")
             return library_dto(library, server_id(),
                                cover_tag=_library_cover_tag(library_id))
-        item = get_item_or_404(item_id)
+        item = get_item_or_404(item_id, user_id=int(user_id))
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
         return dto_for(item, int(user_id), extract_token(request), detail=True)
@@ -1034,7 +1093,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
         # 多版本：取消已看清全组（任一版本残留已看都会让组显示已看）
-        group = _version_group(int(item["id"]), int(user_id))
+        group = _version_group(int(item["id"]), int(user_id), row=item)
         item = group[0] if group else item
         state = None
         for member in group or [item]:
@@ -1070,7 +1129,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         item = get_item_or_404(item_id)
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
-        group = _version_group(int(item["id"]), int(user_id))
+        group = _version_group(int(item["id"]), int(user_id), row=item)
         item = group[0] if group else item
         state = None
         for member in group or [item]:
@@ -1091,7 +1150,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 return _error(404, "item_not_found", "条目不存在")
             return library_dto(library, server_id(),
                                cover_tag=_library_cover_tag(library_id))
-        item = get_item_or_404(item_id)
+        item = get_item_or_404(item_id, user_id=int(user["id"]))
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
         return dto_for(item, int(user["id"]), extract_token(request),
@@ -1287,29 +1346,29 @@ def make_emby_app(runtime: Any) -> FastAPI:
         return serve_image(request, item_id, image_type)
 
     # -- PlaybackInfo / Stream ------------------------------------------------
-    def get_playable_item(item_id: str) -> dict | None:
-        """播放快路径单查：ms_get_item 一次索引查询。
+    def get_playable_item(
+            item_id: str, user_id: int | None = None) -> dict | None:
+        """播放快路径单查：完整行一次 PK 查询（起播时延敏感）。
 
-        播放端点只需要条目行本身（type/path/source_path/
-        runtime_ticks/cloud_file_id），不必走 ms_query_items 的
-        COUNT + id 页 + 关联子查询三段式（起播时延敏感）。
+        返回完整行供 _version_group 复用（row 参数），避免
+        版本分组再查一遍完整行。
         """
         text = str(item_id or "").strip()
         if not text.isdigit():
             return None
-        return db().ms_get_item(int(text))
+        return db().ms_get_item_full(int(text), user_id=user_id)
 
     async def playback_info(request: Request, item_id: str) -> Any:
         user = require_user(request)
         if isinstance(user, JSONResponse):
             return user
-        item = get_playable_item(item_id)
+        item = get_playable_item(item_id, int(user["id"]))
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
         if str(item.get("type")) not in ("movie", "episode"):
             return _error(400, "not_playable", "该条目不可播放")
         # 多版本：传组内任一 id 返回全部 MediaSources（主版本在前）
-        group = _version_group(int(item["id"]), int(user["id"]))
+        group = _version_group(int(item["id"]), int(user["id"]), row=item)
         members = group or [item]
         primary = members[0]
         # 时长/媒体流探测与直链预解析均为后台任务，不阻塞本次返回：
@@ -1357,7 +1416,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         user = require_user(request)
         if isinstance(user, JSONResponse):
             return user
-        item = get_playable_item(item_id)
+        item = get_playable_item(item_id, int(user["id"]))
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
         # 多版本：MediaSourceId（路径段或查询参数）优先解析该版本行，
@@ -1370,7 +1429,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if source_raw:
             if not str(source_raw).isdigit():
                 return _error(404, "item_not_found", "媒体源不存在")
-            group = _version_group(int(item["id"]), int(user["id"]))
+            group = _version_group(int(item["id"]), int(user["id"]), row=item)
             member = next(
                 (m for m in group
                  if int(m["id"]) == int(source_raw)), None)
@@ -1381,7 +1440,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                     return _error(404, "item_not_found", "媒体源不存在")
             target = member
         elif str(item.get("type")) in ("movie", "episode"):
-            group = _version_group(int(item["id"]), int(user["id"]))
+            group = _version_group(int(item["id"]), int(user["id"]), row=item)
             if group:
                 target = group[0]
         started = time.monotonic()
@@ -1395,6 +1454,11 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if decision.kind == "redirect":
             _record_play(request, target, user, "redirect", duration_ms,
                          decision)
+            # 起播即重置下一集预取窗口（不依赖客户端先调 PlaybackInfo；
+            # 本集已在播，只预取下一集并续命短 TTL 链）
+            runtime.prefetch_playback(
+                target, request.headers.get("user-agent", ""),
+                include_current=False)
             return RedirectResponse(
                 decision.url, status_code=302,
                 headers={"Cache-Control": "no-store"})
@@ -1455,7 +1519,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         source_item = item
         subtitles = None
         if str(media_source_id).isdigit():
-            group = _version_group(int(item["id"]), int(user["id"]))
+            group = _version_group(int(item["id"]), int(user["id"]), row=item)
             member = next(
                 (m for m in group
                  if int(m["id"]) == int(media_source_id)), None)

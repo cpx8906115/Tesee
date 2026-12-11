@@ -54,7 +54,7 @@ SNAPSHOT_MAX_AGE_SEC = 30 * 24 * 3600
 #: 签名感知，靠 TTL 兜底；取 24 小时与每日节奏对齐（6 小时
 #: 定时扫描多数轮次零请求复用，深层新增最迟 24 小时内发现；
 #: 根级变化由每轮新鲜列根即时发现）。
-SNAPSHOT_NOVERSION_TTL_SEC = 24 * 3600
+SNAPSHOT_NOVERSION_TTL_SEC = 3600
 
 
 def _entry_to_dict(entry: Any) -> dict:
@@ -218,6 +218,44 @@ class GuangyaSnapshotStore:
             self._load_locked()
             if self._dirs.pop(str(dir_id), None) is not None:
                 self._dirty = True
+
+    def invalidate_show_dirs(self, show_names: Any) -> int:
+        """按剧/影目录名失效快照：命中目录及其子目录快照一并失效。
+
+        光鸭目录无版本信号，目录内部新增文件不改变其在父列举中
+        的签名，TTL 内扫描会复用旧列举漏掉新集（实测 E04 落盘
+        2 小时未入库）。归档后按剧名失效，下轮扫描强制重列。
+        返回失效的快照数。
+        """
+        names = {str(n or "").strip() for n in (show_names or [])}
+        names.discard("")
+        if not names:
+            return 0
+        removed = 0
+        with self._lock:
+            self._load_locked()
+            hit_dir_ids: set[str] = set()
+            for snap in list(self._dirs.values()):
+                for entry in snap.get("entries") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("is_dir") and \
+                            str(entry.get("name") or "") in names:
+                        hit_dir_ids.add(str(entry.get("id") or ""))
+            hit_dir_ids.discard("")
+            # 命中目录的子目录（季目录等）快照一并失效
+            extra: set[str] = set()
+            for dir_id in hit_dir_ids:
+                snap = self._dirs.get(dir_id) or {}
+                for entry in snap.get("entries") or []:
+                    if isinstance(entry, dict) and entry.get("is_dir"):
+                        extra.add(str(entry.get("id") or ""))
+            for dir_id in hit_dir_ids | extra:
+                if dir_id and self._dirs.pop(dir_id, None) is not None:
+                    removed += 1
+            if removed:
+                self._dirty = True
+        return removed
 
     def get_resolve(
         self, key: str, now: float | None = None,

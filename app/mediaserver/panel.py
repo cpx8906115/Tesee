@@ -59,7 +59,7 @@ def _runtime(request: Request) -> Any:
         runtime = build_runtime(
             state.db, state.settings, getattr(state, "data_dir", "./data"),
             license_manager=getattr(state, "license_manager", None),
-            redia_runtime=getattr(state, "redia", None))
+            playback_runtime=getattr(state, "playback", None))
         state.mediaserver = runtime
         return runtime
     except Exception:

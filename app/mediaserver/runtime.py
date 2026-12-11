@@ -3,7 +3,7 @@
 集成契约（主应用按此接入）::
 
     runtime = build_runtime(db, settings, data_dir,
-                            license_manager=..., redia_runtime=...)
+                            license_manager=..., playback_runtime=...)
     await runtime.start()   # media_server_enabled 关闭时不监听
     await runtime.stop()
 
@@ -22,7 +22,7 @@ Media/Updated 在 30 秒防抖窗口内多次到达合并为一次触发。定�
 执行前查 1 分钟负载，>4.0 跳过本轮（NAS CPU 约束）。
 
 播放解析复用播放子系统同一套直链缓存与网盘驱动：优先复用
-redia_runtime 的直链缓存/驱动，未提供时自建（同一 DB 缓存表）。
+playback_runtime 的直链缓存/驱动，未提供时自建（同一 DB 缓存表）。
 """
 
 from __future__ import annotations
@@ -43,9 +43,9 @@ from typing import Any
 import uvicorn
 
 from ..db import Database, now_iso
-from ..redia.drives.base import PRIORITY_BATCH, PRIORITY_PLAYBACK
-from ..redia.playback import effective_ua, mappings_json_for_db, resolve_source_direct_url
-from ..redia.strm import is_http_url, is_strm_path, read_strm_source
+from ..playback.drives.base import PRIORITY_BATCH, PRIORITY_PLAYBACK
+from ..playback.resolve import effective_ua, mappings_json_for_db, resolve_source_direct_url
+from ..playback.strm import is_http_url, is_strm_path, read_strm_source
 from . import scanner as scanner_mod
 from .tmdb_meta import build_meta_client, wrap_meta_client
 
@@ -80,6 +80,36 @@ def _normalize_scan_path(value: Any) -> str:
     if len(text) > 1:
         text = text.rstrip("/")
     return text
+
+
+_SEASON_DIR_RE = None
+
+
+def _show_dir_names_from_paths(paths: Any) -> list[str]:
+    """从归档 STRM 路径提取剧/影目录名（快照失效匹配用）。
+
+    季目录（Season 1 / S01 / 第X季）取其父级剧名；其余取
+    文件所在目录名（电影目录）。
+    """
+    import re
+
+    global _SEASON_DIR_RE
+    if _SEASON_DIR_RE is None:
+        _SEASON_DIR_RE = re.compile(
+            r"^(season\s*\d+|s\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季)$",
+            re.IGNORECASE)
+    names: list[str] = []
+    for raw in paths or []:
+        parts = [p for p in str(raw or "").replace("\\", "/").split("/")
+                 if p]
+        if len(parts) < 2:
+            continue
+        parent = parts[-2]
+        if _SEASON_DIR_RE.match(parent) and len(parts) >= 3:
+            names.append(parts[-3])
+        else:
+            names.append(parent)
+    return names
 
 
 def sget(settings: Any, key: str, default: str = "") -> str:
@@ -149,6 +179,8 @@ class StreamDecision:
     drive: str = ""
     cloud_path: str = ""
     prefetch_hit: bool = False
+    cache_hit: bool = False
+    cache_path: str = ""
 
 
 class MediaServerRuntime:
@@ -156,7 +188,7 @@ class MediaServerRuntime:
 
     def __init__(
         self, db: Database, settings: Any, data_dir: str | Path,
-        license_manager: Any = None, redia_runtime: Any = None,
+        license_manager: Any = None, playback_runtime: Any = None,
         tmdb_client: Any = None, image_downloader: Any = None,
         download_images: bool | None = None,
         image_size_mode: str | None = None,
@@ -165,7 +197,7 @@ class MediaServerRuntime:
         self.settings = settings
         self.data_dir = Path(data_dir)
         self.license_manager = license_manager
-        self.redia_runtime = redia_runtime
+        self.playback_runtime = playback_runtime
         self._tmdb_client_injected = tmdb_client
         self._meta_client: Any = None
         self._meta_client_built = False
@@ -192,6 +224,7 @@ class MediaServerRuntime:
         self._probing: set[int] = set()
         self._probe_tasks: set[asyncio.Task] = set()
         self._prefetching: set[int] = set()
+        self._prefetch_refreshing: set[int] = set()
         self._cover_generating: set[int] = set()
         self._cover_lock = threading.Lock()
         self._prefetch_tasks: set[asyncio.Task] = set()
@@ -210,6 +243,10 @@ class MediaServerRuntime:
         }
         #: 媒体流回填每条间隔秒（单并发 + 限速，护 0.4 核 CPU 上限）。
         self.media_probe_backfill_interval_sec = 1.0
+        #: 后台回填延迟启动秒：监听就绪后先让首屏预热/首击独占
+        #: CPU 窗口，回填随后跟上（断点续跑，不丢进度）。测试可置 0。
+        self.backfill_start_delay_sec = 20.0
+        self._backfill_start_task: asyncio.Task | None = None
 
     # -- 基础属性 ----------------------------------------------------------
     @property
@@ -313,15 +350,44 @@ class MediaServerRuntime:
             if self._auto_scan_task is None or self._auto_scan_task.done():
                 self._auto_scan_task = asyncio.ensure_future(
                     self._auto_scan_loop())
-            self.start_people_backfill()
-            self.start_media_probe_backfill()
+            self._schedule_backfills()
             return True
         self.listening = False
         self.listen_error = f"端口 {self.port} 启动失败（可能被占用）"
         logger.warning("媒体服务端端口 %d 启动失败", self.port)
         return False
 
+    def _schedule_backfills(self) -> None:
+        """延迟启动演职员/媒体流回填：首屏窗口让给预热与首击。
+
+        delay<=0 时立即启动（旧行为）；重复调用不重复排程。
+        """
+        if self._backfill_start_task is not None \
+                and not self._backfill_start_task.done():
+            return
+        delay = max(0.0, float(self.backfill_start_delay_sec or 0.0))
+        if delay <= 0:
+            self.start_people_backfill()
+            self.start_media_probe_backfill()
+            return
+
+        async def _delayed() -> None:
+            try:
+                await asyncio.sleep(delay)
+                if self.listening:
+                    self.start_people_backfill()
+                    self.start_media_probe_backfill()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("延迟启动后台回填失败")
+
+        self._backfill_start_task = asyncio.ensure_future(_delayed())
+
     async def stop(self) -> None:
+        if self._backfill_start_task is not None:
+            self._backfill_start_task.cancel()
+            self._backfill_start_task = None
         if self._media_probe_backfill_task is not None:
             self._media_probe_backfill_task.cancel()
             self._media_probe_backfill_task = None
@@ -780,6 +846,18 @@ class MediaServerRuntime:
         targets = self.libraries_for_paths(paths)
         if not targets:
             targets = [int(lib["id"]) for lib in self.db.ms_list_libraries()]
+        # 光鸭快照失效：目录内新增文件不改变目录签名，TTL 内扫描
+        # 会漏新集；归档通知携带确切路径，按剧/影目录名失效快照，
+        # 使紧随的扫描强制重列对应目录。
+        try:
+            show_names = _show_dir_names_from_paths(paths)
+            if show_names:
+                store = self._snapshot_store()
+                removed = store.invalidate_show_dirs(show_names)
+                if removed:
+                    store.save()
+        except Exception:
+            logger.exception("光鸭快照失效失败（扫描仍按 TTL 兜底）")
         for library_id in targets:
             self._schedule_debounced_scan(library_id)
         return targets
@@ -1098,19 +1176,19 @@ class MediaServerRuntime:
 
     # -- 播放解析 ------------------------------------------------------------
     def _playback_deps(self) -> tuple[Any, dict[str, Any]]:
-        """直链缓存与网盘驱动：优先复用 redia 运行时，否则自建。"""
-        redia = self.redia_runtime
-        if redia is not None:
-            cache = getattr(redia, "url_cache", None)
-            drives = getattr(redia, "drives", None)
+        """直链缓存与网盘驱动：优先复用播放运行时，否则自建。"""
+        playback = self.playback_runtime
+        if playback is not None:
+            cache = getattr(playback, "url_cache", None)
+            drives = getattr(playback, "drives", None)
             if cache is not None and drives is not None:
                 return cache, drives
         if self._own_cache is None:
-            from ..redia.cache import DirectUrlCache
-            from ..redia.drives.guangya_drive import GuangyaDrive
-            from ..redia.drives.p115_drive import P115Drive
+            from ..playback.cache import DirectUrlCache
+            from ..playback.drives.guangya_drive import GuangyaDrive
+            from ..playback.drives.p115_drive import P115Drive
 
-            expire = float(sget_int(self.settings, "url_cache_expire", 1800) or 1800)
+            expire = float(sget_int(self.settings, "url_cache_expire", 86400) or 86400)
             self._own_cache = DirectUrlCache(self.db, default_expire=expire)
             self._own_drives = {
                 "115": P115Drive(self.settings),
@@ -1145,7 +1223,8 @@ class MediaServerRuntime:
         return source or path
 
     async def resolve_stream(self, item: dict, client_ua: str = "",
-                             priority: int = PRIORITY_PLAYBACK) -> StreamDecision:
+                             priority: int = PRIORITY_PLAYBACK,
+                             prefetch: bool = False) -> StreamDecision:
         """统一播放解析（Emby stream 与网页 stream 共用）。
 
         本地文件 -> file（Range 直出）；STRM http 源 -> 302；
@@ -1173,13 +1252,15 @@ class MediaServerRuntime:
                 item_name=str(item.get("name") or ""),
                 cache=cache, drives=drives,
                 cloud_file_id=str(item.get("cloud_file_id") or ""),
-                priority=priority)
+                priority=priority, prefetch=prefetch)
             if decision.action == "redirect":
                 return StreamDecision(
                     kind="redirect", url=decision.url,
                     drive=decision.drive, cloud_path=decision.cloud_path,
                     prefetch_hit=bool(
-                        getattr(decision, "prefetch_hit", False)))
+                        getattr(decision, "prefetch_hit", False)),
+                    cache_hit=bool(getattr(decision, "cache_hit", False)),
+                    cache_path=str(getattr(decision, "cache_path", "") or ""))
             if decision.drive == "115":
                 # 115 取链失败：清所在目录快照，下轮扫描重列自愈
                 self._invalidate_p115_snapshot_for(path)
@@ -1247,11 +1328,14 @@ class MediaServerRuntime:
             logger.exception("多版本主条目解析失败 item=%s", item.get("id"))
         return item
 
-    def prefetch_playback(self, item: dict, client_ua: str = "") -> bool:
+    def prefetch_playback(self, item: dict, client_ua: str = "",
+                          include_current: bool = True) -> bool:
         """PlaybackInfo 后台预解析：本集直链入缓存 + 预取下一集。
 
         不阻塞 PlaybackInfo 返回；预解析失败静默（stream 请求时
         再走正常解析）。同一条目并发只预解析一次。
+        ``include_current=False`` 供 stream 请求触发（本集已在
+        播放，只需把下一集的预取窗口重置到起播时刻）。
         """
         item_id = int(item.get("id") or 0)
         if not item_id or str(item.get("type") or "") not in ("movie", "episode"):
@@ -1263,42 +1347,106 @@ class MediaServerRuntime:
         except RuntimeError:
             return False
         self._prefetching.add(item_id)
-        task = asyncio.ensure_future(self._prefetch(item, client_ua))
+        task = asyncio.ensure_future(
+            self._prefetch(item, client_ua, include_current))
         self._prefetch_tasks.add(task)
         task.add_done_callback(self._prefetch_tasks.discard)
         return True
 
-    async def _prefetch(self, item: dict, client_ua: str) -> None:
+    async def _prefetch(self, item: dict, client_ua: str,
+                        include_current: bool = True) -> None:
         item_id = int(item.get("id") or 0)
         try:
             # 本集预解析走播放通道（与 stream 同键 single-flight 合并）；
             # 下一集预取走批处理通道，不抢本集起播。
-            await self._prefetch_one(item, client_ua, PRIORITY_PLAYBACK)
+            if include_current:
+                await self._prefetch_one(item, client_ua, PRIORITY_PLAYBACK)
             if self._prefetch_next_enabled():
                 nxt = self.next_episode_item(item)
                 if nxt is not None:
-                    await self._prefetch_one(nxt, client_ua, PRIORITY_BATCH)
+                    marked = await self._prefetch_one(
+                        nxt, client_ua, PRIORITY_BATCH)
+                    if marked is not None:
+                        self._schedule_prefetch_refresh(
+                            nxt, client_ua, marked[0], marked[1])
         except Exception:
             logger.debug("直链预解析失败：条目 %d", item_id, exc_info=True)
         finally:
             self._prefetching.discard(item_id)
 
     async def _prefetch_one(self, item: dict, client_ua: str,
-                            priority: int = PRIORITY_PLAYBACK) -> None:
-        decision = await self.resolve_stream(item, client_ua, priority)
+                            priority: int = PRIORITY_PLAYBACK
+                            ) -> tuple[str, str] | None:
+        """预取一条并标记；返回 (drive, cache_path) 供续命排程。"""
+        decision = await self.resolve_stream(
+            item, client_ua, priority, prefetch=True)
         if decision.kind != "redirect" or not decision.drive \
                 or decision.drive == "http":
-            return
+            return None
         cache, _drives = self._playback_deps()
-        cloud_file_id = str(item.get("cloud_file_id") or "")
-        if cloud_file_id and decision.drive == "guangya":
-            mark_path = f"id:{cloud_file_id}"
-        elif cloud_file_id and decision.drive == "115":
-            mark_path = f"pc:{cloud_file_id}"
-        else:
-            mark_path = decision.cloud_path
+        # 标记键必须与实际缓存键一致：优先用决策回传的 cache_path
+        # （id 分支失败回落路径分支时按 cloud_file_id 猜键会猜错）。
+        mark_path = decision.cache_path
+        if not mark_path:
+            cloud_file_id = str(item.get("cloud_file_id") or "")
+            if cloud_file_id and decision.drive == "guangya":
+                mark_path = f"id:{cloud_file_id}"
+            elif cloud_file_id and decision.drive == "115":
+                mark_path = f"pc:{cloud_file_id}"
+            else:
+                mark_path = decision.cloud_path
         cache.mark_prefetched(
             decision.drive, mark_path, effective_ua(self.settings, client_ua))
+        return decision.drive, mark_path
+
+    def _schedule_prefetch_refresh(self, item: dict, client_ua: str,
+                                   drive: str, mark_path: str) -> None:
+        """短 TTL 链（光鸭约 10 分钟缓存）下一集预取的续命排程。
+
+        下一集通常在本集播完后才播，预取窗口若只在起播时开一次，
+        链在用户到达下一集前必然过期。条目仍处于预热标记状态时，
+        在过期前 2 分钟重新取链续命，直到被播放消费或续命上限。
+        """
+        item_id = int(item.get("id") or 0)
+        if not item_id or item_id in self._prefetch_refreshing:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._prefetch_refreshing.add(item_id)
+        task = asyncio.ensure_future(
+            self._prefetch_refresh_loop(item, client_ua, drive, mark_path))
+        self._prefetch_tasks.add(task)
+        task.add_done_callback(self._prefetch_tasks.discard)
+
+    async def _prefetch_refresh_loop(self, item: dict, client_ua: str,
+                                     drive: str, mark_path: str) -> None:
+        item_id = int(item.get("id") or 0)
+        ua = effective_ua(self.settings, client_ua)
+        try:
+            for _ in range(24):
+                cache, _drives = self._playback_deps()
+                if not cache.is_prefetched(drive, mark_path, ua):
+                    return  # 已被播放消费
+                remaining = cache.ttl_remaining(drive, mark_path, ua)
+                if remaining is None:
+                    return
+                if remaining >= 3600:
+                    return  # 长 TTL 链无需续命
+                await asyncio.sleep(max(1.0, remaining - 120.0))
+                if not cache.is_prefetched(drive, mark_path, ua):
+                    return  # 已被播放消费
+                cache.expire_entry(drive, mark_path, ua)
+                marked = await self._prefetch_one(
+                    item, client_ua, PRIORITY_BATCH)
+                if marked is None:
+                    return
+                drive, mark_path = marked
+        except Exception:
+            logger.debug("预热续命失败：条目 %d", item_id, exc_info=True)
+        finally:
+            self._prefetch_refreshing.discard(item_id)
 
     # -- 播放状态 ------------------------------------------------------------
     def apply_playback_event(
@@ -1393,6 +1541,45 @@ class MediaServerRuntime:
                 return path
         return None
 
+    # 网页海报墙尺寸档位：原图海报 w500 均约 160KB，移动端
+    # 4 列网格实际只需约 185px 宽；按需生成 WebP 变体并缓存，
+    # 首屏图片字节可降至约 1/6。原图宽度不大于档位时直用原图。
+    IMAGE_VARIANT_WIDTHS = (185, 342, 780)
+
+    def image_variant(self, path: Path, width: int) -> Path:
+        """返回指定宽度的图片变体路径（生成并缓存）；失败回原图。"""
+        if width not in self.IMAGE_VARIANT_WIDTHS:
+            return path
+        try:
+            variant_dir = path.parent / "variants"
+            variant = variant_dir / f"{path.stem}__w{width}.webp"
+            if variant.is_file() and \
+                    variant.stat().st_mtime >= path.stat().st_mtime:
+                # LRU touch：节流更新 mtime 使其≈最近使用（每日
+                # 变体淘汰按 mtime 最旧先删）；每小时至多写一次
+                try:
+                    if time.time() - variant.stat().st_mtime > 3600:
+                        os.utime(variant, None)
+                except OSError:
+                    pass
+                return variant
+            from PIL import Image
+
+            with Image.open(path) as im:
+                if im.width <= width:
+                    return path
+                ratio = width / im.width
+                resized = im.convert("RGB").resize(
+                    (width, max(1, round(im.height * ratio))),
+                    Image.LANCZOS)
+            variant_dir.mkdir(parents=True, exist_ok=True)
+            tmp = variant.with_suffix(".tmp.webp")
+            resized.save(tmp, "WEBP", quality=80)
+            tmp.replace(variant)
+            return variant
+        except Exception:
+            return path
+
     # -- 媒体库封面（2x2 蒙太奇） ------------------------------------------
     COVER_WIDTH = 800
     COVER_HEIGHT = 450
@@ -1420,7 +1607,15 @@ class MediaServerRuntime:
         return files
 
     def _library_cover_stale(self, library_id: int, path: Path) -> bool:
-        """封面过期判定：文件缺失/超 24h/库 generation 已变化。"""
+        """封面过期判定：文件缺失/超 24h/库 generation 已变化。
+
+        generation 是进程内计数器，重启后归零：本进程尚无条目写入
+        （current==0）时与落盘旧值的差异不代表条目变化过，只按
+        文件年龄判定——否则每次重启全部库封面都被误判过期并在
+        首击窗口内并发重生成（PIL 蒙太奇抢 0.4 核 CPU）。
+        本进程发生写入后（current>0）恢复代际比对，24h 年龄
+        上限兜底跨重启的极端碰撞。
+        """
         try:
             stat = path.stat()
         except OSError:
@@ -1433,10 +1628,12 @@ class MediaServerRuntime:
         except OSError:
             return True
         try:
-            current = str(self.db.ms_items_generation())
+            current = int(self.db.ms_items_generation())
         except Exception:
             return False
-        return stored != current
+        if current == 0:
+            return False
+        return stored != str(current)
 
     def generate_library_cover(self, library_id: int) -> Path | None:
         """同步生成库封面：4 张海报 2x2 蒙太奇，不足 4 张单图裁切。
@@ -1866,13 +2063,13 @@ class MediaServerRuntime:
 
 def build_runtime(
     db: Database, settings: Any, data_dir: str | Path,
-    license_manager: Any = None, redia_runtime: Any = None,
+    license_manager: Any = None, playback_runtime: Any = None,
     tmdb_client: Any = None, image_downloader: Any = None,
     download_images: bool | None = None,
     image_size_mode: str | None = None,
 ) -> MediaServerRuntime:
     return MediaServerRuntime(
         db, settings, data_dir, license_manager=license_manager,
-        redia_runtime=redia_runtime, tmdb_client=tmdb_client,
+        playback_runtime=playback_runtime, tmdb_client=tmdb_client,
         image_downloader=image_downloader, download_images=download_images,
         image_size_mode=image_size_mode)

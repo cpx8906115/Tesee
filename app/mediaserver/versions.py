@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -28,15 +29,20 @@ _EXTS = (
 
 
 def _to_int(value: Any) -> int:
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        pass
     try:
         return int(float(value))
     except (TypeError, ValueError):
         return 0
 
 
-def normalized_stem(row: dict) -> str:
-    """文件 stem 规范化：去扩展名（含 .strm 双层）、小写、分隔符归一。"""
-    raw = str(row.get("source_path") or row.get("path") or "")
+@lru_cache(maxsize=16384)
+def _stem_from_raw(raw: str) -> str:
     name = Path(raw.split("?")[0]).name
     lowered = name.lower()
     changed = True
@@ -50,6 +56,16 @@ def normalized_stem(row: dict) -> str:
     stem = re.sub(r"[._\-]+", " ", lowered)
     stem = re.sub(r"\s+", " ", stem).strip()
     return stem
+
+
+def normalized_stem(row: dict) -> str:
+    """文件 stem 规范化：去扩展名（含 .strm 双层）、小写、分隔符归一。
+
+    按原始路径缓存：分组冷建对上万行逐行算 stem 时重复
+    路径直接命中缓存。
+    """
+    return _stem_from_raw(
+        str(row.get("source_path") or row.get("path") or ""))
 
 
 def episode_series_id(row: dict) -> int:
@@ -102,11 +118,22 @@ def _pixels(streams: list[dict]) -> int:
     return best
 
 
-def version_score(row: dict, media_info: dict | None) -> tuple:
-    """主版本评分（越大越优先）：真实流 > 分辨率 > 海报 > 有路径 > id 小。"""
-    real = _real_streams(media_info)
-    has_real = 1 if real else 0
-    pixels = _pixels(real)
+def version_score(
+    row: dict, media_info: dict | None = None,
+    score: tuple[int, int] | None = None,
+) -> tuple:
+    """主版本评分（越大越优先）：真实流 > 分辨率 > 海报 > 有路径 > id 小。
+
+    score 为预计算的 (有真实流, 最大像素)（db 层 SQL 算得），
+    给定时不再解析 media_info 流数组；两者皆无时按无真实流。
+    """
+    if score is not None:
+        has_real = 1 if score[0] else 0
+        pixels = _to_int(score[1])
+    else:
+        real = _real_streams(media_info)
+        has_real = 1 if real else 0
+        pixels = _pixels(real)
     if not pixels:
         pixels = _pixels(parse_filename_streams(row))
     has_poster = 1 if str(row.get("poster_path") or "") else 0
@@ -116,12 +143,16 @@ def version_score(row: dict, media_info: dict | None) -> tuple:
 
 def order_versions(
     members: list[dict], media_map: dict[int, dict] | None = None,
+    scores: dict[int, tuple[int, int]] | None = None,
 ) -> list[dict]:
     """版本排序：主版本在前，其余按评分降序。"""
     media_map = media_map or {}
+    scores = scores or {}
     return sorted(
         members,
-        key=lambda r: version_score(r, media_map.get(_to_int(r.get("id")))),
+        key=lambda r: version_score(
+            r, media_map.get(_to_int(r.get("id"))),
+            scores.get(_to_int(r.get("id")))),
         reverse=True)
 
 

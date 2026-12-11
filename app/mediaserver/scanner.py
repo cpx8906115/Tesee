@@ -28,7 +28,7 @@ from typing import Any
 
 from ..db import Database
 from ..parser import ParsedMedia, extract_tmdb_hint, parse_filename
-from ..redia.strm import read_strm_source
+from ..playback.strm import read_strm_source
 from .tmdb_meta import (
     MediaMeta,
     SeasonMeta,

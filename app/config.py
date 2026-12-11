@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import re
 import secrets
 import time
 from typing import Any
@@ -64,7 +65,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "tesee_scheduler_enabled": "1",
     "checkin_enabled": "1",
     "p115_checkin_enabled": "1",
-    # 每日签到时刻
+    # 每日签到时间（HH:MM，本地时间；checkin_hour/minute 为历史兼容键，
+    # 保存/导入时与 checkin_time 同步，调度以 effective_checkin_hhmm 为准）
+    "checkin_time": "06:13",
     "checkin_hour": "6",
     "checkin_minute": "13",
     # 网盘目标目录
@@ -140,9 +143,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "log_retention_days": "90",
     "maintenance_last_run": "",
     "maintenance_last_summary": "",
-    # ---- MyRedia 融入：播放（直链） ----
-    # 直链缓存（秒）；与 Redia 的 url_cache_expire=1800 对应
-    "url_cache_expire": "1800",
+    # ---- 播放（直链） ----
+    # 直链缓存上限（秒）：实际 TTL 取链路有效期与此上限较小值；
+    # 115 链实测约 17 天、光鸭链约 15 分钟，上限 1 天不截断长链、
+    # 也不放大短链（短链靠预热续命）。
+    "url_cache_expire": "86400",
     # 直链 UA 策略：client=用播放客户端 UA 取直链；fixed=用固定 UA。
     # 115 直链通常绑定取链 UA，默认 client 最稳妥（见播放设计说明）
     "ua_strategy": "client",
@@ -194,6 +199,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "pt_free_first": "1",
     "pt_max_per_run": "3",
     "pt_request_interval_sec": "1",
+    # PT 每日签到时间（HH:MM 明确时刻，本地时间；签到页与 PT 设置共用此键）
+    "pt_checkin_time": "07:30",
     "pt_savepath_tv": "/downloads/tv",
     "pt_savepath_movie": "/downloads/movies",
     # ---- 授权（app.license）----
@@ -230,6 +237,23 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "image_stats_cache": "",
     "image_webp_progress": "",
     "image_webp_stop": "0",
+    # 图片变体缓存（?w=185|342|780 的 WebP 变体）容量上限与
+    # 每日 LRU 淘汰开关：默认上限 2 GiB，按 mtime 最旧先淘汰
+    # （变体命中时节流 touch mtime，使 mtime≈最近使用）。
+    "image_variant_max_bytes": "2147483648",
+    "image_variant_prune_enabled": "1",
+    # ---- 订阅请求量治理（防风控）----
+    # 无变化订阅搜索退避：缺集集合未变且上轮搜索无候选时指数
+    # 延长该订阅的搜索间隔（base*2^streak，上限 max，默认
+    # 30 分钟起步、6 小时封顶）；新订阅/手动触发/有新候选
+    # 不受退避影响。TMDB 总集数回填间隔：连载剧至多每该间隔
+    # 查一次 TMDB 详情（已完结剧永不重查）；TMDB 客户端响应
+    # 缓存 TTL（秒，0=关闭缓存）。
+    "subs_search_backoff_enabled": "1",
+    "subs_search_backoff_base_sec": "1800",
+    "subs_search_backoff_max_sec": "21600",
+    "subs_tmdb_backfill_interval_sec": "21600",
+    "tmdb_cache_ttl_sec": "3600",
     # ---- 归档触发 ----
     # ---- CD2 替代一期：光鸭 API 原生化 ----
     # media_scan_api_guangya / archive_api_guangya：光鸭库扫描与 GY
@@ -307,6 +331,108 @@ def _to_storage(value: Any) -> str:
     if isinstance(value, bool):
         return "1" if value else "0"
     return str(value)
+
+
+# ---------------------------------------------------------------------------
+# 每日签到时间（checkin_time）：调度/展示/导出导入的唯一口径
+# ---------------------------------------------------------------------------
+CHECKIN_TIME_DEFAULT = (6, 13)
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{1,2})$")
+
+
+def parse_hhmm(raw: Any) -> tuple[int, int] | None:
+    """解析 HH:MM（00:00–23:59）；非法返回 None。"""
+    match = _HHMM_RE.match(str(raw or "").strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+def _stored_setting(settings: Any, key: str) -> Any:
+    """落库原值（未落库返回 None），不回落默认值。
+
+    SettingsStore 走 _raw（缓存的落库行）；dict 直接查键；其余鸭子类型
+    对象回落 get(key, "")（空/None 视为未落库）。
+    """
+    if settings is None:
+        return None
+    raw_fn = getattr(settings, "_raw", None)
+    if callable(raw_fn):
+        try:
+            return raw_fn(key)
+        except Exception:
+            pass
+    if isinstance(settings, dict):
+        return settings.get(key)
+    get_fn = getattr(settings, "get", None)
+    if callable(get_fn):
+        try:
+            value = get_fn(key, "")
+        except TypeError:
+            try:
+                value = get_fn(key)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        return None if value in (None, "") else value
+    return getattr(settings, key, None)
+
+
+def _bounded_int(raw: Any, default: int, maximum: int) -> int:
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return default
+    return value if 0 <= value <= maximum else default
+
+
+def effective_checkin_hhmm(settings: Any) -> tuple[int, int]:
+    """每日签到时间的有效值（本地时间）。
+
+    优先级：落库的 checkin_time（合法 HH:MM）> 落库的
+    checkin_hour/checkin_minute（历史兼容键）> 默认 06:13。
+    非法落库值（如 25:70）逐级回落，绝不抛错打断调度。
+    """
+    parsed = parse_hhmm(_stored_setting(settings, "checkin_time"))
+    if parsed is not None:
+        return parsed
+    hour_raw = _stored_setting(settings, "checkin_hour")
+    minute_raw = _stored_setting(settings, "checkin_minute")
+    if hour_raw is not None or minute_raw is not None:
+        return (
+            _bounded_int(hour_raw, CHECKIN_TIME_DEFAULT[0], 23),
+            _bounded_int(minute_raw, CHECKIN_TIME_DEFAULT[1], 59),
+        )
+    parsed = parse_hhmm(_stored_setting(settings, "checkin_time"))
+    return parsed or CHECKIN_TIME_DEFAULT
+
+
+def format_checkin_hhmm(settings: Any) -> str:
+    """有效签到时间格式化为 HH:MM（页面展示/导出同步用）。"""
+    hour, minute = effective_checkin_hhmm(settings)
+    return f"{hour:02d}:{minute:02d}"
+
+
+PT_CHECKIN_TIME_DEFAULT = (7, 30)
+
+
+def effective_pt_checkin_hhmm(settings: Any) -> tuple[int, int]:
+    """PT 每日签到时间的有效值：明确 HH:MM（默认 07:30）。
+
+    落库值合法则用之；未设置/留空/非法一律回落默认，不再随机分钟。
+    """
+    parsed = parse_hhmm(_stored_setting(settings, "pt_checkin_time"))
+    return parsed or PT_CHECKIN_TIME_DEFAULT
+
+
+def format_pt_checkin_hhmm(settings: Any) -> str:
+    """PT 有效签到时间格式化为 HH:MM（页面展示用）。"""
+    hour, minute = effective_pt_checkin_hhmm(settings)
+    return f"{hour:02d}:{minute:02d}"
 
 
 class SettingsStore:
@@ -535,4 +661,12 @@ class SettingsStore:
                 continue
             if self._raw(key) is None:
                 self.set(key, value)
+        # 一次性迁移：直链缓存上限旧默认 1800 秒会把 115 长链
+        # （实测约 17 天）截断到 30 分钟，下一集预取必过期；
+        # 仍停留在旧默认值的库升到新默认 86400（用户改过的不动）。
+        try:
+            if self._raw("url_cache_expire") == "1800":
+                self.set("url_cache_expire", "86400")
+        except Exception:
+            pass
         self._ensure_session_secret()

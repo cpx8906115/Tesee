@@ -48,7 +48,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..db import Database
-from ..redia.strm import read_strm_source
+from ..playback.strm import read_strm_source
 from .scanner import subtitle_language
 from .tmdb_meta import (
     download_image_result, fetch_poster_backdrop, is_oversized_image,

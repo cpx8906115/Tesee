@@ -862,7 +862,7 @@ async def fetch_poster_backdrop(
     meta: MediaMeta | None, images_dir: Path,
     downloader: Any = None, download: bool = True,
     season_no: int | None = None, episode_no: int | None = None,
-    poster_path: str = "", backdrop_path: str = "",
+    poster_path: str = "", backdrop_path: str | None = None,
     fallback_key: str = "", poster_kind: str = "poster",
     image_size_mode: str = "sized", replace_oversized: bool = False,
     stats: dict[str, int] | None = None, webp: bool = False,
@@ -876,9 +876,15 @@ async def fetch_poster_backdrop(
     ``replace_oversized=True``（导入器重跑存量替换）时超尺寸缓存
     用展示尺寸重下覆盖；``stats`` 可选收集 images_replaced /
     images_replacement_failed / image_bytes_reclaimed 计数。
+
+    ``backdrop_path=None``（默认）用 meta 的背景图；显式传 ``""``
+    表示跳过背景下载——季/集条目背景由端点回落父级剧背景，
+    不再为每集重复下载一份剧级背景副本（曾产生约 9k 个
+    无引用背景文件，图片治理轮次根因修复）。
     """
     poster_src = poster_path or (meta.poster_path if meta else "")
-    backdrop_src = backdrop_path or (meta.backdrop_path if meta else "")
+    backdrop_src = (meta.backdrop_path if meta else "") \
+        if backdrop_path is None else backdrop_path
     tmdb_id = meta.tmdb_id if meta else None
     media_type = meta.media_type if meta else ""
     out: list[str] = []

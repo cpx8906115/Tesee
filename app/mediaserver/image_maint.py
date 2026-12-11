@@ -1,11 +1,29 @@
-"""媒体图片维护：孤儿图片扫描/直接删除、图片统计、WebP 批量转换。
+"""媒体图片维护：孤儿图片扫描/直接删除、图片统计、WebP 批量转换、
+变体缓存容量治理（LRU 淘汰）。
 
 孤儿判定：``data/media-images/`` 下的文件，未被数据库任何
-``media-images/`` 引用字符串指向。引用集合覆盖：
+``media-images/`` 引用字符串指向，且不属于下列保守保护类。
+引用集合覆盖：
 
 - ``ms_items.poster_path`` / ``backdrop_path``（含人物头像）；
 - 全库所有文本列中包含 ``media-images/`` 的值（逐表逐列扫描，
   归一化为 ``media-images/<相对路径>``），避免漏掉其他引用来源。
+
+保守保护（图片端点按文件路径取图，删错即 404，故宁可少删）：
+
+- 尺寸变体（``variants/<stem>__w185|342|780.webp``，由
+  ``?w=`` 端点按需生成、不落 DB 引用）：其基座原图存在且
+  被 DB 引用时受保护；基座缺失或已无引用的变体才是孤儿；
+- 库封面（``libraries/<库id>.webp|.jpg`` 及 ``.gen`` 边车，
+  由库封面端点按库 id 生成、不落 DB 引用）：库仍存在时
+  受保护；库已删除的封面才是孤儿；查不到库表时全部保护；
+- 新鲜 ``.tmp``（下载/生成进行中）不计孤儿。
+
+变体容量治理：变体总量超过 settings
+``image_variant_max_bytes``（默认 2 GiB）时按 mtime 最旧
+先淘汰（变体命中时节流 touch mtime，使 mtime≈最近使用），
+淘汰清单落盘 manifest；纳入每日维护循环
+（``image_variant_prune_enabled`` 可关）。
 
 删除策略（用户 2026-12-10 定案）：直接删除，不隔离。删除前
 把删除清单落盘 ``data/media-images-orphan-manifest-<时间>.json``
@@ -36,6 +54,14 @@ IMAGES_DIRNAME = "media-images"
 REF_MARKER = "media-images/"
 #: 新鲜的 .tmp 视为下载进行中，不计孤儿（秒）
 TMP_FRESH_SEC = 3600
+#: 变体容量上限默认值（2 GiB），settings image_variant_max_bytes 可调
+VARIANT_MAX_BYTES_DEFAULT = 2 * 1024 * 1024 * 1024
+#: 变体淘汰时跳过最近生成的变体（秒），避免与端点生成竞态
+VARIANT_PRUNE_GRACE_SEC = 300
+#: 变体文件名：<基座stem>__w<宽度>.webp（runtime.image_variant 生成）
+_VARIANT_RE = re.compile(r"^(.+)__w(185|342|780)\.webp$", re.I)
+#: 基座原图候选扩展名（变体由同 stem 原图生成）
+_BASE_EXTS = ("webp", "jpg", "jpeg", "png", "gif", "bmp", "avif")
 _IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
@@ -64,9 +90,14 @@ def normalize_ref(value: Any) -> str | None:
         return None
     rel = text[idx + len(REF_MARKER):]
     rel = rel.split("?")[0].split("#")[0].strip().strip('"\'')
+    # JSON/日志文本中嵌套出现时在引号/空白/括号处截断，避免把
+    # settings 缓存 JSON 的片段误判为引用（真实文件名不含这些字符）
+    rel = re.split(r"[\s\"'<>{}\[\]]", rel)[0]
     rel = rel.lstrip("/")
     if not rel or ".." in rel.split("/"):
         return None
+    if "." not in rel.rsplit("/", 1)[-1]:
+        return None  # 目录名片段（如统计 JSON 的 by_dir 键）不是文件引用
     return REF_MARKER + rel
 
 
@@ -153,7 +184,9 @@ def list_image_files(
             st = path.stat()
         except OSError:
             continue
-        fresh_tmp = path.name.endswith(".tmp") and \
+        # .tmp 与变体生成的 .tmp.webp 均视为进行中临时文件
+        fresh_tmp = (path.name.endswith(".tmp")
+                     or ".tmp." in path.name) and \
             (now_ts - st.st_mtime) < TMP_FRESH_SEC
         out[rel] = {"size": int(st.st_size), "mtime": float(st.st_mtime),
                     "fresh_tmp": bool(fresh_tmp)}
@@ -170,18 +203,120 @@ def infer_kind(rel: str) -> str:
     return "other"
 
 
+def is_variant_rel(rel: str) -> bool:
+    """是否为尺寸变体：位于 variants/ 目录且文件名匹配变体命名。"""
+    parts = rel[len(REF_MARKER):].split("/") if rel.startswith(REF_MARKER) \
+        else rel.split("/")
+    if len(parts) < 2 or parts[-2] != "variants":
+        return False
+    return bool(_VARIANT_RE.match(parts[-1]))
+
+
+def variant_base_candidates(rel: str) -> list[str]:
+    """变体的基座原图候选 rel 列表（variants 的上一级目录 + 同 stem）。"""
+    inner = rel[len(REF_MARKER):] if rel.startswith(REF_MARKER) else rel
+    parts = inner.split("/")
+    if len(parts) < 2 or parts[-2] != "variants":
+        return []
+    match = _VARIANT_RE.match(parts[-1])
+    if not match:
+        return []
+    stem = match.group(1)
+    parent = "/".join(parts[:-2])
+    prefix = f"{REF_MARKER}{parent}/" if parent else REF_MARKER
+    return [f"{prefix}{stem}.{ext}" for ext in _BASE_EXTS]
+
+
+def classify_image_rel(rel: str) -> str:
+    """图片构成分类：variant/library_cover/profile/poster/backdrop/
+    still/logo/other（变体与库封面优先于按文件名推断的类型）。"""
+    inner = rel[len(REF_MARKER):] if rel.startswith(REF_MARKER) else rel
+    if is_variant_rel(rel):
+        return "variant"
+    if inner.startswith("libraries/"):
+        return "library_cover"
+    return infer_kind(rel)
+
+
+def _library_ids(db: Any) -> set[int] | None:
+    """现存媒体库 id 集合；查不到库表返回 None（调用方保守全保护）。"""
+    try:
+        rows = db.query_all("SELECT id FROM ms_libraries")
+    except Exception:
+        return None
+    out: set[int] = set()
+    for row in rows or []:
+        try:
+            out.add(int(row["id"]))
+        except Exception:
+            continue
+    return out
+
+
+def _cover_library_id(rel: str) -> int | None:
+    """库封面文件对应的库 id（libraries/<id>.webp|.jpg|.gen 等）。"""
+    inner = rel[len(REF_MARKER):] if rel.startswith(REF_MARKER) else rel
+    if not inner.startswith("libraries/"):
+        return None
+    name = inner.rsplit("/", 1)[-1]
+    stem = name.split(".", 1)[0]
+    return int(stem) if stem.isdigit() else None
+
+
+def protection_reason(
+    rel: str, refs: set[str], files: dict[str, Any],
+    library_ids: set[int] | None,
+) -> str:
+    """非 DB 直引文件的保守保护判定；返回保护原因，空串=不保护。
+
+    - 变体：基座原图存在且被引用 → 保护（删了端点会重生成，
+      但无谓 churn；基座已删/无引用的变体才算孤儿）；
+    - 库封面：库存在（或库表查不到）→ 保护；
+    - 其余文件不保护（是否孤儿由 DB 引用决定）。
+    """
+    category = classify_image_rel(rel)
+    if category == "variant":
+        for base in variant_base_candidates(rel):
+            if base in files and base in refs:
+                return "variant_base_referenced"
+            # 基座是库封面：库存在即保护（封面不落 DB 引用）
+            if base in files and classify_image_rel(base) == "library_cover":
+                lid = _cover_library_id(base)
+                if library_ids is None or (lid is not None
+                                           and lid in library_ids):
+                    return "variant_base_library_cover"
+        return ""
+    if category == "library_cover":
+        if library_ids is None:
+            return "library_cover_unverifiable"
+        lid = _cover_library_id(rel)
+        if lid is not None and lid in library_ids:
+            return "library_cover_active"
+        return ""
+    return ""
+
+
 def scan_orphans(
     db: Any, data_dir: str | Path, now: float | None = None,
 ) -> dict[str, Any]:
-    """孤儿扫描报告（只读，不删任何文件）。"""
+    """孤儿扫描报告（只读，不删任何文件）。
+
+    孤儿 = 无 DB 引用、不在保守保护类（变体基座被引用/库封面
+    库仍存在）、非新鲜 .tmp 的文件。报告含构成盘点 by_category
+    （每类 files/bytes/orphan_files/orphan_bytes）与变体总量。
+    """
     refs_info = collect_references(db)
     refs: set[str] = refs_info["refs"]
     files = list_image_files(data_dir, now=now)
+    library_ids = _library_ids(db)
     orphans: list[dict[str, Any]] = []
     referenced_files = 0
     referenced_bytes = 0
+    protected_files = 0
+    protected_bytes = 0
     by_dir: dict[str, dict[str, int]] = {}
     by_kind: dict[str, dict[str, int]] = {}
+    by_category: dict[str, dict[str, int]] = {}
     total_bytes = 0
     for rel, info in files.items():
         total_bytes += info["size"]
@@ -189,14 +324,28 @@ def scan_orphans(
                                          {"files": 0, "bytes": 0})
         kind_bucket["files"] += 1
         kind_bucket["bytes"] += info["size"]
+        category = classify_image_rel(rel)
+        cat_bucket = by_category.setdefault(
+            category, {"files": 0, "bytes": 0,
+                       "orphan_files": 0, "orphan_bytes": 0})
+        cat_bucket["files"] += 1
+        cat_bucket["bytes"] += info["size"]
         if rel in refs:
             referenced_files += 1
             referenced_bytes += info["size"]
             continue
         if info["fresh_tmp"]:
             continue
+        reason = protection_reason(rel, refs, files, library_ids)
+        if reason:
+            protected_files += 1
+            protected_bytes += info["size"]
+            continue
         orphans.append({"path": rel, "size": info["size"],
-                        "mtime": info["mtime"]})
+                        "mtime": info["mtime"], "category": category,
+                        "reason": "no_reference"})
+        cat_bucket["orphan_files"] += 1
+        cat_bucket["orphan_bytes"] += info["size"]
         parent = rel.rsplit("/", 1)[0] if "/" in rel[len(REF_MARKER):] \
             else REF_MARKER.rstrip("/")
         bucket = by_dir.setdefault(parent, {"files": 0, "bytes": 0})
@@ -204,6 +353,7 @@ def scan_orphans(
         bucket["bytes"] += info["size"]
     orphans.sort(key=lambda x: -int(x["size"]))
     missing = sorted(refs - set(files))
+    variant_bucket = by_category.get("variant") or {"files": 0, "bytes": 0}
     return {
         "scanned_at": _now_iso(now),
         "total_files": len(files),
@@ -211,11 +361,16 @@ def scan_orphans(
         "referenced_files": referenced_files,
         "referenced_bytes": referenced_bytes,
         "referenced_refs": len(refs),
+        "protected_files": protected_files,
+        "protected_bytes": protected_bytes,
         "orphan_files": len(orphans),
         "orphan_bytes": sum(int(o["size"]) for o in orphans),
         "orphans": orphans,
         "by_dir": by_dir,
         "by_kind": by_kind,
+        "by_category": by_category,
+        "variant_files": int(variant_bucket["files"]),
+        "variant_bytes": int(variant_bucket["bytes"]),
         "missing_referenced": len(missing),
         "reference_sources": refs_info["sources"],
     }
@@ -226,7 +381,9 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
         "scanned_at", "total_files", "total_bytes", "referenced_files",
         "referenced_bytes", "referenced_refs", "orphan_files",
         "orphan_bytes", "by_dir", "by_kind", "missing_referenced",
-        "reference_sources")}
+        "reference_sources", "protected_files", "protected_bytes",
+        "by_category", "variant_files", "variant_bytes")
+        if k in report}
 
 
 def delete_orphans(
@@ -258,6 +415,8 @@ def delete_orphans(
         json.dumps(manifest, ensure_ascii=False, indent=1),
         encoding="utf-8")
     refs = collect_references(db)["refs"]
+    files_now = list_image_files(data_path, now=now)
+    library_ids = _library_ids(db)
     base = (data_path / IMAGES_DIRNAME).resolve()
     deleted = 0
     reclaimed = 0
@@ -266,6 +425,10 @@ def delete_orphans(
         rel = str(item["path"])
         if rel in refs:
             failed.append({"path": rel, "error": "删除前复核发现仍被引用，已跳过"})
+            continue
+        if protection_reason(rel, refs, files_now, library_ids):
+            failed.append({"path": rel,
+                           "error": "删除前复核发现属保护类（变体/库封面），已跳过"})
             continue
         target = (data_path / rel).resolve()
         if base not in target.parents and target != base:
@@ -326,6 +489,142 @@ def load_image_stats_cache(settings: Any) -> dict[str, Any]:
     except Exception:
         cached = None
     return cached if isinstance(cached, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# 变体缓存容量治理（LRU 淘汰）
+# ---------------------------------------------------------------------------
+
+def _settings_int(settings: Any, key: str, default: int) -> int:
+    if settings is None:
+        return default
+    getter = getattr(settings, "get_int", None)
+    if callable(getter):
+        try:
+            return int(getter(key, default))
+        except Exception:
+            return default
+    getter = getattr(settings, "get", None)
+    if callable(getter):
+        try:
+            raw = getter(key, "")
+            return int(float(raw)) if str(raw).strip() else default
+        except Exception:
+            return default
+    if isinstance(settings, dict):
+        try:
+            return int(float(settings.get(key, default)))
+        except Exception:
+            return default
+    return default
+
+
+def _settings_bool(settings: Any, key: str, default: bool = True) -> bool:
+    if settings is None:
+        return default
+    getter = getattr(settings, "get", None)
+    raw: Any = None
+    if callable(getter):
+        try:
+            raw = getter(key, None)
+        except Exception:
+            raw = None
+    elif isinstance(settings, dict):
+        raw = settings.get(key)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ("1", "true", "yes", "on", "y", "是", "开")
+
+
+def variant_cap_bytes(settings: Any) -> int:
+    """变体容量上限（settings image_variant_max_bytes，默认 2 GiB；<=0=不限）。"""
+    return _settings_int(settings, "image_variant_max_bytes",
+                         VARIANT_MAX_BYTES_DEFAULT)
+
+
+def prune_variants(
+    db: Any, data_dir: str | Path, settings: Any,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """变体 LRU 淘汰：总量超上限时按 mtime 最旧先删，直至不超限。
+
+    只删变体文件本身（基座原图不动，端点下次请求会按需重生成）；
+    跳过新鲜 .tmp 与最近 VARIANT_PRUNE_GRACE_SEC 内生成的变体。
+    实际删除时落盘 manifest（media-images-variant-prune-manifest-*）。
+    返回 {enabled, cap_bytes, variant_files_before, bytes_before,
+    deleted, bytes_reclaimed, bytes_after, manifest}。
+    """
+    data_path = Path(data_dir)
+    cap = variant_cap_bytes(settings)
+    enabled = _settings_bool(settings, "image_variant_prune_enabled", True)
+    now_ts = time.time() if now is None else float(now)
+    files = list_image_files(data_path, now=now)
+    variants = [(rel, info) for rel, info in files.items()
+                if classify_image_rel(rel) == "variant"]
+    bytes_before = sum(int(info["size"]) for _rel, info in variants)
+    result: dict[str, Any] = {
+        "enabled": enabled, "cap_bytes": cap,
+        "variant_files_before": len(variants),
+        "bytes_before": bytes_before,
+        "deleted": 0, "bytes_reclaimed": 0,
+        "bytes_after": bytes_before, "manifest": "",
+    }
+    if not enabled or cap <= 0 or bytes_before <= cap:
+        return result
+    # LRU：mtime 最旧先淘汰（命中 touch 使 mtime≈最近使用）
+    ordered = sorted(variants, key=lambda kv: float(kv[1]["mtime"]))
+    base = (data_path / IMAGES_DIRNAME).resolve()
+    to_delete: list[dict[str, Any]] = []
+    remaining = bytes_before
+    for rel, info in ordered:
+        if remaining <= cap:
+            break
+        if info["fresh_tmp"]:
+            continue
+        if now_ts - float(info["mtime"]) < VARIANT_PRUNE_GRACE_SEC:
+            continue
+        to_delete.append({"path": rel, "size": int(info["size"]),
+                          "mtime": float(info["mtime"])})
+        remaining -= int(info["size"])
+    if not to_delete:
+        return result
+    stamp = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime(
+        "%Y%m%d-%H%M%S")
+    manifest_path = data_path / f"media-images-variant-prune-manifest-{stamp}.json"
+    manifest = {
+        "created_at": _now_iso(now),
+        "action": "prune_variants",
+        "cap_bytes": cap,
+        "bytes_before": bytes_before,
+        "items": to_delete,
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1),
+        encoding="utf-8")
+    result["manifest"] = str(manifest_path)
+    for item in to_delete:
+        rel = str(item["path"])
+        if not is_variant_rel(rel):
+            continue
+        target = (data_path / rel).resolve()
+        if base not in target.parents and target != base:
+            continue
+        try:
+            size = target.stat().st_size if target.is_file() else 0
+            target.unlink()
+            result["deleted"] += 1
+            result["bytes_reclaimed"] += int(size)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+    result["bytes_after"] = bytes_before - int(result["bytes_reclaimed"])
+    logger.info("变体 LRU 淘汰完成：删 %s 个，回收 %s 字节（上限 %s）",
+                result["deleted"], result["bytes_reclaimed"], cap)
+    return result
 
 
 # ---------------------------------------------------------------------------

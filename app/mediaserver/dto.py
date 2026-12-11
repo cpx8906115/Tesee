@@ -9,7 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,85 @@ TYPE_MAP = {
     "person": "Person",
 }
 LIBRARY_ID_PREFIX = "lib-"
+
+# -- DTO 组装缓存（列表热路径提速） --------------------------------------
+# 静态 DTO（不含 UserData）按内容指纹缓存：指纹覆盖 item_dto 读取的
+# 全部条目字段（含 updated_at）、演职员签名、真实流签名、字幕签名与
+# 多版本组签名，任一输入变化即换键失效。不用 db 代际号作失效依据：
+# 真实流/字幕/时长写入并不 bump 代际（见 db.ms_set_media_streams_batch
+# 等），且 updated_at 仅秒精度，代际/时间戳都不足以保证等价。
+# UserData（播放进度/收藏）每请求单独叠加，不进静态缓存；JSON 片段
+# 缓存键另含 UserData 值元组，不同用户互不串扰。
+# 人物条目（15 万级）走独立小容量缓存，不挤占媒体条目缓存。
+# 嵌套结构（People/MediaStreams 等）按不可变共享，物化时只浅拷贝
+# 容器层（list/dict），避免 deepcopy 的高成本。
+_STATIC_CACHE_MAX = 4096
+_PERSON_STATIC_CACHE_MAX = 1024
+_JSON_CACHE_MAX = 4096
+_PERSON_JSON_CACHE_MAX = 1024
+_PEOPLE_CACHE_MAX = 1024
+_STREAMS_CACHE_MAX = 4096
+
+_cache_lock = threading.Lock()
+_static_dto_cache: OrderedDict = OrderedDict()
+_person_static_dto_cache: OrderedDict = OrderedDict()
+_item_json_cache: OrderedDict = OrderedDict()
+_person_json_cache: OrderedDict = OrderedDict()
+_people_dto_cache: OrderedDict = OrderedDict()
+_combined_streams_cache: OrderedDict = OrderedDict()
+_cache_stats: dict[str, int] = {
+    "static_hit": 0, "static_miss": 0,
+    "json_hit": 0, "json_miss": 0,
+    "people_hit": 0, "people_miss": 0,
+    "streams_hit": 0, "streams_miss": 0,
+}
+
+
+def _cache_get(cache: OrderedDict, key: Any) -> Any:
+    with _cache_lock:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _cache_put(cache: OrderedDict, key: Any, value: Any, maxsize: int) -> None:
+    with _cache_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+
+
+def _stat(name: str) -> None:
+    with _cache_lock:
+        _cache_stats[name] = _cache_stats.get(name, 0) + 1
+
+
+def clear_dto_caches() -> None:
+    """清空全部 DTO 组装缓存（测试/运维用）。"""
+    with _cache_lock:
+        for cache in (_static_dto_cache, _person_static_dto_cache,
+                      _item_json_cache, _person_json_cache,
+                      _people_dto_cache, _combined_streams_cache):
+            cache.clear()
+        for name in _cache_stats:
+            _cache_stats[name] = 0
+
+
+def dto_cache_stats() -> dict:
+    """缓存命中统计与当前占用（测试/运维用）。"""
+    with _cache_lock:
+        stats = dict(_cache_stats)
+        stats.update({
+            "static_size": len(_static_dto_cache),
+            "person_static_size": len(_person_static_dto_cache),
+            "json_size": len(_item_json_cache),
+            "person_json_size": len(_person_json_cache),
+            "people_size": len(_people_dto_cache),
+            "streams_size": len(_combined_streams_cache),
+        })
+        return stats
 
 
 def library_view_id(library_id: int) -> str:
@@ -39,7 +121,11 @@ def parse_library_view_id(value: Any) -> int | None:
 
 def emby_datetime(value: Any) -> str:
     """库内 ISO 时间 -> Emby 风格 ``2026-12-10T07:00:00.0000000Z``。"""
-    text = str(value or "").strip()
+    return _emby_datetime_cached(str(value or "").strip())
+
+
+@lru_cache(maxsize=8192)
+def _emby_datetime_cached(text: str) -> str:
     if not text:
         return ""
     try:
@@ -55,8 +141,13 @@ def emby_datetime(value: Any) -> str:
 def image_tag(rel_path: str, updated_at: Any = "") -> str:
     if not rel_path:
         return ""
+    return _image_tag_cached(rel_path, str(updated_at or ""))
+
+
+@lru_cache(maxsize=8192)
+def _image_tag_cached(rel_path: str, updated_at: str) -> str:
     digest = hashlib.sha1(
-        f"{rel_path}|{updated_at or ''}".encode("utf-8")).hexdigest()
+        f"{rel_path}|{updated_at}".encode("utf-8")).hexdigest()
     return digest[:16]
 
 
@@ -64,13 +155,18 @@ def parse_genres(item: dict) -> list[str]:
     raw = item.get("genres_json")
     if isinstance(raw, list):
         return [str(g) for g in raw if str(g)]
+    return list(_parse_genres_cached(str(raw or "[]")))
+
+
+@lru_cache(maxsize=4096)
+def _parse_genres_cached(raw: str) -> tuple[str, ...]:
     try:
-        parsed = json.loads(str(raw or "[]"))
+        parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return []
+        return ()
     if isinstance(parsed, list):
-        return [str(g) for g in parsed if str(g)]
-    return []
+        return tuple(str(g) for g in parsed if str(g))
+    return ()
 
 
 def user_data(item: dict, playstate: dict | None = None) -> dict:
@@ -107,14 +203,98 @@ def user_data(item: dict, playstate: dict | None = None) -> dict:
 
 
 def container_of(item: dict) -> str:
-    source = str(item.get("source_path") or item.get("path") or "")
+    return _container_of_cached(
+        str(item.get("source_path") or ""), str(item.get("path") or ""))
+
+
+@lru_cache(maxsize=8192)
+def _container_of_cached(source_path: str, path: str) -> str:
+    source = source_path or path
     suffix = Path(source.split("?")[0]).suffix.lower().lstrip(".")
     if suffix in ("mp4", "mkv", "avi", "mov", "wmv", "m4v", "ts", "webm"):
         return suffix
-    path_suffix = Path(str(item.get("path") or "")).suffix.lower().lstrip(".")
+    path_suffix = Path(path).suffix.lower().lstrip(".")
     if path_suffix and path_suffix != "strm":
         return path_suffix
     return "mkv"
+
+
+# -- 内容指纹（缓存键素材，覆盖 DTO 读取的全部输入） ----------------------
+
+_ITEM_FP_FIELDS = (
+    "type", "id", "name", "sort_name", "overview", "runtime_ticks",
+    "path", "child_count", "recursive_item_count", "parent_id",
+    "library_id", "year", "added_at", "tmdb_id", "community_rating",
+    "official_rating", "poster_path", "updated_at", "backdrop_path",
+    "season_no", "series_id", "series_name", "episode_no", "season_name",
+    "series_poster_path", "series_updated_at", "series_backdrop_path",
+    "source_path", "file_size",
+)
+
+
+def _genres_key(item: dict) -> tuple:
+    raw = item.get("genres_json")
+    if isinstance(raw, list):
+        return (1, tuple(str(g) for g in raw))
+    return (0, str(raw or "[]"))
+
+
+def _item_fingerprint(item: dict) -> tuple:
+    """条目静态字段指纹（item_dto/media_source/container_of 读取面）。"""
+    return tuple(item.get(f) for f in _ITEM_FP_FIELDS) + (_genres_key(item),)
+
+
+def _people_signature(people: list[dict] | None) -> tuple:
+    """演职员签名（people_dto 读取面，顺序敏感）。"""
+    return tuple(
+        (p.get("person_id") or p.get("id"), p.get("name"), p.get("role"),
+         p.get("kind"), p.get("poster_path"),
+         p.get("person_updated_at") or p.get("updated_at"))
+        for p in people or [])
+
+
+def _media_fingerprint(media_info: dict | None) -> tuple | None:
+    """真实媒体信息指纹。DB 行（带 item_id）的 streams 由
+    streams_json 解析而来，直接以原文为键（精确且便宜）；
+    手工构造的 media_info 用流数组全部键值元组（输出流透传
+    全部键，须全覆盖；值不可哈希时 repr 兜底）。"""
+    if not media_info:
+        return None
+    streams_json = media_info.get("streams_json")
+    if isinstance(streams_json, str) and "item_id" in media_info:
+        streams_key: tuple = ("json", streams_json)
+    else:
+        streams = media_info.get("streams") or []
+        if streams:
+            try:
+                streams_key = tuple(
+                    tuple(s.items()) if isinstance(s, dict)
+                    else (("raw", repr(s)),)
+                    for s in streams)
+                hash(streams_key)
+            except TypeError:
+                streams_key = (("repr", repr(streams)),)
+        else:
+            streams_key = ()
+    return (media_info.get("updated_at"), media_info.get("size_bytes"),
+            media_info.get("container"), media_info.get("bitrate"),
+            streams_key)
+
+
+def _subs_signature(subtitles: list[dict] | None) -> tuple:
+    """外挂字幕签名（_combined_streams 读取面）。"""
+    return tuple(
+        (s.get("path"), s.get("codec"), s.get("language"))
+        for s in subtitles or [])
+
+
+def _versions_signature(versions: list[dict]) -> tuple:
+    return tuple(
+        (_item_fingerprint(v["item"]),
+         _media_fingerprint(v.get("media_info")),
+         _subs_signature(v.get("subtitles")),
+         str(v.get("name") or ""))
+        for v in versions)
 
 
 def _normalize_real_streams(streams: list[dict] | None) -> list[dict]:
@@ -216,13 +396,44 @@ def _combined_streams(
     return streams, mapping
 
 
+def _combined_streams_cached(
+    item: dict, subtitles: list[dict] | None,
+    media_info: dict | None, token: str, url_item_id: str = "",
+) -> tuple[list[dict], dict[int, dict]]:
+    """_combined_streams 的缓存版：返回流字典的浅拷贝，缓存内
+    原件不外泄（调用方改写 DeliveryUrl 等字段不污染缓存）。"""
+    key = (
+        str(item.get("id")), str(url_item_id or item.get("id") or ""),
+        str(token or ""), _media_fingerprint(media_info),
+        _subs_signature(subtitles),
+        str(item.get("source_path") or ""), str(item.get("path") or ""),
+    )
+    try:
+        hash(key)
+    except TypeError:
+        return _combined_streams(item, subtitles, media_info, token,
+                                 url_item_id)
+    hit = _cache_get(_combined_streams_cache, key)
+    if hit is not None:
+        _stat("streams_hit")
+        streams, mapping = hit
+        return [dict(s) for s in streams], dict(mapping)
+    _stat("streams_miss")
+    streams, mapping = _combined_streams(
+        item, subtitles, media_info, token, url_item_id)
+    _cache_put(_combined_streams_cache, key,
+               ([dict(s) for s in streams], dict(mapping)),
+               _STREAMS_CACHE_MAX)
+    return streams, mapping
+
+
 def media_streams_for(
     item: dict, subtitles: list[dict] | None = None,
     media_info: dict | None = None, token: str = "",
     url_item_id: str = "",
 ) -> list[dict]:
     """条目有效流数组（真实流 > 文件名兜底，外挂字幕已合并）。"""
-    streams, _mapping = _combined_streams(
+    streams, _mapping = _combined_streams_cached(
         item, subtitles, media_info, token, url_item_id)
     return streams
 
@@ -232,7 +443,8 @@ def subtitle_for_stream_index(
     media_info: dict | None, stream_index: int,
 ) -> dict | None:
     """按流 Index 反查外挂字幕行（字幕下载端点用，与 DTO 同口径）。"""
-    _streams, mapping = _combined_streams(item, subtitles, media_info, "")
+    _streams, mapping = _combined_streams_cached(
+        item, subtitles, media_info, "")
     return mapping.get(int(stream_index))
 
 
@@ -299,7 +511,36 @@ def media_source(
 
 
 def people_dto(people: list[dict] | None) -> list[dict]:
-    """演职员链接行 -> Emby People 数组（Name/Id/Role/Type/PrimaryImageTag）。"""
+    """演职员链接行 -> Emby People 数组（Name/Id/Role/Type/PrimaryImageTag）。
+
+    结果按演职员签名缓存（同剧多集共享一份构建）；返回条目级拷贝，
+    调用方改写不污染缓存。"""
+    return [dict(p) for p in _people_dto_shared(people)]
+
+
+def _people_dto_shared(
+    people: list[dict] | None, signature: tuple | None = None,
+) -> list[dict]:
+    """people_dto 的共享版（缓存原件，调用方按不可变使用）。"""
+    if not people:
+        return []
+    if signature is None:
+        try:
+            signature = _people_signature(people)
+            hash(signature)
+        except (TypeError, AttributeError):
+            return _build_people_dto(people)
+    hit = _cache_get(_people_dto_cache, signature)
+    if hit is not None:
+        _stat("people_hit")
+        return hit
+    _stat("people_miss")
+    built = _build_people_dto(people)
+    _cache_put(_people_dto_cache, signature, built, _PEOPLE_CACHE_MAX)
+    return built
+
+
+def _build_people_dto(people: list[dict] | None) -> list[dict]:
     out: list[dict] = []
     for person in people or []:
         person_id = int(person.get("person_id") or person.get("id") or 0)
@@ -320,16 +561,57 @@ def people_dto(people: list[dict] | None) -> list[dict]:
     return out
 
 
-def item_dto(
-    item: dict, server_id: str, playstate: dict | None = None,
-    token: str = "", subtitles: list[dict] | None = None,
+def _static_cache_key(
+    item: dict, server_id: str, token: str,
+    subtitles: list[dict] | None, include_media_sources: bool,
+    people: list[dict] | None, media_info: dict | None,
+    include_media_streams: bool, versions: list[dict] | None,
+) -> tuple | None:
+    """静态 DTO 缓存键：(条目 id, 变体签名, 全部输入指纹)。
+
+    变体签名对应 Fields 映射出的输出面（MediaSources/MediaStreams/
+    People 是否输出）；token 仅在输出含流 URL 时入键。指纹不可
+    哈希（如字段为异类容器）时返回 None 走直算。"""
+    item_type = str(item.get("type") or "movie")
+    item_id = int(item.get("id") or 0)
+    if item_id <= 0:
+        return None
+    is_person = item_type == "person"
+    playable = item_type in ("movie", "episode")
+    sources_eff = bool(include_media_sources and playable)
+    streams_eff = bool(
+        not sources_eff and include_media_streams and playable)
+    people_present = people is not None and not is_person
+    multi = bool(sources_eff and versions and len(versions) > 1)
+    uses_media = (sources_eff and not multi) or streams_eff
+    key = (
+        item_id, str(server_id), item_type,
+        sources_eff, streams_eff, people_present,
+        _item_fingerprint(item),
+        _people_signature(people) if people_present else None,
+        _versions_signature(versions) if multi else None,
+        _media_fingerprint(media_info) if uses_media else None,
+        _subs_signature(subtitles) if uses_media else None,
+        str(token or "") if (sources_eff or streams_eff) else "",
+    )
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key
+
+
+def _build_static_dto(
+    item: dict, server_id: str, token: str = "",
+    subtitles: list[dict] | None = None,
     include_media_sources: bool = False,
     people: list[dict] | None = None,
     media_info: dict | None = None,
     include_media_streams: bool = False,
     versions: list[dict] | None = None,
+    people_signature: tuple | None = None,
 ) -> dict:
-    """ms_items 行 -> BaseItemDto。
+    """静态 DTO 构建（UserData 占位 None，物化时叠加）。
 
     versions 为多版本组（主版本在首位，每项含 item/media_info/
     subtitles/name）：MediaSources 输出全部版本，顶层
@@ -354,12 +636,12 @@ def item_dto(
         "ChildCount": int(item.get("child_count") or 0),
         "RecursiveItemCount": int(item.get("recursive_item_count") or 0),
         "Genres": parse_genres(item),
-        "UserData": user_data(item, playstate),
+        "UserData": None,
         "ImageTags": {},
         "BackdropImageTags": [],
     }
     if people is not None and not is_person:
-        dto["People"] = people_dto(people)
+        dto["People"] = _people_dto_shared(people, people_signature)
     parent_id = item.get("parent_id")
     if parent_id:
         dto["ParentId"] = str(int(parent_id))
@@ -437,6 +719,137 @@ def item_dto(
         dto["MediaStreams"] = media_streams_for(
             item, subtitles, media_info, token)
     return dto
+
+
+def _materialize_dto(static: dict, userdata: dict) -> dict:
+    """静态 DTO + 本请求 UserData -> 可交付 DTO。
+
+    容器层浅拷贝（list/dict/MediaSource 字典），叶子字典
+    （People/MediaStreams 条目）按不可变共享，调用方增删列表
+    元素不污染缓存。键序与直算一致（UserData 占位原位替换）。"""
+    out: dict[str, Any] = {}
+    for key_name, value in static.items():
+        if key_name == "UserData":
+            out[key_name] = userdata
+        elif key_name == "MediaSources":
+            sources = []
+            for source in value:
+                copied = dict(source)
+                copied["MediaStreams"] = list(
+                    source.get("MediaStreams") or [])
+                sources.append(copied)
+            out[key_name] = sources
+        elif isinstance(value, list):
+            out[key_name] = list(value)
+        elif isinstance(value, dict):
+            out[key_name] = dict(value)
+        else:
+            out[key_name] = value
+    return out
+
+
+def _get_static_dto(
+    item: dict, server_id: str, token: str,
+    subtitles: list[dict] | None, include_media_sources: bool,
+    people: list[dict] | None, media_info: dict | None,
+    include_media_streams: bool, versions: list[dict] | None,
+    key: tuple | None = None,
+) -> tuple[tuple | None, dict]:
+    """取静态 DTO（缓存命中或直算回填），返回 (缓存键, 静态 DTO)。
+
+    key 预先算好时传入，避免重复指纹计算。"""
+    if key is None:
+        key = _static_cache_key(
+            item, server_id, token, subtitles, include_media_sources,
+            people, media_info, include_media_streams, versions)
+    if key is None:
+        return None, _build_static_dto(
+            item, server_id, token, subtitles, include_media_sources,
+            people, media_info, include_media_streams, versions)
+    is_person = str(item.get("type") or "movie") == "person"
+    cache = _person_static_dto_cache if is_person else _static_dto_cache
+    maxsize = _PERSON_STATIC_CACHE_MAX if is_person else _STATIC_CACHE_MAX
+    hit = _cache_get(cache, key)
+    if hit is not None:
+        _stat("static_hit")
+        return key, hit
+    _stat("static_miss")
+    static = _build_static_dto(
+        item, server_id, token, subtitles, include_media_sources,
+        people, media_info, include_media_streams, versions,
+        people_signature=key[7])
+    _cache_put(cache, key, static, maxsize)
+    return key, static
+
+
+def item_dto(
+    item: dict, server_id: str, playstate: dict | None = None,
+    token: str = "", subtitles: list[dict] | None = None,
+    include_media_sources: bool = False,
+    people: list[dict] | None = None,
+    media_info: dict | None = None,
+    include_media_streams: bool = False,
+    versions: list[dict] | None = None,
+) -> dict:
+    """ms_items 行 -> BaseItemDto（静态部分走内容指纹缓存，
+    UserData 每请求叠加，输出与直算逐字段一致）。"""
+    userdata = user_data(item, playstate)
+    _key, static = _get_static_dto(
+        item, server_id, token, subtitles, include_media_sources,
+        people, media_info, include_media_streams, versions)
+    return _materialize_dto(static, userdata)
+
+
+def _dumps_dto(dto: dict) -> bytes:
+    """与 Starlette JSONResponse.render 同口径序列化（字节等价）。"""
+    return json.dumps(
+        dto, ensure_ascii=False, allow_nan=False,
+        separators=(",", ":")).encode("utf-8")
+
+
+def item_dto_json_bytes(
+    item: dict, server_id: str, playstate: dict | None = None,
+    token: str = "", subtitles: list[dict] | None = None,
+    include_media_sources: bool = False,
+    people: list[dict] | None = None,
+    media_info: dict | None = None,
+    include_media_streams: bool = False,
+    versions: list[dict] | None = None,
+) -> bytes:
+    """单条 DTO 的 JSON 片段（列表响应拼接用）。
+
+    片段按 (静态缓存键, UserData 值元组) 缓存：同条目同播放
+    状态的重复列表请求零序列化；不同用户 UserData 不同即
+    不同键，不串扰。字节与 item_dto 后经 JSONResponse 渲染
+    完全一致。"""
+    userdata = user_data(item, playstate)
+    key = _static_cache_key(
+        item, server_id, token, subtitles, include_media_sources,
+        people, media_info, include_media_streams, versions)
+    if key is None:
+        _none, static = _get_static_dto(
+            item, server_id, token, subtitles, include_media_sources,
+            people, media_info, include_media_streams, versions)
+        return _dumps_dto(_materialize_dto(static, userdata))
+    userdata_key = (
+        userdata["PlaybackPositionTicks"], userdata["PlayCount"],
+        userdata["IsFavorite"], userdata["Played"],
+        userdata["PlayedPercentage"], userdata.get("LastPlayedDate", ""))
+    json_key = (key, userdata_key)
+    is_person = str(item.get("type") or "movie") == "person"
+    cache = _person_json_cache if is_person else _item_json_cache
+    maxsize = _PERSON_JSON_CACHE_MAX if is_person else _JSON_CACHE_MAX
+    hit = _cache_get(cache, json_key)
+    if hit is not None:
+        _stat("json_hit")
+        return hit
+    _stat("json_miss")
+    _key, static = _get_static_dto(
+        item, server_id, token, subtitles, include_media_sources,
+        people, media_info, include_media_streams, versions, key=key)
+    body = _dumps_dto(_materialize_dto(static, userdata))
+    _cache_put(cache, json_key, body, maxsize)
+    return body
 
 
 def library_dto(library: dict, server_id: str, child_count: int = 0,
@@ -527,5 +940,7 @@ def user_dto(user: dict, server_id: str) -> dict:
 
 
 def image_media_type(path: Path) -> str:
+    if str(path).lower().endswith(".webp"):
+        return "image/webp"
     guessed, _enc = mimetypes.guess_type(str(path))
     return guessed or "image/jpeg"

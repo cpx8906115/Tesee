@@ -18,6 +18,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -205,23 +206,8 @@ CREATE TABLE IF NOT EXISTS clean_runs (
     message             TEXT
 );
 
--- MyRedia 融入：播放反代相关表（字段与 MyRedia 原表逐列对齐，便于迁移脚本逐行搬运）
-CREATE TABLE IF NOT EXISTS redia_servers (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    name             TEXT,
-    kind             TEXT DEFAULT 'emby',
-    backend_url      TEXT,
-    listen_port      INTEGER,
-    emby_api_key     TEXT DEFAULT '',
-    mappings_json    TEXT DEFAULT '[]',
-    direct_enabled   INTEGER DEFAULT 1,
-    fallback_proxy   INTEGER DEFAULT 1,
-    enabled          INTEGER DEFAULT 1,
-    created          TEXT,
-    updated          TEXT
-);
-
-CREATE TABLE IF NOT EXISTS redia_play_records (
+-- 播放子系统：播放记录与直链缓存（旧表名 redia_* 已于 2026-12-11 改名迁移）
+CREATE TABLE IF NOT EXISTS play_records (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     server_id    INTEGER,
     item_id      TEXT,
@@ -234,10 +220,11 @@ CREATE TABLE IF NOT EXISTS redia_play_records (
     duration_ms  INTEGER,
     error        TEXT,
     prefetch_hit INTEGER DEFAULT 0,
+    cache_hit    INTEGER DEFAULT 0,
     created      TEXT
 );
 
-CREATE TABLE IF NOT EXISTS redia_url_cache (
+CREATE TABLE IF NOT EXISTS url_cache (
     cache_key   TEXT PRIMARY KEY,
     drive       TEXT,
     cloud_path  TEXT,
@@ -247,9 +234,8 @@ CREATE TABLE IF NOT EXISTS redia_url_cache (
     expires_at  REAL
 );
 
-CREATE INDEX IF NOT EXISTS idx_redia_play_created ON redia_play_records(created);
-CREATE INDEX IF NOT EXISTS idx_redia_play_result ON redia_play_records(result);
-CREATE INDEX IF NOT EXISTS idx_redia_servers_enabled ON redia_servers(enabled);
+CREATE INDEX IF NOT EXISTS idx_play_records_created ON play_records(created);
+CREATE INDEX IF NOT EXISTS idx_play_records_result ON play_records(result);
 
 CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id);
 CREATE INDEX IF NOT EXISTS idx_history_created ON history(created);
@@ -312,7 +298,12 @@ CREATE TABLE IF NOT EXISTS tesee_subs (
     total_eps    INTEGER NOT NULL DEFAULT 0,
     tmdb_status  TEXT NOT NULL DEFAULT '',
     season       INTEGER NOT NULL DEFAULT 1,
-    emby_item_id TEXT NOT NULL DEFAULT ''
+    emby_item_id TEXT NOT NULL DEFAULT '',
+    search_backoff_streak INTEGER NOT NULL DEFAULT 0,
+    next_search_at TEXT NOT NULL DEFAULT '',
+    last_search_sig TEXT NOT NULL DEFAULT '',
+    last_search_at TEXT NOT NULL DEFAULT '',
+    tmdb_checked_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tesee_sub_seen (
@@ -591,6 +582,11 @@ CREATE TABLE IF NOT EXISTS pt_subs (
     missing_eps_json TEXT NOT NULL DEFAULT '[]',
     owned_eps_json TEXT NOT NULL DEFAULT '[]',
     last_check TEXT NOT NULL DEFAULT '',
+    search_backoff_streak INTEGER NOT NULL DEFAULT 0,
+    next_search_at TEXT NOT NULL DEFAULT '',
+    last_search_sig TEXT NOT NULL DEFAULT '',
+    last_search_at TEXT NOT NULL DEFAULT '',
+    tmdb_checked_at TEXT NOT NULL DEFAULT '',
     created TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL DEFAULT ''
 );
@@ -622,6 +618,7 @@ CREATE TABLE IF NOT EXISTS pt_checkins (
     streak_days INTEGER,
     message TEXT NOT NULL DEFAULT '',
     checked_at TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL DEFAULT '',
     UNIQUE(site_id, date)
@@ -633,11 +630,11 @@ CREATE INDEX IF NOT EXISTS idx_pt_checkins_site_date ON pt_checkins(site_id, dat
 -- history：按任务+时间、按状态+时间（状态接口近 24h 失败计数、助手按状态查）
 CREATE INDEX IF NOT EXISTS idx_history_task_created ON history(task_id, created);
 CREATE INDEX IF NOT EXISTS idx_history_status_created ON history(status, created);
--- redia_play_records：按条目查播放、按时间段分组计数（redia_play_counts）
-CREATE INDEX IF NOT EXISTS idx_redia_play_item_created ON redia_play_records(item_id, created);
-CREATE INDEX IF NOT EXISTS idx_redia_play_created_result ON redia_play_records(created, result);
--- redia_url_cache：过期清理与按过期时间列出
-CREATE INDEX IF NOT EXISTS idx_redia_url_cache_expires ON redia_url_cache(expires_at);
+-- play_records：按条目查播放、按时间段分组计数（play_counts）
+CREATE INDEX IF NOT EXISTS idx_play_records_item_created ON play_records(item_id, created);
+CREATE INDEX IF NOT EXISTS idx_play_records_created_result ON play_records(created, result);
+-- url_cache：过期清理与按过期时间列出
+CREATE INDEX IF NOT EXISTS idx_url_cache_expires ON url_cache(expires_at);
 -- tesee_unlock_log：按状态+时间统计（简报/统计）、按 slug+状态+订阅去重核对
 CREATE INDEX IF NOT EXISTS idx_tesee_unlock_status_ts ON tesee_unlock_log(status, ts);
 CREATE INDEX IF NOT EXISTS idx_tesee_unlock_slug_status ON tesee_unlock_log(slug, status, sub_id);
@@ -812,6 +809,7 @@ CREATE INDEX IF NOT EXISTS idx_ms_items_emby ON ms_items(emby_id);
 CREATE INDEX IF NOT EXISTS idx_ms_items_lib_parent_sort
     ON ms_items(library_id, parent_id, sort_name);
 CREATE INDEX IF NOT EXISTS idx_ms_items_type_added ON ms_items(type, added_at);
+CREATE INDEX IF NOT EXISTS idx_ms_items_type_added_id ON ms_items(type, added_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_items_lib_type_sort
     ON ms_items(library_id, type, sort_name);
 CREATE INDEX IF NOT EXISTS idx_ms_items_parent_type_ep
@@ -1023,23 +1021,9 @@ _CLEAN_RUN_INT_FIELDS = (
     "empty_dirs_deleted",
 )
 
-REDIA_SERVER_KINDS = ("emby", "generic")
-REDIA_PLAY_RESULTS = ("redirect", "proxy", "failed", "error")
+PLAY_RESULTS = ("redirect", "proxy", "failed", "error")
 
-_REDIA_SERVER_FIELDS = (
-    "name",
-    "kind",
-    "backend_url",
-    "listen_port",
-    "emby_api_key",
-    "mappings_json",
-    "direct_enabled",
-    "fallback_proxy",
-    "enabled",
-)
-_REDIA_SERVER_FLAG_FIELDS = ("direct_enabled", "fallback_proxy", "enabled")
-
-_REDIA_PLAY_FIELDS = (
+_PLAY_RECORD_FIELDS = (
     "server_id",
     "item_id",
     "item_name",
@@ -1051,8 +1035,22 @@ _REDIA_PLAY_FIELDS = (
     "duration_ms",
     "error",
     "prefetch_hit",
+    "cache_hit",
 )
 
+
+
+_PINYIN_TIER_FN: Any = None
+
+
+def _pinyin_tier_fn() -> Any:
+    """拼音首字母匹配函数（懒加载单例，避免逐条目 import 开销）。"""
+    global _PINYIN_TIER_FN
+    if _PINYIN_TIER_FN is None:
+        from .mediaserver.pinyin_data import initials_match_tier
+
+        _PINYIN_TIER_FN = initials_match_tier
+    return _PINYIN_TIER_FN
 
 
 def now_iso() -> str:
@@ -1373,6 +1371,69 @@ class Database:
                 conn.rollback()
                 raise
 
+    @contextmanager
+    def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """只读连接：文件库开独立 RO 连接，不占用共享连接锁。
+
+        长读（搜索索引构建、分组/聚合冷建的整表取数）走此连接：
+        WAL 下 RO 读者与共享连接的读写互不阻塞，预热长步骤不再
+        让首击渲染路径的查询在 ``self._lock`` 上排队。内存库无
+        第二连接可用，回退共享连接（测试小库无此竞争问题）。
+        """
+        if self._memory:
+            with self.connection() as conn:
+                yield conn
+            return
+        from urllib.parse import quote
+
+        conn = sqlite3.connect(
+            f"file:{quote(self.path)}?mode=ro", uri=True,
+            timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA cache_size=-8000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            yield conn
+        finally:
+            conn.close()
+
+    def query_one_ro(self, sql: str, params: Sequence[Any] = ()) -> dict | None:
+        """只读单行查询（独立 RO 连接，不占共享连接锁）。"""
+        with self.read_connection() as conn:
+            row = conn.execute(sql, tuple(params)).fetchone()
+            return dict(row) if row is not None else None
+
+    def query_all_ro(self, sql: str, params: Sequence[Any] = ()) -> list[dict]:
+        """只读多行查询（独立 RO 连接，不占共享连接锁）。"""
+        with self.read_connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [dict(r) for r in rows]
+
+    def query_all_ro_batched(
+            self, sql: str, params: Sequence[Any] = (),
+            batch: int = 2000) -> list[dict]:
+        """只读分批取数：fetchmany 逐批回 Python 并短暂让步。
+
+        整库 fetchall 是单次 C 层长突发（GIL 不放），前台线程
+        在低 CPU 配额下被饿数百毫秒；分批后每批至多约
+        batch 行的转换成本，批间让步给前台请求。
+        """
+        import time as _time
+
+        rows: list[dict] = []
+        with self.read_connection() as conn:
+            cursor = conn.execute(sql, tuple(params))
+            while True:
+                chunk = cursor.fetchmany(batch)
+                if not chunk:
+                    break
+                rows.extend(dict(r) for r in chunk)
+                if len(chunk) < batch:
+                    break
+                _time.sleep(0.001)
+        return rows
+
     # -- 初始化 --------------------------------------------------------
     def init(self) -> None:
         """建表（IF NOT EXISTS），幂等；旧库缺列时 ALTER 幂等加列。
@@ -1380,9 +1441,68 @@ class Database:
         先迁移后建表：旧表先补齐新列，_SCHEMA 中的索引才不会因缺列失败；
         全新库迁移时表不存在直接跳过，随后由 _SCHEMA 建全。
         """
+        self._migrate_playback_table_names()
         self._migrate_tesee_columns()
         self.executescript(_SCHEMA)
         self._migrate_ms_columns()
+
+    def _migrate_playback_table_names(self) -> None:
+        """播放表改名迁移（2026-12-11，幂等）：旧表名改新名并删空置表。
+
+        - ``redia_play_records`` -> ``play_records``、
+          ``redia_url_cache`` -> ``url_cache``：ALTER TABLE RENAME
+          保留全部数据；新旧表并存时（异常中间态）旧表行并入新表后
+          删旧表。
+        - 旧索引随表改名保留旧名：逐个 DROP，_SCHEMA 随后以新名重建。
+        - ``redia_servers``（反代服务器表，功能已删、仅种子行）：DROP。
+        全新库无旧表时全部跳过，_SCHEMA 直接建新表。
+        """
+        renames = (
+            ("redia_play_records", "play_records"),
+            ("redia_url_cache", "url_cache"),
+        )
+        old_indexes = (
+            "idx_redia_play_created",
+            "idx_redia_play_result",
+            "idx_redia_play_item_created",
+            "idx_redia_play_created_result",
+            "idx_redia_url_cache_expires",
+            "idx_redia_servers_enabled",
+        )
+        with self.connection() as conn:
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for old, new in renames:
+                if old not in tables:
+                    continue
+                if new not in tables:
+                    conn.execute(f"ALTER TABLE {old} RENAME TO {new}")
+                else:
+                    cols = [
+                        str(row[1])
+                        for row in conn.execute(
+                            f"PRAGMA table_info({old})").fetchall()
+                    ]
+                    new_cols = {
+                        str(row[1])
+                        for row in conn.execute(
+                            f"PRAGMA table_info({new})").fetchall()
+                    }
+                    shared = [c for c in cols if c in new_cols]
+                    if shared:
+                        collist = ", ".join(shared)
+                        conn.execute(
+                            f"INSERT OR IGNORE INTO {new} ({collist}) "
+                            f"SELECT {collist} FROM {old}")
+                    conn.execute(f"DROP TABLE {old}")
+            for index in old_indexes:
+                conn.execute(f"DROP INDEX IF EXISTS {index}")
+            if "redia_servers" in tables:
+                conn.execute("DROP TABLE redia_servers")
 
     def _migrate_tesee_columns(self) -> None:
         """订阅追更完善（集数跟踪/候选/重试/规则增强）的幂等加列迁移。
@@ -1402,6 +1522,19 @@ class Database:
                 "tmdb_status": "TEXT NOT NULL DEFAULT ''",
                 "season": "INTEGER NOT NULL DEFAULT 1",
                 "emby_item_id": "TEXT NOT NULL DEFAULT ''",
+                # 订阅请求量治理：搜索退避状态与 TMDB 回填时刻
+                "search_backoff_streak": "INTEGER NOT NULL DEFAULT 0",
+                "next_search_at": "TEXT NOT NULL DEFAULT ''",
+                "last_search_sig": "TEXT NOT NULL DEFAULT ''",
+                "last_search_at": "TEXT NOT NULL DEFAULT ''",
+                "tmdb_checked_at": "TEXT NOT NULL DEFAULT ''",
+            },
+            "pt_subs": {
+                "search_backoff_streak": "INTEGER NOT NULL DEFAULT 0",
+                "next_search_at": "TEXT NOT NULL DEFAULT ''",
+                "last_search_sig": "TEXT NOT NULL DEFAULT ''",
+                "last_search_at": "TEXT NOT NULL DEFAULT ''",
+                "tmdb_checked_at": "TEXT NOT NULL DEFAULT ''",
             },
             "tesee_candidates": {
                 "tmdb_id": "TEXT NOT NULL DEFAULT ''",
@@ -1417,8 +1550,9 @@ class Database:
                 "retry_count": "INTEGER NOT NULL DEFAULT 0",
                 "next_retry_at": "TEXT NOT NULL DEFAULT ''",
             },
-            "redia_play_records": {
+            "play_records": {
                 "prefetch_hit": "INTEGER DEFAULT 0",
+                "cache_hit": "INTEGER DEFAULT 0",
             },
             "tasks": {
                 "interval_minutes": "INTEGER DEFAULT 5",
@@ -1747,67 +1881,67 @@ class Database:
     def get_running_clean_run(self, task_id: int) -> dict | None:
         return get_running_clean_run(self, task_id)
 
-    # -- redia_play_records / redia_url_cache（播放记录与直链缓存） --
-    def add_redia_play_record(self, data: dict | None = None, **kwargs: Any) -> int:
+    # -- play_records / url_cache（播放记录与直链缓存） --
+    def add_play_record(self, data: dict | None = None, **kwargs: Any) -> int:
         merged = dict(data or {})
         merged.update(kwargs)
         values: dict[str, Any] = {}
-        for key in _REDIA_PLAY_FIELDS:
+        for key in _PLAY_RECORD_FIELDS:
             if key not in merged:
                 continue
             value = merged[key]
-            if key in ("server_id", "duration_ms", "prefetch_hit"):
+            if key in ("server_id", "duration_ms", "prefetch_hit", "cache_hit"):
                 values[key] = None if value is None or value == "" else int(value)
             else:
                 values[key] = None if value is None else str(value)
-        if values.get("result") not in REDIA_PLAY_RESULTS:
+        if values.get("result") not in PLAY_RESULTS:
             values["result"] = "error"
         values["created"] = now_iso()
         cols = ", ".join(values.keys())
         marks = ", ".join("?" for _ in values)
         return self.execute(
-            f"INSERT INTO redia_play_records ({cols}) VALUES ({marks})",
+            f"INSERT INTO play_records ({cols}) VALUES ({marks})",
             tuple(values.values()))
 
-    def list_redia_play_records(
+    def list_play_records(
         self, limit: int = 100, result: str | None = None, offset: int = 0
     ) -> list[dict]:
         limit = max(1, min(int(limit or 100), 1000))
         offset = max(0, int(offset or 0))
         if result:
             return self.query_all(
-                "SELECT * FROM redia_play_records WHERE result=? "
+                "SELECT * FROM play_records WHERE result=? "
                 "ORDER BY id DESC LIMIT ? OFFSET ?",
                 (str(result), limit, offset))
         return self.query_all(
-            "SELECT * FROM redia_play_records ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM play_records ORDER BY id DESC LIMIT ? OFFSET ?",
             (limit, offset))
 
-    def count_redia_play_records(self, result: str | None = None) -> int:
+    def count_play_records(self, result: str | None = None) -> int:
         """播放记录总数（分页总页数计算用）；可按 result 过滤。"""
         if result:
             row = self.query_one(
-                "SELECT COUNT(*) AS c FROM redia_play_records WHERE result=?",
+                "SELECT COUNT(*) AS c FROM play_records WHERE result=?",
                 (str(result),))
         else:
-            row = self.query_one("SELECT COUNT(*) AS c FROM redia_play_records")
+            row = self.query_one("SELECT COUNT(*) AS c FROM play_records")
         return int((row or {}).get("c") or 0)
 
-    def delete_redia_play_record(self, record_id: int) -> bool:
+    def delete_play_record(self, record_id: int) -> bool:
         """删除单条播放记录（只删记录）；不存在返回 False。"""
-        if self.query_one("SELECT id FROM redia_play_records WHERE id=?",
+        if self.query_one("SELECT id FROM play_records WHERE id=?",
                           (int(record_id),)) is None:
             return False
-        self.execute("DELETE FROM redia_play_records WHERE id=?", (int(record_id),))
+        self.execute("DELETE FROM play_records WHERE id=?", (int(record_id),))
         return True
 
-    def clear_redia_play_records(self, result: str | None = None) -> int:
+    def clear_play_records(self, result: str | None = None) -> int:
         """清空播放记录（可按 result 过滤）；返回删除条数。"""
-        count = self.count_redia_play_records(result=result)
+        count = self.count_play_records(result=result)
         if result:
-            self.execute("DELETE FROM redia_play_records WHERE result=?", (str(result),))
+            self.execute("DELETE FROM play_records WHERE result=?", (str(result),))
         else:
-            self.execute("DELETE FROM redia_play_records")
+            self.execute("DELETE FROM play_records")
         return count
 
     def list_tesee_unlock_logs(
@@ -1825,14 +1959,14 @@ class Database:
         row = self.query_one("SELECT COUNT(*) AS c FROM tesee_unlock_log")
         return int((row or {}).get("c") or 0)
 
-    def redia_play_counts(self, since_iso: str) -> dict[str, int]:
+    def play_counts(self, since_iso: str) -> dict[str, int]:
         """自 ``since_iso``（UTC ISO）起的播放计数：总数/直链/代理/失败/错误。"""
         # INDEXED BY：默认计划会全扫 (result) 索引保 GROUP BY 免排序，
         # 播放记录量大时远慢于按 (created, result) 覆盖索引做时间范围扫
         # （2026-12-08 EXPLAIN 抽查：6 万行种子数据约 3.7 倍差距）。
         rows = self.query_all(
-            "SELECT result, COUNT(*) AS n FROM redia_play_records "
-            "INDEXED BY idx_redia_play_created_result "
+            "SELECT result, COUNT(*) AS n FROM play_records "
+            "INDEXED BY idx_play_records_created_result "
             "WHERE created>=? GROUP BY result",
             (since_iso,))
         counts = {"total": 0, "redirect": 0, "proxy": 0, "failed": 0, "error": 0}
@@ -1843,16 +1977,16 @@ class Database:
                 counts[str(row["result"])] = n
         return counts
 
-    def redia_cache_get(self, cache_key: str) -> dict | None:
+    def url_cache_get(self, cache_key: str) -> dict | None:
         return self.query_one(
-            "SELECT * FROM redia_url_cache WHERE cache_key=?", (cache_key,))
+            "SELECT * FROM url_cache WHERE cache_key=?", (cache_key,))
 
-    def redia_cache_set(
+    def url_cache_set(
         self, cache_key: str, drive: str, cloud_path: str, url: str, ua: str,
         expires_at: float,
     ) -> None:
         self.execute(
-            "INSERT INTO redia_url_cache "
+            "INSERT INTO url_cache "
             "(cache_key, drive, cloud_path, url, ua, created, expires_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(cache_key) DO UPDATE SET drive=excluded.drive, "
@@ -1860,21 +1994,21 @@ class Database:
             "created=excluded.created, expires_at=excluded.expires_at",
             (cache_key, drive, cloud_path, url, ua, now_iso(), float(expires_at)))
 
-    def redia_cache_list(self, limit: int = 200) -> list[dict]:
+    def url_cache_list(self, limit: int = 200) -> list[dict]:
         return self.query_all(
-            "SELECT * FROM redia_url_cache ORDER BY expires_at DESC LIMIT ?",
+            "SELECT * FROM url_cache ORDER BY expires_at DESC LIMIT ?",
             (max(1, min(int(limit or 200), 1000)),))
 
-    def redia_cache_delete(self, cache_key: str) -> bool:
+    def url_cache_delete(self, cache_key: str) -> bool:
         return self.execute(
-            "DELETE FROM redia_url_cache WHERE cache_key=?", (cache_key,)) > 0
+            "DELETE FROM url_cache WHERE cache_key=?", (cache_key,)) > 0
 
-    def redia_cache_clear(self) -> int:
-        return self.execute("DELETE FROM redia_url_cache")
+    def url_cache_clear(self) -> int:
+        return self.execute("DELETE FROM url_cache")
 
-    def redia_cache_prune_expired(self, now_ts: float) -> int:
+    def url_cache_prune_expired(self, now_ts: float) -> int:
         return self.execute(
-            "DELETE FROM redia_url_cache WHERE expires_at<=?", (float(now_ts),))
+            "DELETE FROM url_cache WHERE expires_at<=?", (float(now_ts),))
 
     # -- 媒体服务端 ms_*（app.mediaserver） --------------------------------
     # 约定：条目 type 取 movie/series/season/episode；列表查询一律 SQL
@@ -2302,7 +2436,11 @@ class Database:
             conn.execute("DELETE FROM ms_tokens WHERE user_id=?", (user_id,))
             conn.execute("DELETE FROM ms_playstate WHERE user_id=?", (user_id,))
             cur = conn.execute("DELETE FROM ms_users WHERE id=?", (user_id,))
-            return int(cur.rowcount) > 0
+            deleted = int(cur.rowcount) > 0
+        if deleted:
+            # 该用户播放状态已级联删除：失效 ps 依赖缓存
+            self._ms_bump_generation("playstate")
+        return deleted
 
     @staticmethod
     def _ms_token_hash(raw_token: str) -> str:
@@ -2446,29 +2584,110 @@ class Database:
         return values
 
     # -- 条目变更代际与计数缓存（列表/面板性能优化） --------------------
-    # 代际分两域：items（条目/播放状态写，失效列表与计数缓存）与
-    # people（演职员写，只失效演职员统计）——回填逐条标记若冲掉
-    # 列表缓存，海报墙缓存将永不命中。
+    # 代际分域（第四轮 A 续修：分组结构与播放状态解耦）：
+    # - structure：分组结构（组主键/成员顺序/总数）只依赖条目与
+    #   媒体流（流评分决定主版本排序），仅条目增删改、库写、流写
+    #   递增；播放进度每约 10 秒上报一次，若冲掉结构缓存，分组
+    #   将恒冷重建（38k 单集瘦身取数+分组在 0.4 CPU 上 1.5s+）。
+    # - playstate：播放状态写递增；ps 依赖缓存（组级 ps 过滤、
+    #   DatePlayed 排序、播放统计）以 (structure, playstate)
+    #   组合代际判定，单独 SWR 重建，不阻塞默认列表。
+    # - items（对外口径）：条目/播放状态写均递增，供列表响应
+    #   短时缓存、海报墙、预热快照、库封面等外部缓存失效判定，
+    #   语义保持不变（进度写后网页列表仍立即失效重组）。
+    # - people：演职员写只失效演职员统计——回填逐条标记若冲掉
+    #   列表缓存，海报墙缓存将永不命中。
+    # - search：仅条目/人物名称相关写递增，播放状态写不触发
+    #   20 万级搜索索引重建。
     def ms_items_generation(self) -> int:
-        """条目数据代际号：条目/播放状态写操作递增，供缓存失效判定。"""
+        """条目数据代际号（对外口径）：条目/播放状态写操作递增。
+
+        供网页列表响应缓存、海报墙、预热快照等外部缓存失效判定；
+        分组结构缓存不用此代际（见 ms_structure_generation），
+        否则播放进度上报将反复冲掉结构缓存。
+        """
         return int(getattr(self, "_ms_items_generation", 0))
+
+    def ms_structure_generation(self) -> int:
+        """分组结构代际：条目增删改、库写、媒体流写递增。
+
+        媒体流写入影响主版本评分（真实流/分辨率），成员顺序随之
+        变化，故流写必须失效结构；播放状态写不递增。
+        """
+        return int(getattr(self, "_ms_structure_generation", 0))
+
+    def ms_playstate_generation(self) -> int:
+        """播放状态代际：播放状态写递增（ps 依赖缓存与结构代际组合判定）。"""
+        return int(getattr(self, "_ms_playstate_generation", 0))
 
     def ms_people_generation(self) -> int:
         return int(getattr(self, "_ms_people_generation", 0))
 
+    def ms_search_generation(self) -> int:
+        """搜索索引代际：仅条目/人物名称相关写操作递增。
+
+        播放状态写不递增（搜索索引内容与播放状态无关），避免
+        播放进度上报频繁触发 20 万级索引重建。
+        """
+        return int(getattr(self, "_ms_search_generation", 0))
+
     def _ms_bump_generation(self, scope: str = "items") -> None:
+        # 只递增代际号，不再清缓存：旧条目由 _ms_count_cached 以
+        # stale-while-revalidate 方式先行返回并后台重建，避免
+        # 数据变更后首个请求同步承担数秒的分组冷建。
         if scope == "people":
             self._ms_people_generation = self.ms_people_generation() + 1
-        else:
+        elif scope == "search":
+            self._ms_search_generation = self.ms_search_generation() + 1
+        elif scope == "playstate":
+            # 播放状态写：只失效 ps 依赖缓存与对外条目代际，
+            # 不动分组结构与搜索索引（进度上报不再冲掉结构缓存）
+            self._ms_playstate_generation = (
+                self.ms_playstate_generation() + 1)
             self._ms_items_generation = self.ms_items_generation() + 1
-        cache = getattr(self, "_ms_count_cache", None)
-        if isinstance(cache, dict):
-            for key in [k for k in cache if k[0] == scope]:
-                cache.pop(key, None)
+        elif scope == "structure":
+            # 仅结构相关写（媒体流影响主版本评分、人物行增删改）：
+            # 只失效分组结构，不动搜索索引与对外条目代际
+            # （DTO 靠内容指纹失效，搜索索引另有 search 域）
+            self._ms_structure_generation = (
+                self.ms_structure_generation() + 1)
+        else:
+            # 条目写：结构、对外条目代际与搜索索引一并失效
+            self._ms_structure_generation = (
+                self.ms_structure_generation() + 1)
+            self._ms_items_generation = self.ms_items_generation() + 1
+            self._ms_search_generation = self.ms_search_generation() + 1
+
+    def _ms_generation_for(self, scope: str) -> Any:
+        if scope == "people":
+            return self.ms_people_generation()
+        if scope == "search":
+            return self.ms_search_generation()
+        if scope == "playstate":
+            # ps 依赖缓存同时受结构与播放状态影响：组合代际
+            return (self.ms_structure_generation(),
+                    self.ms_playstate_generation())
+        # "items" 域缓存（分组结构/计数/最近聚合）只依赖条目与
+        # 媒体流，按结构代际判定，播放进度写不再使其失效
+        return self.ms_structure_generation()
 
     def _ms_count_cached(self, key: Any, compute: Any,
-                         scope: str = "items") -> Any:
-        """30 秒计数缓存：对应域代际变化即失效（写操作会清缓存）。"""
+                         scope: str = "items", swr: bool = False,
+                         fresh_ttl: float = 30.0,
+                         swr_ttl: float = 300.0) -> Any:
+        """30 秒缓存；swr=True 时 stale-while-revalidate。
+
+        条目记录 (写入时刻, 代际, 值)：同代际且 fresh_ttl 内
+        直接命中。swr 条目（分组/聚合等重计算）在代际变化或
+        超时后立即返回旧值并后台单飞重建（同键 10 秒内至多
+        一次），旧值年龄超过 swr_ttl 才同步重算；非 swr 条目
+        保持原语义（代际变化即同步重算，计数类数据不容滞后）。
+
+        fresh_ttl/swr_ttl 可放宽：输入全部由代际覆盖的条目
+        （分组结构/最近聚合序）无变更时不必每 30 秒重建一次
+        与前台抢 CPU，代际变化仍立即走 SWR 重建路径。
+        """
+        import threading as _threading
         import time as _time
 
         cache = getattr(self, "_ms_count_cache", None)
@@ -2476,15 +2695,105 @@ class Database:
             cache = {}
             self._ms_count_cache = cache
         full_key = (scope, key)
+        generation = self._ms_generation_for(scope)
         now = _time.monotonic()
         hit = cache.get(full_key)
-        if hit is not None and now - hit[0] < 30.0:
-            return hit[1]
+        if hit is not None:
+            hit_ts, hit_gen, hit_value = hit
+            if hit_gen == generation and now - hit_ts < fresh_ttl:
+                return hit_value
+            if swr and now - hit_ts < swr_ttl:
+                event = self._ms_schedule_cache_refresh(
+                    full_key, compute, scope, now)
+                # 有界等待：小库重建数毫秒内完成则直接给新值，
+                # 大库重建数秒则超时返回旧值（不阻塞首击）。
+                if event is not None and event.wait(0.05):
+                    fresh = cache.get(full_key)
+                    if fresh is not None and fresh[1] == generation:
+                        return fresh[2]
+                return hit_value
+        # 冷计算单飞：同键并发冷算只跑一份，其余线程等在建结果
+        # （预热后台构建与首搜/首击撞车时不再重复全量计算、双倍
+        # 抢 CPU 与 DB 锁）。构建者异常时等待者接力成为构建者。
+        builds = getattr(self, "_ms_cold_builds", None)
+        if not isinstance(builds, dict):
+            builds = {}
+            self._ms_cold_builds = builds
+        build_lock = getattr(self, "_ms_cold_build_lock", None)
+        if build_lock is None:
+            build_lock = _threading.Lock()
+            self._ms_cold_build_lock = build_lock
+        for _attempt in range(3):
+            with build_lock:
+                event = builds.get(full_key)
+                if event is None:
+                    event = _threading.Event()
+                    builds[full_key] = event
+                    builder = True
+                else:
+                    builder = False
+            if builder:
+                try:
+                    value = compute()
+                    if len(cache) > 256:
+                        cache.clear()
+                    cache[full_key] = (_time.monotonic(), generation, value)
+                    return value
+                finally:
+                    with build_lock:
+                        builds.pop(full_key, None)
+                    event.set()
+            if not event.wait(timeout=120.0):
+                break  # 构建异常久未完成：兜底自建（旧行为）
+            if cache.get(full_key) is not None:
+                # 已有在建结果：回主路径按新鲜/SWR 语义取用
+                return self._ms_count_cached(
+                    key, compute, scope=scope, swr=swr,
+                    fresh_ttl=fresh_ttl, swr_ttl=swr_ttl)
         value = compute()
         if len(cache) > 256:
             cache.clear()
-        cache[full_key] = (now, value)
+        cache[full_key] = (_time.monotonic(), generation, value)
         return value
+
+    def _ms_schedule_cache_refresh(
+            self, full_key: Any, compute: Any, scope: str,
+            now: float) -> Any:
+        """后台单飞重建缓存条目（同键 10 秒节流），返回完成事件。"""
+        import threading as _threading
+        import time as _time
+
+        refreshing = getattr(self, "_ms_cache_refreshing", None)
+        if not isinstance(refreshing, dict):
+            refreshing = {}
+            self._ms_cache_refreshing = refreshing
+        lock = getattr(self, "_ms_cache_refresh_lock", None)
+        if lock is None:
+            lock = _threading.Lock()
+            self._ms_cache_refresh_lock = lock
+        with lock:
+            last, event = refreshing.get(full_key, (0.0, None))
+            if now - last < 10.0:
+                return event
+            event = _threading.Event()
+            refreshing[full_key] = (now, event)
+
+        def _run() -> None:
+            try:
+                value = compute()
+                cache = getattr(self, "_ms_count_cache", None)
+                if isinstance(cache, dict):
+                    cache[full_key] = (
+                        _time.monotonic(),
+                        self._ms_generation_for(scope), value)
+            except Exception:
+                pass
+            finally:
+                event.set()
+
+        _threading.Thread(
+            target=_run, name="ms-cache-refresh", daemon=True).start()
+        return event
 
     def ms_item_counts(self) -> dict[str, int]:
         """按 type 统计媒体条目数（Emby Items/Counts 用）。"""
@@ -2707,6 +3016,9 @@ class Database:
                  str(overview or ""), str(poster_path or ""),
                  f"tmdb-person-{tmdb_id}" if tmdb_id else "", now, now))
             self._ms_bump_generation("people")
+            self._ms_bump_generation("search")
+            # 人物行同为 ms_items 行：分组结构（含人物列表）随之失效
+            self._ms_bump_generation("structure")
             return new_id
         person_id = int(existing["id"])
         updates: dict[str, Any] = {"updated_at": now}
@@ -2724,6 +3036,8 @@ class Database:
                 f"UPDATE ms_items SET {assignments} WHERE id=?",
                 (*updates.values(), person_id))
             self._ms_bump_generation("people")
+            self._ms_bump_generation("search")
+            self._ms_bump_generation("structure")
         return person_id
 
     def ms_set_item_people(
@@ -2762,17 +3076,119 @@ class Database:
         self._ms_bump_generation("people")
         return len(rows)
 
+    # 演职员查询必须以链接表 item_id 索引驱动：无统计信息时
+    # SQLite 规划器会改以 ms_items type 索引扫描全部人物
+    # （15 万级）逐个探链接表，单查约 100ms；INDEXED BY +
+    # CROSS JOIN 钉死驱动顺序后约 0.3ms。
+    _MS_PEOPLE_SELECT = (
+        "SELECT p.id AS person_id, p.name AS name, "
+        "p.tmdb_id AS tmdb_id, p.poster_path AS poster_path, "
+        "p.updated_at AS person_updated_at, "
+        "l.role AS role, l.kind AS kind, l.sort_order AS sort_order "
+        "FROM ms_item_people l INDEXED BY idx_ms_item_people_item "
+        "CROSS JOIN ms_items p ON p.id=l.person_id ")
+
     def ms_get_item_people(self, item_id: int) -> list[dict]:
         """条目自身演职员（按 sort_order），含人物姓名/头像/tmdb_id。"""
         return self.query_all(
-            "SELECT p.id AS person_id, p.name AS name, "
-            "p.tmdb_id AS tmdb_id, p.poster_path AS poster_path, "
-            "p.updated_at AS person_updated_at, "
-            "l.role AS role, l.kind AS kind, l.sort_order AS sort_order "
-            "FROM ms_item_people l JOIN ms_items p ON p.id=l.person_id "
-            "WHERE l.item_id=? AND p.type='person' "
+            self._MS_PEOPLE_SELECT
+            + "WHERE l.item_id=? AND p.type='person' "
             "ORDER BY l.sort_order, l.kind, p.name",
             (int(item_id),))
+
+    def ms_get_item_people_batch(
+        self, item_ids: Sequence[int]
+    ) -> dict[int, list[dict]]:
+        """多条目演职员一次查回：{item_id: people}（口径同单查）。"""
+        clean = sorted({int(i) for i in item_ids or [] if i})
+        result: dict[int, list[dict]] = {i: [] for i in clean}
+        if not clean:
+            return result
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.query_all(
+                "SELECT l.item_id AS owner_id, p.id AS person_id, "
+                "p.name AS name, p.tmdb_id AS tmdb_id, "
+                "p.poster_path AS poster_path, "
+                "p.updated_at AS person_updated_at, "
+                "l.role AS role, l.kind AS kind, "
+                "l.sort_order AS sort_order "
+                "FROM ms_item_people l INDEXED BY idx_ms_item_people_item "
+                "CROSS JOIN ms_items p ON p.id=l.person_id "
+                f"WHERE l.item_id IN ({marks}) AND p.type='person' "
+                "ORDER BY l.item_id, l.sort_order, l.kind, p.name",
+                tuple(chunk))
+            for row in rows:
+                owner = int(row.pop("owner_id"))
+                if owner in result:
+                    result[owner].append(row)
+        return result
+
+    def ms_effective_people_batch(
+        self, items: Sequence[dict]
+    ) -> dict[int, list[dict]]:
+        """批量有效演职员（与 ms_get_item_people_effective 同口径）。
+
+        items 为含 id/parent_id/type 的行；单集/季无自身链接时
+        继承最近祖先（季->剧集）。全程 3 次查询：父级链瘦身
+        查询、链接存在性、演职员批量查询，同剧多集只查一次
+        剧集演职员。返回 {item_id: people}，仅含可带 People
+        的类型（movie/series/season/episode）。
+        """
+        targets = [
+            it for it in items or []
+            if str(it.get("type")) in ("movie", "series", "season",
+                                       "episode")]
+        if not targets:
+            return {}
+        known: dict[int, dict] = {
+            int(it["id"]): it for it in targets}
+        frontier = dict(known)
+        for _depth in range(3):
+            parent_ids = {
+                int(it["parent_id"]) for it in frontier.values()
+                if it.get("parent_id")
+                and str(it.get("type")) in ("episode", "season")}
+            parent_ids -= set(known)
+            if not parent_ids:
+                break
+            marks = ", ".join("?" for _ in parent_ids)
+            rows = self.query_all(
+                "SELECT id, parent_id, type FROM ms_items "
+                f"WHERE id IN ({marks})", tuple(sorted(parent_ids)))
+            frontier = {int(r["id"]): r for r in rows}
+            known.update(frontier)
+        chain: dict[int, list[int]] = {}
+        for it in targets:
+            ids = [int(it["id"])]
+            current = it
+            for _depth in range(3):
+                pid = current.get("parent_id")
+                if not pid or str(current.get("type")) not in (
+                        "episode", "season"):
+                    break
+                ids.append(int(pid))
+                parent = known.get(int(pid))
+                if parent is None:
+                    break
+                current = parent
+            chain[int(it["id"])] = ids
+        all_ids = sorted({i for ids in chain.values() for i in ids})
+        marks = ", ".join("?" for _ in all_ids)
+        linked = {
+            int(r["item_id"]) for r in self.query_all(
+                "SELECT DISTINCT item_id FROM ms_item_people "
+                f"WHERE item_id IN ({marks})", tuple(all_ids))}
+        owners = {
+            item_id: next((i for i in ids if i in linked), None)
+            for item_id, ids in chain.items()}
+        owner_people = self.ms_get_item_people_batch(
+            sorted({o for o in owners.values() if o is not None}))
+        return {
+            item_id: (owner_people.get(owner, [])
+                      if owner is not None else [])
+            for item_id, owner in owners.items()}
 
     def ms_get_item_people_effective(self, item_id: int) -> list[dict]:
         """条目有效演职员：单集/季无自身链接时继承所属剧集。
@@ -2800,15 +3216,28 @@ class Database:
         self, search: str | None = None, start: int = 0,
         limit: int | None = 100,
     ) -> tuple[list[dict], int]:
-        """人物分页查询（/Persons 用），返回 (rows, total)。"""
+        """人物分页查询（/Persons 用），返回 (rows, total)。
+
+        带搜索词时走内存搜索索引（相关性排序，含拼音首字母），
+        避免对 15 万人物行做 LIKE 全表扫描。
+        """
+        if search:
+            page_limit = 10000 if limit is None else max(0, int(limit))
+            page_start = max(0, int(start or 0))
+            ids, total = self._ms_search_top_ids(
+                str(search), types=["person"],
+                need=page_start + page_limit)
+            page_ids = ids[page_start:page_start + page_limit]
+            if not page_ids:
+                return [], total
+            marks = ", ".join("?" for _ in page_ids)
+            rows = self.query_all(
+                f"SELECT * FROM ms_items WHERE id IN ({marks})",
+                tuple(page_ids))
+            by_id = {int(r["id"]): r for r in rows}
+            return [by_id[i] for i in page_ids if i in by_id], total
         where = ["type='person'"]
         params: list[Any] = []
-        if search:
-            pattern = f"%{self._ms_escape_like(str(search))}%"
-            where.append(
-                "(name LIKE ? ESCAPE '\\' COLLATE NOCASE "
-                "OR sort_name LIKE ? ESCAPE '\\' COLLATE NOCASE)")
-            params.extend([pattern, pattern])
         where_sql = " WHERE " + " AND ".join(where)
         total_row = self.query_one(
             "SELECT COUNT(*) AS c FROM ms_items" + where_sql, tuple(params))
@@ -2822,9 +3251,12 @@ class Database:
 
     def ms_person_items(self, person_id: int) -> list[dict]:
         """人物参演/参与的作品条目（电影/剧集，去重按名排序）。"""
+        # 以链接表 person_id 索引驱动（防规划器改扫作品表）
         return self.query_all(
-            "SELECT i.* FROM ms_items i JOIN ms_item_people l "
-            "ON l.item_id=i.id WHERE l.person_id=? "
+            "SELECT i.* FROM ms_item_people l "
+            "INDEXED BY idx_ms_item_people_person "
+            "CROSS JOIN ms_items i ON i.id=l.item_id "
+            "WHERE l.person_id=? "
             "AND i.type IN ('movie', 'series') "
             "GROUP BY i.id ORDER BY i.sort_name COLLATE NOCASE, i.id",
             (int(person_id),))
@@ -2916,6 +3348,39 @@ class Database:
         return int(self._ms_count_cached(
             ("library_top_count", int(library_id)), _compute))
 
+    # 基础行查询（无逐行计数子查询）：child_count/
+    # recursive_item_count 由 _ms_attach_counts 两条聚合查询
+    # 批量补齐，避免每行 2 次相关子查询。
+    _MS_ITEM_SELECT_BASE = (
+        "SELECT i.*, "
+        "season.name AS season_name, season.poster_path AS season_poster_path, "
+        "season.season_no AS season_no_fb, "
+        "series.id AS series_id, series.name AS series_name, "
+        "series.poster_path AS series_poster_path, "
+        "series.backdrop_path AS series_backdrop_path, "
+        "series.updated_at AS series_updated_at "
+        "FROM ms_items i "
+        "LEFT JOIN ms_items season ON season.id=i.parent_id AND i.type='episode' "
+        "LEFT JOIN ms_items series ON series.id=season.parent_id "
+    )
+    _MS_ITEM_SELECT_BASE_PS = (
+        "SELECT i.*, "
+        "season.name AS season_name, season.poster_path AS season_poster_path, "
+        "season.season_no AS season_no_fb, "
+        "series.id AS series_id, series.name AS series_name, "
+        "series.poster_path AS series_poster_path, "
+        "series.backdrop_path AS series_backdrop_path, "
+        "series.updated_at AS series_updated_at, "
+        "COALESCE(ps.position_ticks, 0) AS ps_position_ticks, "
+        "COALESCE(ps.play_count, 0) AS ps_play_count, "
+        "COALESCE(ps.played, 0) AS ps_played, "
+        "COALESCE(ps.favorite, 0) AS ps_favorite, "
+        "ps.last_played_at AS ps_last_played_at "
+        "FROM ms_items i "
+        "LEFT JOIN ms_items season ON season.id=i.parent_id AND i.type='episode' "
+        "LEFT JOIN ms_items series ON series.id=season.parent_id "
+        "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
+    )
     _MS_ITEM_SELECT = (
         "SELECT i.*, "
         "(SELECT COUNT(*) FROM ms_items c WHERE c.parent_id=i.id) "
@@ -2963,6 +3428,73 @@ class Database:
         "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
     )
 
+    def _ms_attach_counts(self, rows: list[dict]) -> list[dict]:
+        """为基础行批量补 child_count/recursive_item_count。
+
+        口径与旧逐行子查询一致：child_count 为直接子级数；
+        recursive_item_count 剧集为其各季子级总数、季为
+        child_count、其余 0。两条 GROUP BY 聚合替代每行
+        2 次相关子查询。
+        """
+        if not rows:
+            return rows
+        ids = [int(r["id"]) for r in rows]
+        child_counts: dict[int, int] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for r in self.query_all(
+                    "SELECT parent_id, COUNT(*) AS c FROM ms_items "
+                    f"WHERE parent_id IN ({marks}) GROUP BY parent_id",
+                    tuple(chunk)):
+                child_counts[int(r["parent_id"])] = int(r["c"] or 0)
+        series_ids = [
+            int(r["id"]) for r in rows if str(r.get("type")) == "series"]
+        recursive_counts: dict[int, int] = {}
+        for start in range(0, len(series_ids), 500):
+            chunk = series_ids[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for r in self.query_all(
+                    "SELECT s.parent_id AS sid, COUNT(*) AS c "
+                    "FROM ms_items e JOIN ms_items s ON e.parent_id=s.id "
+                    f"WHERE s.parent_id IN ({marks}) GROUP BY s.parent_id",
+                    tuple(chunk)):
+                recursive_counts[int(r["sid"])] = int(r["c"] or 0)
+        for r in rows:
+            item_id = int(r["id"])
+            child_count = child_counts.get(item_id, 0)
+            r["child_count"] = child_count
+            item_type = str(r.get("type"))
+            if item_type == "series":
+                r["recursive_item_count"] = recursive_counts.get(
+                    item_id, 0)
+            elif item_type == "season":
+                r["recursive_item_count"] = child_count
+            else:
+                r["recursive_item_count"] = 0
+        return rows
+
+    def ms_get_item_full(
+        self, item_id: int, user_id: int | None = None
+    ) -> dict | None:
+        """单条目完整行（关联季/剧字段+计数+可选播放状态）。
+
+        一次 PK 查询 + 计数聚合，替代 ms_query_items(ids=...)
+        的 COUNT+id 页+完整行三段式（详情/图片等单查路径）。
+        """
+        if user_id is not None:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT_BASE_PS + "WHERE i.id=?",
+                (int(user_id), int(item_id)))
+        else:
+            rows = self.query_all(
+                self._MS_ITEM_SELECT_BASE + "WHERE i.id=?",
+                (int(item_id),))
+        if not rows:
+            return None
+        self._ms_attach_counts(rows)
+        return rows[0]
+
     @staticmethod
     def _ms_escape_like(term: str) -> str:
         return (term.replace("\\", "\\\\").replace("%", "\\%")
@@ -2987,6 +3519,14 @@ class Database:
           DatePlayed（大小写不敏感），``sort_order`` 取
           Ascending/Descending。
         """
+        if search and not ids:
+            # 搜索走内存索引（相关性排序），避免 LIKE 全表扫描
+            return self._ms_search_query_items(
+                library_id=library_id, parent_id=parent_id,
+                recursive=recursive, types=types, search=search,
+                sort=sort, sort_order=sort_order, start=start,
+                limit=limit, user_id=user_id, played=played,
+                favorite=favorite, resumable=resumable)
         where_sql, params, order = self._ms_items_where(
             library_id=library_id, parent_id=parent_id,
             recursive=recursive, types=types, search=search,
@@ -3001,13 +3541,18 @@ class Database:
             + where_sql)
         count_params = [int(user_id) if user_id is not None else -1, *params]
         # 总数 30 秒缓存（键含完整过滤条件）：翻页/重复列表请求
-        # 不再每次 COUNT 全表；条目写操作 bump 代际即失效。
-        # played/favorite/resumable 依赖播放状态，播放进度写也会
-        # bump 代际，故缓存口径安全。
+        # 不再每次 COUNT 全表；条目写操作 bump 结构代际即失效。
+        # 带 played/favorite/resumable 过滤的总数依赖播放状态，
+        # 该类键改按 playstate 组合代际判定（进度写即失效）；
+        # 无 ps 过滤的总数与播放状态无关，进度写不冲缓存。
+        ps_scoped = user_id is not None and (
+            played is not None or favorite is not None
+            or resumable is not None)
         total = int(self._ms_count_cached(
             ("query_total", count_sql, tuple(count_params)),
             lambda: int((self.query_one(
-                count_sql, tuple(count_params)) or {}).get("c") or 0)))
+                count_sql, tuple(count_params)) or {}).get("c") or 0),
+            scope="playstate" if ps_scoped else "items"))
         page_limit = 10000 if limit is None else max(0, int(limit))
         page_start = max(0, int(start or 0))
         # 两阶段分页：先只查 id 页（走索引排序+LIMIT），再对页内 id
@@ -3021,16 +3566,7 @@ class Database:
         page_ids = [int(r["id"]) for r in id_rows]
         if not page_ids:
             return [], total
-        marks = ", ".join("?" for _ in page_ids)
-        if user_id is not None:
-            rows = self.query_all(
-                self._MS_ITEM_SELECT_WITH_PS + f"WHERE i.id IN ({marks})",
-                tuple([int(user_id), *page_ids]))
-        else:
-            rows = self.query_all(
-                self._MS_ITEM_SELECT + f"WHERE i.id IN ({marks})",
-                tuple(page_ids))
-        by_id = {int(r["id"]): r for r in rows}
+        by_id = self._ms_fetch_full_rows(page_ids, user_id=user_id)
         return [by_id[i] for i in page_ids if i in by_id], total
 
     def _ms_items_where(
@@ -3126,6 +3662,891 @@ class Database:
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
         return where_sql, params, order
 
+    # -- 搜索（内存索引 + 相关性排序） -----------------------------------
+    # 索引条目为定长元组（下标见 _ms_search_index_build）：
+    # 0 id, 1 type, 2 library_id, 3 parent_id, 4 season_no,
+    # 5 episode_no, 6 series_id, 7 season_no_fb, 8 tmdb_id,
+    # 9 year, 10 added_at, 11 path, 12 source_path, 13 poster_path,
+    # 14 name_cf, 15 sort_cf, 16 initials, 17 initials_alts,
+    # 18 initials_charset, 19 series_cf, 20 series_initials,
+    # 21 series_alts, 22 series_charset
+    def _ms_search_index(self) -> list[tuple]:
+        """搜索索引条目表（搜索代际 + SWR 缓存）：条目写后后台重建。
+
+        冷构建经 _ms_count_cached 单飞：预热后台预建进行中时
+        首搜等同一份构建结果，不再重复全量构建。
+        """
+        return self._ms_search_shards()["entries"]
+
+    def ms_search_index_ready(self) -> bool:
+        """搜索索引是否已有缓存条目（新鲜或 SWR 旧值均算可用）。"""
+        cache = getattr(self, "_ms_count_cache", None)
+        return isinstance(cache, dict) and (
+            ("search", "search_shards") in cache
+            or ("search", "search_index") in cache)
+
+    def _ms_search_shards(self) -> dict[str, Any]:
+        """分片搜索索引（搜索代际 + SWR 缓存）。
+
+        在条目表之上按类型预分片（movie/series/season/episode/
+        person 各一分片），每片预建 name/sort/拼音首字母排序
+        数组（二分定位前缀层）与 uni/bi-gram 倒排（子串层候选），
+        使热搜索只触及候选集而非全量扫描 20 万条目。
+        """
+        return self._ms_count_cached(
+            "search_shards", self._ms_search_shards_build,
+            scope="search", swr=True)
+
+    @staticmethod
+    def _ms_search_initial_expansions(
+        primary: str, alts: dict[int, str] | None, cap: int = 64,
+    ) -> list[str] | None:
+        """多音字首字母串的全部展开（主读音串在内）。
+
+        无多音字返回 []；展开组合数超过 cap 返回 None（该条目
+        进 overflow 名单，ASCII 查询时恒为候选并逐条验档，
+        保证候选集恒为真实命中的超集）。
+        """
+        if not alts:
+            return []
+        positions = sorted(alts)
+        total = 1
+        for pos in positions:
+            total *= len(alts[pos])
+            if total > cap:
+                return None
+        expansions = [primary]
+        for pos in positions:
+            expansions = [
+                text[:pos] + ch + text[pos + 1:]
+                for text in expansions for ch in alts[pos]]
+        return expansions
+
+    def _ms_search_shards_build(self) -> dict[str, Any]:
+        import time as _time
+        from array import array
+
+        entries = self._ms_search_index_build()
+        type_rank = {"movie": 0, "series": 0, "season": 1,
+                     "episode": 2, "person": 3}
+        tails: dict[int, tuple] = {}
+        blobs: list[tuple[str, str]] = []
+        shards: dict[str, dict[str, Any]] = {}
+        cur_type: Any = None
+        cur: dict[str, Any] = {}
+        name_list: list = []
+        sort_list: list = []
+        init_list: list = []
+        overflow_list: list = []
+        uni_text: dict = {}
+        bi_text: dict = {}
+        uni_init: dict = {}
+        bi_init: dict = {}
+
+        def add_grams(uni: dict, bi: dict, joined: str, gidx: int) -> None:
+            # 字段以 \x00 连接后一次取 gram：跨界 gram 只会扩大候选
+            # 集（验档兜底），不影响命中等价性；短串免去重集合
+            if len(joined) <= 12:
+                unigrams: Any = joined
+                bigrams: Any = [joined[i:i + 2]
+                                for i in range(len(joined) - 1)]
+            else:
+                unigrams = set(joined)
+                bigrams = {a + b for a, b in zip(joined, joined[1:])}
+            for gram in unigrams:
+                try:
+                    uni[gram].append(gidx)
+                except KeyError:
+                    uni[gram] = array("I", [gidx])
+            for gram in bigrams:
+                try:
+                    bi[gram].append(gidx)
+                except KeyError:
+                    bi[gram] = array("I", [gidx])
+
+        for gidx, entry in enumerate(entries):
+            if gidx and gidx % 2000 == 0:
+                _time.sleep(0.001)  # CPU 让步：前台请求优先
+            tails[int(entry[0])] = (
+                type_rank.get(entry[1], 4), int(entry[9] or 0),
+                int(entry[4] or 0), int(entry[5] or 0),
+                entry[15], int(entry[0]), entry[10])
+            if entry[1] != cur_type:
+                cur_type = entry[1]
+                cur = shards.get(cur_type)
+                if cur is None:
+                    cur = shards[cur_type] = {
+                        "name": [], "sort": [], "init": [], "overflow": [],
+                        "uni_text": {}, "bi_text": {},
+                        "uni_init": {}, "bi_init": {}}
+                name_list = cur["name"]
+                sort_list = cur["sort"]
+                init_list = cur["init"]
+                overflow_list = cur["overflow"]
+                uni_text = cur["uni_text"]
+                bi_text = cur["bi_text"]
+                uni_init = cur["uni_init"]
+                bi_init = cur["bi_init"]
+            name_list.append((entry[14], gidx))
+            sort_list.append((entry[15], gidx))
+            expansions: list[str] | None = []
+            series_expansions: list[str] | None = []
+            if entry[17] is not None:
+                expansions = self._ms_search_initial_expansions(
+                    entry[16], entry[17])
+            if entry[21] is not None:
+                series_expansions = self._ms_search_initial_expansions(
+                    entry[20], entry[21])
+            if expansions is None or series_expansions is None:
+                overflow_list.append(gidx)
+                if entry[16]:
+                    init_list.append((entry[16], gidx))
+            elif expansions:
+                for text_value in expansions:
+                    init_list.append((text_value, gidx))
+            elif entry[16]:
+                init_list.append((entry[16], gidx))
+            # 倒排分两域：文本（名称/sort/剧名）与拼音首字母
+            # （主串+多音字展开），避免跨域 gram 拼凑出假候选；
+            # 连接串同时留作 blob 供命中快判
+            text_joined = entry[14]
+            if entry[15] is not entry[14]:
+                text_joined += "\x00" + entry[15]
+            if entry[19]:
+                text_joined += "\x00" + entry[19]
+            add_grams(uni_text, bi_text, text_joined, gidx)
+            init_joined = entry[16]
+            if entry[20]:
+                init_joined += "\x00" + entry[20]
+            if expansions:
+                init_joined += "\x00" + "\x00".join(expansions)
+            if series_expansions:
+                init_joined += "\x00" + "\x00".join(series_expansions)
+            if init_joined:
+                add_grams(uni_init, bi_init, init_joined, gidx)
+            blobs.append((text_joined, init_joined))
+        for shard in shards.values():
+            for key in ("name", "sort", "init"):
+                pairs = shard.pop(key)
+                keys = [pair[0] for pair in pairs]
+                if len(keys) > 20000:
+                    # 分片排序+归并：整表 sorted() 是单次 C 层长
+                    # 突发（十万级约百毫秒不放 GIL），低 CPU 配额
+                    # 下会饿前台请求；分片后每片至多约两万条。
+                    # 归并按下标序稳定，结果与整表排序逐项一致。
+                    import heapq
+
+                    slices = []
+                    for start in range(0, len(keys), 20000):
+                        slices.append(sorted(
+                            range(start, min(start + 20000, len(keys))),
+                            key=keys.__getitem__))
+                        _time.sleep(0.001)
+                    order = list(heapq.merge(
+                        *slices, key=keys.__getitem__))
+                else:
+                    order = sorted(range(len(keys)), key=keys.__getitem__)
+                shard[key + "_keys"] = [keys[i] for i in order]
+                shard[key + "_idx"] = array(
+                    "I", [pairs[i][1] for i in order])
+        return {
+            "entries": entries, "shards": shards, "tails": tails,
+            "blobs": blobs,
+            "stamp": (_time.monotonic(), self.ms_search_generation())}
+
+    @staticmethod
+    def _ms_search_prefix_range(
+        keys: list[str], token: str,
+    ) -> tuple[int, int]:
+        """排序数组中以 token 为前缀的区间 [lo, hi)（二分定位）。"""
+        import bisect
+
+        lo = bisect.bisect_left(keys, token)
+        hi = bisect.bisect_left(keys, token + "\U0010ffff", lo)
+        return lo, hi
+
+    @classmethod
+    def _ms_search_shard_prefix_candidates(
+        cls, shard: dict[str, Any], token: str, out: set[int],
+    ) -> None:
+        """前缀层候选：名称/sort/首字母排序数组的二分区间并集。"""
+        for key in ("name", "sort", "init"):
+            lo, hi = cls._ms_search_prefix_range(
+                shard[key + "_keys"], token)
+            out.update(shard[key + "_idx"][lo:hi])
+
+    @staticmethod
+    def _ms_search_shard_ngram_candidates(
+        shard: dict[str, Any], token: str, out: set[int],
+    ) -> None:
+        """子串层候选：文本域与拼音域倒排分别求交后并集。
+
+        单字走 unigram、多字走 bigram 交集；拼音域仅 ASCII
+        字母数字 token 参与（首字母匹配的适用条件）。
+        """
+        ascii_token = token.isascii() and token.isalnum()
+        if len(token) == 1:
+            posting = shard["uni_text"].get(token)
+            if posting:
+                out.update(posting)
+            if ascii_token:
+                posting = shard["uni_init"].get(token)
+                if posting:
+                    out.update(posting)
+            return
+        grams = {token[i:i + 2] for i in range(len(token) - 1)}
+        domains = [shard["bi_text"]]
+        if ascii_token:
+            domains.append(shard["bi_init"])
+        for domain in domains:
+            postings = []
+            for gram in grams:
+                posting = domain.get(gram)
+                if not posting:
+                    postings = None
+                    break
+                postings.append(posting)
+            if not postings:
+                continue
+            postings.sort(key=len)
+            result = set(postings[0])
+            for posting in postings[1:]:
+                result.intersection_update(posting)
+                if not result:
+                    break
+            out.update(result)
+
+    @staticmethod
+    def _ms_search_token_matches(token: str, entry: tuple) -> bool:
+        """单 token 是否命中条目（与 _ms_search_token_tier 非 None 等价）。
+
+        提前退出后的计数遍只判命中不算档位，比逐档计算便宜。
+        """
+        if token in entry[14] or token in entry[15] \
+                or token in entry[19]:
+            return True
+        if token.isascii() and token.isalnum():
+            tier_fn = _pinyin_tier_fn()
+            if tier_fn(token, entry[16], entry[17], entry[18]) >= 0:
+                return True
+            if entry[19] and tier_fn(
+                    token, entry[20], entry[21], entry[22]) >= 0:
+                return True
+        return False
+
+    def _ms_search_index_build(self) -> list[tuple]:
+        import time as _time
+
+        from .mediaserver.pinyin_data import text_initials
+
+        # 独立只读连接分块取数：不占用共享连接锁，构建期间首击
+        # 渲染/播放进度等共享连接操作不排队（WAL 读者互不阻塞）。
+        # 块间短暂让步：低 CPU 配额容器下把配额让给前台线程，
+        # 后台构建慢一点无妨，首屏不被拖住。
+        raw: list[tuple] = []
+        last_id = 0
+        with self.read_connection() as conn:
+            cursor = conn.cursor()
+            cursor.row_factory = None  # 元组行，省 Row 对象开销
+            while True:
+                chunk = cursor.execute(
+                    "SELECT id, type, library_id, parent_id, season_no, "
+                    "episode_no, tmdb_id, year, added_at, name, sort_name, "
+                    "path, source_path, poster_path FROM ms_items "
+                    "WHERE id > ? ORDER BY id LIMIT 2000",
+                    (last_id,)).fetchall()
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                last_id = int(chunk[-1][0])
+                if len(chunk) < 2000:
+                    break
+                _time.sleep(0.001)
+        seasons: dict[int, tuple[Any, Any]] = {}
+        series_names: dict[int, str] = {}
+        for r in raw:
+            if r[1] == "season":
+                seasons[int(r[0])] = (r[3], r[4])
+            elif r[1] == "series":
+                series_names[int(r[0])] = str(r[9] or "")
+        # 剧名搜索字段按剧预计算一次（单集逐集复用）
+        series_fields: dict[int, tuple[str, str, Any, str]] = {}
+        for sid, sname in series_names.items():
+            if sname:
+                s_initials, s_alts, s_charset = text_initials(sname)
+                series_fields[sid] = (
+                    sname.casefold(), s_initials, s_alts, s_charset)
+        entries: list[tuple] = []
+        for idx, r in enumerate(raw):
+            if idx and idx % 2000 == 0:
+                _time.sleep(0.001)  # CPU 让步：前台请求优先
+            item_type = str(r[1] or "")
+            name = str(r[9] or "")
+            sort_name = str(r[10] or "")
+            name_cf = name.casefold()
+            sort_cf = name_cf if sort_name == name else sort_name.casefold()
+            initials, alts, charset = text_initials(name)
+            series_id: Any = None
+            season_no_fb: Any = None
+            parent_id = r[3]
+            if item_type == "episode" and parent_id:
+                season = seasons.get(int(parent_id))
+                if season is not None:
+                    series_id, season_no_fb = season
+                elif int(parent_id) in series_names:
+                    series_id = int(parent_id)
+            elif item_type == "season" and parent_id:
+                series_id = int(parent_id)
+            series_cf, s_initials, s_alts, s_charset = series_fields.get(
+                int(series_id or 0), ("", "", None, ""))
+            entries.append((
+                int(r[0]), item_type, r[2], r[3], r[4], r[5],
+                series_id, season_no_fb, r[6], r[7], str(r[8] or ""),
+                str(r[11] or ""), str(r[12] or ""), str(r[13] or ""),
+                name_cf, sort_cf, initials, alts, charset,
+                series_cf, s_initials, s_alts, s_charset))
+        return entries
+
+    @staticmethod
+    def _ms_search_token_tier(token: str, entry: tuple) -> int | None:
+        """单 token 对条目的匹配档位（越小越相关）；不匹配返回 None。
+
+        0 名称全等 / 1 名称前缀 / 2 sort 前缀 / 3 拼音首字母全等 /
+        4 首字母前缀 / 5 名称子串 / 6 sort 子串 / 7 首字母子串 /
+        8-11 所属剧名（全等/前缀/子串/首字母，单集与季用）。
+        每字段以一次 find 定位同时判定全等/前缀/子串。
+        """
+        initials_match_tier = _pinyin_tier_fn()
+        name_cf = entry[14]
+        pos = name_cf.find(token)
+        if pos == 0:
+            return 0 if len(name_cf) == len(token) else 1
+        sort_cf = entry[15]
+        sort_pos = sort_cf.find(token)
+        if sort_pos == 0:
+            return 2
+        best = 99
+        if pos > 0:
+            best = 5
+        elif sort_pos > 0:
+            best = 6
+        if token.isascii() and token.isalnum():
+            tier = initials_match_tier(
+                token, entry[16], entry[17], entry[18])
+            if tier == 0:
+                best = min(best, 3)
+            elif tier == 1:
+                best = min(best, 4)
+            elif tier == 2:
+                best = min(best, 7)
+        series_cf = entry[19]
+        if series_cf:
+            series_pos = series_cf.find(token)
+            if series_pos == 0:
+                best = min(
+                    best, 8 if len(series_cf) == len(token) else 9)
+            elif series_pos > 0:
+                best = min(best, 10)
+            elif token.isascii() and token.isalnum():
+                if initials_match_tier(
+                        token, entry[20], entry[21], entry[22]) >= 0:
+                    best = min(best, 11)
+        return best if best < 99 else None
+
+    def _ms_search_matches(
+        self, search: str, *, types: Sequence[str] | None = None,
+        library_id: int | None = None, parent_id: int | None = None,
+        recursive: bool = False, sort: str = "SortName",
+        sort_order: str = "Ascending",
+    ) -> list[tuple[tuple[int, int], tuple]]:
+        """索引搜索命中（搜索代际 + SWR 缓存，重复搜索免全量扫描）。"""
+        return self._ms_count_cached(
+            ("search_matches", str(search or "").strip().casefold(),
+             tuple(sorted(str(t).lower() for t in (types or ()))),
+             library_id, parent_id, recursive, str(sort),
+             str(sort_order)),
+            lambda: self._ms_search_matches_compute(
+                search, types=types, library_id=library_id,
+                parent_id=parent_id, recursive=recursive, sort=sort,
+                sort_order=sort_order),
+            scope="search", swr=True)
+
+    @staticmethod
+    def _ms_search_sort_matches(
+        matches: list[tuple[tuple[int, int], tuple]],
+        sort: str, sort_order: str,
+        tails: dict[int, tuple] | None = None,
+    ) -> list[tuple[tuple[int, int], tuple]]:
+        """相关性排序：档位 > 类型 > 年份 > 季/集号 > sort 名 > id。
+
+        tails 为索引预计算的排序尾键（类型序/年份/季/集/sort/
+        id/入库时间），避免排序时逐条 int() 转换。
+        """
+        sort_key = str(sort or "SortName").strip().lower()
+        descending = str(sort_order or "").strip().lower().startswith(
+            "desc")
+        if tails is None:
+            type_rank = {"movie": 0, "series": 0, "season": 1,
+                         "episode": 2, "person": 3}
+            tails = {
+                int(m[1][0]): (
+                    type_rank.get(m[1][1], 4), int(m[1][9] or 0),
+                    int(m[1][4] or 0), int(m[1][5] or 0),
+                    m[1][15], int(m[1][0]), m[1][10])
+                for m in matches}
+        if sort_key in ("datecreated", "date_created", "added"):
+            # 日期字符串无法取负：稳定分段（集号/sort 名 -> 日期 -> 档位）
+            matches.sort(key=lambda m: (
+                tails[m[1][0]][2], tails[m[1][0]][3],
+                tails[m[1][0]][4], tails[m[1][0]][5]))
+            matches.sort(key=lambda m: tails[m[1][0]][6],
+                         reverse=descending)
+            matches.sort(key=lambda m: (
+                m[0][0], m[0][1], tails[m[1][0]][0]))
+            return matches
+        # 单次复合键排序：档位 > 类型 > 年份 > 季/集号 > sort 名
+        if sort_key in ("productionyear", "premieredate", "year"):
+            year_sign = -1 if descending else 1
+        else:
+            year_sign = -1  # 默认年份新者先（辅助排序）
+
+        def _key(m: tuple[tuple[int, int], tuple]) -> tuple:
+            tail = tails[m[1][0]]
+            return (m[0][0], m[0][1], tail[0], year_sign * tail[1],
+                    tail[2], tail[3], tail[4], tail[5])
+
+        matches.sort(key=_key)
+        return matches
+
+    def _ms_search_run(
+        self, search: str, *, types: Sequence[str] | None = None,
+        library_id: int | None = None, parent_id: int | None = None,
+        recursive: bool = False, sort: str = "SortName",
+        sort_order: str = "Ascending", need: int | None = None,
+        shards: dict[str, Any] | None = None,
+    ) -> tuple[list[tuple[tuple[int, int], tuple]], int]:
+        """分片索引搜索：返回 (相关性序命中, 总数)。
+
+        分层候选 + 逐条验档（档位/排序语义与全量扫描版一致）：
+        前缀层（名称全等/前缀、sort 前缀、拼音全等/前缀，档位
+        ≤4）由排序数组二分定位；子串层（档位 ≥5）由 n-gram
+        倒排给候选。need 给定时若前缀层命中已够 need，子串层
+        只做命中计数（总数仍精确）而不再逐条算档排序。
+        多 token 为 AND，档位取各 token 最大/和。
+        """
+        term = str(search or "").strip().casefold()
+        if not term:
+            return [], 0
+        if need is not None:
+            need = max(0, int(need))
+        tokens = term.split() or [term]
+        # types 给定但清洗后为空时与 _ms_items_where 一致：不加类型过滤
+        type_set = (
+            {str(t).lower() for t in types
+             if str(t).lower() in self._MS_ITEM_TYPES}
+            if types else None)
+        if type_set is not None and not type_set:
+            type_set = set()
+        descendant_ids: set[int] | None = None
+        if parent_id is not None and recursive:
+            descendant_ids = {
+                int(r["id"]) for r in self.query_all(
+                    "WITH RECURSIVE sub(id) AS ("
+                    "SELECT id FROM ms_items WHERE parent_id=? "
+                    "UNION ALL SELECT c.id FROM ms_items c "
+                    "JOIN sub ON c.parent_id=sub.id) SELECT id FROM sub",
+                    (int(parent_id),))}
+        if shards is None:
+            shards = self._ms_search_shards()
+        entries = shards["entries"]
+        shard_map = shards["shards"]
+        # 分片选择：Items 搜索默认只扫影视分片，人物分片仅显式
+        # Person 类型（或类型清洗后为空的全放行口径）时参与
+        if type_set:
+            shard_types = [t for t in type_set if t in shard_map]
+        elif type_set is None:
+            shard_types = [t for t in shard_map if t != "person"]
+        else:
+            shard_types = list(shard_map)
+        shards_list = [shard_map[t] for t in shard_types]
+        self._ms_search_compute_count = (
+            int(getattr(self, "_ms_search_compute_count", 0)) + 1)
+
+        # 分片选择已保证类型口径（types 给定只选对应分片、未给
+        # 排除人物分片、清洗后为空全选），此处只剩库/父级过滤
+        lib_id = int(library_id) if library_id is not None else None
+        par_id = int(parent_id) if parent_id is not None else None
+
+        def token_candidates(token: str, phase: str) -> set[int]:
+            out: set[int] = set()
+            ascii_token = token.isascii() and token.isalnum()
+            for shard in shards_list:
+                if phase == "prefix":
+                    self._ms_search_shard_prefix_candidates(
+                        shard, token, out)
+                else:
+                    self._ms_search_shard_ngram_candidates(
+                        shard, token, out)
+                if ascii_token:
+                    # 多音字展开溢出条目恒为候选，逐条验档兜底
+                    out.update(shard["overflow"])
+            return out
+
+        def intersect_candidates(phase: str) -> set[int]:
+            result: set[int] | None = None
+            for token in tokens:
+                candidates = token_candidates(token, phase)
+                if result is None:
+                    result = candidates
+                else:
+                    result.intersection_update(candidates)
+                if not result:
+                    break
+            return result or set()
+
+        blobs = shards["blobs"]
+        overflow_set: set[int] = set()
+        for shard in shards_list:
+            overflow_set.update(shard["overflow"])
+        token_flags = [
+            (token, token.isascii() and token.isalnum())
+            for token in tokens]
+        nul_token = any("\x00" in token for token in tokens)
+        tier_of = self._ms_search_token_tier
+
+        def verify(candidates: set[int]) -> list:
+            verified: list[tuple[tuple[int, int], tuple]] = []
+            append = verified.append
+            if len(tokens) == 1:
+                token = tokens[0]
+                for gidx in sorted(candidates):
+                    entry = entries[gidx]
+                    if lib_id is not None and entry[2] != lib_id:
+                        continue
+                    if par_id is not None:
+                        if recursive:
+                            if entry[0] not in (descendant_ids or set()):
+                                continue
+                        elif entry[3] != par_id:
+                            continue
+                    tier = tier_of(token, entry)
+                    if tier is not None:
+                        append(((tier, tier), entry))
+                return verified
+            for gidx in sorted(candidates):
+                entry = entries[gidx]
+                if lib_id is not None and entry[2] != lib_id:
+                    continue
+                if par_id is not None:
+                    if recursive:
+                        if entry[0] not in (descendant_ids or set()):
+                            continue
+                    elif entry[3] != par_id:
+                        continue
+                if gidx not in overflow_set:
+                    # blob 快拒：任一 token 不在文本/拼音连接串中
+                    # 即不可能命中（overflow 条目展开不全，跳过快拒）
+                    text_blob, init_blob = blobs[gidx]
+                    possible = True
+                    for token, is_ascii in token_flags:
+                        if token in text_blob:
+                            continue
+                        if is_ascii and token in init_blob:
+                            continue
+                        possible = False
+                        break
+                    if not possible:
+                        continue
+                tiers = []
+                for token in tokens:
+                    tier = tier_of(token, entry)
+                    if tier is None:
+                        tiers = None
+                        break
+                    tiers.append(tier)
+                if tiers is not None:
+                    append(((max(tiers), sum(tiers)), entry))
+            return verified
+
+        def count_matches(candidates: set[int]) -> int:
+            """子串层命中计数（只判命中不算档位，保总数精确）。"""
+            extra = 0
+            if len(tokens) == 1:
+                token, is_ascii = token_flags[0]
+                for gidx in candidates:
+                    entry = entries[gidx]
+                    if lib_id is not None and entry[2] != lib_id:
+                        continue
+                    if par_id is not None:
+                        if recursive:
+                            if entry[0] not in (descendant_ids or set()):
+                                continue
+                        elif entry[3] != par_id:
+                            continue
+                    if nul_token or gidx in overflow_set:
+                        if self._ms_search_token_matches(token, entry):
+                            extra += 1
+                    else:
+                        text_blob, init_blob = blobs[gidx]
+                        if token in text_blob or (
+                                is_ascii and token in init_blob):
+                            extra += 1
+                return extra
+            for gidx in candidates:
+                entry = entries[gidx]
+                if lib_id is not None and entry[2] != lib_id:
+                    continue
+                if par_id is not None:
+                    if recursive:
+                        if entry[0] not in (descendant_ids or set()):
+                            continue
+                    elif entry[3] != par_id:
+                        continue
+                if nul_token or gidx in overflow_set:
+                    if all(self._ms_search_token_matches(token, entry)
+                           for token in tokens):
+                        extra += 1
+                    continue
+                text_blob, init_blob = blobs[gidx]
+                possible = True
+                for token, is_ascii in token_flags:
+                    if token in text_blob:
+                        continue
+                    if is_ascii and token in init_blob:
+                        continue
+                    possible = False
+                    break
+                if possible:
+                    extra += 1
+            return extra
+
+        # 前缀层：候选内每 token 必有 ≤4 档位路径（overflow 条目
+        # 例外，其真实档位以验档为准，低档子集单独判定短路）
+        cand_prefix = intersect_candidates("prefix")
+        matches_prefix = verify(cand_prefix)
+        low_prefix = [m for m in matches_prefix if m[0][0] <= 4]
+        cand_sub = intersect_candidates("ngram") - cand_prefix
+        stats: dict[str, Any] = {
+            "index": len(entries), "need": need,
+            "cand_prefix": len(cand_prefix), "cand_sub": len(cand_sub),
+            "matches_prefix": len(matches_prefix), "early_exit": False}
+        self._ms_search_last_stats = stats
+        if need is not None and len(low_prefix) >= need:
+            # 子串层命中档位必 ≥5，不可能挤进前 need；只计数保总数
+            extra = count_matches(cand_sub)
+            stats["early_exit"] = True
+            stats["matches_sub"] = extra
+            ordered = self._ms_search_sort_matches(
+                low_prefix, sort, sort_order, tails=shards["tails"])
+            return ordered[:need], len(matches_prefix) + extra
+        matches = matches_prefix + verify(cand_sub)
+        stats["matches_sub"] = len(matches) - len(matches_prefix)
+        ordered = self._ms_search_sort_matches(
+            matches, sort, sort_order, tails=shards["tails"])
+        total = len(ordered)
+        if need is not None:
+            ordered = ordered[:need]
+        return ordered, total
+
+    def _ms_search_matches_compute(
+        self, search: str, *, types: Sequence[str] | None = None,
+        library_id: int | None = None, parent_id: int | None = None,
+        recursive: bool = False, sort: str = "SortName",
+        sort_order: str = "Ascending",
+    ) -> list[tuple[tuple[int, int], tuple]]:
+        """索引搜索全量命中（已按相关性排序），语义同 _ms_search_run。"""
+        matches, _total = self._ms_search_run(
+            search, types=types, library_id=library_id,
+            parent_id=parent_id, recursive=recursive, sort=sort,
+            sort_order=sort_order)
+        return matches
+
+    def _ms_search_top_ids(
+        self, search: str, *, types: Sequence[str] | None = None,
+        library_id: int | None = None, parent_id: int | None = None,
+        recursive: bool = False, sort: str = "SortName",
+        sort_order: str = "Ascending", need: int | None = None,
+        user_id: int | None = None,
+    ) -> tuple[list[int], int]:
+        """搜索结果 id 列表（相关性序前 need 条）+ 精确总数。
+
+        结果缓存：键含规范化词条、类型过滤、库/父级、排序、
+        need、用户与搜索代际（索引重建 stamp 变化亦失效），
+        TTL 60 秒；重复搜索免候选计算。need=None 时缓存全量
+        id 列表并可供任意 need 切片复用。
+        """
+        import time as _time
+
+        term = str(search or "").strip().casefold()
+        if not term:
+            return [], 0
+        if need is not None:
+            need = max(0, int(need))
+        shards = self._ms_search_shards()
+        types_key = tuple(sorted(
+            str(t).lower() for t in (types or ())))
+        base_key = (
+            term, types_key, library_id, parent_id, recursive,
+            str(sort), str(sort_order), user_id,
+            self.ms_search_generation(), shards["stamp"])
+        cache = getattr(self, "_ms_search_result_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._ms_search_result_cache = cache
+        now = _time.monotonic()
+        full = cache.get(base_key + (None,))
+        if full is not None and now - full[0] < 60.0:
+            ids = list(full[1])
+            return (ids[:need] if need is not None else ids), full[2]
+        hit = cache.get(base_key + (need,))
+        if hit is not None and now - hit[0] < 60.0:
+            return list(hit[1]), hit[2]
+        matches, total = self._ms_search_run(
+            search, types=types, library_id=library_id,
+            parent_id=parent_id, recursive=recursive, sort=sort,
+            sort_order=sort_order, need=need, shards=shards)
+        ids = tuple(int(entry[0]) for _tier, entry in matches)
+        if len(cache) > 512:
+            cache.clear()
+        cache[base_key + (need,)] = (now, ids, total)
+        return list(ids), total
+
+    def _ms_search_ps_map(
+        self, item_ids: Sequence[int], user_id: int | None
+    ) -> dict[int, dict]:
+        """搜索命中条目的播放状态批量取数（无记录者缺省零值）。"""
+        if user_id is None or not item_ids:
+            return {}
+        result: dict[int, dict] = {}
+        clean = [int(i) for i in item_ids]
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for r in self.query_all(
+                    "SELECT item_id, position_ticks, play_count, "
+                    "played, favorite, last_played_at FROM ms_playstate "
+                    f"WHERE user_id=? AND item_id IN ({marks})",
+                    tuple([int(user_id), *chunk])):
+                result[int(r["item_id"])] = {
+                    "ps_position_ticks": int(r["position_ticks"] or 0),
+                    "ps_play_count": int(r["play_count"] or 0),
+                    "ps_played": int(r["played"] or 0),
+                    "ps_favorite": int(r["favorite"] or 0),
+                    "ps_last_played_at": r["last_played_at"],
+                }
+        return result
+
+    @staticmethod
+    def _ms_search_entry_row(entry: tuple) -> dict:
+        """索引条目 -> 分组用瘦身行（group_key/评分所需字段）。"""
+        return {
+            "id": entry[0], "type": entry[1], "library_id": entry[2],
+            "parent_id": entry[3], "season_no": entry[4],
+            "episode_no": entry[5], "series_id": entry[6],
+            "season_no_fb": entry[7], "tmdb_id": entry[8],
+            "path": entry[11], "source_path": entry[12],
+            "poster_path": entry[13],
+        }
+
+    def _ms_search_grouped_structure_compute(
+        self, *, search: str, types: Sequence[str] | None,
+        library_id: int | None, parent_id: int | None,
+        recursive: bool, sort: str, sort_order: str,
+    ) -> tuple[int, list[tuple[int, list[int]]]]:
+        """搜索分组结构：相关性序分组（组主键+成员顺序），不含播放状态。
+
+        结构只依赖搜索索引命中与版本评分（媒体流），按结构代际
+        缓存；组级 ps 过滤与 merged_ps 叠加在结构之上另行计算
+        （见 _ms_grouped_ps_filter_compute 与 ms_query_items_grouped
+        的本页叠加），播放进度写不触发本结构重建。
+        """
+        from .mediaserver.versions import group_key, order_versions
+
+        self._ms_grouped_structure_builds = int(
+            getattr(self, "_ms_grouped_structure_builds", 0)) + 1
+        matches = self._ms_search_matches(
+            search, types=types, library_id=library_id,
+            parent_id=parent_id, recursive=recursive,
+            sort=sort, sort_order=sort_order)
+        if not matches:
+            return 0, []
+        groups: list[tuple[Any, list[dict]]] = []
+        index: dict[Any, int] = {}
+        for _tier, entry in matches:
+            row = self._ms_search_entry_row(entry)
+            key = group_key(row)
+            if key is None:
+                key = ("single", int(entry[0]))
+            if key in index:
+                groups[index[key]][1].append(row)
+            else:
+                index[key] = len(groups)
+                groups.append((key, [row]))
+        multi_ids = [
+            int(r["id"]) for _key, members in groups if len(members) > 1
+            for r in members]
+        scores = (
+            self.ms_media_version_scores(multi_ids) if multi_ids else {})
+        grouped: list[tuple[int, list[int]]] = []
+        for _key, members in groups:
+            ordered = (
+                members if len(members) == 1
+                else order_versions(members, scores=scores))
+            grouped.append((
+                int(ordered[0]["id"]),
+                [int(r["id"]) for r in ordered]))
+        return len(grouped), grouped
+
+    def _ms_search_query_items(
+        self, *, library_id: int | None, parent_id: int | None,
+        recursive: bool, types: Sequence[str] | None, search: str,
+        sort: str, sort_order: str, start: int, limit: int | None,
+        user_id: int | None, played: bool | None,
+        favorite: bool | None, resumable: bool | None,
+    ) -> tuple[list[dict], int]:
+        """ms_query_items 的搜索路径：索引命中 -> 相关性分页。
+
+        无播放状态过滤时只取本页所需的 top-(start+limit) 命中
+        （总数仍精确）；有过滤时取全量 id 过滤后再分页。两路
+        均经结果缓存，重复搜索免候选计算。
+        """
+        page_start = max(0, int(start or 0))
+        page_limit = 10000 if limit is None else max(0, int(limit))
+        ps_filtered = user_id is not None and (
+            played is not None or favorite is not None
+            or resumable is not None)
+        ids, total = self._ms_search_top_ids(
+            search, types=types, library_id=library_id,
+            parent_id=parent_id, recursive=recursive,
+            sort=sort, sort_order=sort_order,
+            need=None if ps_filtered else page_start + page_limit,
+            user_id=user_id)
+        if ps_filtered:
+            ps_map = self._ms_search_ps_map(ids, user_id)
+            filtered = []
+            for item_id in ids:
+                ps = ps_map.get(item_id, {})
+                if played is not None and bool(
+                        ps.get("ps_played")) != played:
+                    continue
+                if favorite is not None and bool(
+                        ps.get("ps_favorite")) != favorite:
+                    continue
+                if resumable is not None:
+                    is_resumable = (
+                        int(ps.get("ps_position_ticks") or 0) > 0
+                        and not ps.get("ps_played"))
+                    if is_resumable != resumable:
+                        continue
+                filtered.append(item_id)
+            ids = filtered
+            total = len(ids)
+        page_ids = ids[page_start:page_start + page_limit]
+        if not page_ids:
+            return [], total
+        by_id = self._ms_fetch_full_rows(page_ids, user_id=user_id)
+        return [by_id[i] for i in page_ids if i in by_id], total
+
     # -- 多版本分组（双源同集/同片合并） --------------------------------
     @staticmethod
     def _ms_merged_ps(member_rows: Sequence[dict]) -> dict[str, Any]:
@@ -3143,6 +4564,17 @@ class Database:
                 "last": str(row.get("ps_last_played_at") or ""),
             }
 
+        if len(member_rows) == 1:
+            # 单成员快路径（分组冷建时绝大多数为单成员组）
+            state = _ps(member_rows[0])
+            return {
+                "ps_position_ticks": (
+                    0 if state["played"] else state["position"]),
+                "ps_play_count": state["count"],
+                "ps_played": 1 if state["played"] else 0,
+                "ps_favorite": 1 if state["favorite"] else 0,
+                "ps_last_played_at": state["last"] or None,
+            }
         states = [_ps(r) for r in member_rows]
         if not states:
             return {
@@ -3159,6 +4591,159 @@ class Database:
             "ps_last_played_at": latest["last"] or None,
         }
 
+    @staticmethod
+    def _ms_ps_filter_match(
+        merged_ps: dict[str, Any], played: bool | None,
+        favorite: bool | None, resumable: bool | None,
+    ) -> bool:
+        """组级合并播放状态是否命中 played/favorite/resumable 过滤。"""
+        if played is not None and bool(
+                merged_ps["ps_played"]) != played:
+            return False
+        if favorite is not None and bool(
+                merged_ps["ps_favorite"]) != favorite:
+            return False
+        if resumable is not None:
+            is_resumable = (
+                merged_ps["ps_position_ticks"] > 0
+                and not merged_ps["ps_played"])
+            if is_resumable != resumable:
+                return False
+        return True
+
+    def _ms_grouped_ps_filter_compute(
+        self, structure: tuple[int, list[tuple[int, list[int]]]],
+        user_id: int, played: bool | None, favorite: bool | None,
+        resumable: bool | None,
+    ) -> tuple[int, list[tuple[int, list[int]]]]:
+        """在分组结构上按组级合并播放状态过滤（ps 过滤路径专用）。
+
+        只取该用户全部播放状态一行一查（user_id 索引驱动），
+        逐组算 merged_ps 判定去留；结果只含结构（组主键+成员
+        顺序），本页 merged_ps 仍由完整行现算叠加，保证进度
+        写入后 UserData 立即反映新值。调用方以 playstate 组合
+        代际 + SWR 缓存本结果：进度写后旧过滤结果先行、后台
+        重建，不阻塞默认列表。
+        """
+        _total, groups = structure
+        if not groups:
+            return 0, []
+        ps_map: dict[int, dict[str, Any]] = {}
+        for r in self.query_all_ro(
+                "SELECT item_id, position_ticks, play_count, played, "
+                "favorite, last_played_at FROM ms_playstate "
+                "WHERE user_id=?", (int(user_id),)):
+            ps_map[int(r["item_id"])] = {
+                "ps_position_ticks": int(r["position_ticks"] or 0),
+                "ps_play_count": int(r["play_count"] or 0),
+                "ps_played": int(r["played"] or 0),
+                "ps_favorite": int(r["favorite"] or 0),
+                "ps_last_played_at": r["last_played_at"],
+            }
+        empty_ps: dict[str, Any] = {
+            "ps_position_ticks": 0, "ps_play_count": 0,
+            "ps_played": 0, "ps_favorite": 0, "ps_last_played_at": None}
+        filtered: list[tuple[int, list[int]]] = []
+        for pid, ordered_ids in groups:
+            # 无播放记录的成员对合并结果无贡献（全零状态），只
+            # 对有记录成员合并；整组无记录即零状态快路径（绝大
+            # 多数组），避免全组逐成员构造合并字典
+            states = [ps_map[mid] for mid in ordered_ids
+                      if mid in ps_map]
+            merged_ps = (
+                self._ms_merged_ps(states) if states else empty_ps)
+            if self._ms_ps_filter_match(
+                    merged_ps, played, favorite, resumable):
+                filtered.append((pid, ordered_ids))
+        return len(filtered), filtered
+
+    def _ms_grouped_structure_compute(
+        self, where_sql: str, params: Sequence[Any], order: str,
+        ps_order_user: int | None = None,
+    ) -> tuple[int, list[tuple[int, list[int]]]]:
+        """分组结构冷建：(组总数, [(主条目 id, [成员 id...]), ...])。
+
+        结构（组序/主版本/成员顺序）只依赖条目数据与版本评分
+        （媒体流），不含播放状态：默认不 JOIN playstate。仅
+        DatePlayed 排序的组序依赖该用户 last_played_at，此时
+        ps_order_user 给定并 JOIN 排序，调用方须以 playstate
+        组合代际缓存。瘦身行只取分组/评分所需列；单集的
+        series_id/season_no_fb 按父级集合一次批量解析（冷建省
+        约 40%）；只读连接分批取数，冷建不占共享连接锁。
+        """
+        from .mediaserver.versions import group_key, order_versions
+
+        self._ms_grouped_structure_builds = int(
+            getattr(self, "_ms_grouped_structure_builds", 0)) + 1
+        slim_sql = (
+            "SELECT i.id, i.type, i.library_id, i.tmdb_id, i.parent_id, "
+            "i.season_no, i.episode_no, i.path, i.source_path, "
+            "i.poster_path FROM ms_items i ")
+        if ps_order_user is not None:
+            slim = self.query_all_ro_batched(
+                slim_sql
+                + "LEFT JOIN ms_playstate ps ON ps.item_id=i.id "
+                  "AND ps.user_id=? "
+                + where_sql + f" ORDER BY {order}",
+                tuple([int(ps_order_user), *params]))
+        else:
+            slim = self.query_all_ro_batched(
+                slim_sql + where_sql + f" ORDER BY {order}",
+                tuple(params))
+        if not slim:
+            return 0, []
+        ep_parents = sorted({
+            int(r["parent_id"]) for r in slim
+            if str(r.get("type")) == "episode" and r.get("parent_id")})
+        if ep_parents:
+            season_map: dict[int, tuple[Any, Any]] = {}
+            for start in range(0, len(ep_parents), 500):
+                chunk = ep_parents[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                for r in self.query_all_ro(
+                        "SELECT id, parent_id, season_no FROM ms_items "
+                        f"WHERE id IN ({marks})", tuple(chunk)):
+                    season_map[int(r["id"])] = (
+                        r.get("parent_id"), r.get("season_no"))
+            for r in slim:
+                if str(r.get("type")) != "episode":
+                    continue
+                season = season_map.get(int(r.get("parent_id") or 0))
+                r["series_id"] = season[0] if season else None
+                r["season_no_fb"] = season[1] if season else None
+        groups: list[tuple[Any, list[dict]]] = []
+        index: dict[Any, int] = {}
+        import time as _time
+
+        for _idx, row in enumerate(slim):
+            if _idx and _idx % 5000 == 0:
+                _time.sleep(0.001)  # CPU 让步：前台请求优先
+            key = group_key(row)
+            if key is None:
+                key = ("single", int(row["id"]))
+            if key in index:
+                groups[index[key]][1].append(row)
+            else:
+                index[key] = len(groups)
+                groups.append((key, [row]))
+        multi_ids = [
+            int(r["id"]) for _key, members in groups if len(members) > 1
+            for r in members]
+        scores = (
+            self.ms_media_version_scores(multi_ids)
+            if multi_ids else {})
+        grouped: list[tuple[int, list[int]]] = []
+        for _key, members in groups:
+            # 单成员组跳过版本评分：评分含文件名流解析，对全库
+            # 5 万余行逐行执行曾占 18 秒以上；单成员主版本即其自身。
+            ordered = (
+                members if len(members) == 1
+                else order_versions(members, scores=scores))
+            grouped.append((
+                int(ordered[0]["id"]),
+                [int(r["id"]) for r in ordered]))
+        return len(grouped), grouped
+
     def _ms_fetch_full_rows(
         self, item_ids: Sequence[int], user_id: int | None = None,
     ) -> dict[int, dict]:
@@ -3171,13 +4756,14 @@ class Database:
             marks = ", ".join("?" for _ in chunk)
             if user_id is not None:
                 rows = self.query_all(
-                    self._MS_ITEM_SELECT_WITH_PS
+                    self._MS_ITEM_SELECT_BASE_PS
                     + f"WHERE i.id IN ({marks})",
                     tuple([int(user_id), *chunk]))
             else:
                 rows = self.query_all(
-                    self._MS_ITEM_SELECT + f"WHERE i.id IN ({marks})",
+                    self._MS_ITEM_SELECT_BASE + f"WHERE i.id IN ({marks})",
                     tuple(chunk))
+            self._ms_attach_counts(rows)
             for row in rows:
                 result[int(row["id"])] = row
         return result
@@ -3208,14 +4794,14 @@ class Database:
         multi_ids = [
             int(r["id"]) for _key, members in groups if len(members) > 1
             for r in members]
-        media_map = (
-            self.ms_get_media_streams_batch(multi_ids) if multi_ids else {})
+        scores = (
+            self.ms_media_version_scores(multi_ids) if multi_ids else {})
         primaries: list[dict] = []
         version_map: dict[int, list[dict]] = {}
         for _key, members in groups:
             ordered = (
                 members if len(members) == 1
-                else order_versions(members, media_map))
+                else order_versions(members, scores=scores))
             primary = ordered[0]
             if user_id is not None and len(members) > 1:
                 primary.update(self._ms_merged_ps(members))
@@ -3239,9 +4825,14 @@ class Database:
         分组后进行；played/favorite/resumable 按组内合并播放
         状态判定。版本映射仅含本页主条目的成员行（主版本优先）。
         ids 给定时逐个解析为主条目并去重（保持请求顺序）。
-        """
-        from .mediaserver.versions import group_key, order_versions
 
+        分组结构（组序/主版本/成员顺序/总数）与播放状态解耦
+        （第四轮 A 续修）：结构按结构代际缓存，播放进度写不
+        使其失效；merged_ps 只对本页组现算叠加（完整行自带
+        ps_*），进度写后 UserData 立即反映新值。带 ps 过滤的
+        查询另走 playstate 组合代际 + SWR 的过滤结果缓存，
+        不阻塞默认列表。
+        """
         if ids:
             primaries: list[dict] = []
             version_map: dict[int, list[dict]] = {}
@@ -3275,99 +4866,99 @@ class Database:
             include_ps_filters=False)
         if where_sql is None:
             return [], 0, {}
-        ps_select = (
-            "COALESCE(ps.position_ticks, 0) AS ps_position_ticks, "
-            "COALESCE(ps.play_count, 0) AS ps_play_count, "
-            "COALESCE(ps.played, 0) AS ps_played, "
-            "COALESCE(ps.favorite, 0) AS ps_favorite, "
-            "ps.last_played_at AS ps_last_played_at, "
-        ) if user_id is not None else ""
+        # 分组结构缓存（结构代际 + SWR）：热请求只剩本页完整行
+        # 取数；结构代际变化后旧分组先行、后台重建，避免首击
+        # 同步冷建数秒。播放进度写不递增结构代际，结构缓存在
+        # 播放期间保持命中（旧实现进度写冲代际致恒冷重建）。
+        # 结构输入全部由代际覆盖（条目/流），新鲜窗放宽至
+        # 300 秒：无变更时不周期性重建与播放抢 CPU（搜索结构
+        # 另受搜索索引新鲜度影响，保持 30 秒窗）。
+        # 搜索走内存索引的相关性分组结构（不经 LIKE 全表扫描）。
+        # DatePlayed 排序的组序依赖该用户 last_played_at：该结构
+        # 改按 playstate 组合代际缓存（SWR），其余排序结构与
+        # 用户/播放状态无关，跨用户共享同一份。
+        ps_ordered = user_id is not None and str(
+            sort or "SortName").strip().lower() in (
+                "dateplayed", "lastplayed")
+        if search:
+            structure_key: Any = (
+                "search_grouped_structure",
+                str(search).strip().casefold(),
+                tuple(sorted(str(t).lower() for t in (types or ()))),
+                library_id, parent_id, recursive,
+                str(sort), str(sort_order))
 
-        def _compute_grouped() -> tuple[int, list[tuple[int, list[int], dict[str, Any]]]]:
-            slim = self.query_all(
-                "SELECT i.id, i.type, i.library_id, i.tmdb_id, i.parent_id, "
-                "i.season_no, i.episode_no, i.path, i.source_path, "
-                "i.poster_path, i.name, i.sort_name, i.added_at, i.year, "
-                "season.season_no AS season_no_fb, series.id AS series_id, "
-                + ps_select + "i.id AS _sort_id "
-                "FROM ms_items i "
-                "LEFT JOIN ms_items season ON season.id=i.parent_id "
-                "AND i.type='episode' "
-                "LEFT JOIN ms_items series ON series.id=season.parent_id "
-                "LEFT JOIN ms_playstate ps ON ps.item_id=i.id AND ps.user_id=? "
-                + where_sql + f" ORDER BY {order}",
-                tuple([int(user_id) if user_id is not None else -1, *params]))
-            if not slim:
-                return 0, []
-            groups: list[tuple[Any, list[dict]]] = []
-            index: dict[Any, int] = {}
-            for row in slim:
-                key = group_key(row)
-                if key is None:
-                    key = ("single", int(row["id"]))
-                if key in index:
-                    groups[index[key]][1].append(row)
-                else:
-                    index[key] = len(groups)
-                    groups.append((key, [row]))
-            multi_ids = [
-                int(r["id"]) for _key, members in groups if len(members) > 1
-                for r in members]
-            media_map = (
-                self.ms_get_media_streams_batch(multi_ids)
-                if multi_ids else {})
-            grouped: list[tuple[int, list[int], dict[str, Any]]] = []
-            for _key, members in groups:
-                # 单成员组跳过版本评分：评分含文件名流解析，对全库
-                # 5 万余行逐行执行曾占 18 秒以上；单成员主版本即其自身。
-                ordered = (
-                    members if len(members) == 1
-                    else order_versions(members, media_map))
-                merged_ps = self._ms_merged_ps(members)
-                if user_id is not None:
-                    if played is not None and bool(
-                            merged_ps["ps_played"]) != played:
-                        continue
-                    if favorite is not None and bool(
-                            merged_ps["ps_favorite"]) != favorite:
-                        continue
-                    if resumable is not None:
-                        is_resumable = (
-                            merged_ps["ps_position_ticks"] > 0
-                            and not merged_ps["ps_played"])
-                        if is_resumable != resumable:
-                            continue
-                grouped.append((
-                    int(ordered[0]["id"]),
-                    [int(r["id"]) for r in ordered],
-                    merged_ps))
-            return len(grouped), grouped
+            def _get_structure() -> tuple[int, list[tuple[int, list[int]]]]:
+                return self._ms_count_cached(
+                    structure_key,
+                    lambda: self._ms_search_grouped_structure_compute(
+                        search=search, types=types,
+                        library_id=library_id, parent_id=parent_id,
+                        recursive=recursive, sort=sort,
+                        sort_order=sort_order),
+                    swr=True)
+        elif ps_ordered:
+            structure_key = (
+                "grouped", where_sql, tuple(params), order,
+                int(user_id), "ps_order")
 
-        # 分组结构缓存（30 秒 + 条目写代际失效，与计数缓存同口径）：
-        # 热请求只剩本页完整行取数；新入库经代际失效立即刷新。
-        total, grouped = self._ms_count_cached(
-            ("grouped", where_sql, tuple(params), order, user_id,
-             played, favorite, resumable),
-            _compute_grouped)
+            def _get_structure() -> tuple[int, list[tuple[int, list[int]]]]:
+                return self._ms_count_cached(
+                    structure_key,
+                    lambda: self._ms_grouped_structure_compute(
+                        where_sql, params, order,
+                        ps_order_user=int(user_id)),
+                    scope="playstate", swr=True,
+                    fresh_ttl=300.0, swr_ttl=3600.0)
+        else:
+            structure_key = ("grouped", where_sql, tuple(params), order)
+
+            def _get_structure() -> tuple[int, list[tuple[int, list[int]]]]:
+                return self._ms_count_cached(
+                    structure_key,
+                    lambda: self._ms_grouped_structure_compute(
+                        where_sql, params, order),
+                    swr=True, fresh_ttl=300.0, swr_ttl=3600.0)
+        ps_filtered = user_id is not None and (
+            played is not None or favorite is not None
+            or resumable is not None)
+        if ps_filtered:
+            # ps 过滤需全组 merged_ps 判定：单独缓存过滤结果
+            # （playstate 组合代际 + SWR 后台重建，请求先行旧值），
+            # 重建只做结构命中 + 用户 ps 全取 + 逐组合并，不再
+            # 瘦身重建整库分组；默认列表不受其影响。
+            total, grouped = self._ms_count_cached(
+                ("grouped_ps", structure_key, int(user_id),
+                 played, favorite, resumable),
+                lambda: self._ms_grouped_ps_filter_compute(
+                    _get_structure(), int(user_id),
+                    played, favorite, resumable),
+                scope="playstate", swr=True,
+                fresh_ttl=300.0, swr_ttl=3600.0)
+        else:
+            total, grouped = _get_structure()
         page_start = max(0, int(start or 0))
         page_limit = 10000 if limit is None else max(0, int(limit))
         page_groups = grouped[page_start:page_start + page_limit]
         if not page_groups:
             return [], total, {}
         member_ids = [
-            mid for _pid, ordered_ids, _ps in page_groups
+            mid for _pid, ordered_ids in page_groups
             for mid in ordered_ids]
         full = self._ms_fetch_full_rows(member_ids, user_id=user_id)
         primaries: list[dict] = []
         version_map: dict[int, list[dict]] = {}
-        for _pid, ordered_ids, merged_ps in page_groups:
+        for _pid, ordered_ids in page_groups:
             members = [
                 full[mid] for mid in ordered_ids if mid in full]
             if not members:
                 continue
             primary = members[0]
             if user_id is not None and len(members) > 1:
-                primary.update(merged_ps)
+                # merged_ps 按页现算：完整行自带最新 ps_*，
+                # 进度写入后立即反映（单成员组保持行内 ps_* 原样，
+                # 与旧实现口径一致）
+                primary.update(self._ms_merged_ps(members))
             primaries.append(primary)
             version_map[int(primary["id"])] = members
         return primaries, total, version_map
@@ -3384,7 +4975,7 @@ class Database:
         ms_query_items_grouped 一致；聚合序经 30 秒+代际缓存。
         """
         def _compute() -> list[tuple[int, str]]:
-            rows = self.query_all(
+            rows = self.query_all_ro_batched(
                 "WITH ep AS ("
                 " SELECT s.parent_id AS series_id, MAX(e.added_at) AS act"
                 " FROM ms_items e JOIN ms_items s ON e.parent_id = s.id"
@@ -3404,7 +4995,11 @@ class Database:
                 ") ORDER BY act DESC, id DESC")
             return [(int(r["id"]), str(r["kind"])) for r in rows]
 
-        ordered = list(self._ms_count_cached("recent_aggregated", _compute))
+        # 聚合序只依赖条目 added_at（结构代际覆盖）：新鲜窗放宽，
+        # 播放进度写不冲缓存、无变更时不周期性重建
+        ordered = list(self._ms_count_cached(
+            "recent_aggregated", _compute, swr=True,
+            fresh_ttl=300.0, swr_ttl=3600.0))
         total = len(ordered)
         page_start = max(0, int(start or 0))
         page_limit = max(0, int(limit or 0))
@@ -3442,6 +5037,7 @@ class Database:
 
     def ms_version_group(
         self, item_id: int, user_id: int | None = None,
+        row: dict | None = None,
     ) -> list[dict]:
         """单条目的多版本组成员行列表（主版本在首位）。
 
@@ -3452,7 +5048,23 @@ class Database:
         from .mediaserver.versions import group_key, order_versions
 
         item_id = int(item_id)
-        full = self._ms_fetch_full_rows([item_id], user_id=user_id)
+        # row 为调用方已取的完整行（含 series_id/season_no_fb
+        # 关联字段，如 ms_get_item_full 结果）时复用，省一次查询
+        if row is not None and int(row.get("id") or 0) == item_id:
+            if user_id is not None and "ps_position_ticks" not in row:
+                # 复用行未带播放状态时补齐，避免组内合并丢进度
+                ps = self.ms_get_playstate(int(user_id), item_id) or {}
+                row = dict(row)
+                row.update({
+                    "ps_position_ticks": int(ps.get("position_ticks") or 0),
+                    "ps_play_count": int(ps.get("play_count") or 0),
+                    "ps_played": int(ps.get("played") or 0),
+                    "ps_favorite": int(ps.get("favorite") or 0),
+                    "ps_last_played_at": ps.get("last_played_at"),
+                })
+            full = {item_id: row}
+        else:
+            full = self._ms_fetch_full_rows([item_id], user_id=user_id)
         row = full.get(item_id)
         if row is None:
             return []
@@ -3460,14 +5072,20 @@ class Database:
         member_ids = [item_id]
         if key is not None and key[0] == "ep":
             _kind, series_id, season_no, episode_no = key
+            # 以季行 parent 索引驱动：防规划器改扫全部单集
+            # （type 索引 3.8 万行）逐个探季行，单查约 200ms
             rows = self.query_all(
-                "SELECT e.id AS id FROM ms_items e "
-                "JOIN ms_items s ON s.id=e.parent_id "
+                "SELECT e.id AS id FROM ms_items s "
+                "INDEXED BY idx_ms_items_parent "
+                "CROSS JOIN ms_items e "
+                "INDEXED BY idx_ms_items_parent_type_ep "
+                "ON e.parent_id=s.id "
                 "WHERE s.parent_id=? AND e.type='episode' "
                 "AND COALESCE(e.season_no, s.season_no, 0)=? "
                 "AND e.episode_no=? "
                 "UNION "
                 "SELECT e.id AS id FROM ms_items e "
+                "INDEXED BY idx_ms_items_parent_type_ep "
                 "WHERE e.parent_id=? AND e.type='episode' "
                 "AND COALESCE(e.season_no, 0)=? AND e.episode_no=?",
                 (int(series_id), int(season_no), int(episode_no),
@@ -3484,23 +5102,38 @@ class Database:
             from .mediaserver.versions import normalized_stem
 
             _kind, library_id, stem = key
-            rows = self.query_all(
-                "SELECT id, path, source_path FROM ms_items "
-                "WHERE library_id=? AND type='movie' "
-                "AND (tmdb_id IS NULL OR tmdb_id=0)",
-                (int(library_id),))
+            # stem 最长 token 必为文件名子串：先以 LIKE 预筛，
+            # 避免对库内全部无 tmdb 电影逐行算 stem
+            tokens = [t for t in stem.split() if len(t) >= 2]
+            if tokens:
+                pattern = f"%{self._ms_escape_like(max(tokens, key=len))}%"
+                rows = self.query_all(
+                    "SELECT id, path, source_path FROM ms_items "
+                    "WHERE library_id=? AND type='movie' "
+                    "AND (tmdb_id IS NULL OR tmdb_id=0) "
+                    "AND (path LIKE ? ESCAPE '\\' "
+                    "OR source_path LIKE ? ESCAPE '\\')",
+                    (int(library_id), pattern, pattern))
+            else:
+                rows = self.query_all(
+                    "SELECT id, path, source_path FROM ms_items "
+                    "WHERE library_id=? AND type='movie' "
+                    "AND (tmdb_id IS NULL OR tmdb_id=0)",
+                    (int(library_id),))
             member_ids = sorted(
                 {int(r["id"]) for r in rows
                  if normalized_stem(r) == stem} | {item_id})
-        if len(member_ids) > 1:
-            full = self._ms_fetch_full_rows(member_ids, user_id=user_id)
+        missing = [i for i in member_ids if i not in full]
+        if missing:
+            full.update(
+                self._ms_fetch_full_rows(missing, user_id=user_id))
         members = [full[i] for i in member_ids if i in full]
         if not members:
             return []
-        media_map = (
-            self.ms_get_media_streams_batch(member_ids)
+        scores = (
+            self.ms_media_version_scores(member_ids)
             if len(members) > 1 else {})
-        ordered = order_versions(members, media_map)
+        ordered = order_versions(members, scores=scores)
         primary = ordered[0]
         if user_id is not None and len(ordered) > 1:
             primary.update(self._ms_merged_ps(ordered))
@@ -3539,14 +5172,15 @@ class Database:
         marks = ", ".join("?" for _ in clean)
         if user_id is not None:
             rows = self.query_all(
-                self._MS_ITEM_SELECT_WITH_PS
+                self._MS_ITEM_SELECT_BASE_PS
                 + f"WHERE i.parent_id IN ({marks}) AND i.type != 'person'",
                 tuple([int(user_id), *clean]))
         else:
             rows = self.query_all(
-                self._MS_ITEM_SELECT
+                self._MS_ITEM_SELECT_BASE
                 + f"WHERE i.parent_id IN ({marks}) AND i.type != 'person'",
                 tuple(clean))
+        self._ms_attach_counts(rows)
         for row in rows:
             pid = row.get("parent_id")
             if pid is not None and int(pid) in result:
@@ -3724,12 +5358,13 @@ class Database:
     ) -> list[dict]:
         if grouped:
             rows = self.query_all(
-                self._MS_ITEM_SELECT_WITH_PS
+                self._MS_ITEM_SELECT_BASE_PS
                 + "WHERE ps.user_id=? AND ps.position_ticks>0 "
                   "AND ps.played=0 AND i.type IN ('movie', 'episode') "
                   "ORDER BY ps.last_played_at DESC, ps.item_id DESC "
                   "LIMIT 10000",
                 (int(user_id), int(user_id)))
+            self._ms_attach_counts(rows)
             primaries, _vm = self.ms_group_item_rows(rows, user_id=user_id)
             resumable = [
                 p for p in primaries
@@ -3741,14 +5376,14 @@ class Database:
             page_start = max(0, int(start or 0))
             return resumable[page_start:page_start + max(1, int(limit or 12))]
         rows = self.query_all(
-            self._MS_ITEM_SELECT_WITH_PS
+            self._MS_ITEM_SELECT_BASE_PS
             + "WHERE ps.user_id=? AND ps.position_ticks>0 AND ps.played=0 "
               "AND i.type IN ('movie', 'episode') "
               "ORDER BY ps.last_played_at DESC, ps.item_id DESC "
               "LIMIT ? OFFSET ?",
             (int(user_id), int(user_id), max(1, int(limit or 12)),
              max(0, int(start or 0))))
-        return rows
+        return self._ms_attach_counts(rows)
 
     def ms_next_up(
         self, user_id: int, limit: int = 12, grouped: bool = False,
@@ -3774,11 +5409,43 @@ class Database:
             if not activity:
                 return []
             series_ids = [int(r["series_id"]) for r in activity]
+            # 先按剧取季、再按季取单集瘦身行（parent 索引驱动），
+            # 分组/挑选后仅对命中集取完整行；旧路径对全部单集
+            # 取完整行（含逐行计数子查询）。
             marks = ", ".join("?" for _ in series_ids)
-            episodes = self.query_all(
-                self._MS_ITEM_SELECT_WITH_PS
-                + f"WHERE i.type='episode' AND series.id IN ({marks})",
-                tuple([uid, *series_ids]))
+            season_rows = self.query_all(
+                "SELECT id, parent_id, season_no FROM ms_items "
+                f"WHERE parent_id IN ({marks}) AND type='season'",
+                tuple(series_ids))
+            if not season_rows:
+                return []
+            season_map = {
+                int(r["id"]): (int(r["parent_id"]), r.get("season_no"))
+                for r in season_rows}
+            season_ids = sorted(season_map)
+            episodes: list[dict] = []
+            for start in range(0, len(season_ids), 500):
+                chunk = season_ids[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                episodes.extend(self.query_all(
+                    "SELECT i.id, i.type, i.library_id, i.tmdb_id, "
+                    "i.parent_id, i.season_no, i.episode_no, i.path, "
+                    "i.source_path, i.poster_path, "
+                    "COALESCE(ps.position_ticks, 0) AS ps_position_ticks, "
+                    "COALESCE(ps.play_count, 0) AS ps_play_count, "
+                    "COALESCE(ps.played, 0) AS ps_played, "
+                    "COALESCE(ps.favorite, 0) AS ps_favorite, "
+                    "ps.last_played_at AS ps_last_played_at "
+                    "FROM ms_items i "
+                    "LEFT JOIN ms_playstate ps ON ps.item_id=i.id "
+                    "AND ps.user_id=? "
+                    f"WHERE i.parent_id IN ({marks}) "
+                    "AND i.type='episode'",
+                    tuple([uid, *chunk])))
+            for ep in episodes:
+                season = season_map.get(int(ep.get("parent_id") or 0))
+                ep["series_id"] = season[0] if season else None
+                ep["season_no_fb"] = season[1] if season else None
             primaries, _vm = self.ms_group_item_rows(
                 episodes, user_id=uid)
             activity_map = {
@@ -3802,7 +5469,24 @@ class Database:
                 key=lambda e: (
                     activity_map.get(int(e.get("series_id") or 0), ""),
                     int(e["id"])), reverse=True)
-            return picks[:max(1, int(limit or 12))]
+            picks = picks[:max(1, int(limit or 12))]
+            if not picks:
+                return []
+            full = self._ms_fetch_full_rows(
+                [int(p["id"]) for p in picks], user_id=uid)
+            result = []
+            for pick in picks:
+                row = full.get(int(pick["id"]))
+                if row is None:
+                    continue
+                # 主条目行播放状态替换为组内合并值（瘦身行已合并）
+                for field in ("ps_position_ticks", "ps_play_count",
+                              "ps_played", "ps_favorite",
+                              "ps_last_played_at"):
+                    if field in pick:
+                        row[field] = pick[field]
+                result.append(row)
+            return result
         id_rows = self.query_all(
             "WITH activity AS ("
             "SELECT s.parent_id AS series_id, "
@@ -3831,11 +5515,7 @@ class Database:
         page_ids = [int(r["id"]) for r in id_rows]
         if not page_ids:
             return []
-        marks = ", ".join("?" for _ in page_ids)
-        rows = self.query_all(
-            self._MS_ITEM_SELECT_WITH_PS + f"WHERE i.id IN ({marks})",
-            tuple([uid, *page_ids]))
-        by_id = {int(r["id"]): r for r in rows}
+        by_id = self._ms_fetch_full_rows(page_ids, user_id=uid)
         return [by_id[i] for i in page_ids if i in by_id]
 
     # -- ms_playstate ------------------------------------------------------
@@ -3843,6 +5523,29 @@ class Database:
         return self.query_one(
             "SELECT * FROM ms_playstate WHERE user_id=? AND item_id=?",
             (int(user_id), int(item_id)))
+
+    def ms_get_playstates_batch(
+        self, user_id: int, item_ids: Sequence[int]
+    ) -> dict[int, dict]:
+        """多条目播放状态一次查回：{item_id: playstate 行}。
+
+        供列表组装给未带 ps_* 字段的行（如 /Persons 人物行）
+        批量补播放状态，替代逐条 ms_get_playstate。无记录的
+        条目不在结果中（调用方按无播放状态处理）。"""
+        clean = sorted({int(i) for i in item_ids or [] if i})
+        result: dict[int, dict] = {}
+        if not clean:
+            return result
+        for start in range(0, len(clean), 500):
+            chunk = clean[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self.query_all(
+                "SELECT * FROM ms_playstate "
+                f"WHERE user_id=? AND item_id IN ({marks})",
+                (int(user_id), *chunk))
+            for row in rows:
+                result[int(row["item_id"])] = row
+        return result
 
     def ms_upsert_playstate(
         self, user_id: int, item_id: int, *,
@@ -3882,7 +5585,7 @@ class Database:
                     f"UPDATE ms_playstate SET {assignments} "
                     "WHERE user_id=? AND item_id=?",
                     (*updates.values(), user_id, item_id))
-        self._ms_bump_generation()
+        self._ms_bump_generation("playstate")
         return self.ms_get_playstate(user_id, item_id) or {
             "user_id": user_id, "item_id": item_id, "position_ticks": 0,
             "play_count": 0, "played": 0, "favorite": 0,
@@ -3923,7 +5626,9 @@ class Database:
                 "favorite": int(row.get("favorite") or 0),
             }
 
-        return dict(self._ms_count_cached("playback_stats", _compute))
+        # 播放统计依赖播放状态：按 playstate 组合代际失效
+        return dict(self._ms_count_cached(
+            "playback_stats", _compute, scope="playstate"))
 
     def ms_users_with_activity(self) -> list[dict]:
         """媒体用户列表 + 最近登录（token last_seen 最大值）与播放计数。"""
@@ -4005,16 +5710,26 @@ class Database:
 
     # -- ms_media_streams --------------------------------------------------
     @staticmethod
+    @lru_cache(maxsize=8192)
+    def _ms_parse_streams_json_cached(raw: str) -> tuple[dict, ...]:
+        """streams_json 解析缓存（原文为键，列表热路径免重复 loads）。
+
+        返回共享元组，调用方须拷贝字典后再用（见
+        _ms_parse_streams_json）。"""
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return ()
+        if isinstance(parsed, list):
+            return tuple(s for s in parsed if isinstance(s, dict))
+        return ()
+
+    @staticmethod
     def _ms_parse_streams_json(raw: Any) -> list[dict]:
         if isinstance(raw, list):
-            return [s for s in raw if isinstance(s, dict)]
-        try:
-            parsed = json.loads(str(raw or "[]"))
-        except (TypeError, ValueError):
-            return []
-        if isinstance(parsed, list):
-            return [s for s in parsed if isinstance(s, dict)]
-        return []
+            return [dict(s) for s in raw if isinstance(s, dict)]
+        return [dict(s) for s in Database._ms_parse_streams_json_cached(
+            str(raw or "[]"))]
 
     @classmethod
     def _ms_media_streams_row(cls, row: dict | None) -> dict | None:
@@ -4083,6 +5798,9 @@ class Database:
                      str((entry or {}).get("source") or ""),
                      now))
                 written += 1
+        if written:
+            # 真实流影响主版本评分（成员顺序）：失效分组结构缓存
+            self._ms_bump_generation("structure")
         return written
 
     def ms_mark_media_streams_probe_failed(
@@ -4117,6 +5835,54 @@ class Database:
                 if parsed is not None:
                     result[int(parsed["item_id"])] = parsed
         return result
+
+    def ms_media_version_scores(
+        self, item_ids: Sequence[int]
+    ) -> dict[int, tuple[int, int]]:
+        """多版本主版本评分素材：{item_id: (有真实流, 最大像素)}。
+
+        SQL JSON1 直接算像素，避免把上万条 streams_json 拉回
+        Python 逐条 json 解析（分组冷建的主要成本之一）。
+        口径与 versions.version_score 的真实流分支一致：
+        has_real 为流数组非空，pixels 为 Video 流
+        Width*Height 最大值。JSON1 不可用时回退批量解析。
+        """
+        clean = [int(i) for i in item_ids or [] if i]
+        if not clean:
+            return {}
+        result: dict[int, tuple[int, int]] = {}
+        try:
+            for start in range(0, len(clean), 500):
+                chunk = clean[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                rows = self.query_all(
+                    "SELECT item_id, "
+                    "CASE WHEN json_valid(streams_json) THEN "
+                    "(SELECT MAX(CAST(json_extract(s.value, '$.Width') "
+                    "AS INTEGER) * CAST(json_extract(s.value, "
+                    "'$.Height') AS INTEGER)) "
+                    "FROM json_each(streams_json) s "
+                    "WHERE json_extract(s.value, '$.Type')='Video') "
+                    "ELSE NULL END AS pixels, "
+                    "CASE WHEN json_valid(streams_json) "
+                    "AND json_array_length(streams_json) > 0 "
+                    "THEN 1 ELSE 0 END AS has_real "
+                    f"FROM ms_media_streams WHERE item_id IN ({marks})",
+                    tuple(chunk))
+                for row in rows:
+                    result[int(row["item_id"])] = (
+                        int(row.get("has_real") or 0),
+                        int(row.get("pixels") or 0))
+            return result
+        except Exception:
+            from .mediaserver.versions import _pixels, _real_streams
+
+            media_map = self.ms_get_media_streams_batch(clean)
+            return {
+                item_id: (
+                    1 if _real_streams(info) else 0,
+                    _pixels(_real_streams(info)))
+                for item_id, info in media_map.items()}
 
     def ms_items_missing_streams(
         self, limit: int = 50, after_id: int = 0,
