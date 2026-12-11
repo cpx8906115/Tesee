@@ -69,8 +69,8 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 - A built-in media server (port 8140) speaks the Emby protocol, so SenPlayer, Infuse, and Emby clients can connect directly without a separate Emby server. It covers authentication, libraries with multiple root paths (for example a 115 tree and a Guangya tree merged into one library), item queries, resume/next-up, images, subtitles, and direct-link 302 playback. A web poster wall with detail and playback pages is included — the home page's recently-added row aggregates episodes per series (one card per show, labelled with the latest episode) and loads more as you scroll, in a compact poster grid — and an importer migrates an existing Emby library (items, play states, intro markers, images) in one pass.
 - Scraping fills title, synopsis, year, rating, genres, poster/backdrop (stored at display sizes), and cast/crew from TMDB: top-billed cast plus directors, writers, creators, and producers. Item details expose Emby-style `People`, episodes inherit their series' people, and person pages list filmographies. Existing libraries backfill in the background.
 - Scanning and archiving run over the 115 and Guangya APIs with per-directory snapshot caches, so no FUSE mount is required: unchanged subtrees are skipped with zero requests, downloads organised into a local staging folder are rapid-uploaded automatically, and archive triggering polls the drive APIs. Scheduled incremental scans run every 6 hours by default.
-- Archive completion notifications are grouped per series/season or film and sent as a poster photo with a rich caption over Telegram, falling back to plain text if needed. Image maintenance (orphan cleanup, WebP conversion, compact size tier) and log/data cleanup live in the Settings Center.
-- The media server has a dedicated admin panel (sidebar "Media server", path `/media-server`): library root editing and one-click scans (per library or all, with live progress), cast backfill progress, playback activity (recent plays, resume), media user and API key management, and image maintenance entry points on one page. Configuration stays in the Settings Center's media-server section, with links both ways. Poster-wall and home responses carry a 30-second cache, detail queries are batched, and images use 7-day cache headers with 304 revalidation, so large libraries browse more responsively.
+- Archive completion notifications are grouped per series/season or film and sent as a poster photo with a rich caption over Telegram, falling back to plain text if needed. Image maintenance (orphan cleanup, WebP conversion, compact size tier) and log/data cleanup live in the Settings.
+- The media server has a dedicated admin panel (sidebar "Media server", path `/media-server`): library root editing and one-click scans (per library or all, with live progress), cast backfill progress, playback activity (recent plays, resume), media user and API key management, and image maintenance entry points on one page. Configuration stays in the Settings media-server section, with links both ways. Poster-wall and home responses carry a 30-second cache, detail queries are batched, and images use 7-day cache headers with 304 revalidation, so large libraries browse more responsively.
 
 ### 2.9 PT sites and additional sources
 
@@ -80,7 +80,7 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 
 ### 2.10 Themes, global search, and keyboard shortcuts
 
-The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings Center, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
+The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
 
 ## Screenshots
 
@@ -215,7 +215,7 @@ services:
 
 The current version is v1.6.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
-## 5. Configuration: the Settings Center
+## 5. Configuration: the Settings
 
 All configuration lives on one page, `/settings`, organised into eight groups. An anchor bar at the top jumps between groups, a search box filters settings by keyword, and a completion checklist shows what is still missing. Secret fields (API keys, tokens, cookies, passwords) are stored encrypted, are shown only as “set / not set”, and are left unchanged when submitted empty. One copy of each secret is shared by every module that needs it — for example, the TMDB key, the Telegram bot, and the 115 session are configured once and reused everywhere.
 
@@ -232,7 +232,7 @@ All configuration lives on one page, `/settings`, organised into eight groups. A
 
 Older bookmarks still work: legacy settings URLs redirect (HTTP 303) to the matching group above, preserving status messages.
 
-Settings can be exported and imported from the Settings Center. Exports redact secrets by default, or encrypt them with a passphrase you choose; imports validate every item, take an automatic snapshot first, and can be rolled back. Details are in the [User Guide](docs/USER_GUIDE.md#6-settings-export-import-and-rollback).
+Settings can be exported and imported from the Settings. Exports redact secrets by default, or encrypt them with a passphrase you choose; imports validate every item, take an automatic snapshot first, and can be rolled back. Details are in the [User Guide](docs/USER_GUIDE.md#6-settings-export-import-and-rollback).
 
 **Backup and restore** (Settings → System): export a `.tesee-backup` package in one click (a consistent database snapshot plus a redacted settings export and a manifest; set a backup passphrase to encrypt the whole package). Restoring takes an automatic snapshot of the current data first, and a daily automatic backup runs at 03:30 keeping the last 7 copies. Backups do not include `secret.key` — keep the data directory safe separately (see the backup chapter of the User Guide).
 
@@ -296,7 +296,7 @@ A status bar stays at the top of every page. It shows the current location (grou
 
 The dashboard leads with one system card (host load and memory, storage, container state where available, extraction progress where available, and Tesee's own runtime summary), followed by compact counters for archiving, sync, rapid transfer, subscriptions, and playback, and a merged timeline of recent archive, unlock, transfer, and playback activity.
 
-The right side of the status bar also carries the theme toggle (dark/light), the global search box, and the shortcuts entry point: search returns grouped results across subscriptions, archives, tasks, settings, and playback records, with `↑`/`↓` to select and `Enter` to jump; `g d` / `g s` / `g p` jump to the dashboard, Settings Center, and playback records, `/` focuses search, and `?` opens the shortcut help overlay (also linked in the footer).
+The right side of the status bar also carries the theme toggle (dark/light), the global search box, and the shortcuts entry point: search returns grouped results across subscriptions, archives, tasks, settings, and playback records, with `↑`/`↓` to select and `Enter` to jump; `g d` / `g s` / `g p` jump to the dashboard, Settings, and playback records, `/` focuses search, and `?` opens the shortcut help overlay (also linked in the footer).
 
 On narrow screens (phones), the sidebar becomes a drawer opened from the status bar, cards stack in a single column, tables remain readable, and touch targets stay comfortably large. The login and first-setup pages are intentionally plain: a centred card with the Tesee wordmark.
 

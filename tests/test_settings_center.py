@@ -125,7 +125,7 @@ def test_settings_center_pan_login_entries(client):
 
 def test_nav_single_settings_entry(client):
     html = client.get("/settings").text
-    assert "设置中心" in html
+    assert '<h1 class="page-title">设置</h1>' in html
     # 设置页内有分组锚点条；侧边栏不再重复挂分区锚点（瘦身，
     # 顶栏网盘状态点的 /settings#pan-accounts 深链除外）
     assert 'href="#group-common"' in html

@@ -177,7 +177,7 @@ server {
 
 ## 3. Configuration reference
 
-The Settings Center (`/settings`) groups everything into eight sections.
+The Settings (`/settings`) groups everything into eight sections.
 This chapter expands on the README table with per-group notes.
 
 ### 3.1 Account & security (`#security`)
@@ -457,7 +457,7 @@ move.
 
 ### 6.1 Exporting
 
-In the Settings Center, **Export settings** produces a JSON document
+In the Settings, **Export settings** produces a JSON document
 (`tesee-settings-export` format):
 
 - **Default (redacted):** secret values are replaced with
@@ -489,7 +489,7 @@ the settings themselves — for a full move, back up the data directory.
 - **Rollback** restores the most recent snapshot (taken before the last
   import or rollback). Rolling back first snapshots the current state,
   so a rollback can itself be undone.
-- **Change audit:** the Settings Center records who/what changed each
+- **Change audit:** the Settings page records who/what changed each
   setting and when. Secret changes are recorded only as “set” or
   “unset”, never with values.
 - Snapshots live in the database and are covered by data-directory
@@ -693,7 +693,7 @@ configuration issues.
 | Health check | `GET /healthz` on 8120 |
 | Built-in media server | `http://localhost:8140` |
 | First setup | `/setup` (redirected automatically on first visit) |
-| Settings Center | `/settings` with anchors `#security`, `#pan-accounts`, `#media`, `#downloader`, `#notify`, `#playback`, `#subs`, `#system` |
+| Settings | `/settings` with anchors `#security`, `#pan-accounts`, `#media`, `#downloader`, `#notify`, `#playback`, `#subs`, `#system` |
 | Data directory (container) | `/data` (set by `MYMEDIA_DATA_DIR`) |
 | Data directory (Compose default) | `./data` |
 | Scheduler startup delay | 30 seconds (`TESEE_STARTUP_DELAY_SEC` to adjust) |

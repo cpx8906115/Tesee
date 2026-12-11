@@ -136,7 +136,7 @@ server {
 
 ## 3. 配置参考
 
-设置中心（`/settings`）把全部配置分为八组。本章在 README 表格基础上补充逐组说明。
+设置（`/settings`）把全部配置分为八组。本章在 README 表格基础上补充逐组说明。
 
 ### 3.1 账户与安全（`#security`）
 
@@ -310,7 +310,7 @@ curl http://localhost:8120/healthz
 
 ### 6.1 导出
 
-在设置中心，**导出设置**生成 JSON 文档（`tesee-settings-export` 格式）：
+在设置，**导出设置**生成 JSON 文档（`tesee-settings-export` 格式）：
 
 - **默认（脱敏）：** 密钥值替换为 `__REDACTED__`。可安全存储或分享求助；导入它不会改变密钥。
 - **口令加密：** 密钥用导出时输入的口令加密。拿到文件的人仍需要口令。选强且唯一的口令，并与文件分开存放。
@@ -327,7 +327,7 @@ curl http://localhost:8120/healthz
 ### 6.3 回滚与审计
 
 - **回滚**恢复最近一次快照（上次导入或回滚前所拍）。回滚前会先快照当前状态，因此回滚本身也可撤销。
-- **变更审计：** 设置中心记录每项设置由谁/什么修改、何时修改。密钥变更只记「已设置/未设置」，永不记录值。
+- **变更审计：** 设置记录每项设置由谁/什么修改、何时修改。密钥变更只记「已设置/未设置」，永不记录值。
 - 快照存于数据库，随数据目录备份一并保护。
 
 推荐做法：大改配置前先导出（脱敏），把导出与备份放在一起；快速撤销用快照回滚。
@@ -445,7 +445,7 @@ Tesee 对应用、HTTP 客户端与 Web 服务器日志做脱敏：敏感查询�
 | 健康检查 | 8120 上的 `GET /healthz` |
 | 自建媒体服务端 | `http://localhost:8140` |
 | 首次设置 | `/setup`（首次访问自动重定向） |
-| 设置中心 | `/settings`，锚点 `#security`、`#pan-accounts`、`#media`、`#downloader`、`#notify`、`#playback`、`#subs`、`#system` |
+| 设置 | `/settings`，锚点 `#security`、`#pan-accounts`、`#media`、`#downloader`、`#notify`、`#playback`、`#subs`、`#system` |
 | 数据目录（容器内） | `/data`（由 `MYMEDIA_DATA_DIR` 设定） |
 | 数据目录（Compose 默认） | `./data` |
 | 调度启动延迟 | 30 秒（`TESEE_STARTUP_DELAY_SEC` 可调） |

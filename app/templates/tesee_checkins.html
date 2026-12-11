@@ -118,7 +118,7 @@
   </div>
   <p class="muted">每日自动签到{% if pt_checkin_enabled %}已开启{% else %}已关闭{% endif %}，站点管理在<a href="/pt/settings">PT 站点设置</a>。</p>
   {% else %}
-  {{ empty_state("暂无 PT 站点", "在设置中心添加 PT 站点后，这里会显示每站的签到状态。", icon="check", small=true) }}
+  {{ empty_state("暂无 PT 站点", "在设置添加 PT 站点后，这里会显示每站的签到状态。", icon="check", small=true) }}
   {% endif %}
 </div>
 

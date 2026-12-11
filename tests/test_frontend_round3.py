@@ -152,7 +152,7 @@ def test_keyboard_shortcuts(tmp_path):
     html = client.get("/").text
     assert 'id="shortcuts-overlay"' in html and 'role="dialog"' in html
     assert 'id="shortcuts-open"' in html and 'id="shortcuts-close"' in html
-    for text in ("仪表盘", "设置中心", "播放记录", "聚焦全局搜索",
+    for text in ("仪表盘", "设置", "播放记录", "聚焦全局搜索",
                  "打开 / 关闭本说明", "选择搜索结果", "打开选中的搜索结果",
                  "关闭搜索结果"):
         assert text in html, text

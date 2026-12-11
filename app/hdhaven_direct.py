@@ -346,7 +346,7 @@ class HDHavenDirectService:
                       source: str = SOURCE, notify: bool = True) -> DirectResult:
         title_hint = target.title_hint or ""
         if self.hdhaven is None:
-            msg = "HDHaven 未配置，请先在设置中心绑定 HDHaven"
+            msg = "HDHaven 未配置，请先在设置页绑定 HDHaven"
             self._record_transfer(target.pan_pref or "hdhaven", target.raw[:300],
                                   "failed", msg, f"hdhaven slug={target.slug} tmdb={target.tmdb_id}")
             return DirectResult("failed", msg, title=title_hint, slug=target.slug)

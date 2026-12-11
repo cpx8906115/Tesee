@@ -31,7 +31,7 @@
   {% elif q %}
   {{ empty_state("没有匹配的条目", "换个关键词试试，或清除搜索查看全部条目。", action_href="/media/libraries/" ~ library.id, action_label="查看全部", icon="film") }}
   {% else %}
-  {{ empty_state("本库暂无条目", "在设置中心对本库点「立即扫描」后，条目会显示在这里。", action_href="/settings#media-server", action_label="去扫描", icon="film") }}
+  {{ empty_state("本库暂无条目", "在设置对本库点「立即扫描」后，条目会显示在这里。", action_href="/settings#media-server", action_label="去扫描", icon="film") }}
   {% endif %}
 </div>
 <script>

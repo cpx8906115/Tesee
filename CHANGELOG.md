@@ -53,6 +53,8 @@ Tesee 的重要变更记录于此文件。格式遵循
   ~0.3–0.9s via local library annotation and cache-first rendering.
   Cold playback start improved to ~1.3s on both drives. About 300
   lines of dead code were removed.
+- **Sidebar settings entry renamed.** The lone "Settings Center" item under the Settings group is now simply "Settings", and the page title matches.
+- **侧栏设置入口改名。** 「设置」组下唯一的「设置中心」一项改为「设置」，页面标题同步。
 - **媒体首页速度与版式。** 海报墙首页从约 23.5 秒降到热请求
   约 12 毫秒（分组查询优化+代际缓存）。「最近添加」按剧聚合
   ——一部剧一张卡并标注最新集——下滑无限加载；海报网格更紧凑

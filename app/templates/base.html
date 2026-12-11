@@ -66,7 +66,7 @@
   ("/media/items", "媒体", "条目详情"),
   ("/media/play", "媒体", "播放"),
   ("/media", "媒体", "媒体库"),
-  ("/settings", "设置", "设置中心"),
+  ("/settings", "设置", "设置"),
 ] %}
 {% set crumb = namespace(group="概览", label="仪表盘") %}
 {% for prefix, group, label in crumbs %}
@@ -156,7 +156,7 @@
       <div class="nav-group-block" data-nav-group="settings">
       <button type="button" class="nav-group nav-group-toggle" data-nav-toggle="settings" aria-expanded="true" aria-controls="nav-items-settings"><span class="nav-group-label">设置</span>{{ dot("drives", "网盘账号") }}<span class="nav-chevron" aria-hidden="true"></span></button>
       <div class="nav-group-items" id="nav-items-settings">
-      <a href="/settings" title="设置中心" class="{% if current_path == '/settings' %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg></span><span class="nav-label">设置中心</span></a>
+      <a href="/settings" title="设置" class="{% if current_path == '/settings' %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg></span><span class="nav-label">设置</span></a>
     
       </div>
       </div>
@@ -226,7 +226,7 @@
     </div>
     <dl class="shortcuts-list">
       <div class="shortcuts-row"><dt><kbd>g</kbd><kbd>d</kbd></dt><dd>仪表盘</dd></div>
-      <div class="shortcuts-row"><dt><kbd>g</kbd><kbd>s</kbd></dt><dd>设置中心</dd></div>
+      <div class="shortcuts-row"><dt><kbd>g</kbd><kbd>s</kbd></dt><dd>设置</dd></div>
       <div class="shortcuts-row"><dt><kbd>g</kbd><kbd>p</kbd></dt><dd>播放记录</dd></div>
       <div class="shortcuts-row"><dt><kbd>/</kbd></dt><dd>聚焦全局搜索</dd></div>
       <div class="shortcuts-row"><dt><kbd>?</kbd></dt><dd>打开 / 关闭本说明</dd></div>

@@ -58,7 +58,7 @@ and notification helpers.
 | Area | Responsibility |
 |---|---|
 | Web shell (`app/main.py`, templates, static assets) | Application startup, authentication guard, page rendering, the shared layout (sidebar, status bar), error pages, and the health endpoint. |
-| Settings (`app/config.py`, `app/settings_center.py`) | The settings store (plain and encrypted values), the six-group Settings Center (advanced options folded), validation, export/import with snapshots and rollback, and the change-audit trail. |
+| Settings (`app/config.py`, `app/settings_center.py`) | The settings store (plain and encrypted values), the six-group Settings (advanced options folded), validation, export/import with snapshots and rollback, and the change-audit trail. |
 | Archiving (`app/parser.py`, `app/tmdb.py`, `app/ai.py`, `app/recognize.py`, `app/archiver.py`, `app/watcher.py`) | Filename parsing, TMDB matching, optional AI parsing, the recognition pipeline, target-path generation and file moves, STRM generation, directory watching, and per-file history. |
 | STRM sync (`app/syncer.py`) | Recursive media scans, STRM mirroring and reuse, metadata copying, orphan detection, run records, and scheduling (manual, interval, archive-triggered). |
 | 115 rapid transfer (`app/rapid.py`, `app/clients/`, hashing and code helpers) | QR login session, streaming hash computation, rapid-upload checks, chunked-upload fallback, rapid-code import/export, recycle-bin and empty-folder cleanup. |

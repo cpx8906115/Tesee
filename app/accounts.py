@@ -2,7 +2,7 @@
 
 约定：
 - 本模块只读 settings 中已保存的登录态与最近验证记录，绝不发网络请求
-  （状态接口须快）；真实探活在设置中心网盘分组的「测试连接」动作里完成，
+  （状态接口须快）；真实探活在设置页网盘分组的「测试连接」动作里完成，
   探活结果回写 ``p115_check_ok/p115_check_at``、``guangya_verified_at``、
   ``p123_verified_at`` 后在此统一呈现；
 - 账号管理入口已统一到设置中心 ``/settings#pan-accounts``；``/accounts``
@@ -94,7 +94,7 @@ def _guangya_status(settings: Any, now_ts: float) -> dict[str, Any]:
     if not access and not refresh:
         return {**base, "configured": False, "ok": False,
                 "state": "logged_out", "state_label": "未登录", "level": "warn",
-                "message": "光鸭未登录（设置中心网盘分组短信/扫码登录）"}
+                "message": "光鸭未登录（设置页网盘分组短信/扫码登录）"}
     if access and expires_at and expires_at <= now_ts and not refresh:
         return {**base, "configured": True, "ok": False,
                 "state": "expired", "state_label": "登录已失效", "level": "error",
@@ -117,7 +117,7 @@ def _p123_status(settings: Any) -> dict[str, Any]:
     if not token and not (username and password_set):
         return {**base, "configured": False, "ok": False,
                 "state": "logged_out", "state_label": "未登录", "level": "warn",
-                "message": "123 未登录（设置中心网盘分组扫码/短信/密码登录）"}
+                "message": "123 未登录（设置页网盘分组扫码/短信/密码登录）"}
     return {**base, "configured": True, "ok": True,
             "state": "logged_in", "state_label": "已登录", "level": "ok",
             "message": "123 登录态已保存"}
@@ -146,7 +146,7 @@ def drives_level(statuses: dict[str, dict[str, Any]]) -> str:
 # ---------------------------------------------------------------------------
 # /accounts 旧入口：设置中心重构后统一跳转 /settings#pan-accounts。
 # 本模块保留 drive_account_statuses / drives_level 供设置中心与状态接口复用；
-# accounts.html 模板保留但不再渲染（旧链接经此跳转进入设置中心网盘分组）。
+# accounts.html 模板保留但不再渲染（旧链接经此跳转进入设置页网盘分组）。
 # ---------------------------------------------------------------------------
 
 @router.get("/accounts")
