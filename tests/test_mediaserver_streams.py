@@ -323,12 +323,16 @@ def test_import_media_streams(ms_db, tmp_path):
 
 # -- 回填与懒探测 --------------------------------------------------------------
 
-def test_backfill_probes_missing_and_skips_done(ms_runtime):
+def test_backfill_probes_missing_and_skips_done(ms_runtime, monkeypatch):
     db = ms_runtime.db
     item_id = _add_movie(db)
     done_id = _add_movie(db, "已探测")
     db.ms_set_media_streams(done_id, REAL_STREAMS, source="emby")
     ms_runtime.media_probe_backfill_interval_sec = 0
+    # CI 环境可能没有 ffprobe 二进制、负载也不可控：探测已 mock，
+    # 固定 ffprobe_path 与负载读数，避免环境门控把本轮整轮跳过
+    ms_runtime.ffprobe_path = "/usr/bin/ffprobe"
+    monkeypatch.setattr("app.mediaserver.runtime._loadavg1", lambda: 0.0)
 
     async def fake_ffprobe_media(target):
         return {"streams": REAL_STREAMS, "size_bytes": 999,
