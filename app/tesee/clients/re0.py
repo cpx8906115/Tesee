@@ -1364,8 +1364,17 @@ class Re0Client:
             # /resources 的 query 参数是加密载荷（2026-12-11 线上
             # 探针：明文 q/keyword/title 均被以「缺少查询参数」拒绝，
             # query=明文报解密失败，加密载荷可通过解密层）。
-            # 加密变体排最前；精度由 search_candidates 的 tmdb
-            # 不符丢弃兜底。
+            # 第四轮深挖结论（2026-12-11）：解密层之后上游 handler
+            # 对一切载荷恒返回 500 INTERNAL_ERROR——keyword/q/
+            # title/search/name、media_id/movie_id/tmdb_id（int 与
+            # str）、media_type/type、字符串分页、空对象、JSON
+            # 数组/字符串、query-string 明文全部同一 500；网页端
+            # 浏览器从不调用该接口（关键词搜索走 Server Action
+            # searchTmdb，详情页资源服务端渲染，WASM 无 query
+            # 加密导出），无网页载荷可对齐。属上游故障，载荷保持
+            # 现状待上游修复后自动恢复；失败由 search_candidates
+            # 降级为无候选。加密变体排最前；精度由
+            # search_candidates 的 tmdb 不符丢弃兜底。
             if not self._has_auth_cookie():
                 await self.login()
             session = await self._ensure_session()
@@ -1590,7 +1599,19 @@ class Re0Client:
                         raise
                     items = []
         elif title:
-            items = await self._resources_items(query=title, media_type=media_type)
+            try:
+                items = await self._resources_items(query=title, media_type=media_type)
+            except ClientError as exc:
+                # /resources 加密 query 通道上游当前恒 500
+                # INTERNAL_ERROR（2026-12-11 探针矩阵：解密层已过，
+                # keyword/q/title/search/media_id/空对象/非 JSON 明文
+                # 全部同一 500，属上游 handler 故障，见
+                # _resources_items 注释）。与 tmdb 分支一致降级为
+                # 无候选，避免每轮订阅检查重复报错；auth/manual
+                # 仍上抛。
+                if exc.kind not in ("invalid", "network"):
+                    raise
+                items = []
         candidates: list[ResourceCandidate] = []
         seen: set[str] = set()
         query_norm = self._title_norm(title)
@@ -1860,23 +1881,27 @@ class Re0Client:
             before = _to_int((await self.profile(fresh=True)).get("points"), 0)
         except ClientError:
             before = None
+        # 「已签到」类文案判定：影巢实际返回「你已经签到过了，明天再来吧」，
+        # 不含连写的「已签到」，须覆盖已经签到/签到过了等变体（2026-12-11 实测）。
+        already_markers = ("已签到", "已经签到", "签到过了", "重复签到", "今日已签")
         try:
             data = await self._request("POST", _CHECKIN_PATH, json_body={})
         except ClientError as exc:
-            if "已签到" in exc.message:
+            if any(marker in exc.message for marker in already_markers):
                 total = before
                 try:
                     total = _to_int((await self.profile(fresh=True)).get("points"), 0)
                 except ClientError:
                     pass
-                return {"points": 0, "message": exc.message, "total": total, "already": True}
+                return {"ok": True, "points": 0, "message": "今日已签到",
+                        "total": total, "already": True}
             raise
         if not isinstance(data, dict):
             data = {}
         message = str(_first(data, "message", "description", "msg", default="") or "")
         already = _to_bool(_find_value(data, ("already_checked_in", "already",
                                               "already_checkin", "checked_in_today")))
-        if "已签到" in message:
+        if any(marker in message for marker in already_markers):
             already = True
         after: int | None = None
         try:
@@ -1902,6 +1927,9 @@ class Re0Client:
             total = _to_int(total_val, 0)
         if total is None and points_field is not None and _to_int(points_field, 0) > 100:
             total = _to_int(points_field, 0)
-        if not message:
-            message = "今日已签到" if already else f"签到成功 +{awarded} 积分"
-        return {"points": awarded, "message": message, "total": total, "already": already}
+        if already:
+            message = "今日已签到"
+        elif not message:
+            message = f"签到成功 +{awarded} 积分"
+        return {"ok": True, "points": awarded, "message": message,
+                "total": total, "already": already}

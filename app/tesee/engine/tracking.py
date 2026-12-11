@@ -191,6 +191,9 @@ def candidate_title_trusted(sub: Any, candidate: Any) -> tuple[bool, str]:
     - 候选 TMDB id 与订阅一致（不一致则硬判异名）；
     - 归一化标题包含关系或二元组相似度 ≥0.4；
     - 相似度 ≥0.25 且年份一致（别名/英文名资源的宽松通道）。
+    硬否决（优先于相似度放行）：候选标题年份与订阅年份不一致、
+    订阅带续作序号而候选标题无此序号——包含式相似度会把
+    《复仇者联盟》误判为《复仇者联盟5》的同名资源（实测误解锁）。
     订阅无标题时无法判定，放行。
     """
     sub_title = str(_g(sub, "title", default="") or "").strip()
@@ -206,6 +209,36 @@ def candidate_title_trusted(sub: Any, candidate: Any) -> tuple[bool, str]:
         if cand_tmdb == sub_tmdb:
             return True, "TMDB id 一致"
         return False, f"TMDB id 不一致（候选 {cand_tmdb} ≠ 订阅 {sub_tmdb}），疑似异名资源"
+    # 硬否决 1：标题年份不一致（只看候选标题本身的年份，
+    # 原始文本里的年份可能是简介噪声，不参与硬否决）
+    sub_year = str(_g(sub, "year", default="") or "").strip()[:4]
+    cand_title_text = str(_g(candidate, "title", default="") or "")
+    cand_year_field = str(_g(candidate, "year", default="") or "").strip()[:4]
+    year_match = re.search(r"(19|20)\d{2}", cand_title_text)
+    cand_title_year = year_match.group(0) if year_match else cand_year_field
+    if sub_year and cand_title_year and sub_year != cand_title_year:
+        return False, (
+            f"年份不一致（候选 {cand_title_year} ≠ 订阅 {sub_year}），"
+            "疑似异名/异年资源")
+    # 硬否决 2：订阅标题带续作序号（如「复仇者联盟5」）而候选
+    # 标题归一化后不含该序号（无序号的前作/同名短标题不是续作）
+    sub_norm = normalize_title(sub_title)
+    sequel = re.search(r"(\d{1,2})$", sub_norm)
+    if sequel and len(sub_norm) > len(sequel.group(1)):
+        cand_norm = normalize_title(cand_title_text)
+        num = sequel.group(1)
+        # 剧集「第X季/S0X」写法在归一化时会被噪声规则吃掉序号，
+        # 原标题带对应季号标记（阿拉伯或中文数字）时视为含序号
+        cn = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
+              "6": "六", "7": "七", "8": "八", "9": "九", "10": "十"}
+        num_alt = num + (f"|{cn[num]}" if num in cn else "")
+        season_marker = bool(re.search(
+            rf"第\s*(?:{num_alt})\s*季|s0?{num}\b",
+            cand_title_text, re.IGNORECASE))
+        if cand_norm and num not in cand_norm and not season_marker:
+            return False, (
+                f"续作序号不一致（订阅含序号 {num}、"
+                "候选标题无此序号），疑似前作/异名资源")
     best = 0.0
     for text in _candidate_title_texts(candidate):
         best = max(best, title_similarity(sub_title, text))

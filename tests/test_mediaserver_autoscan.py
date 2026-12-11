@@ -108,14 +108,14 @@ def emby_auto(ms_runtime, fake_scanner, tmp_path):
     tv_lib = ms_runtime.db.ms_create_library({
         "name": "剧集", "path": str(tv_root), "lib_type": "tvshows"})
     admin = ms_runtime.db.ms_create_user({
-        "name": "alice", "password": PASSWORD, "is_admin": 1})
+        "name": "davide", "password": PASSWORD, "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime, fake_scanner, movie_lib, tv_lib, admin
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "alice", "Pw": PASSWORD})
+                       json={"Username": "davide", "Pw": PASSWORD})
     assert resp.status_code == 200, resp.text
     return resp.json()["AccessToken"]
 

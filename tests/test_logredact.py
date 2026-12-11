@@ -95,15 +95,15 @@ def test_redact_query_secret_variants():
 
 
 def test_redact_url_userinfo_password():
-    out = redact_text("connect https://alice:p4ssw0rd-secret@example.com:9090/path ok")
+    out = redact_text("connect https://davide:p4ssw0rd-secret@example.com:9090/path ok")
     assert "p4ssw0rd-secret" not in out
-    assert "https://alice:***@example.com:9090/path" in out
+    assert "https://davide:***@example.com:9090/path" in out
 
 
 def test_redact_json_and_dict_forms():
-    out = redact_text('{"password": "hunter2-secret", "user": "alice"}')
+    out = redact_text('{"password": "hunter2-secret", "user": "davide"}')
     assert "hunter2-secret" not in out
-    assert '"password": "***"' in out and '"user": "alice"' in out
+    assert '"password": "***"' in out and '"user": "davide"' in out
     out2 = redact_text("{'access_token': 'at-secret-2', 'ok': True}")
     assert "at-secret-2" not in out2
     assert "'access_token': '***'" in out2
@@ -226,9 +226,9 @@ def test_install_log_redaction_idempotent():
 EXPECTED_INDEXES = {
     "idx_history_task_created": ("history", ("task_id", "created")),
     "idx_history_status_created": ("history", ("status", "created")),
-    "idx_redia_play_item_created": ("redia_play_records", ("item_id", "created")),
-    "idx_redia_play_created_result": ("redia_play_records", ("created", "result")),
-    "idx_redia_url_cache_expires": ("redia_url_cache", ("expires_at",)),
+    "idx_play_records_item_created": ("play_records", ("item_id", "created")),
+    "idx_play_records_created_result": ("play_records", ("created", "result")),
+    "idx_url_cache_expires": ("url_cache", ("expires_at",)),
     "idx_tesee_unlock_status_ts": ("tesee_unlock_log", ("status", "ts")),
     "idx_tesee_unlock_slug_status": ("tesee_unlock_log", ("slug", "status", "sub_id")),
     "idx_tesee_transfers_status_ts": ("tesee_transfers", ("status", "ts")),
@@ -251,7 +251,7 @@ EXPECTED_INDEXES = {
     "idx_mp_download_status_created": ("mp_download_archive_log", ("status", "created")),
     # 复核前已存在、本次保留的索引
     "idx_history_created": ("history", ("created",)),
-    "idx_redia_play_created": ("redia_play_records", ("created",)),
+    "idx_play_records_created": ("play_records", ("created",)),
     "idx_tesee_unlock_ts": ("tesee_unlock_log", ("ts",)),
     "idx_tesee_transfers_ts": ("tesee_transfers", ("ts",)),
 }

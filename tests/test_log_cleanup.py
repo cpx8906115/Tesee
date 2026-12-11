@@ -50,12 +50,12 @@ def _seed(db):
     db.execute(
         "INSERT INTO mp_discover_cache(cache_key, expires_at) "
         "VALUES ('new', ?)", (_iso(-1),))
-    # redia 直链缓存：过期删
-    db.redia_cache_set("k-old", "p115", "/a", "http://x", "ua", 60)
-    db.execute("UPDATE redia_url_cache SET expires_at=? WHERE cache_key='k-old'",
+    # 直链缓存：过期删
+    db.url_cache_set("k-old", "p115", "/a", "http://x", "ua", 60)
+    db.execute("UPDATE url_cache SET expires_at=? WHERE cache_key='k-old'",
                (NOW - 10,))
-    db.redia_cache_set("k-new", "p115", "/b", "http://y", "ua", 3600)
-    db.execute("UPDATE redia_url_cache SET expires_at=? WHERE cache_key='k-new'",
+    db.url_cache_set("k-new", "p115", "/b", "http://y", "ua", 3600)
+    db.execute("UPDATE url_cache SET expires_at=? WHERE cache_key='k-new'",
                (NOW + 3600,))
 
 
@@ -68,7 +68,7 @@ def test_inventory_preview_counts(ms_db, ms_settings, tmp_path):
     assert items["transfers"]["count"] == 1
     assert items["staging"]["count"] == 1  # pending 不计
     assert items["discover_cache"]["count"] == 1
-    assert items["redia_cache"]["count"] == 1
+    assert items["url_cache"]["count"] == 1
     assert items["log_files"]["bytes"] == 100
 
 
@@ -81,7 +81,7 @@ def test_run_cleanup_all(ms_db, ms_settings, tmp_path):
     assert results["transfers"]["deleted"] == 1
     assert results["staging"]["deleted"] == 1
     assert results["discover_cache"]["deleted"] == 1
-    assert results["redia_cache"]["deleted"] == 1
+    assert results["url_cache"]["deleted"] == 1
     assert results["log_files"]["bytes"] == 100
     assert log.stat().st_size == 0
     left = ms_db.query_all("SELECT file_name FROM history ORDER BY id")

@@ -322,7 +322,9 @@ def _result_ok(result: Any) -> bool:
     if ok is not None:
         return bool(ok)
     status = str(_g(result, "status", default="") or "").lower()
-    return status in ("ok", "success", "done")
+    # 离线/云添加类接口以 created/accepted 表示任务已受理，
+    # 与 115 offline_add 的 ok=True 同义（落盘由归档轮询核实）
+    return status in ("ok", "success", "done", "created", "accepted", "queued")
 
 
 def _result_message(result: Any, default: str = "") -> str:
@@ -766,7 +768,12 @@ class TransferEngine:
                 result = await self._call_transfer_share(client, link, dest_dir)
         except Exception as exc:
             kind = classify_error(exc)
-            return False, transfer_status(kind), str(getattr(exc, "message", "") or exc)[:300]
+            msg = str(getattr(exc, "message", "") or exc)[:300]
+            if kind == "not_implemented":
+                # 接口未实现重试无意义：置 needs_manual 终态，
+                # 避免 failed 词表下自动重试队列反复空转
+                return False, "needs_manual", msg
+            return False, transfer_status(kind), msg
         if _result_ok(result):
             detail = _result_message(result, "转存成功")
             status = str(_g(result, "status", default="ok") or "ok").lower()

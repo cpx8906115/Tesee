@@ -269,7 +269,7 @@ configuration.
 - **Transfer retries:** maximum attempts and backoff base. Retries
   reuse the original unlock.
 - **Radar channels:** channel identifiers to watch for new resources.
-- **Check-in:** switch and daily time for sources that support it.
+- **Check-in:** switch for sources that support it. Daily times are set on the Check-ins page itself (cloud-drive sources default 06:30, PT sites 07:30), each with a next-run readout.
 - **Intervals:** subscription polling and radar periods.
 
 ### 3.8 System (`#system`)
@@ -367,7 +367,7 @@ configuration.
 1. **Add a PT site**: Subscriptions → PT → Site settings. Enter the site name, base URL and cookie (copied from your logged-in browser; stored encrypted) and use *Test connection* to verify. Site domains are yours to configure; Tesee ships with none baked in.
 2. **Search and download**: PT → Search runs all enabled sites in parallel (free-first ranking). *Download* pushes the torrent to qBittorrent under the `tesee` category; completed downloads enter the archive pipeline. A slow or failing site only affects its own results.
 3. **PT subscriptions**: create one under PT → Subscriptions. Tesee computes missing episodes from the local library and TMDB totals and picks torrents automatically (free bonus, minimum seeders and per-run caps live in Site settings).
-4. **Daily check-in**: PT sites, 115, RE0 and the existing sources are managed together under Subscriptions → Check-ins; runs are automatic and only failures notify over Telegram. Each source also has a manual button.
+4. **Daily check-in**: PT sites, 115, RE0 and the existing sources are managed together under Subscriptions → Check-ins; runs are automatic and only failures notify over Telegram. "Already checked in" counts as success, a source is not retried after a same-day success (genuine failures retry at most 3 times a day), and each source also has a manual button. Set the daily times on this page: cloud-drive sources (default 06:30) and PT sites (default 07:30) have separate controls showing the next run.
 5. **RE0**: bind your RE0 account in subscription settings to enable it as a fourth subscription source with the same unlock gating and points ledger; RE0 links sent to the Telegram bot or the web transfer page transfer directly.
 
 ### 4.9 License status (built-in community license, from v1.6.0)

@@ -25,6 +25,8 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from ..config import (effective_checkin_hhmm, effective_pt_checkin_hhmm,
+                      format_checkin_hhmm, format_pt_checkin_hhmm, parse_hhmm)
 from . import models
 
 logger = logging.getLogger("mymedia.tesee.web")
@@ -1349,12 +1351,22 @@ async def checkins_page(request: Request):
     today = date.today().isoformat()
     checkins = [c.to_dict() for c in models.list_checkins(db, limit=100)]
     today_rows = [c for c in checkins if str(c.get("day") or "")[:10] == today]
-    p115_today = next((c for c in today_rows if c.get("site") == "p115"), None)
-    re0_today = next((c for c in today_rows if c.get("site") == "re0"), None)
-    today_rows = [c for c in today_rows if c.get("site") not in ("p115", "re0")]
+    # 今日区每站只一张状态卡：取当日最新一条记录合并展示，
+    # 全部记录在下方「签到记录」区，不与状态卡混排重复
+    today_by_site: dict[str, dict] = {}
+    for row in today_rows:
+        site_key = str(row.get("site") or "")
+        if not site_key:
+            continue
+        current = today_by_site.get(site_key)
+        # list_checkins 按 id 倒序：默认取最新一条；当日有成功记录时以成功为准
+        if current is None or (row.get("ok") and not current.get("ok")):
+            today_by_site[site_key] = row
+    p115_today = today_by_site.get("p115")
+    re0_today = today_by_site.get("re0")
     task = models.get_task(db, "checkin")
     settings = _settings(request)
-    checkin_time = f"{_sget_int(settings, 'checkin_hour', 6):02d}:{_sget_int(settings, 'checkin_minute', 13):02d}"
+    checkin_time = format_checkin_hhmm(settings)
     pt_sites: list[dict] = []
     try:
         from app.pt import models as pt_models
@@ -1369,7 +1381,54 @@ async def checkins_page(request: Request):
     except Exception:
         logging.getLogger(__name__).exception("PT 签到状态读取失败")
         pt_sites = []
+    # 云盘四站状态卡（每站一张）：徽标/积分/文案合并自当日最新结果
+    re0_bound = bool(_sget(settings, "re0_username", "")
+                     and _sget_secret(settings, "re0_password"))
+    cloud_sites = []
+    for site_key, label in (("jying", "聚影"), ("hdhaven", "HDHaven"),
+                            ("re0", "影巢"), ("p115", "115")):
+        row = today_by_site.get(site_key)
+        badge, badge_cls = "今日未签到", "pill-muted"
+        hint, hint_href, can_run = "", "", True
+        if site_key == "p115" and not _sget_bool(settings, "p115_checkin_enabled", True):
+            badge, can_run = "已关闭", False
+            hint, hint_href = "在追更设置开启", "/tesee/subs/settings"
+        elif site_key == "re0" and not re0_bound:
+            badge, can_run = "未绑定", False
+            hint, hint_href = "在追更设置绑定影巢账号", "/tesee/subs/settings#re0"
+        elif site_key == "re0" and not _sget_bool(settings, "re0_checkin_enabled", True):
+            badge, can_run = "已关闭", False
+            hint, hint_href = "在追更设置开启", "/tesee/subs/settings#re0"
+        elif row and row.get("ok"):
+            badge, badge_cls = "今日已签到", "pill-ok"
+        elif row and "登录" in str(row.get("message") or ""):
+            badge, badge_cls = "登录失效", "pill-err"
+        elif row:
+            badge, badge_cls = "签到失败", "pill-err"
+        run_action = {"p115": "/tesee/checkins/p115",
+                      "re0": "/tesee/checkins/re0"}.get(
+                          site_key, f"/tesee/checkins/site/{site_key}")
+        cloud_sites.append({
+            "site": site_key, "label": label, "today": row,
+            "badge": badge, "badge_cls": badge_cls,
+            "hint": hint, "hint_href": hint_href,
+            "can_run": can_run, "run_action": run_action,
+            "points_unit": "枫叶" if site_key == "p115" else "积分",
+            "total_label": "余额" if site_key == "p115" else "总积分",
+        })
+    def _next_daily(hhmm: tuple[int, int]) -> str:
+        from datetime import datetime, timedelta
+
+        now = datetime.now()
+        nxt = now.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        return nxt.strftime("%Y-%m-%d %H:%M:%S")
+
     return _render(request, "tesee_checkins.html", checkins=checkins,
+                   cloud_sites=cloud_sites,
+                   checkin_next_run=_next_daily(effective_checkin_hhmm(settings)),
+                   pt_next_run=_next_daily(effective_pt_checkin_hhmm(settings)),
                    today_rows=today_rows, task=task.to_dict() if task else None,
                    checkin_time=checkin_time,
                    checkin_enabled=_sget_bool(settings, "checkin_enabled", True),
@@ -1380,7 +1439,42 @@ async def checkins_page(request: Request):
                    re0_bound=bool(_sget(settings, "re0_username", "") and _sget_secret(settings, "re0_password")),
                    site_labels={"jying": "聚影", "hdhaven": "HDHaven", "re0": "影巢", "p115": "115"},
                    pt_sites=pt_sites,
+                   pt_checkin_time=format_pt_checkin_hhmm(settings),
+                   pt_task=(lambda t: t.to_dict() if t else None)(
+                       models.get_task(db, "pt_checkin")),
                    pt_checkin_enabled=_sget_bool(settings, "pt_checkin_enabled", True))
+
+
+@router.post("/checkins/checkin-time")
+async def checkins_save_checkin_time(request: Request):
+    """签到页保存云盘源每日签到时间（checkin_time）；调度 30 秒内感知。"""
+    form = await request.form()
+    settings = _settings(request)
+    parsed = parse_hhmm(str(form.get("checkin_time") or "").strip())
+    if parsed is None:
+        return _redirect("/tesee/checkins", err="签到时间格式应为 HH:MM（00:00–23:59）")
+    hh, mm = parsed
+    _sset(settings, "checkin_hour", str(hh))
+    _sset(settings, "checkin_minute", str(mm))
+    _sset(settings, "checkin_time", f"{hh:02d}:{mm:02d}")
+    _log_event(request, "INFO", f"每日签到时间已改为 {hh:02d}:{mm:02d}")
+    return _redirect("/tesee/checkins",
+                     msg=f"每日签到时间已保存：{hh:02d}:{mm:02d}（约 30 秒内生效）")
+
+
+@router.post("/checkins/pt-checkin-time")
+async def checkins_save_pt_checkin_time(request: Request):
+    """签到页保存 PT 每日签到时间（pt_checkin_time，与 PT 设置同一键）。"""
+    form = await request.form()
+    settings = _settings(request)
+    parsed = parse_hhmm(str(form.get("pt_checkin_time") or "").strip())
+    if parsed is None:
+        return _redirect("/tesee/checkins", err="PT 签到时间格式应为 HH:MM（00:00–23:59）")
+    hh, mm = parsed
+    _sset(settings, "pt_checkin_time", f"{hh:02d}:{mm:02d}")
+    _log_event(request, "INFO", f"PT 签到时间已改为 {hh:02d}:{mm:02d}")
+    return _redirect("/tesee/checkins",
+                     msg=f"PT 签到时间已保存：{hh:02d}:{mm:02d}（约 30 秒内生效）")
 
 
 @router.post("/checkins/p115")
@@ -1421,6 +1515,30 @@ async def checkins_re0(request: Request):
     return _redirect(
         "/tesee/checkins",
         err=f"影巢签到失败：{str(outcome.get('message') or '')[:200]}")
+
+
+@router.post("/checkins/site/{site}")
+async def checkins_site(request: Request, site: str):
+    """聚影 / HDHaven 单站立即签到（状态卡按钮；当日幂等由引擎闸门保证）。"""
+    labels = {"jying": "聚影", "hdhaven": "HDHaven"}
+    if site not in labels:
+        return _redirect("/tesee/checkins", err="未知签到站点")
+    label = labels[site]
+    try:
+        outcome = await _runtime(request).checkin_engine.checkin_site(site, force=True)
+    except Exception as exc:
+        return _redirect("/tesee/checkins", err=f"{label}签到失败：{str(exc)[:200]}")
+    if outcome.get("ok"):
+        extra = ""
+        if outcome.get("points") is not None:
+            extra += f"，获得 {outcome['points']} 积分"
+        if outcome.get("total") is not None:
+            extra += f"，总积分 {outcome['total']}"
+        return _redirect("/tesee/checkins",
+                         msg=f"{label} {outcome.get('message') or '签到成功'}{extra}")
+    return _redirect(
+        "/tesee/checkins",
+        err=f"{label}签到失败：{str(outcome.get('message') or '')[:200]}")
 
 
 @router.post("/checkins/pt/{site_id:int}")
@@ -1969,7 +2087,7 @@ def _settings_view(request: Request) -> dict[str, Any]:
             settings, "subs_poll_interval_sec", "subs_interval_sec", default_sec=1800),
         "radar_interval_minutes": _interval_minutes(
             settings, "radar_poll_interval_sec", "radar_interval_sec", default_sec=1200),
-        "checkin_time": f"{_sget_int(settings, 'checkin_hour', 6):02d}:{_sget_int(settings, 'checkin_minute', 13):02d}",
+        "checkin_time": format_checkin_hhmm(settings),
         "checkin_enabled": _sget_bool(settings, "checkin_enabled", True),
         "tesee_scheduler_enabled": _sget_bool(settings, "tesee_scheduler_enabled", True),
         "guangya_target_dir": _sget(settings, "guangya_target_dir", "来自：分享"),

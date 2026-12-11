@@ -22,9 +22,9 @@ from app.backup import (
 from app.db import Database
 from app.main import create_app
 from app.perf import RequestMetrics, perf_summary, record_slow_request, slow_count_1h
-from app.redia.cache import DirectUrlCache
+from app.playback.cache import DirectUrlCache
 from app.system_status import build_system_status, fetch_container_stats, parse_docker_stats
-from tests.redia_helpers import FakeDrive, db, settings  # noqa: F401
+from tests.playback_helpers import FakeDrive, db, settings  # noqa: F401
 
 PASSWORD = "testpass123"
 NEW_PASSWORD = "newpass456"
@@ -293,7 +293,7 @@ async def test_container_stats_degrades_without_socket(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_p115_drive_session_reuse(settings):
-    from app.redia.drives.p115_drive import P115Drive
+    from app.playback.drives.p115_drive import P115Drive
 
     drive = P115Drive(settings, transport=httpx.MockTransport(
         lambda req: httpx.Response(200, json={"state": True})))
@@ -320,7 +320,7 @@ def test_global_search_groups(tmp_path):
         database.execute(
             "INSERT INTO tesee_subs (title, year, state) VALUES (?, ?, ?)",
             ("沧元图", "2023", "following"))
-        database.add_redia_play_record(
+        database.add_play_record(
             server_id=1, item_id="9", item_name="沧元图 S01E01",
             result="redirect", duration_ms=5)
         data = client.get("/api/search", params={"q": "沧元图"}).json()

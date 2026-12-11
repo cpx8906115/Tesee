@@ -45,14 +45,14 @@ def emby(ms_runtime):
     empty_lib = ms_runtime.db.ms_create_library({
         "name": "空库", "path": "/empty", "lib_type": "movies"})
     admin = ms_runtime.db.ms_create_user({
-        "name": "alice", "password": PASSWORD, "is_admin": 1})
+        "name": "davide", "password": PASSWORD, "is_admin": 1})
     with TestClient(make_emby_app(ms_runtime)) as client:
         yield client, ms_runtime, admin, lib_id, empty_lib
 
 
 def _auth(client):
     resp = client.post("/Users/AuthenticateByName",
-                       json={"Username": "alice", "Pw": PASSWORD})
+                       json={"Username": "davide", "Pw": PASSWORD})
     assert resp.status_code == 200, resp.text
     return {"X-Emby-Token": resp.json()["AccessToken"]}
 

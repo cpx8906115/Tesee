@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把旧版 Tesee（myhaven.db）的数据迁移进当前 Tesee（mymedia.db 的 tesee_* 表）。
+"""把 Tesee（myhaven.db）的数据迁移进 MyMedia（mymedia.db 的 tesee_* 表）。
 
 用法::
 
@@ -15,7 +15,7 @@
 - 设置：旧值经旧 cipher 解密、新 cipher 加密后写入新 settings。
   优先级：TG（tg_bot_token/tg_chat_id/tg_allowed_user_ids）以 Tesee 为准；
   tmdb_api_key 与 p115_cookie 新库已有非空值时保留新值，否则取旧值；
-  web_username/web_password_hash/session_secret 不迁移（沿用当前 Tesee 登录）。
+  web_username/web_password_hash/session_secret 不迁移（沿用 MyMedia 登录）。
   其余键旧值非空时覆盖。
 - 凭据值永不打印；输出只有每张表的行数与迁移的设置键名。
 - --dry-run 只报告将迁移的行数与键名，不写新库。
@@ -155,7 +155,7 @@ def migrate_settings(old: sqlite3.Connection, old_cipher: CredentialCipher,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="旧版 Tesee 数据迁移到当前 Tesee")
+    parser = argparse.ArgumentParser(description="Tesee 数据迁移到 MyMedia")
     parser.add_argument("--old-db", required=True, help="旧 myhaven.db 路径")
     parser.add_argument("--old-data-dir", required=True, help="旧数据目录（含 secret.key）")
     parser.add_argument("--new-db", required=True, help="新 mymedia.db 路径")

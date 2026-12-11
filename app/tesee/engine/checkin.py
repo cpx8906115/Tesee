@@ -1,12 +1,16 @@
-"""签到编排：聚影签到 + HDHaven 签到 + 115 签到（枫叶，可关）。
+"""签到编排：聚影签到 + HDHaven 签到 + 影巢签到 + 115 签到（枫叶，可关）。
 
-结果写 checkin_log 并 TG 通知汇总。今日已有 ok 记录时跳过（force 可重跑）。
+结果写 checkin_log 并 TG 通知汇总。当日幂等（2026-12-11 定版）：
+- 任一站点当日已有成功（含「已签到」）记录后，当日不再发请求，
+  定时/手动（force）触发一律返回「今日已签到」；
+- 真失败当日重试上限 3 次、间隔 ≥30 分钟，次日重置；
+- 「已签到」类响应（文案含已签到/已经签到/签到过了等）一律判成功。
 """
 from __future__ import annotations
 
 import inspect
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -76,6 +80,40 @@ SITE_LABELS = {"jying": "聚影", "hdhaven": "HDHaven", "re0": "影巢", "p115":
 SITES = ("jying", "hdhaven", "re0", "p115")
 SITE_POINT_UNITS = {"p115": "枫叶"}
 
+# 当日失败重试上限与最小间隔（次日重置）
+MAX_FAIL_ATTEMPTS_PER_DAY = 3
+RETRY_MIN_INTERVAL = timedelta(minutes=30)
+
+# 「已签到」类文案：影巢实测返回「你已经签到过了，明天再来吧」，
+# 不含连写「已签到」，必须覆盖变体。
+ALREADY_MARKERS = (
+    "已签到", "已经签到", "签到过了", "重复签到", "今日已签",
+    "already checked", "already signed", "already check",
+)
+
+
+def is_already_checked_message(message: Any) -> bool:
+    text = str(message or "").lower()
+    return any(marker in text for marker in ALREADY_MARKERS)
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    """解析 checkin_log.ts（ISO 带时区或本地朴素格式）→ UTC 朴素时间。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 class CheckinEngine:
     def __init__(self, db: Any, settings: Any, clients: dict | None = None, notify: Any = None,
@@ -144,18 +182,22 @@ class CheckinEngine:
                     "message": "尚未绑定影巢账号", "points": None, "total": None}
         return await self._do_checkin(site, force)
 
-    def _today_row(self, site: str) -> dict | None:
+    def _today_rows(self, site: str) -> list[dict]:
         if self.db is None:
-            return None
+            return []
         try:
-            row = self.db.query_one(
-                "SELECT * FROM tesee_checkin_log WHERE site = ? AND day = ? ORDER BY id DESC",
+            rows = self.db.query_all(
+                "SELECT * FROM tesee_checkin_log WHERE site = ? AND day = ? ORDER BY id",
                 (site, _today()),
             )
         except Exception:
             log.exception("checkin_log 查询失败")
-            return None
-        return dict(row) if row is not None and not isinstance(row, dict) else row
+            return []
+        return [dict(r) if not isinstance(r, dict) else r for r in (rows or [])]
+
+    def _today_row(self, site: str) -> dict | None:
+        rows = self._today_rows(site)
+        return rows[-1] if rows else None
 
     def _record(self, site: str, ok: bool, points: Any, message: str, total: Any = None) -> Any:
         try:
@@ -190,17 +232,38 @@ class CheckinEngine:
         return None
 
     async def _do_checkin(self, site: str, force: bool) -> dict:
+        # force 仅保留接口兼容：当日幂等对定时与手动触发一律生效，
+        # 成功即停、失败重试上限/间隔不因 force 放宽。
         label = SITE_LABELS.get(site, site)
-        existing = self._today_row(site)
-        if existing is not None and not force:
-            if int(existing.get("ok") or 0):
-                return {"site": site, "ok": True, "skipped": True,
-                        "message": "今日已签到", "points": existing.get("points"),
-                        "total": existing.get("total")}
-            if site == "hdhaven":
+        rows = self._today_rows(site)
+        existing = rows[-1] if rows else None
+        ok_row = next((r for r in rows if int(r.get("ok") or 0)), None)
+        if ok_row is not None:
+            return {"site": site, "ok": True, "skipped": True, "already": True,
+                    "message": "今日已签到", "points": ok_row.get("points"),
+                    "total": ok_row.get("total")}
+        fail_rows = [r for r in rows if not int(r.get("ok") or 0)]
+        if any(is_already_checked_message(r.get("message")) for r in fail_rows):
+            # 历史误判自愈：当日失败记录里已有「已签到」类文案（旧版误记失败），
+            # 补记一条成功并按已签到收口，不再发请求、不受失败上限拦截。
+            self._record(site, True, 0, "今日已签到")
+            return {"site": site, "ok": True, "skipped": False, "already": True,
+                    "message": "今日已签到", "points": 0, "total": None}
+        if fail_rows:
+            if site == "hdhaven" and str(fail_rows[-1].get("message") or "") == "待接口映射":
                 # 待映射状态每日只记一条，避免刷屏
                 return {"site": site, "ok": False, "skipped": True,
-                        "message": str(existing.get("message") or "待接口映射"),
+                        "message": "待接口映射", "points": None, "total": None}
+            if len(fail_rows) >= MAX_FAIL_ATTEMPTS_PER_DAY:
+                return {"site": site, "ok": False, "skipped": True,
+                        "message": (f"今日签到已失败 {len(fail_rows)} 次，明日再试："
+                                    f"{fail_rows[-1].get('message') or '签到失败'}"),
+                        "points": None, "total": None}
+            last_ts = _parse_ts(fail_rows[-1].get("ts"))
+            if last_ts is not None and _utc_now() - last_ts < RETRY_MIN_INTERVAL:
+                return {"site": site, "ok": False, "skipped": True,
+                        "message": (f"签到失败，30 分钟后重试："
+                                    f"{fail_rows[-1].get('message') or '签到失败'}"),
                         "points": None, "total": None}
 
         client = self._client(site)
@@ -220,12 +283,17 @@ class CheckinEngine:
         try:
             result = await _await_maybe(fn())
         except Exception as exc:
+            if is_already_checked_message(str(exc)):
+                # 「已签到」类响应判成功，与真签到成功同等对待
+                self._record(site, True, 0, "今日已签到")
+                return {"site": site, "ok": True, "skipped": False, "already": True,
+                        "message": "今日已签到", "points": 0, "total": None}
             status = classify_error(exc)
             if site == "re0" and status == "not_configured":
                 return {"site": site, "ok": False, "skipped": True, "message": "尚未绑定影巢账号", "points": None, "total": None}
             if status == "not_implemented":
                 msg = "待接口映射" if site == "hdhaven" else "接口未实现"
-                if existing is None or force:
+                if not fail_rows:
                     self._record(site, False, None, msg)
                 log.info("%s 签到接口待映射，跳过", label)
                 return {"site": site, "ok": False, "skipped": True, "message": msg, "points": None, "total": None}
@@ -238,6 +306,12 @@ class CheckinEngine:
         points = _g(result, "points", "gained", "bonus")
         total = _g(result, "total", "balance", "points_total")
         message = str(_g(result, "message", "msg", default="签到成功" if ok else "签到失败") or "")
+        already = bool(_g(result, "already", "already_checked_in", default=False)) \
+            or is_already_checked_message(message)
+        if already:
+            ok = True
+            points = 0
+            message = "今日已签到"
         try:
             points = int(float(points)) if points is not None else None
         except (TypeError, ValueError):
@@ -247,7 +321,8 @@ class CheckinEngine:
         except (TypeError, ValueError):
             total = None
         self._record(site, ok, points, message, total)
-        return {"site": site, "ok": ok, "skipped": False, "message": message, "points": points, "total": total}
+        return {"site": site, "ok": ok, "skipped": False, "already": already,
+                "message": message, "points": points, "total": total}
 
     async def run_once(self, force: bool = False) -> dict:
         # 授权门控：subs 功能位未开通时签到停转
@@ -292,7 +367,8 @@ class CheckinEngine:
                 continue  # 关闭/未绑定时不打扰
             label = SITE_LABELS.get(site, site)
             unit = SITE_POINT_UNITS.get(site, "积分")
-            if r.get("skipped") and r.get("ok"):
+            if r.get("ok") and (r.get("skipped") or r.get("already")
+                                or r.get("message") == "今日已签到"):
                 lines.append(f"· {label}：今日已签到")
             elif r.get("ok"):
                 extra = ""

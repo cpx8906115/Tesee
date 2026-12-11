@@ -33,7 +33,7 @@ from app.mediaserver.guangya_scan import (
 )
 from app.mediaserver.scanner import scan_library_async
 from app.recognize import Recognition
-from app.redia.playback import DirectUrlCache, resolve_source_direct_url
+from app.playback.resolve import DirectUrlCache, resolve_source_direct_url
 from app.tesee.clients.common import FileEntry
 from app.tesee.clients.guangya import GuangyaClient
 from app.tmdb import TMDBMatch
@@ -766,13 +766,13 @@ class FakeGuangyaDrive:
 
     async def resolve(self, cloud_path):
         self.resolve_calls.append(cloud_path)
-        from app.redia.drives.base import FileRef
+        from app.playback.drives.base import FileRef
 
         return FileRef(drive="guangya", cloud_path=cloud_path,
                        file_id="resolved-id")
 
     async def direct_url(self, ref, ua=""):
-        from app.redia.drives.base import DirectUrl, DriveError
+        from app.playback.drives.base import DirectUrl, DriveError
 
         if ref.file_id != "resolved-id" and self.fail_id:
             raise DriveError("file_id 取链失败", kind="not_found")

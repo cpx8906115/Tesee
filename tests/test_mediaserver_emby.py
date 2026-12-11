@@ -26,7 +26,7 @@ PASSWORD = "secret123"
 def emby(ms_runtime, tmp_path):
     scan_sample_libraries(ms_runtime, tmp_path)
     admin = ms_runtime.db.ms_create_user({
-        "name": "alice", "password": PASSWORD, "is_admin": 1})
+        "name": "davide", "password": PASSWORD, "is_admin": 1})
     viewer = ms_runtime.db.ms_create_user({
         "name": "viewer", "password": "viewer123", "is_admin": 0})
     # 用上下文管理器保持 TestClient 事件循环存活，后台探测任务才能跑完
@@ -34,7 +34,7 @@ def emby(ms_runtime, tmp_path):
         yield client, ms_runtime, admin, viewer
 
 
-def _auth(client, username="alice", password=PASSWORD, field="Pw"):
+def _auth(client, username="davide", password=PASSWORD, field="Pw"):
     resp = client.post("/Users/AuthenticateByName",
                        json={"Username": username, field: password})
     assert resp.status_code == 200, resp.text
@@ -67,10 +67,10 @@ def test_public_endpoints_and_auth_flow(emby):
 
     public_users = client.get("/Users/Public")
     assert public_users.status_code == 200
-    assert {u["Name"] for u in public_users.json()} == {"alice", "viewer"}
+    assert {u["Name"] for u in public_users.json()} == {"davide", "viewer"}
 
     bad = client.post("/Users/AuthenticateByName",
-                      json={"Username": "alice", "Pw": "wrong"})
+                      json={"Username": "davide", "Pw": "wrong"})
     assert bad.status_code == 401
 
     auth = _auth(client)
@@ -531,13 +531,13 @@ def test_episodes_people_and_duplicate_season_rows(emby, monkeypatch):
 
     # Fields=People：单集带继承的演职员，且批量取人物不逐集查询
     people_calls = []
-    original = db.ms_get_item_people
+    original = db.ms_get_item_people_batch
 
-    def counting(item_id):
-        people_calls.append(int(item_id))
-        return original(item_id)
+    def counting(item_ids):
+        people_calls.append(sorted(int(i) for i in item_ids))
+        return original(item_ids)
 
-    monkeypatch.setattr(db, "ms_get_item_people", counting)
+    monkeypatch.setattr(db, "ms_get_item_people_batch", counting)
     episodes = client.get(
         f"/Shows/{series_id}/Episodes?SeasonId={season_id}"
         f"&Fields=People&UserId={admin}", headers=headers).json()
@@ -546,7 +546,7 @@ def test_episodes_people_and_duplicate_season_rows(emby, monkeypatch):
     for ep in episodes["Items"]:
         assert [p["Name"] for p in ep["People"]] == ["测试演员"]
         assert ep["People"][0]["Role"] == "主角"
-    assert people_calls == [series_id]  # 只查一次剧集演职员
+    assert people_calls == [[series_id]]  # 批量只查一次剧集演职员
 
     # Fields 缺省同样带 People；Fields 不含 People 时不带
     episodes = client.get(

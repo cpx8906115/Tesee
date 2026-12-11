@@ -1,8 +1,10 @@
 """后台调度：订阅轮询、雷达轮询、每日签到、TG 长轮询。
 
 - subs 每 subs_interval_sec（默认 1800），radar 每 radar_interval_sec（默认 1200），
-  两者独立循环；checkin 每日 checkin_time（默认 06:13）；TG getUpdates 长轮询。
-- pt_checkin 每日 pt_checkin_time（默认 07:xx，按日确定性随机分钟避整点）。
+  两者独立循环；checkin 每日 checkin_time（默认 06:13，可在设置修改，
+  调度循环 30 秒内感知变更并重算下一次运行，无需重启）；TG getUpdates 长轮询。
+- pt_checkin 每日 pt_checkin_time（明确 HH:MM，默认 07:30，签到页/PT 设置可改，
+  同样 30 秒感知变更）。
 - 每轮更新 tasks 表（last_run/next_run/ok/message）；异常全捕获，连续失败退避 60s。
 - run_job_now(name) 供 Web 手动触发（'tesee_subs'/'radar'/'checkin'/'pt_checkin'）。
 - settings.scheduler_autostart=false 时 start() 不启动循环（仍可手动触发）。
@@ -16,6 +18,16 @@ from datetime import datetime, timedelta
 from typing import Any
 
 log = logging.getLogger(__name__)
+
+try:  # 签到时间唯一口径（checkin_time > checkin_hour/minute > 06:13；
+    # pt_checkin_time 明确 HH:MM，默认 07:30）
+    from ..config import effective_checkin_hhmm, effective_pt_checkin_hhmm
+except Exception:  # 独立加载兜底：_checkin_time/_pt_checkin_time 内联同等逻辑
+    effective_checkin_hhmm = None  # type: ignore[assignment]
+    effective_pt_checkin_hhmm = None  # type: ignore[assignment]
+
+# 签到调度感知设置变更的轮询间隔（秒），与媒体自动扫描同为 30 秒
+CHECKIN_SENSE_INTERVAL_SEC = 30
 
 
 def _setting(settings: Any, key: str, default: Any = None) -> Any:
@@ -182,16 +194,23 @@ class Scheduler:
         return 0
 
     def _checkin_time(self) -> tuple[int, int]:
+        """每日签到时间：checkin_time（默认 06:13）为准，
+        历史键 checkin_hour/minute 兼容回落；非法值逐级回落不抛错。"""
+        if effective_checkin_hhmm is not None:
+            return effective_checkin_hhmm(self.settings)
         raw = _setting_raw(self.settings, "checkin_time")
         if raw:
             try:
                 hh, mm = str(raw).split(":")[:2]
-                return int(hh), int(mm)
+                hour, minute = int(hh), int(mm)
+                if 0 <= hour <= 23 and 0 <= minute <= 59:
+                    return hour, minute
             except (ValueError, IndexError):
                 pass
         hour = _setting_int(self.settings, "checkin_hour", 6)
         minute = _setting_int(self.settings, "checkin_minute", 13)
-        return hour % 24, minute % 60
+        return (hour if 0 <= hour <= 23 else 6,
+                minute if 0 <= minute <= 59 else 13)
 
     def _next_checkin(self, after: datetime | None = None) -> datetime:
         after = after or datetime.now()
@@ -220,29 +239,29 @@ class Scheduler:
             nxt += timedelta(days=1)
         return nxt
 
-    def _pt_checkin_time(self, day: datetime) -> tuple[int, int]:
-        """PT 签到时刻：显式设置 pt_checkin_time 时精确执行；未设置时
-        07:00 起按日确定性随机 3–57 分钟（避整点且 next_run 稳定）。"""
+    def _pt_checkin_time(self, day: datetime | None = None) -> tuple[int, int]:
+        """PT 签到时间：pt_checkin_time 明确 HH:MM（默认 07:30）。
+
+        day 参数仅保留旧接口兼容，明确时刻与日期无关。"""
+        if effective_pt_checkin_hhmm is not None:
+            return effective_pt_checkin_hhmm(self.settings)
         raw = _setting_raw(self.settings, "pt_checkin_time")
         if raw:
             try:
                 hh, mm = str(raw).split(":")[:2]
-                return int(hh) % 24, int(mm) % 60
+                hour, minute = int(hh), int(mm)
+                if 0 <= hour <= 23 and 0 <= minute <= 59:
+                    return hour, minute
             except (ValueError, IndexError):
                 pass
-        import random
-
-        jitter = random.Random(f"pt-checkin-{day.date().isoformat()}").randint(3, 57)
-        return 7, jitter
+        return 7, 30
 
     def _next_pt_checkin(self, after: datetime | None = None) -> datetime:
         after = after or datetime.now()
-        hour, minute = self._pt_checkin_time(after)
+        hour, minute = self._pt_checkin_time()
         nxt = after.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if nxt <= after:
-            nxt = nxt + timedelta(days=1)
-            hour, minute = self._pt_checkin_time(nxt)
-            nxt = nxt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            nxt += timedelta(days=1)
         return nxt
 
     def _next_run_for(self, name: str) -> str:
@@ -264,10 +283,16 @@ class Scheduler:
         manager = self.license_manager
         return manager is not None and not manager.feature_allowed("subs")
 
-    async def _execute(self, name: str) -> Any:
+    async def _execute(self, name: str, manual: bool = False) -> Any:
         if self._license_blocked():
             return {"skipped": "license", "errors": []}
         if name == "tesee_subs":
+            if manual:
+                # 手动触发不受订阅搜索退避影响
+                try:
+                    return await _await_maybe(self.subs_engine.run_once(force=True))
+                except TypeError:
+                    pass
             return await _await_maybe(self.subs_engine.run_once())
         if name == "radar":
             return await _await_maybe(self.subs_engine.run_radar_once())
@@ -281,6 +306,11 @@ class Scheduler:
         if name == "pt_subs":
             if self.pt_engine is None:
                 return {"checked": 0, "pushed": 0, "failed": 0, "errors": []}
+            if manual:
+                try:
+                    return await _await_maybe(self.pt_engine.run_once(force=True))
+                except TypeError:
+                    pass
             return await _await_maybe(self.pt_engine.run_once())
         if name == "pt_checkin":
             if self.pt_checkin_engine is None:
@@ -301,7 +331,7 @@ class Scheduler:
         started = datetime.now()
         self._set_task(name, last_run=_fmt(started), next_run=self._next_run_for(name))
         try:
-            result = await self._execute(name)
+            result = await self._execute(name, manual=True)
         except Exception as exc:
             self._failures[name] = self._failures.get(name, 0) + 1
             self._set_task(name, ok=False, message=str(exc)[:200])
@@ -338,11 +368,46 @@ class Scheduler:
                 await self._sleep(60)  # 失败退避
             await self._sleep(self._interval(name))
 
+    async def _wait_until_daily(self, task_name: str, next_fn, time_fn) -> bool:
+        """等到下一次每日时刻；等待中每 ≤30 秒感知时间变更并重算。
+
+        改到近未来时刻则提前到点触发；改到今日已过时刻则下一次为次日
+        （不补签、当日幂等由引擎闸门保证）；新时刻恰在感知窗口内到点
+        也立即触发。返回 True=到点应触发，False=调度已停止。
+        """
+        nxt = next_fn()
+        self._set_task(task_name, next_run=_fmt(nxt))
+        last_tick = datetime.now()
+        while not self._stopped():
+            now = datetime.now()
+            if now >= nxt:
+                return True
+            await self._sleep(
+                min((nxt - now).total_seconds(), CHECKIN_SENSE_INTERVAL_SEC))
+            now = datetime.now()
+            if now >= nxt:
+                return True
+            recomputed = next_fn(now)
+            if recomputed != nxt:
+                hour, minute = time_fn()
+                today_candidate = now.replace(
+                    hour=hour, minute=minute, second=0, microsecond=0)
+                if last_tick < today_candidate <= now:
+                    return True
+                nxt = recomputed
+                self._set_task(task_name, next_run=_fmt(nxt))
+            last_tick = now
+        return False
+
     async def _checkin_loop(self):
-        # 启动时若今日签到时间已过，先补跑一次（引擎内部按今日记录去重）
+        # 启动时若今日签到时间已过，先补跑一次（引擎内部按今日记录去重）；
+        # 今日时刻未到则等到点，不提前签
         await self._sleep(30)
         now = datetime.now()
-        if _setting_bool(self.settings, "checkin_enabled", True) and self._next_checkin(now - timedelta(days=1)) <= now:
+        hour, minute = self._checkin_time()
+        today_candidate = now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0)
+        if _setting_bool(self.settings, "checkin_enabled", True) and today_candidate <= now:
             try:
                 await self._run_checkin_once()
             except asyncio.CancelledError:
@@ -350,14 +415,9 @@ class Scheduler:
             except Exception:
                 pass
         while not self._stopped():
-            nxt = self._next_checkin()
-            self._set_task("checkin", next_run=_fmt(nxt))
-            while not self._stopped():
-                remaining = (nxt - datetime.now()).total_seconds()
-                if remaining <= 0:
-                    break
-                await self._sleep(min(remaining, 60))
-            if self._stopped():
+            reached = await self._wait_until_daily(
+                "checkin", self._next_checkin, self._checkin_time)
+            if not reached:
                 break
             if _setting_bool(self.settings, "checkin_enabled", True):
                 await self._run_checkin_once()
@@ -380,11 +440,15 @@ class Scheduler:
             await self._sleep(60)
 
     async def _pt_checkin_loop(self):
-        """PT 站点每日签到：启动时若今日时刻已过先补跑（引擎按日去重）。"""
+        """PT 站点每日签到：启动时若今日时刻已过先补跑（引擎按日去重）；
+        等待中感知 pt_checkin_time 变更并重算下一次（无需重启）。"""
         await self._sleep(35)
         now = datetime.now()
+        hour, minute = self._pt_checkin_time()
+        today_candidate = now.replace(
+            hour=hour, minute=minute, second=0, microsecond=0)
         if _setting_bool(self.settings, "pt_checkin_enabled", True) \
-                and self._next_pt_checkin(now - timedelta(days=1)) <= now:
+                and today_candidate <= now:
             try:
                 await self._run_pt_checkin_once()
             except asyncio.CancelledError:
@@ -392,14 +456,9 @@ class Scheduler:
             except Exception:
                 pass
         while not self._stopped():
-            nxt = self._next_pt_checkin()
-            self._set_task("pt_checkin", next_run=_fmt(nxt))
-            while not self._stopped():
-                remaining = (nxt - datetime.now()).total_seconds()
-                if remaining <= 0:
-                    break
-                await self._sleep(min(remaining, 60))
-            if self._stopped():
+            reached = await self._wait_until_daily(
+                "pt_checkin", self._next_pt_checkin, self._pt_checkin_time)
+            if not reached:
                 break
             if _setting_bool(self.settings, "pt_checkin_enabled", True):
                 await self._run_pt_checkin_once()

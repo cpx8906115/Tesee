@@ -267,6 +267,36 @@ def _ts_epoch(ts: Any) -> float:
     return 0.0
 
 
+def _iso_at(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def search_backoff_delay(streak: int, base_sec: int, max_sec: int) -> int:
+    """无候选退避间隔：streak=0 → base；之后 base*2^streak 封顶 max。"""
+    base = max(60, int(base_sec or 1800))
+    cap = max(base, int(max_sec or 21600))
+    if int(streak or 0) <= 0:
+        return base
+    return min(base * (2 ** int(streak)), cap)
+
+
+def missing_signature(media_type: Any, missing: Any,
+                      total_eps: Any = 0, candidate_max_ep: Any = 0,
+                      completed: Any = False) -> str:
+    """缺集集合签名：缺集/总集数/候选上限/完成态任一变化签名即变。"""
+    pairs = sorted(
+        (int(s), int(e)) for s, e in (missing or set())
+        if isinstance(s, (int, float)) and isinstance(e, (int, float)))
+    raw = json.dumps({
+        "mt": str(media_type or "").lower(),
+        "missing": pairs,
+        "total": int(total_eps or 0),
+        "cand_max": int(candidate_max_ep or 0),
+        "completed": bool(completed),
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _today_start_epoch() -> float:
     # 全库时间格式为 UTC ISO（db.now_iso），「今日」按 UTC 日界对齐
     from datetime import timezone
@@ -802,6 +832,12 @@ class SubsEngine:
         self._notified_keys: set[str] = set()
         # 本轮新候选汇总（run_once 收集，轮末合并一条 TG）
         self._round_new_candidates: list[dict[str, Any]] = []
+        # 本轮请求治理：同轮相同查询去重缓存与按源请求计数
+        self._round_search_cache: dict[tuple, list[Any]] = {}
+        self._round_tmdb_cache: dict[str, Any] = {}
+        self._round_search_stats: dict[str, int] = {}
+        self._round_dedup_hits = 0
+        self._round_tmdb_requests = 0
 
     # -- 基础设施 --
     def _license_blocked(self) -> bool:
@@ -1240,11 +1276,102 @@ class SubsEngine:
             owned.add((season, ep))
         return owned
 
+    # -- 订阅请求量治理（搜索退避 / 同轮去重 / TMDB 回填节流） --
+    def _backoff_cfg(self) -> tuple[bool, int, int]:
+        enabled = _setting_bool(self.settings, "subs_search_backoff_enabled", True)
+        base = _setting_int(self.settings, "subs_search_backoff_base_sec", 1800)
+        cap = _setting_int(self.settings, "subs_search_backoff_max_sec", 21600)
+        return enabled, max(60, base), max(max(60, base), cap)
+
+    def _search_signature(self, sub: Any, tracking: dict) -> str:
+        return missing_signature(
+            _g(sub, "media_type", default=""),
+            tracking.get("missing") or set(),
+            total_eps=_g(sub, "total_eps", default=0),
+            candidate_max_ep=tracking.get("candidate_max_ep")
+            or _g(sub, "candidate_max_ep", default=0),
+            completed=tracking.get("completed", False),
+        )
+
+    def _should_skip_search(self, sub: Any, sig: str, now_epoch: float,
+                            force: bool) -> bool:
+        """退避判定：已搜索过、缺集签名未变、未到 next_search_at 才跳过。
+
+        新订阅（last_search_at 空）与手动触发（force）永不跳过；
+        缺集签名变化（入库/转存/总集数变化）立即恢复搜索。
+        """
+        if force:
+            return False
+        enabled, _base, _cap = self._backoff_cfg()
+        if not enabled:
+            return False
+        if not str(_g(sub, "last_search_at", default="") or ""):
+            return False
+        try:
+            if int(_g(sub, "search_backoff_streak", default=0) or 0) < 1:
+                return False  # streak=0（上轮有候选）下轮照常搜索
+        except (TypeError, ValueError):
+            return False
+        if sig != str(_g(sub, "last_search_sig", default="") or ""):
+            return False
+        next_at = _ts_epoch(_g(sub, "next_search_at", default=""))
+        return next_at > now_epoch
+
+    def _record_search_outcome(self, sub: Any, sig_before: str,
+                               sig_after: str, found_any: bool,
+                               had_error: bool, now_epoch: float) -> None:
+        """搜索后更新退避状态：无候选且缺集未变 → streak+1 拉长间隔；
+        有候选/缺集变化/源报错 → streak 清零、下轮正常搜索。"""
+        enabled, base, cap = self._backoff_cfg()
+        try:
+            streak = int(_g(sub, "search_backoff_streak", default=0) or 0)
+        except (TypeError, ValueError):
+            streak = 0
+        if enabled and not found_any and not had_error \
+                and sig_after == sig_before:
+            streak += 1
+        else:
+            streak = 0
+        delay = search_backoff_delay(streak, base, cap) if enabled else base
+        fields = {
+            "search_backoff_streak": streak,
+            "next_search_at": _iso_at(now_epoch + delay),
+            "last_search_sig": sig_after,
+            "last_search_at": _iso_at(now_epoch),
+        }
+        self._update_sub_fields(sub, fields)
+        for key, value in fields.items():
+            try:
+                setattr(sub, key, value)
+            except Exception:
+                pass
+
+    async def _tmdb_tv_detail(self, tmdb_id: str) -> dict | None:
+        """TMDB tv 详情：同轮同 tmdb_id 去重（多订阅同剧只查一次）。"""
+        if tmdb_id in self._round_tmdb_cache:
+            self._round_dedup_hits += 1
+            cached = self._round_tmdb_cache[tmdb_id]
+            return cached if isinstance(cached, dict) else None
+        client = self._client("tmdb")
+        if client is None or not callable(getattr(client, "details", None)):
+            return None
+        self._round_tmdb_requests += 1
+        try:
+            detail = await _await_maybe(client.details(tmdb_id, "tv"))
+        except Exception:
+            self._round_tmdb_cache[tmdb_id] = None
+            raise
+        self._round_tmdb_cache[tmdb_id] = detail
+        return detail if isinstance(detail, dict) else None
+
     async def _backfill_tmdb_total(self, sub: Any) -> None:
         """TMDB 总集数/状态回填：total_eps 为 0 或剧未完结时补查（失败不阻塞）。
 
         季集数取订阅所属季的 episode_count（无该季时单季剧用
-        number_of_episodes）；连载剧每轮刷新以便完结/集数增长及时生效。
+        number_of_episodes）。请求量治理：已完结剧永不重查；连载剧
+        至多每 subs_tmdb_backfill_interval_sec（默认 6h）查一次
+        （tmdb_checked_at 落盘），新订阅（未查过）立即查；同轮
+        同 tmdb_id 去重。TMDB 客户端另有响应 TTL 缓存兜底。
         """
         if str(_g(sub, "media_type", default="") or "").lower() != "tv":
             return
@@ -1258,16 +1385,30 @@ class SubsEngine:
             total = 0
         if total > 0 and status in ("Ended", "Canceled"):
             return
+        interval = _setting_int(
+            self.settings, "subs_tmdb_backfill_interval_sec", 21600)
+        checked_at = _ts_epoch(_g(sub, "tmdb_checked_at", default=""))
+        if interval > 0 and checked_at > 0:
+            import time as _time
+
+            if _time.time() - checked_at < interval:
+                return
         client = self._client("tmdb")
         if client is None or not callable(getattr(client, "details", None)):
             return
         try:
-            detail = await _await_maybe(client.details(tmdb_id, "tv"))
+            detail = await self._tmdb_tv_detail(tmdb_id)
         except Exception as exc:
             self._log("warning", f"TMDB 总集数回填失败 《{_g(sub, 'title', default='')}》：{exc}")
             return
         if not isinstance(detail, dict):
             return
+        # 查成功即记时刻（即便集数未变），节流窗口从此刻起算
+        self._update_sub_fields(sub, {"tmdb_checked_at": _now_iso()})
+        try:
+            sub.tmdb_checked_at = _now_iso()
+        except Exception:
+            pass
         season = self._sub_season(sub)
         new_total = 0
         seasons = detail.get("seasons") or []
@@ -1609,6 +1750,32 @@ class SubsEngine:
 
     # -- 客户端调用（签名容错） --
     async def _search_source(self, name: str, title: str, sub: Any) -> list[Any]:
+        """单源搜索：同轮相同查询（源+标题+tmdb+类型）去重，深拷贝返回。"""
+        cache_key = (
+            name, normalize_title(title),
+            str(_g(sub, "tmdb_id", "tmdbId", default="") or ""),
+            str(_g(sub, "media_type", default="") or "").lower(),
+        )
+        if cache_key in self._round_search_cache:
+            self._round_dedup_hits += 1
+            import copy as _copy
+
+            try:
+                return _copy.deepcopy(self._round_search_cache[cache_key])
+            except Exception:
+                return list(self._round_search_cache[cache_key])
+        self._round_search_stats[name] = \
+            self._round_search_stats.get(name, 0) + 1
+        result = await self._search_source_raw(name, title, sub)
+        self._round_search_cache[cache_key] = result
+        import copy as _copy
+
+        try:
+            return _copy.deepcopy(result)
+        except Exception:
+            return list(result)
+
+    async def _search_source_raw(self, name: str, title: str, sub: Any) -> list[Any]:
         client = self._client(name)
         if client is None:
             return []
@@ -2203,11 +2370,20 @@ class SubsEngine:
             lines.append("；".join(sorted(gate_reasons)) + "，可在订阅详情页手动解锁。")
         await self._notify_event("new_candidate", "\n".join(lines))
 
-    async def run_once(self) -> dict:
+    async def run_once(self, force: bool = False) -> dict:
+        """订阅轮询一轮。force=True（手动触发）不受搜索退避影响。
+
+        请求量治理：缺集签名未变且上轮搜索无候选的订阅按指数
+        退避跳过本轮搜索（上限默认 6h），但待处理候选仍照常
+        处理（解锁闭环不变）；同轮相同查询去重；TMDB 回填节流。
+        summary 含按源实际搜索次数 searches 与退避跳过数。
+        """
         summary: dict[str, Any] = {
             "subs_checked": 0, "candidates": 0, "matched": 0,
             "unlocked": 0, "transferred": 0, "skipped": 0, "errors": [],
             "new_candidates": 0, "retries": 0,
+            "searches": {}, "search_skipped_backoff": 0,
+            "search_dedup_hits": 0, "tmdb_requests": 0,
         }
         if self._license_blocked():
             summary["skipped"] = "license"
@@ -2216,6 +2392,11 @@ class SubsEngine:
         self._run_unlocks = 0
         self._notified_keys = set()
         self._round_new_candidates = []
+        self._round_search_cache = {}
+        self._round_tmdb_cache = {}
+        self._round_search_stats = {}
+        self._round_dedup_hits = 0
+        self._round_tmdb_requests = 0
         search_interval = _setting_int(self.settings, "search_interval_sec", 3)
 
         # 先处理到期转存重试（解锁幂等，凭 unlock_log 链接重试）
@@ -2241,56 +2422,72 @@ class SubsEngine:
                 rule = self._get_rule(sub)
                 if rule is not None and not _truthy(_g(rule, "enabled"), default=True):
                     continue
-                # TMDB 总集数回填（防污染的硬上限来源，失败不阻塞本轮）
-                await self._backfill_tmdb_total(sub)
-                candidates: list[tuple[Any, str]] = []
-                for source_name in ("jying", "hdhaven", "re0"):
-                    if self._client(source_name) is None:
-                        continue
-                    try:
-                        found = await self._search_source(source_name, title, sub)
-                    except Exception as exc:
-                        if classify_error(exc) == "not_implemented":
-                            self._log("info", f"{source_name} 搜索未实现，跳过")
-                            continue
-                        # 单源隔离：任一源报错只记 warning 并继续其余源，
-                        # 不再整轮失败吞掉其他源已搜到的候选。
-                        kind = classify_error(exc)
-                        self._log("warning",
-                                  f"{source_name} 搜索失败（{kind}），跳过该源：{exc}")
-                        summary.setdefault("errors", []).append(
-                            f"{source_name}: {exc}")
-                        continue
-                    for cand in found:
-                        if not _g(cand, "source"):
-                            try:
-                                cand.source = source_name  # type: ignore[attr-defined]
-                            except Exception:
-                                pass
-                        candidates.append((cand, source_name))
-                    if search_interval > 0:
-                        await asyncio.sleep(search_interval)
-                summary["candidates"] += len(candidates)
+                # 请求量治理：先本地刷新跟踪算缺集签名，退避期内的
+                # 无变化订阅跳过本轮外部搜索（待处理候选仍在下方
+                # 照常处理，解锁闭环不受影响）
+                import time as _time
 
-                # 集数跟踪预刷新：候选最新集数 + 已入库（Emby/推算）→ 缺集
-                # 只有标题可信的候选能抬升集数上限/标记完结，防异名资源污染
+                now_epoch = _time.time()
+                tracking = await self.refresh_tracking(sub)
+                sig_before = self._search_signature(sub, tracking)
+                skip_search = self._should_skip_search(
+                    sub, sig_before, now_epoch, force)
+                candidates: list[tuple[Any, str]] = []
+                new_candidates_before = summary["new_candidates"]
                 season = self._sub_season(sub)
                 cand_max = int(_g(sub, "candidate_max_ep", default=0) or 0)
                 seen_complete = False
-                for cand, _src in candidates:
-                    trusted, _trust_reason = candidate_title_trusted(sub, cand)
-                    if not trusted:
-                        continue
-                    cand_max = max(cand_max, max_episode_of(
-                        candidate_episode_pairs(cand, season), season))
-                    total = candidate_total_eps(cand)
-                    if total:
-                        cand_max = max(cand_max, total)
-                    seen_complete = seen_complete or candidate_is_complete(cand)
-                tracking = await self.refresh_tracking(
-                    sub, candidate_max_ep=cand_max,
-                    seen_complete_candidate=seen_complete,
-                )
+                search_had_error = False
+                if skip_search:
+                    summary["search_skipped_backoff"] += 1
+                else:
+                    # TMDB 总集数回填（防污染的硬上限来源，失败不阻塞本轮）
+                    await self._backfill_tmdb_total(sub)
+                    for source_name in ("jying", "hdhaven", "re0"):
+                        if self._client(source_name) is None:
+                            continue
+                        try:
+                            found = await self._search_source(source_name, title, sub)
+                        except Exception as exc:
+                            if classify_error(exc) == "not_implemented":
+                                self._log("info", f"{source_name} 搜索未实现，跳过")
+                                continue
+                            # 单源隔离：任一源报错只记 warning 并继续其余源，
+                            # 不再整轮失败吞掉其他源已搜到的候选。
+                            search_had_error = True
+                            kind = classify_error(exc)
+                            self._log("warning",
+                                      f"{source_name} 搜索失败（{kind}），跳过该源：{exc}")
+                            summary.setdefault("errors", []).append(
+                                f"{source_name}: {exc}")
+                            continue
+                        for cand in found:
+                            if not _g(cand, "source"):
+                                try:
+                                    cand.source = source_name  # type: ignore[attr-defined]
+                                except Exception:
+                                    pass
+                            candidates.append((cand, source_name))
+                        if search_interval > 0:
+                            await asyncio.sleep(search_interval)
+                    summary["candidates"] += len(candidates)
+
+                    # 集数跟踪预刷新：候选最新集数 + 已入库（Emby/推算）→ 缺集
+                    # 只有标题可信的候选能抬升集数上限/标记完结，防异名资源污染
+                    for cand, _src in candidates:
+                        trusted, _trust_reason = candidate_title_trusted(sub, cand)
+                        if not trusted:
+                            continue
+                        cand_max = max(cand_max, max_episode_of(
+                            candidate_episode_pairs(cand, season), season))
+                        total = candidate_total_eps(cand)
+                        if total:
+                            cand_max = max(cand_max, total)
+                        seen_complete = seen_complete or candidate_is_complete(cand)
+                    tracking = await self.refresh_tracking(
+                        sub, candidate_max_ep=cand_max,
+                        seen_complete_candidate=seen_complete,
+                    )
 
                 # 同集多候选按评分取优：高分先处理，后处理者因缺集缩小被判非缺集
                 ordered = sort_by_score(candidates, weights, priority)
@@ -2351,17 +2548,33 @@ class SubsEngine:
                         summary["unlocked"] += 1
 
                 # 处理后刷新跟踪并做完成判定（完结时 TG 通知）
-                await self.refresh_tracking(
+                final_tracking = await self.refresh_tracking(
                     sub, candidate_max_ep=cand_max,
                     seen_complete_candidate=seen_complete,
                     extra_owned=transferred_pairs, notify_completion=True,
                 )
+                if not skip_search:
+                    # 「有候选」按有用候选计：本轮新建且匹配的候选
+                    # 或实际转存；只有已见旧候选（如追平后源仍返回
+                    # 已入库集数）不阻止退避——待处理候选每轮仍照常
+                    # 处理，解锁闭环不受退避影响
+                    useful_any = bool(transferred_pairs) or \
+                        summary["new_candidates"] > new_candidates_before
+                    self._record_search_outcome(
+                        sub, sig_before,
+                        self._search_signature(sub, final_tracking),
+                        found_any=useful_any,
+                        had_error=search_had_error,
+                        now_epoch=now_epoch)
                 self._update_sub_state(sub, None, None)
             except Exception as exc:
                 summary["errors"].append(f"{title}: {exc}")
                 self._log("error", f"订阅检查失败 《{title}》：{exc}")
                 self._update_sub_state(sub, None, f"检查失败：{str(exc)[:80]}")
 
+        summary["searches"] = dict(self._round_search_stats)
+        summary["search_dedup_hits"] = self._round_dedup_hits
+        summary["tmdb_requests"] = self._round_tmdb_requests
         await self._send_new_candidate_summary()
         return summary
 
@@ -2652,6 +2865,13 @@ class SubsEngine:
                                 except Exception:
                                     pass
                             outcome = await self.process_candidate(sub, rule, cand, "radar")
+                            if outcome.get("action") in ("transferred", "notified"):
+                                # 雷达命中新候选：清搜索退避，下轮订阅
+                                # 轮询立即恢复正常搜索（闭环及时性）
+                                self._update_sub_fields(sub, {
+                                    "search_backoff_streak": 0,
+                                    "next_search_at": "",
+                                })
                             if outcome.get("action") == "transferred":
                                 summary["matched"] += 1
                                 summary["transferred"] += 1

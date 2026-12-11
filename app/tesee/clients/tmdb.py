@@ -135,7 +135,15 @@ def _normalize_item(item: dict, media_type: str = "") -> dict:
 
 
 class TMDBClient:
-    """TMDB 客户端（异步）。"""
+    """TMDB 客户端（异步）。
+
+    响应缓存：search/details 结果按 (路径, 参数) 缓存
+    ``tmdb_cache_ttl_sec`` 秒（默认 3600，0=关闭），上限 512 条
+    FIFO 淘汰；命中不发请求、不占限速。订阅回填/发现页重复
+    查询同一条目时直接命中。错误响应不缓存。
+    """
+
+    _CACHE_MAX = 512
 
     def __init__(self, settings: Any, client: httpx.AsyncClient | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, timeout: float = 15.0) -> None:
@@ -144,6 +152,41 @@ class TMDBClient:
         self.client = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout), transport=transport,
                                                   follow_redirects=True, trust_env=False)
         self._limiter = RateLimiter(_sget_float(settings, "tmdb_min_interval_sec", 0.1))
+        self._cache: dict[tuple, tuple[float, dict]] = {}
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+    def _cache_ttl(self) -> float:
+        return max(0.0, _sget_float(self.settings, "tmdb_cache_ttl_sec", 3600.0))
+
+    def _cache_get(self, key: tuple) -> dict | None:
+        import copy
+        import time
+
+        ttl = self._cache_ttl()
+        if ttl <= 0:
+            return None
+        hit = self._cache.get(key)
+        if hit is None:
+            self.cache_misses += 1
+            return None
+        ts, body = hit
+        if time.monotonic() - ts > ttl:
+            self._cache.pop(key, None)
+            self.cache_misses += 1
+            return None
+        self.cache_hits += 1
+        return copy.deepcopy(body)
+
+    def _cache_put(self, key: tuple, body: dict) -> None:
+        import copy
+        import time
+
+        if self._cache_ttl() <= 0:
+            return
+        if len(self._cache) >= self._CACHE_MAX:
+            self._cache.pop(next(iter(self._cache)), None)
+        self._cache[key] = (time.monotonic(), copy.deepcopy(body))
 
     async def aclose(self) -> None:
         if self._own_client:
@@ -163,6 +206,10 @@ class TMDBClient:
 
     async def _request(self, path: str, params: dict | None = None) -> dict:
         key = self._api_key()
+        cache_key = (path, tuple(sorted((params or {}).items())))
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
         await self._limiter.acquire()
         final_params = dict(params or {})
         headers = {"Accept": "application/json"}
@@ -193,7 +240,9 @@ class TMDBClient:
             message = str(_first(body, "status_message", "message", default="") or "")
             raise _err("invalid", f"TMDB 接口错误：{message or response.status_code}",
                        status_code=response.status_code)
-        return body if isinstance(body, dict) else {"data": body}
+        out = body if isinstance(body, dict) else {"data": body}
+        self._cache_put(cache_key, out)
+        return out
 
     async def search(self, query: str, media_type: str = "") -> list[dict]:
         """搜索影视：media_type 为 tv/movie 走对应端点，否则 multi（过滤 person）。"""

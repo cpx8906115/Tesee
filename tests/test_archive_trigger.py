@@ -300,7 +300,7 @@ def test_settings_archive_trigger_section(app, client):
     assert 'action="/settings/archive-trigger/save"' in html
     assert f'action="/settings/archive-trigger/tasks/{task_id}/interval"' in html
     assert "尚未触发" in html
-    assert "/cd2/" not in html
+    assert "CloudDrive2" not in html
     assert "cd2_" not in html
     # 保存 API 归档开关
     resp = client.post(

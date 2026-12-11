@@ -132,6 +132,12 @@ class Sub:
     tmdb_status: str = ""
     season: int = 1
     emby_item_id: str = ""
+    # 订阅请求量治理：搜索退避状态与 TMDB 回填时刻
+    search_backoff_streak: int = 0
+    next_search_at: str = ""
+    last_search_sig: str = ""
+    last_search_at: str = ""
+    tmdb_checked_at: str = ""
 
     @classmethod
     def from_row(cls, row: dict) -> "Sub":
@@ -161,6 +167,11 @@ class Sub:
             tmdb_status=row.get("tmdb_status") or "",
             season=_int(row.get("season"), 1) or 1,
             emby_item_id=row.get("emby_item_id") or "",
+            search_backoff_streak=_int(row.get("search_backoff_streak")),
+            next_search_at=row.get("next_search_at") or "",
+            last_search_sig=row.get("last_search_sig") or "",
+            last_search_at=row.get("last_search_at") or "",
+            tmdb_checked_at=row.get("tmdb_checked_at") or "",
         )
 
     def to_dict(self) -> dict:
@@ -499,6 +510,11 @@ _SUB_COLUMNS = {
     "tmdb_status",
     "season",
     "emby_item_id",
+    "search_backoff_streak",
+    "next_search_at",
+    "last_search_sig",
+    "last_search_at",
+    "tmdb_checked_at",
 }
 
 
