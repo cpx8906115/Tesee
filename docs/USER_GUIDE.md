@@ -372,14 +372,12 @@ configuration.
 4. **Daily check-in**: PT sites, 115, RE0 and the existing sources are managed together under Subscriptions → Check-ins; runs are automatic and only failures notify over Telegram. Each source also has a manual button.
 5. **RE0**: bind your RE0 account in subscription settings to enable it as a fourth subscription source with the same unlock gating and points ledger; RE0 links sent to the Telegram bot or the web transfer page transfer directly.
 
-### 4.9 License activation and status (from v1.1.0)
+### 4.9 License status (built-in community license, from v1.6.0)
 
-1. **Where to activate**: while unlicensed, opening the admin UI takes you to the activation page (`/license`); the same actions are available under **Settings → License**. Enter your license key and activate; core features unlock on success.
-2. **Checking status**: the *License* section in Settings shows the current state (active / grace period / expired / revoked), plan, expiry, remaining grace days, and this machine's fingerprint (truncated). The activation page shows the same and offers *Re-verify now*.
-3. **What the grace banner means**: "license server unreachable, X grace days remaining" means Tesee temporarily cannot reach the license server; everything keeps working and Tesee retries daily. Reconnecting within the 7-day grace window restores normal state automatically. Past expiry plus grace, features lock until renewal or re-activation; data and settings are unaffected.
-4. **Unbinding and moving machines**: use *Unbind this machine* in *Settings → License* to release the seat, then activate with the same key on the new machine. If the old machine is gone, contact the author to release the seat server-side.
-5. **End-of-life token**: if the license service ever shuts down permanently, the author will publish an end-of-life token file; paste or upload it on the activation page or in *Settings → License* to unlock this install permanently and stop re-verification.
-6. **Notifications**: the *Notifications* section gains a *License state* event toggle; state changes (entering grace, expiry, revocation) can be pushed over Telegram.
+1. **Nothing to activate**: Tesee ships with a built-in community license — permanent, all features, verified offline at startup. Installation is all it takes; no key, no account, no license-server connection, and it works fully offline.
+2. **Checking status**: the license page (`/license`, also under **Settings → License**) shows *Community license built in · permanent · all features* with the enabled feature list. There are no activation, re-verify, or unbind actions to perform.
+3. **Upgrading from v1.1.0–v1.5.0**: the built-in license takes over automatically, including installs whose key had expired or been revoked. Reinstalling or moving machines needs no re-activation.
+4. **Older versions**: v1.1.0–v1.5.0 used online activation with daily re-verification and a 7-day grace period; the license server remains online for those installs.
 
 ## 5. Backup, upgrade, and migration
 

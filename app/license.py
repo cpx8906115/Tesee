@@ -13,8 +13,9 @@
   license_id、machine_id、plan、features[]、issued_at、expires_at
   （null=永久）、grace_until、kid。终局令牌 payload 含 ``{"type": "end_of_life"}``。
 
-服务器地址默认 ``https://license.899215.xyz``，环境变量
-``TESEE_LICENSE_SERVER`` 可覆盖（自建授权服务器场景）。
+v1.6.0 起发布包内嵌社区授权令牌（离线签名、永久、全功能），
+开箱即用且不连接任何授权服务器；在线激活/复验路径仅在无内置
+令牌且显式配置 ``TESEE_LICENSE_SERVER`` 时保留（兼容旧部署）。
 
 状态机：unlicensed / active / grace / expired / revoked / end_of_life。
 
@@ -54,7 +55,15 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 logger = logging.getLogger("mymedia.license")
 
-DEFAULT_LICENSE_SERVER = "https://license.899215.xyz"
+#: v1.6.0 起发布包内嵌社区授权令牌（离线签名），默认不再连接授权服务器；
+#: 仅当环境变量/设置显式配置服务器地址且无内置令牌时才走在线路径（兼容旧部署）。
+DEFAULT_LICENSE_SERVER = ""
+
+#: 内置社区授权令牌：Ed25519 签名（kid v1），payload 为
+#: type=bundled、machine_id="*"（不绑机器）、plan=perpetual、
+#: features=全部、expires_at=null（永久）。客户端启动时用内嵌公钥离线
+#: 验签通过即视为已授权，全程不联网。令牌本身是公开可分发的签名串。
+BUNDLED_LICENSE_TOKEN = "eyJleHBpcmVzX2F0IjpudWxsLCJmZWF0dXJlcyI6WyJhcmNoaXZlIiwic3VicyIsInByb3h5IiwicmFwaWQiLCJtcCIsIm1lZGlhIl0sImdyYWNlX3VudGlsIjpudWxsLCJpc3N1ZWRfYXQiOjE3OTY5NjgxNDksImtpZCI6InYxIiwibGljZW5zZV9pZCI6ImNvbW11bml0eSIsIm1hY2hpbmVfaWQiOiIqIiwicGxhbiI6InBlcnBldHVhbCIsInR5cGUiOiJidW5kbGVkIn0.ACFt2NOfo-vLbJ0RzacNfnP8kgBoCkrihSnOvWIS_WoAXd-WWSj33EGD27yNszxmrFvGc5d5KSiwVDJ055-tAg"
 # 仅供测试注入：生产代码不读环境变量，改此值需改代码（与开源基线一致）。
 DEFAULT_MODE = "enforce"
 LICENSE_SERVER_ENV = "TESEE_LICENSE_SERVER"
@@ -74,7 +83,7 @@ FEATURE_LABELS = {
 }
 
 #: Ed25519 公钥（kid -> base64 原始 32 字节公钥）。
-#: v1 为生产授权服务器（license.899215.xyz）的公钥，2026-12-09 部署时写入；
+#: v1 为官方签名公钥（内置社区授权令牌与历史在线令牌共用），2026-12-09 写入；
 #: 私钥只存授权服务器（600 权限 + 离线备份），切勿进客户端仓库。
 #: 密钥轮换：新旧 kid 并行保留一段时间，客户端按令牌 payload 的 kid 选钥验签。
 LICENSE_PUBLIC_KEYS: dict[str, str] = {
@@ -87,6 +96,7 @@ STATE_GRACE = "grace"
 STATE_EXPIRED = "expired"
 STATE_REVOKED = "revoked"
 STATE_END_OF_LIFE = "end_of_life"
+STATE_BUNDLED = "bundled"
 
 STATE_LABELS = {
     STATE_UNLICENSED: "未激活",
@@ -95,6 +105,7 @@ STATE_LABELS = {
     STATE_EXPIRED: "已过期",
     STATE_REVOKED: "已吊销",
     STATE_END_OF_LIFE: "终局解锁",
+    STATE_BUNDLED: "社区授权（内置）",
 }
 
 PLAN_LABELS = {
@@ -178,6 +189,15 @@ def is_end_of_life_payload(payload: dict[str, Any]) -> bool:
     return str(payload.get("type") or "") == "end_of_life"
 
 
+def is_bundled_payload(payload: dict[str, Any]) -> bool:
+    """内置社区授权令牌判定：type=bundled、不绑机器、永久有效。"""
+    return (
+        str(payload.get("type") or "") == "bundled"
+        and str(payload.get("machine_id") or "") == "*"
+        and payload.get("expires_at") is None
+    )
+
+
 # ---------------------------------------------------------------------------
 # 设置访问小工具（兼容 SettingsStore 与测试替身）
 # ---------------------------------------------------------------------------
@@ -242,6 +262,7 @@ class LicenseManager:
         clock: Callable[[], float] | None = None,
         mode: str | None = None,
         version: str | None = None,
+        bundled_token: str | None = None,
     ) -> None:
         self.settings = settings
         self.data_dir = Path(data_dir)
@@ -267,6 +288,11 @@ class LicenseManager:
         self._lock = threading.Lock()
         self._machine_id: str | None = None
         self._payload_cache: tuple[str, dict[str, Any] | None] | None = None
+        self._bundled_token = (
+            BUNDLED_LICENSE_TOKEN if bundled_token is None else str(bundled_token or "")
+        ).strip()
+        self._bundled_payload_cache: dict[str, Any] | None = None
+        self._bundled_checked = False
 
     # -- 机器指纹 ---------------------------------------------------------
     def _machine_uuid(self) -> str:
@@ -323,6 +349,28 @@ class LicenseManager:
         self._payload_cache = (token, payload)
         return payload
 
+    def _bundled_payload(self) -> dict[str, Any] | None:
+        """内置社区授权令牌的验签 payload（无效/被篡改返回 None，结果缓存）。"""
+        if self._bundled_checked:
+            return self._bundled_payload_cache
+        self._bundled_checked = True
+        if not self._bundled_token:
+            return None
+        try:
+            parsed = parse_and_verify_token(self._bundled_token, self.public_keys)
+        except ValueError:
+            logger.warning("内置授权令牌验签失败，已忽略")
+            return None
+        if not is_bundled_payload(parsed):
+            logger.warning("内置授权令牌内容不符合社区授权格式，已忽略")
+            return None
+        self._bundled_payload_cache = parsed
+        return parsed
+
+    def bundled_active(self) -> bool:
+        """内置社区授权是否生效（离线验签通过即生效，不联网、不绑机器）。"""
+        return self._bundled_payload() is not None
+
     def _eol_active(self) -> bool:
         token = self._stored_eol_token()
         if not token:
@@ -339,6 +387,8 @@ class LicenseManager:
     def state(self, now: float | None = None) -> str:
         if self.mode == "off":
             return STATE_ACTIVE
+        if self.bundled_active():
+            return STATE_BUNDLED
         if self._eol_active():
             return STATE_END_OF_LIFE
         payload = self._payload()
@@ -363,7 +413,7 @@ class LicenseManager:
         return STATE_ACTIVE
 
     def features(self) -> list[str]:
-        if self.mode == "off" or self._eol_active():
+        if self.mode == "off" or self.bundled_active() or self._eol_active():
             return list(FEATURES)
         payload = self._payload()
         if payload is None:
@@ -374,14 +424,15 @@ class LicenseManager:
     def feature_allowed(self, feature: str) -> bool:
         if self.mode == "off":
             return True
-        if self.state() not in (STATE_ACTIVE, STATE_GRACE, STATE_END_OF_LIFE):
+        if self.state() not in (STATE_ACTIVE, STATE_GRACE, STATE_END_OF_LIFE, STATE_BUNDLED):
             return False
         return feature in self.features()
 
     def status(self, now: float | None = None) -> dict[str, Any]:
         current = self._clock() if now is None else now
         state = self.state(current)
-        payload = self._payload() or {}
+        bundled = self._bundled_payload()
+        payload = bundled if bundled is not None else (self._payload() or {})
         expires_at = payload.get("expires_at")
         grace_until = payload.get("grace_until")
         if grace_until is None:
@@ -392,6 +443,7 @@ class LicenseManager:
         plan = str(payload.get("plan") or "")
         return {
             "mode": self.mode,
+            "bundled": bundled is not None,
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
             "plan": plan,
@@ -416,6 +468,8 @@ class LicenseManager:
 
     def _post(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """POST 到授权服务器；网络层失败抛 httpx.HTTPError（调用方区分）。"""
+        if not self.server_url:
+            raise httpx.ConnectError("未配置授权服务器地址")
         with self._client() as client:
             resp = client.post(f"{self.server_url}{path}", json=payload)
         try:
@@ -453,6 +507,9 @@ class LicenseManager:
         return {"ok": ok, "state": state, "error_code": code, "message": message}
 
     def activate(self, key: str) -> dict[str, Any]:
+        if self.bundled_active():
+            return self._result(True, self.state(), "",
+                                "社区授权已内置，永久全功能，无需激活")
         key_text = str(key or "").strip()
         if not key_text:
             return self._result(False, self.state(), "invalid_key", "请输入授权 key")
@@ -487,7 +544,7 @@ class LicenseManager:
     def verify(self) -> dict[str, Any]:
         """复验：成功滚动换新令牌；明确拒绝落库锁定；网络失败进宽限判定。"""
         previous = self.state()
-        if self.mode == "off" or self._eol_active():
+        if self.mode == "off" or self.bundled_active() or self._eol_active():
             return {**self._result(True, self.state()), "previous_state": previous}
         token = self._stored_token()
         if not token or self._payload() is None:
@@ -532,6 +589,9 @@ class LicenseManager:
                     "previous_state": previous}
 
     def deactivate(self) -> dict[str, Any]:
+        if self.bundled_active():
+            return self._result(True, self.state(), "",
+                                "社区授权为内置授权，不绑定机器，无需解绑")
         token = self._stored_token()
         if not token:
             return self._result(False, self.state(), "invalid_token", "当前未激活，无需解绑")
@@ -747,7 +807,8 @@ async def license_reverify_loop(
     await asyncio.sleep(initial_delay)
     while True:
         try:
-            if manager.mode != "off" and manager.state() != STATE_END_OF_LIFE \
+            if manager.mode != "off" and not manager.bundled_active() \
+                    and manager.state() != STATE_END_OF_LIFE \
                     and manager.status().get("has_token"):
                 result = await asyncio.to_thread(manager.verify)
                 await maybe_notify_state_change(

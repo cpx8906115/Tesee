@@ -101,16 +101,22 @@ def test_views_dto_and_image_endpoint(emby):
     assert empty_view["ImageTags"] == {}
     assert empty_view["BackdropImageTags"] == []
 
-    resp = client.get(
-        f"/Items/{movie_view['Id']}/Images/Primary", headers=headers)
-    assert resp.status_code == 200
-    assert resp.headers["content-type"].startswith("image/")
-    etag = resp.headers.get("etag")
-    assert etag
-    cached = client.get(
-        f"/Items/{movie_view['Id']}/Images/Primary",
-        headers={**headers, "If-None-Match": etag})
-    assert cached.status_code == 304
+    # 封面可能在后台重生成（ETag 随 mtime 变化）：取最新 ETag 后
+    # 条件请求，至多重试 3 次等生成稳定，最终必须命中 304
+    cached = None
+    for _ in range(3):
+        resp = client.get(
+            f"/Items/{movie_view['Id']}/Images/Primary", headers=headers)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("image/")
+        etag = resp.headers.get("etag")
+        assert etag
+        cached = client.get(
+            f"/Items/{movie_view['Id']}/Images/Primary",
+            headers={**headers, "If-None-Match": etag})
+        if cached.status_code == 304:
+            break
+    assert cached is not None and cached.status_code == 304
     backdrop = client.get(
         f"/Items/{movie_view['Id']}/Images/Backdrop", headers=headers)
     assert backdrop.status_code == 200

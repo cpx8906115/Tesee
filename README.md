@@ -143,7 +143,7 @@ Adjust the volume paths in `docker-compose.yml` to match your host before the fi
 
 1. Open `http://localhost:8120`. On first visit you are redirected to `/setup`.
 2. Choose an administrator username and a password of at least 8 characters. This creates the single local account; there is no public registration.
-3. After signing in, activate your license first (see [Section 13](#13-licensing-from-v110)), then open **Settings** (`/settings`) and complete the configuration checklist shown at the top of the page. At minimum, set a TMDB API key under *Media services*.
+3. After signing in, open **Settings** (`/settings`) and complete the configuration checklist shown at the top of the page. At minimum, set a TMDB API key under *Media services*. No license activation is needed: the community license is built in (see [Section 13](#13-licensing)).
 4. Bind at least one cloud drive under *Cloud drive accounts* if you plan to use rapid transfer, subscription transfer, or direct-link playback (see [Section 6](#6-cloud-drive-binding)).
 5. Create your first archive task in dry-run mode, run a manual scan, and check the preview in History before enabling real archiving.
 
@@ -164,7 +164,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.5.0
+docker pull ghcr.io/cpx8906115/tesee:v1.6.0
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -184,7 +184,7 @@ services:
       - /srv/media:/media
 ```
 
-The current version is v1.5.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+The current version is v1.6.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
 ## 5. Configuration: the Settings Center
 
@@ -336,17 +336,13 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 - [简体中文 README](README.zh-CN.md) — this document in Chinese.
 - [Changelog (CHANGELOG.md)](CHANGELOG.md) — release history, bilingual.
 
-## 13. Licensing (from v1.1.0)
+## 13. Licensing
 
-From v1.1.0, Tesee's core features (archiving and STRM sync, subscription tracking, the playback proxy, the built-in media server, 115 rapid transfer, and discover/downloads) require activation with a license key. While unlicensed, only the activation page, Settings, and read-only dashboard status are available. Versions up to v1.0.0 are unaffected; after upgrading to v1.1.0 an install starts unlicensed until activated once.
+**From v1.6.0, Tesee ships with a built-in community license: install and go.** Every feature (archiving and STRM sync, subscription tracking, the playback proxy, the built-in media server, 115 rapid transfer, and discover/downloads) works immediately after installation — no activation key, no account, and no connection to any license server, ever. The release embeds an offline Ed25519-signed community token (permanent, all features, not bound to any machine); Tesee verifies it locally at startup with the embedded public key. Reinstalling, moving machines, or migrating the data volume needs no re-activation, and the license keeps working in fully offline environments.
 
-**Activation flow**: on first start (or first opening after upgrade) you land on the activation page (`/license`). Enter your license key and submit. Tesee verifies the key with the license server (set `TESEE_LICENSE_SERVER` to use a self-hosted server) and binds this machine's fingerprint (a hash of the persisted UUID in the data directory; only the hash is sent. Since v1.1.1 the fingerprint no longer mixes in the hostname, so recreating the container does not change it; installs activated under the old fingerprint simply re-activate once with the same key). The server issues an Ed25519-signed token, which Tesee verifies locally, stores encrypted, and re-verifies online once a day with rolling renewal. License state, plan, and expiry are visible in the *License* section of the Settings Center.
+Upgrading from v1.1.0–v1.5.0: the built-in community license takes over automatically. Previously activated installs, expired keys, and even revoked states are superseded — nothing gets locked. The license page (`/license`, also under *Settings → License*) simply shows the built-in status: *Community license built in · permanent · all features*.
 
-**Plans**: trial (14 days / 1 machine), annual (1 year / 1 machine), and perpetual (2 machines), all with every feature enabled. A key can be bound to at most its plan's number of machines at once; re-activating the same machine does not consume another seat.
-
-**No-brick commitment**: if the license server is unreachable (network or server failure), a 7-day grace period keeps everything running, with a banner showing the remaining days; the same 7-day grace applies after a key expires (features keep running with a renewal reminder). Locking happens only when the server explicitly reports revocation, or expiry beyond the grace window; data and settings are preserved and access resumes automatically once the server is reachable again or the key is renewed. If the license service ever shuts down permanently, the author will publish a signed *end-of-life token* file; importing it on the activation page unlocks any Tesee install permanently, so deployed instances never turn into bricks.
-
-**Moving machines**: unbind the old machine in *Settings → License* to release its seat, then activate with the same key on the new machine; if the old machine is no longer reachable, contact the author to release the seat server-side. License state changes (entering grace, expiry, revocation) can be sent over Telegram via the *License state* event toggle in the Settings Center.
+Earlier versions (v1.1.0–v1.5.0) used online activation with daily re-verification and a 7-day grace period; that path remains in the code only for builds without the bundled token and an explicitly configured `TESEE_LICENSE_SERVER`. The license server stays online so older installs keep re-verifying normally.
 
 ## 14. Acknowledgements, disclaimer, and license
 

@@ -8,6 +8,29 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.6.0] - 2026-12-11
+
+### Changed / 变更
+
+- **Built-in community license — install and go.** The release now
+  embeds an offline Ed25519-signed community token (permanent, all
+  features, not bound to any machine). Tesee verifies it locally at
+  startup and never contacts a license server: no activation key, no
+  daily re-verification, no grace countdown. Upgrades from
+  v1.1.0–v1.5.0 are covered automatically, including previously
+  expired or revoked states. The license page now shows the built-in
+  status. The online activation path remains only for builds without
+  the bundled token and an explicitly configured
+  `TESEE_LICENSE_SERVER`; the license server stays up for older
+  installs.
+- **内置社区授权，安装即用。** 发布包内嵌离线 Ed25519 签名的社区
+  授权令牌（永久、全功能、不绑定机器），启动时本地验签，永远不
+  连接授权服务器：无需激活码、无每日复验、无宽限倒计时。从
+  v1.1.0–v1.5.0 升级自动覆盖，包括此前已过期或被吊销的状态。
+  授权页改为展示内置状态。在线激活路径仅保留给无内置令牌且
+  显式配置 `TESEE_LICENSE_SERVER` 的构建；授权服务器保持运行，
+  旧版本复验不受影响。
+
 ## [1.5.0] - 2026-12-11
 
 ### Added / 新增

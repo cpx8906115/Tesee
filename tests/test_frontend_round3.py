@@ -173,7 +173,7 @@ def test_keyboard_shortcuts(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_version_footer_and_system_card(tmp_path):
-    assert __version__ == "1.5.0"
+    assert __version__ == "1.6.0"
     init = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
     assert f'__version__ = "{__version__}"' in init
     _app, client = _client(tmp_path)
@@ -292,7 +292,7 @@ def test_readmes_have_image_pull_section():
         text = (ROOT / name).read_text(encoding="utf-8")
         assert "## 镜像拉取" in text, name
         assert "docker pull ghcr.io/cpx8906115/tesee:latest" in text, name
-        assert "docker pull ghcr.io/cpx8906115/tesee:v1.5.0" in text, name
+        assert f"docker pull ghcr.io/cpx8906115/tesee:v{__version__}" in text, name
         assert "image: ghcr.io/cpx8906115/tesee:latest" in text, name
         assert "linux/amd64" in text and "linux/arm64" in text, name
-        assert "v1.5.0" in text, name
+        assert f"v{__version__}" in text, name

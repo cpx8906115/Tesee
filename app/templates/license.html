@@ -1,18 +1,23 @@
 {% extends "base.html" %}
-{% block title %}授权激活 · Tesee{% endblock %}
+{% block title %}授权状态 · Tesee{% endblock %}
 {% block content %}
-<div class="page-head">
-  <h1>授权激活</h1>
-  <p class="muted">Tesee 核心功能需要授权 key 激活后使用。激活后本机绑定机器指纹，授权服务器每日自动复验；服务器连不上时有宽限期，不会立即停用。</p>
-</div>
-
 {% set lic = license or {} %}
 {% set state = lic.get("state", "unlicensed") %}
+{% set bundled = lic.get("bundled") %}
+<div class="page-head">
+  <h1>授权状态</h1>
+  {% if bundled %}
+  <p class="muted">社区授权已内置：安装即用、永久、全功能。授权令牌随发布包离线签名下发，启动时本地验签，不联网、不绑定机器，也不需要输入激活码。</p>
+  {% else %}
+  <p class="muted">Tesee 核心功能需要授权 key 激活后使用。激活后本机绑定机器指纹，授权服务器每日自动复验；服务器连不上时有宽限期，不会立即停用。</p>
+  {% endif %}
+</div>
 <section class="card license-hero">
   <div class="license-hero-head">
     <span class="license-hero-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 4l3 3M14 7l3 3"/></svg></span>
     <h2>当前授权状态
-    {% if state == "active" %}<span class="badge badge-ok">已激活</span>
+    {% if state == "bundled" %}<span class="badge badge-ok">社区授权已内置</span>
+    {% elif state == "active" %}<span class="badge badge-ok">已激活</span>
     {% elif state == "grace" %}<span class="badge badge-warn">宽限期</span>
     {% elif state == "end_of_life" %}<span class="badge badge-ok">终局解锁</span>
     {% elif state == "expired" %}<span class="badge badge-err">已过期</span>
@@ -21,16 +26,24 @@
   </h2>
   </div>
   <ul class="license-points" aria-label="授权说明">
+    {% if bundled %}
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>社区授权已内置 · 永久 · 全功能，安装完成即可使用全部功能</li>
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>离线验签：不连接授权服务器、无需联网复验，断网环境同样可用</li>
+    <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>不绑定机器：重装、换机、迁移数据卷都不受影响</li>
+    {% else %}
     <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>激活绑定本机机器指纹，授权服务器每日自动复验，令牌本地验签</li>
     <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>服务器连不上或到期后有 7 天宽限期，功能照常使用，不会立即停用</li>
     <li><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>换机时先在本页「解绑本机」释放名额，再到新设备激活</li>
+    {% endif %}
   </ul>
   <div class="record-meta" style="margin-top:12px">
     <span>套餐：{{ lic.get("plan_label", "—") }}</span>
-    <span>到期时间：{% if lic.get("expires_at") %}{{ lic.get("expires_at")|ts }}{% elif lic.get("has_token") %}永久{% else %}—{% endif %}</span>
+    <span>到期时间：{% if lic.get("expires_at") %}{{ lic.get("expires_at")|ts }}{% elif bundled or lic.get("has_token") %}永久{% else %}—{% endif %}</span>
     {% if state == "grace" %}<span>剩余宽限：{{ lic.get("grace_days_remaining") if lic.get("grace_days_remaining") is not none else "—" }} 天</span>{% endif %}
+    {% if not bundled %}
     <span>机器指纹：<code>{{ lic.get("machine_id_short", "—") }}</code></span>
     <span>授权服务器：{{ lic.get("server", "—") }}</span>
+    {% endif %}
     {% if lic.get("last_error") %}<span>最近提示：{{ lic.get("last_error") }}</span>{% endif %}
   </div>
   {% if lic.get("features") %}
@@ -40,7 +53,12 @@
   {% endif %}
 </section>
 
-{% if state in ("unlicensed", "expired", "revoked") %}
+{% if bundled %}
+<section class="card">
+  <h2>无需任何操作</h2>
+  <p class="muted">本版本已内置社区授权：永久、全功能、离线验签。旧版本输入过的激活 key 与令牌会被内置授权覆盖，不会出现锁定；授权服务器不再被本版本访问。</p>
+</section>
+{% elif state in ("unlicensed", "expired", "revoked") %}
 <section class="card">
   <h2>输入授权 key 激活</h2>
   <form method="post" action="/license/activate" class="form">
@@ -74,6 +92,7 @@
 </section>
 {% endif %}
 
+{% if not bundled %}
 <section class="card">
   <h2>终局令牌</h2>
   <p class="muted">若授权服务永久关停，官方会发布终局令牌文件。在此导入后，本机永久解锁且不再联网复验。</p>
@@ -91,4 +110,5 @@
     </div>
   </form>
 </section>
+{% endif %}
 {% endblock %}

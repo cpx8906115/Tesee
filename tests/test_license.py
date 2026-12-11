@@ -449,7 +449,7 @@ def test_web_gating_unlicensed_then_activate(tmp_path, server, signer, clock, mo
         assert client.get("/settings").status_code == 200
         assert "授权" in client.get("/settings").text
         resp = client.get("/license")
-        assert resp.status_code == 200 and "授权激活" in resp.text
+        assert resp.status_code == 200 and "授权状态" in resp.text
         status = client.get("/api/license/status").json()
         assert status["state"] == "unlicensed"
         # 错误 key 给中文提示
