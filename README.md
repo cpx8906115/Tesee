@@ -1,6 +1,6 @@
 # Tesee
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [User Guide](docs/USER_GUIDE.md) · [Architecture](DESIGN.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Tutorial (Chinese)](https://cpx8906115.github.io/Tesee/) · [User Guide](docs/USER_GUIDE.md) · [Architecture](DESIGN.md)
 
 ## 1. Overview
 
@@ -359,6 +359,7 @@ Useful entry points when reading the code: `app/main.py` (web layer and startup)
 
 ## 12. Documentation
 
+- [Tutorial (online, Chinese)](https://cpx8906115.github.io/Tesee/) — step-by-step walkthrough from installation to the full automation pipeline: deployment, account binding, subscriptions, PT sites, archiving, media server and player setup, check-ins, notifications, backups, and FAQs.
 - [User Guide (English)](docs/USER_GUIDE.md) — deployment detail, reverse proxy and HTTPS, backup and upgrade, troubleshooting, settings import/export, and security guidance.
 - [用户手册（简体中文）](docs/USER_GUIDE.zh-CN.md) — the same guide in Chinese.
 - [Architecture (DESIGN.md)](DESIGN.md) — module design, data flow, security model, and caching design.

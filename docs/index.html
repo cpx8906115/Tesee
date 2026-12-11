@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tesee 使用教程 · 从安装到一条龙自动化</title>
+<meta name="description" content="Tesee 详细使用教程：Docker 部署、网盘绑定、订阅追更、PT 站点、归档、媒体服务端与播放器连接、签到、通知、备份与常见问题。">
+<style>
+:root{
+  --bg:#0b1220; --bg2:#0f172a; --card:#111c30; --card2:#16233c;
+  --text:#e6edf7; --muted:#9fb0c7; --line:#223354;
+  --accent:#4f9cf9; --accent2:#7cc4ff; --ok:#3fb97f; --warn:#e0a23c; --bad:#e05c5c;
+  --code:#0a0f1c; --radius:14px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+a{color:var(--accent2);text-decoration:none}
+a:hover{text-decoration:underline}
+header.top{position:sticky;top:0;z-index:50;background:rgba(11,18,32,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.top-in{max-width:1280px;margin:0 auto;padding:10px 20px;display:flex;align-items:center;gap:16px}
+.logo{font-size:20px;font-weight:700;letter-spacing:.5px}
+.logo span{color:var(--accent)}
+.top nav{margin-left:auto;display:flex;gap:18px;font-size:14px}
+#menuBtn{display:none;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
+.layout{max-width:1280px;margin:0 auto;display:flex;gap:28px;padding:24px 20px 80px}
+aside.toc{flex:0 0 260px;position:sticky;top:64px;height:calc(100vh - 84px);overflow:auto;padding-right:6px}
+aside.toc h3{font-size:13px;color:var(--muted);letter-spacing:1px;margin:6px 0 10px}
+aside.toc ol{list-style:none;margin:0;padding:0;counter-reset:toc}
+aside.toc li{margin:2px 0}
+aside.toc a{display:block;padding:6px 10px;border-radius:8px;color:var(--text);font-size:14px}
+aside.toc a:hover{background:var(--card2);text-decoration:none}
+aside.toc a.active{background:var(--card2);color:var(--accent2);border-left:3px solid var(--accent)}
+main{flex:1;min-width:0;max-width:880px}
+.hero{background:linear-gradient(135deg,#12264a,#0e1a33);border:1px solid var(--line);border-radius:var(--radius);padding:28px 28px 22px;margin-bottom:26px}
+.hero h1{margin:0 0 8px;font-size:30px;line-height:1.3}
+.hero p{margin:6px 0;color:var(--muted)}
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.badges span{background:var(--card2);border:1px solid var(--line);border-radius:999px;padding:3px 12px;font-size:13px;color:var(--accent2)}
+section.ch{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:26px 28px;margin-bottom:22px}
+section.ch>h2{margin:0 0 6px;font-size:23px;border-bottom:1px solid var(--line);padding-bottom:10px}
+section.ch h3{font-size:18px;margin:24px 0 8px;color:var(--accent2)}
+section.ch h4{font-size:16px;margin:18px 0 6px}
+p{margin:8px 0}
+ol.steps>li,ul>li{margin:5px 0}
+code{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.codewrap{position:relative;margin:12px 0}
+.codewrap pre{background:var(--code);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow:auto;margin:0}
+.codewrap pre code{background:none;border:none;padding:0;font-size:13.5px;line-height:1.6}
+.copybtn{position:absolute;top:8px;right:8px;background:var(--card2);color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:2px 10px;font-size:12px;cursor:pointer}
+.copybtn:hover{color:var(--text)}
+.note,.warn,.ok{border-radius:10px;padding:12px 16px;margin:14px 0;border:1px solid var(--line);background:var(--card2)}
+.note{border-left:4px solid var(--accent)}
+.warn{border-left:4px solid var(--warn)}
+.ok{border-left:4px solid var(--ok)}
+.note b.t,.warn b.t,.ok b.t{display:block;margin-bottom:4px}
+table{width:100%;border-collapse:collapse;margin:12px 0;font-size:14.5px}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--card2)}
+figure.shot{margin:16px 0}
+figure.shot img{width:100%;border-radius:10px;border:1px solid var(--line);display:block}
+figure.shot figcaption{color:var(--muted);font-size:13.5px;margin-top:6px;text-align:center}
+figure.shot.mobile img{max-width:360px;margin:0 auto}
+.flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0}
+.flow .node{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 14px;font-size:14px}
+.flow .arr{color:var(--accent);font-weight:700}
+.kbd{background:var(--card2);border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:0 6px;font-size:13px;font-family:ui-monospace,monospace}
+footer{border-top:1px solid var(--line);color:var(--muted);font-size:14px;padding:26px 20px 40px;text-align:center}
+@media (max-width:900px){
+  #menuBtn{display:block}
+  .layout{flex-direction:column;padding-top:16px}
+  aside.toc{position:fixed;inset:56px auto 0 0;width:280px;background:var(--bg2);z-index:60;padding:16px;transform:translateX(-105%);transition:transform .25s;height:auto;border-right:1px solid var(--line)}
+  aside.toc.open{transform:none}
+  main{max-width:none}
+  section.ch{padding:20px 16px}
+  .hero h1{font-size:24px}
+  .top nav{display:none}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-in">
+    <button id="menuBtn" aria-label="目录">☰ 目录</button>
+    <div class="logo">Te<span>see</span> 使用教程</div>
+    <nav>
+      <a href="https://github.com/cpx8906115/Tesee">GitHub 仓库</a>
+      <a href="https://github.com/cpx8906115/Tesee/releases">发布版本</a>
+      <a href="USER_GUIDE.zh-CN.md">用户手册</a>
+    </nav>
+  </div>
+</header>
+<div class="layout">
+<aside class="toc" id="toc">
+  <h3>教程目录</h3>
+  <ol>
+    <li><a href="#ch1">1. Tesee 是什么</a></li>
+    <li><a href="#ch2">2. 安装部署</a></li>
+    <li><a href="#ch3">3. 首次配置</a></li>
+    <li><a href="#ch4">4. 网盘与资源站账号</a></li>
+    <li><a href="#ch5">5. 订阅追更</a></li>
+    <li><a href="#ch6">6. PT 站点</a></li>
+    <li><a href="#ch7">7. 归档与 STRM</a></li>
+    <li><a href="#ch8">8. 媒体服务端与播放</a></li>
+    <li><a href="#ch9">9. 发现与字幕</a></li>
+    <li><a href="#ch10">10. 签到中心</a></li>
+    <li><a href="#ch11">11. Telegram 通知与机器人</a></li>
+    <li><a href="#ch12">12. 系统与维护</a></li>
+    <li><a href="#ch13">13. 常见问题</a></li>
+  </ol>
+</aside>
+<main>
+<div class="hero">
+  <h1>Tesee 详细使用教程</h1>
+  <p>从零部署到一条龙自动化：发现 → 订阅 → 解锁转存 / PT 下载 → 归档生成 STRM → 媒体服务端刮削 → 播放器直链播放。本教程与当前发布版本（v1.7.0）界面一致，每章都给可照做的编号步骤。</p>
+  <div class="badges"><span>内置社区授权 · 安装即用</span><span>Docker 一键部署</span><span>Emby 协议兼容</span><span>115 / 光鸭 / 123</span><span>PT 站点</span></div>
+</div>
+
+<section class="ch" id="ch1">
+<h2>1. Tesee 是什么</h2>
+<p>Tesee 是一个自托管、单用户的个人媒体自动化工具。它把过去需要多个软件拼起来的流程——找资源、订阅追更、网盘转存、文件归档改名、STRM 生成、媒体库刮削、直链播放、签到——整合进同一个 Web 应用，单容器运行，数据存在本地 SQLite 数据库里，密钥加密保存。</p>
+<h3>1.1 一条龙流程</h3>
+<div class="flow">
+  <span class="node">发现 / 搜索选片</span><span class="arr">→</span>
+  <span class="node">订阅追更 / PT 订阅</span><span class="arr">→</span>
+  <span class="node">解锁转存到网盘 或 qB 下载</span><span class="arr">→</span>
+  <span class="node">归档改名 + 生成 STRM</span><span class="arr">→</span>
+  <span class="node">媒体服务端扫描刮削</span><span class="arr">→</span>
+  <span class="node">播放器直链播放</span>
+</div>
+<ol class="steps">
+  <li><b>发现</b>：发现页聚合 TMDB 与豆瓣榜单，看到想追的剧一键建订阅；也可以在订阅页直接搜索 TMDB 选片。</li>
+  <li><b>获取</b>：订阅引擎轮询你绑定的资源来源（积分资源站、聚影、影巢）和 PT 站点，按规则匹配候选资源；解锁后转存到你的网盘（115 / 光鸭 / 123），或把 PT 种子推送给 qBittorrent 下载。</li>
+  <li><b>归档</b>：新文件被识别（规则 → TMDB → 可选 AI 辅助），改名成标准布局并生成 <code>.strm</code> 文件；网盘文件走 API 列举 + 快照缓存，不需要挂载网盘。</li>
+  <li><b>入库</b>：自建媒体服务端扫描 STRM 树，从 TMDB 刮削标题、简介、评分、海报、演职员与真实媒体信息；同集多网盘版本自动合并为一个条目、多个可选播放源。</li>
+  <li><b>播放</b>：SenPlayer、Infuse 等 Emby 兼容客户端连接媒体服务端（8140 端口），网盘条目经 302 直链由播放器直接从网盘取流，不经过你的服务器带宽。</li>
+</ol>
+<h3>1.2 功能总览</h3>
+<table>
+<tr><th>模块</th><th>做什么</th></tr>
+<tr><td>订阅追更</td><td>按剧/电影订阅，自动找缺集、解锁、转存；解锁门控与积分台账全程可控可审计</td></tr>
+<tr><td>PT 站点</td><td>NexusPHP 站点管理、多站搜索、一键推 qB、PT 订阅补缺集、每日自动签到</td></tr>
+<tr><td>归档</td><td>监控目录识别改名、STRM 同步、115 秒传、下载暂存自动上云</td></tr>
+<tr><td>媒体服务端</td><td>Emby 协议兼容、多根目录媒体库、TMDB 刮削、演职员、真实媒体信息、多版本合并、库封面、网页海报墙</td></tr>
+<tr><td>发现与字幕</td><td>17 个榜单与一键订阅；OpenSubtitles 字幕补全</td></tr>
+<tr><td>签到中心</td><td>115、积分资源站、聚影、影巢、PT 站点每日自动签到</td></tr>
+<tr><td>通知与机器人</td><td>Telegram 归档/解锁/转存通知、每日简报；给机器人发网盘链接即可转存</td></tr>
+<tr><td>系统维护</td><td>自动备份与恢复、日志与慢请求面板、图片维护、全局搜索与快捷键</td></tr>
+</table>
+<figure class="shot"><img src="screenshots/dashboard.png" alt="Tesee 仪表盘"><figcaption>仪表盘：系统状态、今日播放与命中率、待处理计数与海报墙一览</figcaption></figure>
+<div class="note"><b class="t">授权说明</b>自 v1.6.0 起 Tesee 内置社区授权：永久、全功能、安装即用，不需要激活码、不连接授权服务器，断网环境同样可用。授权页只展示状态，无需任何操作。</div>
+</section>
+
+<section class="ch" id="ch2">
+<h2>2. 安装部署</h2>
+<h3>2.1 准备</h3>
+<ul>
+  <li>一台家庭服务器、NAS 或小型 VPS，装有带 Compose 插件的 Docker（推荐）；或 Python 3.11+ 直接运行。</li>
+  <li>一个持久化数据目录：存放数据库与加密密钥，几百 MB 足够。媒体文件在你自己的存储里，只挂载、不复制进数据目录。</li>
+  <li>能访问你配置的外部服务（TMDB、网盘等）。Tesee 不收集遥测，只连接你配置的服务。</li>
+  <li>CPU 与内存要求适中：日常工作是顺序且限速的扫描与哈希，小配额也能运行；共享宿主机上可给容器设 CPU 上限（如 <code>cpus: 0.4</code>，约占 6 核机器的 7%）。</li>
+</ul>
+<h3>2.2 用 Docker Compose 部署（推荐）</h3>
+<p>新建一个目录，写入 <code>docker-compose.yml</code>：</p>
+<div class="codewrap"><pre><code>services:
+  tesee:
+    image: ghcr.io/cpx8906115/tesee:latest
+    container_name: Tesee
+    restart: unless-stopped
+    ports:
+      - "8120:8120"   # 管理界面
+      - "8140:8140"   # 媒体服务端（播放器连接）
+    volumes:
+      - ./data:/data                    # 数据库与密钥，务必备份
+      - /srv/media:/media               # 你的媒体/下载目录，按实际改
+    environment:
+      - MYMEDIA_DATA_DIR=/data
+      - TZ=Asia/Shanghai                # 改成你的时区，调度按此触发
+    # cpus: 0.4                         # 可选：限制 CPU 占用</code></pre></div>
+<ol class="steps">
+  <li>把 <code>/srv/media</code> 改成你宿主机上真实的媒体目录；有多个目录就多加几行挂载。任务里填的都是<b>容器内路径</b>（如 <code>/media/...</code>），不是宿主机路径。</li>
+  <li>启动：<code>docker compose up -d</code></li>
+  <li>确认健康：<code>curl http://localhost:8120/healthz</code> 返回健康响应；或 <code>docker compose ps</code> 看容器为 healthy。</li>
+  <li>浏览器打开 <code>http://你的服务器地址:8120</code>（同机可用 <code>http://localhost:8120</code>），进入首次设置（第 3 章）。</li>
+</ol>
+<div class="note"><b class="t">端口被占用怎么办</b>改宿主机侧端口即可，例如 <code>"18120:8120"</code>，浏览器用 18120 访问；容器内端口不变。媒体服务端同理。</div>
+<p>也可以从源码构建：<code>git clone https://github.com/cpx8906115/Tesee.git</code> 后在仓库目录 <code>docker compose up -d --build</code>。镜像支持 <code>linux/amd64</code> 与 <code>linux/arm64</code>；固定版本用 <code>ghcr.io/cpx8906115/tesee:v1.7.0</code> 这类标签。</p>
+<h3>2.3 不用 Docker 直接运行</h3>
+<div class="codewrap"><pre><code>git clone https://github.com/cpx8906115/Tesee.git tesee
+cd tesee
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+MYMEDIA_DATA_DIR=/srv/tesee/data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8120</code></pre></div>
+<p>用 systemd 等 init 系统托管并自动重启；数据目录放在源码树之外，升级永不触碰它。媒体服务端（8140）会随应用一同启动。</p>
+<h3>2.4 升级</h3>
+<ol class="steps">
+  <li>先备份数据目录（第 12 章），或至少确认最近一次自动备份成功。</li>
+  <li>拉新镜像：<code>docker compose pull</code>，然后 <code>docker compose up -d</code>（源码构建则 <code>git pull</code> 后 <code>docker compose up -d --build</code>）。</li>
+  <li>验证 <code>/healthz</code>，登录扫一眼仪表盘状态点；结构迁移是增量式的，启动时自动运行。</li>
+  <li>回滚 = 用升级前备份恢复数据目录并切回上一版本镜像。</li>
+</ol>
+<div class="warn"><b class="t">v1.7.0 升级提示</b>自 v1.7.0 起 Emby 播放反代（8131 端口）已移除：请从 Compose 中删除 <code>8131:8131</code> 映射，播放器改连媒体服务端 8140（第 8 章）。播放记录、直链缓存与数据表保留，统计不受影响。</div>
+<h3>2.5 反向代理与 HTTPS（可选）</h3>
+<p>Tesee 提供明文 HTTP。只在本机/可信局域网使用可直接用 IP+端口；要从外网访问，请在前面放带 HTTPS 的反向代理，管理与媒体各一条路由：</p>
+<div class="codewrap"><pre><code># Caddy 示例
+tesee.example.com {
+    reverse_proxy 127.0.0.1:8120
+}
+media.example.com {
+    reverse_proxy 127.0.0.1:8140
+}</code></pre></div>
+<ul>
+  <li>不要把 8120/8140 直接暴露到互联网；只发布代理的 443，代理同机时把 Tesee 端口绑到 <code>127.0.0.1</code>。</li>
+  <li>媒体流是长连接：Nginx 需 <code>proxy_buffering off</code> 并放宽 <code>proxy_read_timeout</code>。</li>
+  <li>搭好后复测三条路径：管理登录、播放器经媒体域名登录、一次直链播放。</li>
+</ul>
+</section>
+
+<section class="ch" id="ch3">
+<h2>3. 首次配置</h2>
+<h3>3.1 创建管理员账号</h3>
+<ol class="steps">
+  <li>首次打开 <code>http://你的服务器地址:8120</code> 会自动跳到 <code>/setup</code>。</li>
+  <li>设置管理员用户名与至少 8 位的密码。这是唯一的本地账号，没有公开注册，也没有邮箱找回——请用唯一强密码并妥善保管。</li>
+  <li>登录后进入仪表盘。页面顶部的配置完成度清单会提示还缺什么，按它逐项补齐即可。</li>
+</ol>
+<h3>3.2 填 TMDB API Key（必需）</h3>
+<p>识别、发现、订阅搜索都依赖 TMDB。免费获取：</p>
+<ol class="steps">
+  <li>注册并登录 TMDB（themoviedb.org），进入账号设置 → API 页面，申请一个 API Key（v3 密钥，个人用途免费）。</li>
+  <li>在 Tesee 打开<b>设置</b>，进入「媒体服务端」分组的「媒体服务」节，找到 <b>TMDB API Key</b>，粘贴后点「保存媒体服务设置」。密钥加密存储，页面只显示「已设置/未设置」，留空提交不修改。</li>
+  <li>验证：打开发现页能刷出榜单，或在订阅页搜索片名有结果，即表示 Key 生效。</li>
+</ol>
+<h3>3.3 时区与调度</h3>
+<ul>
+  <li>时区由 Compose 的 <code>TZ</code> 环境变量决定（如 <code>TZ=Asia/Shanghai</code>）；每日签到、自动备份、简报等调度都按此时区触发。改时区需重建容器。</li>
+  <li>后台调度在容器启动后稍晚开始（给挂载留就绪时间），Web 界面与 <code>/healthz</code> 立即响应。</li>
+  <li>主要周期：订阅轮询约 30 分钟、雷达约 20 分钟、媒体自动扫描 6 小时、发现榜单后台约 10 分钟刷新、自动备份每日 03:30。具体数值在设置对应分组可调。</li>
+</ul>
+<h3>3.4 首次运行清单</h3>
+<ol class="steps">
+  <li>完成 <code>/setup</code> 建号并登录。</li>
+  <li>填 TMDB API Key（3.2）。</li>
+  <li>按需要绑网盘与资源站账号（第 4 章），逐个点「测试连接」。</li>
+  <li>建第一个归档任务时保持预演模式，手动扫描看预览，确认后再启用（第 7 章）。</li>
+  <li>用订阅前先观察几轮轮询，解锁门控保持暂停（第 5 章）。</li>
+  <li>在媒体服务端建库、建媒体用户、跑一次扫描，播放器实测一条（第 8 章）。</li>
+  <li>做第一次数据目录备份（第 12 章）。</li>
+</ol>
+</section>
+
+<section class="ch" id="ch4">
+<h2>4. 网盘与资源站账号</h2>
+<p>网盘与资源站账号都在<b>设置 → 常用 → 网盘账号</b>绑定（顶栏的网盘状态点也可直达；影巢在「追更 → 追更设置」，见 4.4）。每个网盘保持一份会话，由秒传、订阅转存、直链播放共用；会话加密存储，重新登录会替换旧会话。绑定后逐个点<b>测试连接</b>，结果会回显正常/异常与账号信息。</p>
+<h3>4.1 115 登录</h3>
+<ol class="steps">
+  <li>在网盘账号区找到 115，点扫码登录，页面显示二维码。</li>
+  <li>用 115 App（或微信扫一扫）扫码并确认，等待页面提示登录成功。二维码 5 分钟内有效，过期重新生成。</li>
+  <li>点「测试连接」确认正常。扫码槽位不会踢掉你其他设备的 115 会话；侧栏「115 秒传 → 115 账号」页也可扫码与查看状态。</li>
+</ol>
+<p>115 会话用于：115 秒传、订阅转存目标、播放直链取链、每日积分签到。会话过期时顶栏徽标与账号区会提示，在同一位置重新扫码即可，已有任务配置不受影响。</p>
+<h3>4.2 光鸭登录</h3>
+<ol class="steps">
+  <li>在光鸭区选择登录方式：扫码登录（用光鸭 App 扫码），或短信登录（填手机号 → 发送验证码 → 填验证码）；扫码不可用时也可粘贴 refresh_token 保存令牌。</li>
+  <li>点「测试连接」确认可用。</li>
+</ol>
+<p>光鸭会话用于订阅转存与直链播放。注意：光鸭的登录令牌在不同应用间不能共用（轮换互踢）——Tesee 用自己的登录，不要把同一会话同时给其他工具用。</p>
+<h3>4.3 123 登录</h3>
+<ol class="steps">
+  <li>在 123 区选择扫码、短信验证码或账号密码任一方式完成登录。</li>
+  <li>点「测试连接」确认可用。该会话用于订阅转存。</li>
+</ol>
+<h3>4.4 资源站账号（订阅来源）</h3>
+<table>
+<tr><th>来源</th><th>绑定方式</th><th>说明</th></tr>
+<tr><td>积分资源站（栖影）</td><td>OPENAPI 接入：在该站个人页「OPENAPI」为 Tesee 注册应用，填 App ID / App Key 保存，再点「绑定 积分资源站」授权（也可直接粘贴已签发的访问令牌）</td><td>订阅的积分来源之一，解锁扣积分，台账可查；高级区可设每日调用上限与直达解锁积分上限</td></tr>
+<tr><td>聚影</td><td>在高级「聚影账号设置」填用户名密码保存，再点「登录聚影」刷新 Token（也可直接粘贴 Token）</td><td>另一积分来源</td></tr>
+<tr><td>影巢 RE0</td><td>在「追更 → 追更设置」的「影巢（RE0）」节填用户名或邮箱+密码，点「保存影巢账号」</td><td>第四条订阅来源；保存后点「测试连接」应返回已绑定账号与积分；同节可设直达解锁积分上限与自动签到</td></tr>
+</table>
+<ol class="steps">
+  <li>逐个填写并保存，然后点「测试连接」：成功会显示账号名与当前积分余额（顶栏也会显示积分资源站积分）。</li>
+  <li>积分余额也会显示在页面顶栏，方便随时掌握。</li>
+  <li>改密码或换账号后重新保存即可，会话自动刷新；测试连接失败先核对账号密码，再看该站是否可达。</li>
+</ol>
+<div class="warn"><b class="t">凭据安全</b>只在 Tesee 自己的设置页填写账号、Cookie 与密钥；不要把它们粘贴到聊天、工单或截图里。密钥静态加密且永不回显，但数据目录整体敏感，请限制其文件权限（第 12 章）。</div>
+<h3>4.5 qBittorrent（PT 下载用）</h3>
+<ol class="steps">
+  <li>在「设置 → 网盘与转存 → 下载器 → qBittorrent」填 qB 地址、用户名与密码（例如 <code>http://192.168.1.10:9090</code>），保存后点「测试 qBittorrent」验证；下载目录留空用 qB 默认目录。</li>
+  <li>Tesee 只管理带 <code>tesee</code> 分类的种子：PT 一键下载推送的种子自动归入该分类；你其他分类的种子只读展示，不会被动。</li>
+  <li>可选开启「下载完成自动归档」并选归档任务（或自动选择）：<code>tesee</code> 分类下载完成后自动进入归档管线，原件保留继续做种。</li>
+</ol>
+</section>
+
+<section class="ch" id="ch5">
+<h2>5. 订阅追更</h2>
+<p>订阅是 Tesee 的核心自动化：你订阅一部剧或电影，引擎按周期轮询各资源来源，找到你缺的集数后按规则解锁并转存到网盘，随后自动归档入库。入口在侧栏「追更 → 订阅」。</p>
+<h3>5.1 新建订阅</h3>
+<ol class="steps">
+  <li>进入「追更 → 订阅」，点右上角「添加订阅」。</li>
+  <li>搜索片名，从 TMDB 结果中选定正确的条目（注意年份与类型，避免同名混淆）；也可以从发现页对任意条目一键建订阅。</li>
+  <li>关联或新建一条<b>订阅规则</b>：画质下限、字幕要求、集数范围、单集积分上限、是否自动解锁、是否自动转存等。</li>
+  <li>保存后订阅进入轮询。先手动触发一轮轮询，在订阅详情页看候选列表与每个候选的规则解释（为什么命中/未命中）。</li>
+</ol>
+<h3>5.2 候选与手动解锁</h3>
+<ul>
+  <li>候选按评分排序（分辨率、字幕、大小、来源优先级可调），覆盖同一缺集时高分胜出。</li>
+  <li>只有<b>缺集</b>会被考虑：已入库集数按本地媒体库计算，集数上限以 TMDB 总集数为准，避免误判。</li>
+  <li>在候选列表可手动解锁单个候选、忽略不想要的候选（忽略后保持忽略）。手动解锁同样受门控约束并记入台账。</li>
+  <li>解锁成功后自动转存到目标网盘；转存失败按退避重试，复用原解锁，<b>不会二次扣分</b>。</li>
+  <li>解锁台账（追更 → 记录）记录每次解锁的来源、积分前后余额与结果，任何一分花在哪都可复查。</li>
+</ul>
+<h3>5.3 解锁门控（花积分的安全闸）</h3>
+<p>解锁可能消耗积分，所以门控默认暂停。三个值共同决定闸门（在「追更 → 追更设置 → 解锁门控」调整，页面顶部横幅会显示当前是暂停还是已开启）：</p>
+<table>
+<tr><th>设置</th><th>含义</th><th>0 的语义</th></tr>
+<tr><td>自动解锁 <code>auto_unlock</code></td><td>解锁总开关（关掉后只发通知、不花积分；手动解锁同样受约束）</td><td>关 = 全部不可解锁</td></tr>
+<tr><td>每日解锁上限 <code>unlock_daily_max</code></td><td>每日最多解锁次数</td><td>0 = 暂停（绝不是不限）</td></tr>
+<tr><td>单轮解锁上限 <code>unlock_max_per_run</code></td><td>每轮轮询最多自动解锁次数</td><td>0 = 暂停</td></tr>
+</table>
+<ul>
+  <li>闸门开启条件：<code>auto_unlock</code> 开、每日上限 &gt; 0、单轮上限 &gt; 0，三者缺一即暂停。</li>
+  <li>另有<b>单条积分上限</b>（<code>unlock_max_points_per_item</code>）：单条候选积分超过它会被跳过；这里的 0 表示「单条不限」，但每日/单轮上限仍然生效。</li>
+  <li>每个积分来源另有<b>直达积分上限</b>（如 <code>hdhaven_direct_max_points</code>、<code>re0_direct_max_points</code>）：上限内的候选可自动解锁，超过则需你确认；设为 0 表示该来源仅免费资源可自动解锁。免费资源不受积分上限影响，但仍受每日/单轮次数门控。</li>
+</ul>
+<div class="ok"><b class="t">推荐启用顺序</b>绑好账号 → 门控保持暂停建订阅 → 观察几轮轮询确认候选与规则解释符合预期 → 开 <code>auto_unlock</code> 并设小额每日上限（如每日 2 次、单轮 1 次）→ 看几轮台账后再按需上调。</div>
+<h3>5.4 缺集扫描与雷达</h3>
+<ul>
+  <li><b>缺集扫描</b>（追更 → 订阅页的缺集扫描）：按季报告库内剧集的缺口，可导出 CSV，并可为有缺口的剧一键建订阅（预填已入库集数）。</li>
+  <li><b>雷达</b>：监控指定频道的新资源帖，命中你订阅的片名时生成候选。频道需有公开预览；无预览的频道会被自动跳过并降噪，不再刷错误日志。</li>
+  <li><b>每日简报</b>：订阅动态的汇总消息（新候选、解锁、转存结果），发送时刻在通知设置中调整。</li>
+</ul>
+<h3>5.5 给 TG 机器人发链接转存</h3>
+<ol class="steps">
+  <li>先按第 11 章绑定 Telegram 机器人，并把你的用户 ID 填入允许名单。</li>
+  <li>把 115 / 光鸭 / 123 分享链接、积分资源站帖子链接或影巢链接直接发给机器人。</li>
+  <li>免费资源自动转存并回执结果；需积分的资源机器人会回一条确认消息，确认后才解锁（确认有时效，过期重发链接即可）。</li>
+  <li>网页端也有同样的转存入口（追更 → 转存），粘贴链接即可。</li>
+</ol>
+</section>
+
+<section class="ch" id="ch6">
+<h2>6. PT 站点</h2>
+<p>PT 模块管理你自行配置的 NexusPHP 站点：多站搜索、一键下载、PT 订阅补缺集、每日签到。Tesee 不内置任何站点域名，站点由你添加。入口在侧栏「PT」。</p>
+<h3>6.1 添加站点</h3>
+<ol class="steps">
+  <li>进入「PT → 站点设置」，点添加站点。</li>
+  <li>填站点名称与站点地址（如 <code>https://pt.example.com</code>）。</li>
+  <li>获取 Cookie：在浏览器登录该 PT 站点后，打开开发者工具（F12）→ 网络（Network）→ 刷新页面 → 点任意请求 → 在请求头里复制 <code>Cookie</code> 的完整值，粘贴到站点 Cookie 字段。Cookie 加密保存，页面不回显。</li>
+  <li>保存后点「测试连接」：应显示登录成功与你的用户名。失败多为 Cookie 不完整或已过期，重新复制即可。</li>
+</ol>
+<figure class="shot"><img src="screenshots/pt-search.png" alt="PT 搜索页"><figcaption>PT 搜索：多站并行搜索，免费种子优先排序</figcaption></figure>
+<h3>6.2 搜索与一键下载</h3>
+<ol class="steps">
+  <li>进入「PT → 搜索」，输入片名搜索：所有已启用站点并行查询（单站超时只影响该站），结果按免费优先、做种数等排序。</li>
+  <li>在结果上点「下载」：种子被推送到 qBittorrent（分类 <code>tesee</code>，保存路径按电影/剧集分别配置），页面跳转下载列表并提示已推送。</li>
+  <li>下载完成后走归档链路自动入库（需开启下载完成自动归档，或手动归档）。</li>
+  <li>搜索为空先检查：站点测试连接是否正常、关键词是否过长（试试只搜片名主体）。</li>
+</ol>
+<h3>6.3 PT 订阅</h3>
+<ol class="steps">
+  <li>进入「PT → 订阅」新建订阅，选定剧集（TMDB）。</li>
+  <li>Tesee 按「TMDB 总集数 − 本地库已入库 − 已推送」计算缺集，自动在各站选种：优先免费、覆盖集数多、做种数达标的种子（贪心覆盖，整季包可一次补齐多集）。</li>
+  <li>规则在站点设置调整：是否免费优先、最低做种数、每轮最多推送数、电影/剧集保存路径。</li>
+  <li>PT 订阅约每 30 分钟轮询一次；已入库的集不会重复下载。</li>
+</ol>
+<h3>6.4 PT 自动签到</h3>
+<p>每个 PT 站点每日自动签到（约 07:xx 的确定性窗口内执行），成功静默、失败发 Telegram 通知。签到状态与手动签到按钮在「追更 → 签到」的 PT 区块（第 10 章）。Cookie 过期是签到失败的最常见原因，重新复制 Cookie 后点单站签到验证。</p>
+</section>
+
+<section class="ch" id="ch7">
+<h2>7. 归档与 STRM</h2>
+<p>归档把散落的文件变成媒体库能识别的标准布局：识别片名与季集 → 改名 → 按分类落目录 → 生成 <code>.strm</code>。入口在侧栏「归档」组。</p>
+<h3>7.1 转存目录约定</h3>
+<ul>
+  <li>订阅转存落到各网盘的目标目录（「追更 → 追更设置 → 转存目标目录」可改）：115 默认目录名为 <code>Tesee</code>（根目录下），光鸭与 123 各有目标目录与离线目录设置。</li>
+  <li>归档触发走 API 轮询：115 列举目标目录、光鸭列举「来自：分享」目录，签名变化后触发对应归档任务；文件需在两次扫描间稳定（大小/修改时间不变）才处理，未写完的文件不会被提前归档。</li>
+  <li>归档计划对照校验（设置 → 网盘与转存 → 归档触发）可对比 API 与挂载两种列举的一致性，排查「文件明明在却不归档」。</li>
+</ul>
+<h3>7.2 新建归档任务</h3>
+<ol class="steps">
+  <li>进入「归档 → 归档任务 → 新建」：填<b>监控目录</b>（文件来源）、<b>目标根目录</b>（归档落点）、<b>STRM 根目录</b>（留空通常与目标根目录一致）——全部填容器内路径。</li>
+  <li>选分类规则（决定落入电影/国产剧/欧美剧/国漫/纪录片等目录，留空用默认规则）；识别置信度不足时可开「使用 AI 辅助识别」（需先配 AI 接口，见 9.2 同节的 AI 配置）。</li>
+  <li>新任务默认<b>未启用 + 预演</b>：保存后手动扫描一次，在「历史」看预览（识别标题、目标路径、未匹配与冲突项），不移动任何文件。</li>
+  <li>修正未匹配文件的文件名（或用识别测试看原因），确认预览无误后关闭预演并勾选「启用任务」。</li>
+  <li>启用后监控器自动处理新稳定文件；冲突一律跳过绝不覆盖，每次结果都记入历史，失败项可重试。</li>
+</ol>
+<h3>7.3 命名规则</h3>
+<ul>
+  <li>文件名先按规则解析（<code>SxxExx</code>、<code>EPxx</code>、集数标记、年份、制作组剥离），再到 TMDB 匹配。</li>
+  <li>文件名或文件夹名带 <code>{tmdb-编号}</code> 时直接采用该编号，识别最稳；归档后布局形如 <code>示例标题 (2024) {tmdb-123456789}/Season 1/示例标题.S01E01.mkv</code>，并生成同名 <code>.strm</code>。</li>
+  <li>STRM 文件内容是源文件的绝对路径（容器路径），媒体服务端靠它解析直链；改容器路径后需重跑 STRM 同步重写。</li>
+</ul>
+<h3>7.4 STRM 同步（沿用现有 STRM 树）</h3>
+<ol class="steps">
+  <li>「同步 → STRM 同步」新建同步任务：媒体目录指向媒体树，STRM 目录指向现有 STRM 树。</li>
+  <li>以预演运行看统计：沿用（已正确）/ 新建 / 更新 / 孤儿。沿用计数合理后再关闭预演。</li>
+  <li>孤儿清理只删引用源已不存在的 STRM；数字可信前保持关闭。同步可手动、定时，或在覆盖目录归档成功后自动触发。</li>
+</ol>
+<h3>7.5 115 秒传与下载暂存上云</h3>
+<ol class="steps">
+  <li>「115 秒传 → 秒传任务」新建：选源目录与 115 目标目录，决定未命中是否回退普通上传、成功后是否删源（默认保留）。先预演看命中率，再关闭预演实跑；未变化文件后续自动跳过。</li>
+  <li>秒传码（<code>文件名|大小|sha1|preid</code> 或 <code>115://</code> 形式）可在「秒传码」页生成、导出与批量导入；「清理」页可清 115 回收站与空目录（带预演与单轮上限）。</li>
+  <li>下载暂存上云（设置 → 网盘与转存）：把下载整理到本地暂存目录后自动秒传到 115，适合 PT 下载落本地、归档上云的链路；有失败/待处理清单与「立即扫描一轮」。</li>
+</ol>
+<h3>7.6 归档历史排查</h3>
+<ul>
+  <li>「归档 → 历史」逐条显示成功/跳过/失败/预演/未匹配与原因；失败项可重试。</li>
+  <li>找不到文件：确认监控路径是容器路径且挂载存在（<code>docker compose exec Tesee ls /media</code> 验证）；文件仍在复制会被有意跳过至稳定。</li>
+  <li>未匹配：用识别测试看三段结果，改文件名或加 <code>{tmdb-编号}</code> 后重试。</li>
+  <li>STRM 同步报大量孤儿：通常是媒体树移动或挂载掉线，先修路径，预演数字正常前不要启用清理。</li>
+</ul>
+</section>
+
+<section class="ch" id="ch8">
+<h2>8. 媒体服务端与播放</h2>
+<p>自建媒体服务端兼容 Emby 协议，SenPlayer、Infuse、Emby 客户端可直接连接，无需另备 Emby 服务器。管理面板在侧栏「媒体 → 媒体服务端」（<code>/media-server</code>），网页海报墙在「媒体 → 媒体库」（<code>/media</code>）。</p>
+<figure class="shot"><img src="screenshots/media.png" alt="媒体库首页"><figcaption>媒体库首页：库封面、继续观看与最近添加（按剧聚合）</figcaption></figure>
+<h3>8.1 建媒体库与根路径</h3>
+<ol class="steps">
+  <li>打开媒体服务端面板「媒体库」节，添加媒体库：填库名与类型（电影/剧集等）。</li>
+  <li>每库可填多个根目录（每行一个容器路径），如 115 与光鸭两棵树并入一库（双源）。面板会提示「X 条不在根目录之下」帮你发现路径填错。</li>
+  <li>点「立即扫描」单库扫描，或「扫描全部库」；扫描带实时进度。定时增量扫描默认 6 小时一轮（设置 → 常用 → 媒体服务端（自建）→ 自动扫描间隔可改），负载高时自动跳过。</li>
+  <li>115/光鸭库扫描走网盘 API + 逐目录快照缓存：未变化的子树零请求跳过，首次全量较慢、后续增量很快，无需 FUSE 挂载。</li>
+</ol>
+<h3>8.2 刮削、演职员与媒体信息</h3>
+<ul>
+  <li>扫描时从 TMDB 补标题、简介、年份、评分、类型、海报/背景与演职员（演员前 20 位加导演/编剧/主创/制片）；单集自动继承所属剧集的人物，人物页列参演作品。存量库的演职员在后台回填，进度在面板「演职员回填」节可见。</li>
+  <li>媒体信息（编码、分辨率、音轨、字幕轨、码率、大小）优先用真实媒体流：从既有 Emby 库导入，其后对缺失条目做 ffprobe 懒探测回填；播放器详情里看到的是真实值而非文件名猜测。</li>
+  <li>每库自动生成 2×2 海报拼贴封面，媒体库首页的库卡片即用此封面。</li>
+</ul>
+<h3>8.3 修识别（认错片时）</h3>
+<ol class="steps">
+  <li>在 TMDB 网站找到正确条目，记下详情页 URL 中的数字编号。</li>
+  <li>把该剧/电影文件夹名里的 <code>{tmdb-旧编号}</code> 改为 <code>{tmdb-新编号}</code>（没有标记就加上）。</li>
+  <li>在面板对该库点「立即扫描」，条目按新编号重刮标题、海报与演职员。</li>
+  <li>若是季集错位，先检查文件名 <code>SxxExx</code> 与目录层级（<code>Season 1</code> 等），修正后重扫。</li>
+</ol>
+<h3>8.4 多版本合并与选源</h3>
+<ul>
+  <li>同一集/同一电影在多个网盘或多个清晰度有副本时，自动合并为一个条目、多个播放源；主版本按「有真实媒体流 → 分辨率高 → 有海报 → 路径完整」选出。</li>
+  <li>播放器详情里可切换播放源（源名带网盘与清晰度标识，如「光鸭 2160p」「115 1080p」）；播放进度写到主条目，继续观看不重复出现。</li>
+  <li>删除某个副本文件后重扫，该源自动消失，其余源不受影响。</li>
+</ul>
+<figure class="shot"><img src="screenshots/media-library.png" alt="库内浏览"><figcaption>库内浏览：紧凑海报网格（桌面 9 列、移动端 4 列），下滑无限加载</figcaption></figure>
+<h3>8.5 海报墙与继续观看</h3>
+<ul>
+  <li><b>最近添加</b>按剧聚合：一部剧一张卡，标注「更新至 E23」（跨季为 S2E5 形式），下滑无限加载更多；电影按多版本组合并。</li>
+  <li><b>继续观看</b>按播放进度断点续播；<b>下一集</b>自动衔接。播放成功后可后台预热下一集直链（播放设置），切集更快。</li>
+  <li>仪表盘海报墙与媒体库首页带短时缓存，浏览大库也跟手；图片 7 天长缓存。</li>
+</ul>
+<figure class="shot"><img src="screenshots/media-detail.png" alt="条目详情"><figcaption>条目详情：背景图、简介、评分与演职员</figcaption></figure>
+<h3>8.6 媒体用户、API Key 与 Emby 迁移</h3>
+<ol class="steps">
+  <li>面板「媒体用户」节创建媒体用户（播放器登录用，与管理员账号相互独立），设密码。</li>
+  <li>需要外部工具触发扫描时，在「API Key」节生成 API Key（明文仅显示一次）；外部可用 <code>POST /Library/Refresh</code>、<code>POST /Library/Media/Updated</code> 触发刷新。</li>
+  <li>从既有 Emby 迁移：面板「Emby 数据迁移」指向 Emby 配置目录副本，先「预检」看报告，确认后「正式导入」（条目、播放状态、片头标记、媒体流与图片）；导入用户无密码，导入后在媒体用户节设密码；图片缺失的条目扫一次库补图。</li>
+</ol>
+<h3>8.7 播放器连接（SenPlayer / Infuse）</h3>
+<ol class="steps">
+  <li>确认媒体库已扫描出条目、媒体用户已建、相关网盘已绑定。</li>
+  <li>在播放器里添加 Emby 服务器：地址填你的服务器地址（如 <code>192.168.1.10</code> 或 <code>your-nas.example.com</code>），端口 <b>8140</b>，HTTPS <b>关</b>（局域网直连）；经反向代理 HTTPS 时填域名、不带端口、HTTPS 开。</li>
+  <li>用媒体用户账号登录，即可浏览、搜索、继续观看。</li>
+  <li>播放一集后到 Tesee「播放 → 播放记录」确认走了直链（302）；没走直链按 13 章排查。</li>
+</ol>
+<figure class="shot mobile"><img src="screenshots/media-mobile.png" alt="移动端媒体库"><figcaption>移动端海报墙：4 列紧凑网格，上划加载更多</figcaption></figure>
+<h3>8.8 播放设置要点</h3>
+<ul>
+  <li>UA 策略保持 <code>client</code>（用播放客户端 UA 取链，避免网盘直链与 UA 绑定导致 403）；仅当客户端 UA 取链失败时才改 <code>fixed</code>。</li>
+  <li>直链缓存时长：短则过期恢复快，长则减少网盘请求；网盘请求最小间隔保持默认礼貌值，避免触发限流。</li>
+  <li>无转码：播放为直链直连，客户端需支持源文件编码；宿主机 CPU 不参与播放。</li>
+</ul>
+</section>
+
+<section class="ch" id="ch9">
+<h2>9. 发现与字幕</h2>
+<h3>9.1 发现榜单</h3>
+<ol class="steps">
+  <li>进入「概览 → 发现」：展示 17 个榜单（TMDB 电影/剧集榜与豆瓣榜单），每榜约 60–100 条，后台约每 10 分钟刷新，页面打开即出缓存。</li>
+  <li>已在库或已订阅的条目会被标注，避免重复建订阅。</li>
+  <li>对任意条目点一键订阅即可建订阅（规则用默认或你选的规则），后续走第 5 章流程。</li>
+  <li>豆瓣榜单可在「设置 → 媒体服务端 → 媒体服务 → 发现」开关；豆瓣接口失败时自动降级只显示 TMDB 榜单。</li>
+</ol>
+<figure class="shot"><img src="screenshots/discover.png" alt="发现页榜单"><figcaption>发现页：TMDB 与豆瓣榜单，已入库/已订阅条目自动标注</figcaption></figure>
+<h3>9.2 字幕补全（OpenSubtitles）</h3>
+<ol class="steps">
+  <li>获取 API Key：在 OpenSubtitles 注册账号并申请 API Key（免费额度即可）；下载字幕还需该账号的用户名与密码。</li>
+  <li>在「设置 → 媒体服务端 → 媒体服务」展开高级「字幕补全（OpenSubtitles）」，填 API Key、用户名、密码与语言优先级（如简体中文、繁体中文、英文的顺序）。</li>
+  <li>进入「归档 → 字幕补全」，运行扫描列出缺首选语言字幕的集数，逐个或批量补全；匹配按季集严格进行，字幕文件写到媒体文件旁（外挂字幕，播放器自动加载）。</li>
+  <li>可开启「每日自动补全」并设单日上限与执行时刻；上限 0 即暂停。失败原因（无匹配、目录不可写等）会记录在页面上。</li>
+</ol>
+</section>
+
+<section class="ch" id="ch10">
+<h2>10. 签到中心</h2>
+<p>入口「追更 → 签到」。Tesee 每日自动为各来源签到拿积分：资源站与 115 默认 <b>06:13</b>（可在追更设置改「每日签到时刻」），PT 站点默认 <b>07:03–07:57 间按日随机分钟</b>（PT 设置填了签到时间则精确执行）。</p>
+<table>
+<tr><th>来源</th><th>奖励</th><th>说明</th></tr>
+<tr><td>115</td><td>枫叶</td><td>「115 自动签到（枫叶）」开关在追更设置；签到页显示 +X 枫叶与余额</td></tr>
+<tr><td>积分资源站 / 聚影</td><td>积分</td><td>随每日签到一并执行，显示 +X 分与总积分</td></tr>
+<tr><td>影巢</td><td>积分</td><td>「影巢自动签到」开关在追更设置影巢节；未绑定显示「未绑定」</td></tr>
+<tr><td>PT 站点</td><td>魔力（各站自有名称）</td><td>每站一张卡：今日状态、连续天数、最近签到时间</td></tr>
+</table>
+<ol class="steps">
+  <li>签到页顶部「今日」卡显示各来源今日状态；点右上角「立即签到」全量执行一次，或点单卡的「立即签到」只签该来源；PT 区块有「全部签到」。</li>
+  <li>状态徽章含义：「今日已签到」正常；「登录失效」需重新登录/Cookie；「签到失败」看卡片消息；「已关闭」是该来源自动签到开关关了。</li>
+  <li>PT 签到失败会发 Telegram 通知（成功静默）；其他来源结果在「历史」卡保留最近 100 条记录。</li>
+  <li>签到失败排查顺序：先点该来源「测试连接」→ 失效则重新登录（PT 重新复制 Cookie）→ 手动签到验证。</li>
+</ol>
+</section>
+
+<section class="ch" id="ch11">
+<h2>11. Telegram 通知与机器人</h2>
+<h3>11.1 创建机器人</h3>
+<ol class="steps">
+  <li>在 Telegram 里找 <b>@BotFather</b>，发送 <code>/newbot</code>，按提示给机器人起名并设置用户名（以 bot 结尾）。</li>
+  <li>BotFather 返回一串 <b>Bot Token</b>，复制保存（这是密钥，不要外泄）。</li>
+  <li>获取你的 <b>Chat ID</b>：给机器人发一条消息后，或用 @userinfobot 查询，得到你的数字 ID（如 <code>123456789</code>）。必须先与机器人开始过对话，它才能给你发消息。</li>
+</ol>
+<h3>11.2 在 Tesee 绑定</h3>
+<ol class="steps">
+  <li>打开「设置 → 通知 → Telegram 机器人」，填 <b>Bot Token</b> 与 <b>Chat ID</b>，保存。</li>
+  <li>点「发送 TG 测试消息」，Telegram 收到测试消息即绑定成功。</li>
+  <li>打开「启用 Telegram 通知（总开关）」，再按需勾选分事件开关：归档完成、解锁、转存、签到、新候选汇总通知、每日追更简报、字幕补全、下载归档、缺集扫描、授权状态（PT 签到仅失败时通知）。</li>
+  <li>每日简报时刻在「追更 → 追更设置 → 每日简报」调整（默认 09:00）。</li>
+</ol>
+<h3>11.3 收链接转存机器人</h3>
+<ol class="steps">
+  <li>在通知设置「收链接转存机器人」区开启「启用收链接转存机器人」，填「机器人管理员 ID」（你的 TG 数字 ID，多个用逗号分隔）。仅管理员的私聊链接会被处理；不填则机器人不可用。</li>
+  <li>保存后状态行会显示最近轮询时间，说明机器人已在监听。</li>
+  <li>使用：在 TG 私聊把 115 / 光鸭 / 123 分享链接、积分资源站帖子或影巢链接发给机器人 → 自动转存并触发归档 → 回复结果。需积分的资源会先回确认消息，确认后才解锁。</li>
+  <li>注意：同一个 Bot Token 不要同时给其他程序轮询，否则会互相冲突（409）；通知与收链接共用同一个机器人即可。</li>
+</ol>
+<h3>11.4 归档通知长什么样</h3>
+<p>归档完成通知按同剧同季/同片合并发送：海报图 + 标题/年份、季集范围、评分、归类、质量、大小、文件数、TMDB ID、用时与简介；海报发送失败时自动回落纯文本。解锁、转存、签到失败等事件按分事件开关发送。</p>
+</section>
+
+<section class="ch" id="ch12">
+<h2>12. 系统与维护</h2>
+<h3>12.1 备份与恢复</h3>
+<ol class="steps">
+  <li>入口「设置 → 系统与维护 → 系统 → 整站备份与恢复」。备份包 <code>.tesee-backup</code> 含数据库一致性快照与设置导出。</li>
+  <li><b>设备份口令</b>（推荐）：在系统设置填「备份口令」后，备份整包加密，且加密包会包含密钥文件 <code>secret.key</code>，迁移到新机器也能解密已存凭据；未设口令的备份为明文且不含密钥文件，页面会标注风险。</li>
+  <li>自动备份每日 03:30 执行，保留最近 7 份，仪表盘系统卡显示最近一次备份时间；也可点「立即备份到服务器」或「导出备份包」下载保存。</li>
+  <li>恢复：选择备份文件（加密包填恢复口令）点「恢复备份」；恢复前会自动快照当前数据库，恢复完成后重启服务再登录核查。</li>
+  <li>整机迁移：把整个数据目录复制到新机器并保持相同挂载路径，启动后复测网盘连接与一次播放即可（数据目录含数据库+密钥，是最完整的备份）。</li>
+</ol>
+<h3>12.2 设置导出 / 导入 / 回滚</h3>
+<ul>
+  <li>系统节高级区可导出设置 JSON：默认脱敏（密钥替换为占位符，可安全分享求助），或用口令加密导出（含密钥）。</li>
+  <li>导入时逐项白名单校验，未知/无效项跳过并报告；导入前自动快照，可一键回滚到最近快照。</li>
+  <li>变更审计记录每项设置何时被改；敏感键只记「已设置/未设置」，不记值。</li>
+</ul>
+<h3>12.3 日志、慢请求与系统状态</h3>
+<ul>
+  <li><b>仪表盘系统卡</b>：主机负载/内存、存储用量、容器状态与 CPU 上限合计、Tesee 版本与今日播放·命中率，每 15 秒刷新。</li>
+  <li><b>追更日志</b>（追更 → 记录 → 日志）：按级别筛选最近 200 条业务日志，排查订阅/解锁/转存问题先看这里。</li>
+  <li><b>性能面板</b>（设置 → 系统 → 性能与慢请求）：近 1 小时请求数、平均耗时与慢请求（&gt;2 秒）Top10，页面变慢时先看哪条路径在拖。</li>
+  <li><b>日志保留</b>：默认 90 天；每日自动维护轮转日志文件并清理过期历史/缓存记录，不触碰配置、密钥、媒体库与播放记录。清理前页面会列出将删条数。</li>
+  <li>容器日志：<code>docker compose logs -f</code>（密钥已脱敏，仍请视为敏感信息，分享前自查）。</li>
+</ul>
+<h3>12.4 账户安全</h3>
+<ul>
+  <li>改管理员用户名/密码在「设置 → 系统与维护 → 账户与安全」，需验证当前密码，新密码至少 8 位；改密后其他会话失效。</li>
+  <li>登录失败按 IP 限流锁定（多次失败锁定数分钟）；会话服务端落库。</li>
+  <li>忘了密码没有邮箱找回：停容器、备份数据目录、按用户手册故障排查节重置凭据，或从知道密码的备份恢复。</li>
+  <li>授权状态以 <code>/license</code> 页为准（社区授权已内置 · 永久 · 全功能）；设置页授权节如显示不一致，以授权页为准。</li>
+</ul>
+<h3>12.5 图片维护</h3>
+<p>媒体图片（海报/背景/人物图）按展示尺寸存储并可转 WebP 省空间；在「设置 → 媒体服务端（自建）」选图片尺寸模式（展示尺寸推荐 / 省空间 / 原图）与「新下载图片转 WebP」。孤儿图片清理与图片统计在媒体服务端面板维护区，清理直接删除并保留清单。</p>
+</section>
+
+<section class="ch" id="ch13">
+<h2>13. 常见问题</h2>
+<h4>界面打不开 / 健康检查失败</h4>
+<p><code>docker compose ps</code> 看容器是否运行且 healthy；<code>curl http://localhost:8120/healthz</code> 失败就看 <code>docker compose logs</code> 的启动错误，最常见是数据目录权限或端口冲突。本地健康但远程不行，问题在反向代理或防火墙：确认代理转发端口正确、8120/8140 的发布范围与你的意图一致（局域网直连需在宿主机防火墙放行这两个端口）。</p>
+<h4>登录后又跳回登录页</h4>
+<p>检查浏览器时钟与 cookie 是否被接受；经反向代理时确认代理传递原始 Host/协议头且不剥离 <code>Set-Cookie</code>。刚改过密码请用新密码，旧会话已失效。</p>
+<h4>起播慢 / 缓冲</h4>
+<ol class="steps">
+  <li>到「播放 → 播放记录」看该次尝试：是否走直链、耗时与失败原因。</li>
+  <li>冷起播约 1–2 秒属正常（取链+网盘响应）；明显更慢先查网盘登录状态与网络。</li>
+  <li>重定向后 403：多为直链与 UA 绑定，播放设置把 UA 策略设为 <code>client</code>。</li>
+  <li>没有走直链：确认网盘已绑、条目是能解析到该网盘的 STRM、客户端连的是 8140。</li>
+  <li>切集慢：开启「播放预热」（播放成功后后台预取下一集直链）；直链缓存时长可适当调长减少取链次数。</li>
+</ol>
+<h4>识别错误（片名/季集对不上）</h4>
+<ol class="steps">
+  <li>用「归档 → 识别测试」粘贴文件名，看规则/AI/TMDB 三段结果定位哪一步错。</li>
+  <li>把文件名改向真实标题、补年份、修正 <code>SxxExx</code> 标记；最稳妥是在文件夹名加 <code>{tmdb-编号}</code>（编号在 TMDB 详情页 URL 中），重扫即按编号精确匹配。</li>
+  <li>已入库条目识别错：改文件夹名的 <code>{tmdb-编号}</code> 后重扫该库，元数据会按新编号重刮。</li>
+</ol>
+<h4>115 / 光鸭登录过期</h4>
+<p>顶栏状态点变黄或测试连接失败即会话过期：在「设置 → 常用 → 网盘账号」重新扫码/短信登录即可，任务配置不受影响。115 扫码二维码 5 分钟有效；光鸭令牌不要与其他应用共用（轮换互踢）。</p>
+<h4>订阅没有候选 / 有候选不解锁</h4>
+<ul>
+  <li>没候选：查来源「测试连接」、规则是否过严（画质下限/字幕要求/集数范围）、订阅是否处于活动状态、影片是否未上映（未上映正确显示「等待资源」）。</li>
+  <li>不解锁：先查门控三值（第 5.3 节），再看候选的规则解释——「已入库」「积分超单条上限」「今日预算已满」是最常见的合理拦截。</li>
+  <li>积分不足：解锁台账会记录失败原因；降低单条积分上限或等签到攒分，不要把每日上限开太大。</li>
+</ul>
+<h4>扫描后没更新 / 新片不出现</h4>
+<ol class="steps">
+  <li>确认文件已在归档目标/网盘目录中，且归档任务已启用（不只是保存）并已跑过一轮。</li>
+  <li>在媒体服务端面板手动「扫描」该库，看实时进度与结果计数。</li>
+  <li>网盘新文件依赖 API 列举快照：刚转存的文件等归档触发轮询（约 5 分钟）或手动触发归档后再扫。</li>
+  <li>仍不出现：查文件名是否可识别（识别测试），以及该目录是否在库的根路径清单里。</li>
+</ol>
+<h4>PT 搜索没结果 / 下载没反应</h4>
+<ul>
+  <li>先在站点设置点「测试登录」：失败重新复制 Cookie（需含登录字段）。</li>
+  <li>点下载后到「归档 → 下载」看种子是否已推送；qB 连接在设置下载器节用「测试 qBittorrent」验证。</li>
+  <li>单站结果为空可能是该站当刻降级（超时隔离），换关键词或稍后再试。</li>
+</ul>
+<h4>端口与防火墙</h4>
+<p>需要放行的只有你实际使用的入口：局域网直连放行 8120（管理）与 8140（播放器）；经反向代理只放行 443 并把 8120/8140 绑本机。qBittorrent 的做种端口由 qB 自行处理，与 Tesee 无关。</p>
+<h4>数据目录迁移 / 换机器</h4>
+<ol class="steps">
+  <li>停容器，整目录复制 <code>data/</code>（含数据库与 <code>secret.key</code>）到新机器。</li>
+  <li>新机器用相同容器路径挂载媒体目录（路径变了要改任务与库根路径，并以预演跑 STRM 同步确认）。</li>
+  <li>启动后验证 <code>/healthz</code>、登录、网盘测试连接与一次播放。</li>
+  <li>只有备份包时：加密备份（含密钥文件）可完整恢复；明文备份恢复后需重新填写各密钥。</li>
+</ol>
+<h4>忘了管理员密码</h4>
+<p>没有邮箱重置。停容器、备份数据目录，按用户手册故障排查节在数据库中重置管理员凭据后重走 <code>/setup</code>；优先从知道密码的备份恢复，恢复后立即改密码。</p>
+<div class="note"><b class="t">求助时带上这些</b>Tesee 版本（仪表盘系统卡）、部署方式（Docker/源码）、相关页面错误文本、一段自查脱敏后的日志节选。永不包含 API Key、令牌、Cookie、密码；脱敏设置导出（12.2）可安全分享。</div>
+</section>
+
+</main>
+</div>
+<footer>
+  Tesee 使用教程 · 与 v1.7.0 界面一致 · <a href="https://github.com/cpx8906115/Tesee">GitHub 仓库</a> · <a href="USER_GUIDE.zh-CN.md">用户手册</a> · <a href="../CHANGELOG.md">更新日志</a><br>
+  Tesee 以 MIT 许可发布；仅供个人学习与合法私人用途，请遵守你所连接平台的服务条款。
+</footer>
+<script>
+(function(){
+  // 移动端目录抽屉
+  var btn=document.getElementById('menuBtn'),toc=document.getElementById('toc');
+  btn.addEventListener('click',function(){toc.classList.toggle('open');});
+  toc.addEventListener('click',function(e){if(e.target.tagName==='A')toc.classList.remove('open');});
+  // 代码块复制按钮
+  document.querySelectorAll('.codewrap pre').forEach(function(pre){
+    var b=document.createElement('button');b.className='copybtn';b.textContent='复制';
+    b.addEventListener('click',function(){
+      var t=pre.innerText;
+      if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){b.textContent='已复制';setTimeout(function(){b.textContent='复制';},1500);});}
+      else{var ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();b.textContent='已复制';setTimeout(function(){b.textContent='复制';},1500);}
+    });
+    pre.parentNode.appendChild(b);
+  });
+  // 目录高亮当前章节
+  var links={};document.querySelectorAll('aside.toc a').forEach(function(a){links[a.getAttribute('href').slice(1)]=a;});
+  var obs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){Object.values(links).forEach(function(a){a.classList.remove('active');});var l=links[en.target.id];if(l)l.classList.add('active');}});},{rootMargin:'-20% 0px -70% 0px'});
+  document.querySelectorAll('section.ch').forEach(function(s){obs.observe(s);});
+})();
+</script>
+</body>
+</html>
