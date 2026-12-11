@@ -83,6 +83,36 @@ Tesee 面向家庭服务器、NAS 或小型 VPS。它把数据保存在本地 SQ
 
 顶栏提供深色/浅色主题切换（偏好保存在浏览器并以 cookie 兜底，首屏绘制前读取以避免闪烁）、全局搜索（输入后防抖请求，跨订阅/归档/任务/设置/播放分组展示，支持键盘选择跳转），以及键盘快捷键（`g d` 仪表盘、`g s` 设置中心、`g p` 播放记录、`/` 聚焦搜索、`?` 打开快捷键说明；在输入框内打字时不触发）。
 
+## 截图
+
+仪表盘——系统状态、业务概览与海报墙一览：
+
+![仪表盘](docs/screenshots/dashboard.png)
+
+媒体库首页——库封面、继续观看与最近添加：
+
+![媒体库](docs/screenshots/media.png)
+
+库内浏览与搜索：
+
+![媒体库列表](docs/screenshots/media-library.png)
+
+条目详情——背景图、简介与演职员：
+
+![条目详情](docs/screenshots/media-detail.png)
+
+发现榜单与一键订阅：
+
+![发现](docs/screenshots/discover.png)
+
+PT 站点搜索（免费种子优先）：
+
+![PT 搜索](docs/screenshots/pt-search.png)
+
+移动端界面：
+
+<img src="docs/screenshots/media-mobile.png" width="360" alt="移动端媒体库">
+
 ## 3. 架构简述
 
 Tesee 是单个 Python 应用（FastAPI），后台调度与 Web 服务运行在同一进程。全部状态存放在数据目录下的一个 SQLite 数据库中；密钥用与数据库同目录的密钥文件加密。

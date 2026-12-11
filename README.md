@@ -83,6 +83,36 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 
 The top bar offers a dark/light theme toggle (the preference is stored in the browser with a cookie fallback and read before first paint to avoid flashing), a global search box (debounced requests with results grouped across subscriptions, archives, tasks, settings, and playback, with keyboard navigation), and keyboard shortcuts (`g d` dashboard, `g s` Settings Center, `g p` playback records, `/` focuses search, `?` opens the shortcut help overlay; shortcuts never fire while typing in inputs).
 
+## Screenshots
+
+Dashboard — system status, business overview, and poster wall at a glance:
+
+![Dashboard](docs/screenshots/dashboard.png)
+
+Media home — library covers, continue watching, and recently added:
+
+![Media home](docs/screenshots/media.png)
+
+Library browsing with in-library search:
+
+![Library](docs/screenshots/media-library.png)
+
+Item detail — backdrop, synopsis, and cast:
+
+![Item detail](docs/screenshots/media-detail.png)
+
+Discovery charts with one-click subscribe:
+
+![Discovery](docs/screenshots/discover.png)
+
+PT site search (free torrents first):
+
+![PT search](docs/screenshots/pt-search.png)
+
+Mobile view:
+
+<img src="docs/screenshots/media-mobile.png" width="360" alt="Mobile media home">
+
 ## 3. Architecture at a glance
 
 Tesee is a single Python application (FastAPI) with background schedulers running in the same process. All state lives in one SQLite database under the data directory; secrets are encrypted with a key file kept beside the database.
