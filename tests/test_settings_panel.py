@@ -81,7 +81,8 @@ def test_panel_five_groups_and_sections(client):
 
 def test_panel_advanced_details_and_fields(client):
     html = _settings_html(client)
-    assert html.count('class="settings-advanced"') >= 10
+    # 归档对照校验高级区已随 CD2 残留清理移除，9 个高级区
+    assert html.count('class="settings-advanced"') >= 9
     for field in SAMPLE_FIELDS:
         assert f'name="{field}"' in html, field
     # 订阅字段在追更设置页

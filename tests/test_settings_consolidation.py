@@ -159,12 +159,12 @@ def test_legacy_hash_redirect_in_settings_js():
 def test_panel_hosts_media_management(client):
     html = client.get("/media-server").text
     assert html
-    # 库添加/导入/对照校验
+    # 库添加/导入（对照校验已移除）
     assert 'action="/settings/media-server/libraries"' in html
     assert 'id="import"' in html
-    assert 'id="compare"' in html
-    assert 'action="/settings/media-server/guangya-compare"' in html
-    assert 'action="/settings/media-server/p115-compare"' in html
+    assert 'id="compare"' not in html
+    assert 'action="/settings/media-server/guangya-compare"' not in html
+    assert 'action="/settings/media-server/p115-compare"' not in html
     assert 'name="emby_db_path"' in html
 
 

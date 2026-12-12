@@ -33,7 +33,7 @@ def client(app):
 
 def _sidebar_tesee_block(html: str) -> str:
     start = html.index('id="nav-items-tesee"')
-    end = html.index('data-nav-group="playback"', start)
+    end = html.index('data-nav-group="archive"', start)
     return html[start:end]
 
 
@@ -46,7 +46,7 @@ def test_sidebar_tesee_group_has_four_items(client):
     assert page.status_code == 200
     block = _sidebar_tesee_block(page.text)
     labels = re.findall(r'<span class="nav-label">([^<]+)</span>', block)
-    assert labels == ["订阅", "PT", "记录", "签到"]
+    assert labels == ["订阅", "PT", "签到", "记录"]
     assert "账号绑定" not in block
 
 

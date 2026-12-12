@@ -46,7 +46,9 @@ def _qb_transport():
                 "upspeed": 5, "state": "uploading", "category": "moviepilot",
                 "save_path": "/dl", "content_path": "/dl/x", "size": 10, "eta": 0,
             }])
-        if path.endswith("/torrents/add") or path.endswith("/torrents/pause") \
+        # qB 5.x：pause/resume 已改名 stop/start，旧端点返回 404。
+        if path.endswith("/torrents/add") or path.endswith("/torrents/stop") \
+                or path.endswith("/torrents/start") \
                 or path.endswith("/torrents/delete"):
             return httpx.Response(200, text="Ok.")
         return httpx.Response(404)
@@ -64,8 +66,36 @@ async def test_qb_login_list_add():
         assert torrents[1]["completed"] is True and torrents[1]["is_tesee"] is False
         await qb.add_magnet("magnet:?xt=urn:btih:abc", category="tesee", savepath="/dl")
         await qb.pause("h1")
+        await qb.resume("h1")
     add_call = next(c for c in calls if c[1].endswith("/torrents/add"))
     assert "category=tesee" in add_call[2] and "magnet" in add_call[2]
+    paths = [c[1] for c in calls]
+    assert any(p.endswith("/torrents/stop") for p in paths)
+    assert any(p.endswith("/torrents/start") for p in paths)
+    assert not any(p.endswith(("/torrents/pause", "/torrents/resume")) for p in paths)
+
+
+async def test_qb_pause_resume_fallback_to_4x_endpoints():
+    """qB 4.x 无 stop/start（404）时回退 pause/resume。"""
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        path = request.url.path
+        if path.endswith("/auth/login"):
+            return httpx.Response(200, text="Ok.")
+        if path.endswith(("/torrents/pause", "/torrents/resume")):
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        qb = QBittorrentClient("http://qb.local", "admin", "pw", client=client)
+        await qb.pause("h1")
+        await qb.resume("h1")
+    assert calls == [
+        "/api/v2/auth/login", "/api/v2/torrents/stop", "/api/v2/torrents/pause",
+        "/api/v2/torrents/start", "/api/v2/torrents/resume",
+    ]
 
 
 async def test_qb_login_failure():
@@ -178,3 +208,28 @@ async def test_archive_monitor_disabled(env):
     qb = FakeQB(torrents=[make_torrent("h1")])
     summary = await run_archive_monitor(db, settings, qb)
     assert summary["skipped"] is True
+
+
+def test_state_group_mapping_covers_all_qb_states():
+    from app.mp.qbittorrent import _STATE_LABELS, normalize_torrent, state_group
+
+    expected = {
+        "downloading": "downloading", "stalledDL": "downloading",
+        "metaDL": "downloading", "forcedDL": "downloading",
+        "uploading": "completed", "stalledUP": "completed",
+        "queuedUP": "completed", "forcedUP": "completed",
+        "pausedUP": "completed", "stoppedUP": "completed",
+        "pausedDL": "paused", "stoppedDL": "paused",
+        "queuedDL": "queued", "checkingDL": "queued",
+        "checkingUP": "queued", "checkingResumeData": "queued",
+        "moving": "queued",
+        "error": "error", "missingFiles": "error", "unknown": "error",
+    }
+    for state, group in expected.items():
+        assert state_group(state) == group, state
+        assert normalize_torrent({"hash": "h", "state": state})["group"] == group
+    # 标签表里的每个状态都有归类，未知/空状态落「出错」不漏
+    for state in _STATE_LABELS:
+        assert state_group(state) in {"downloading", "completed", "paused", "queued", "error"}
+    assert state_group("") == "error"
+    assert state_group("someFutureState") == "error"

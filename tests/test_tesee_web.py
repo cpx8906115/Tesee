@@ -621,7 +621,7 @@ def test_dashboard_shows_tesee_counts(app, client, fake):
     assert resp.status_code == 200
     assert "追更订阅" in resp.text
     assert "今日解锁" in resp.text
-    assert "积分资源站 积分余额" in resp.text
+    assert "HDHaven 积分余额" in resp.text
     assert "312" in resp.text  # 假 HDHaven profile 积分
     assert "待转存" in resp.text
     assert "Tesee" in resp.text
@@ -635,4 +635,32 @@ def test_dashboard_points_dash_when_unavailable(client, fake):
         status=lambda: _status(ok=False, configured=False, message="未绑定"))
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "积分资源站 积分余额" in resp.text
+    assert "HDHaven 积分余额" in resp.text
+
+
+def test_logs_clear_one_click(app, client):
+    do_setup(client)
+    db = app.state.db
+    for i in range(3):
+        models.add_log(db, "INFO", "test", f"日志 {i}")
+    page = client.get("/tesee/logs")
+    assert page.status_code == 200
+    assert "一键清理" in page.text
+    assert "共 3 条" in page.text
+    resp = client.post("/tesee/logs/clear", follow_redirects=False)
+    assert resp.status_code == 303
+    assert models.count_logs(db) == 0
+    page = client.get("/tesee/logs")
+    assert "暂无日志" in page.text
+    assert "一键清理" not in page.text
+
+
+def test_logs_clear_requires_login(app, client):
+    do_setup(client)
+    db = app.state.db
+    models.add_log(db, "INFO", "test", "不应被未登录清理")
+    fresh = TestClient(app)
+    resp = fresh.post("/tesee/logs/clear", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"].startswith("/login")
+    assert models.count_logs(db) == 1

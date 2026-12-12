@@ -1,4 +1,4 @@
-"""115 API 原生化测试（CD2 替代二期）：目录快照增量请求数、子树
+"""115 API 原生化测试：目录快照增量请求数、子树
 变化只重列变化链、无版本信号 TTL 兜底、列举失败清快照、逻辑
 路径合成与云 STRM 取源、运行时流水线（115 先行/失败隔离/两轮
 缺失删除/cloud_file_id=pickcode）、播放 pickcode 分支、归档
@@ -24,7 +24,6 @@ from app.main import create_app
 from app.mediaserver.p115_scan import (
     P115ScanError,
     P115SnapshotStore,
-    compare_p115_listings,
     detect_p115_prefix,
     list_p115_library,
     p115_api_base,
@@ -33,7 +32,6 @@ from app.mediaserver.runtime import MediaServerRuntime
 from app.parser import ParsedMedia
 from app.p115_archive import (
     archive_file_api,
-    compare_archive_plans,
     scan_candidates_api,
 )
 from app.recognize import Recognition
@@ -287,7 +285,7 @@ def test_path_mapping_defaults():
     assert p115_api_base("/media/115open") == "媒体"
     assert p115_api_base("/CloudNAS/115open") == ""
     assert detect_p115_prefix("/media/115open/电影") == "/media/115open"
-    assert detect_p115_prefix("/CloudNAS/115open/Tesee") == \
+    assert detect_p115_prefix("/CloudNAS/115open/sylink") == \
         "/CloudNAS/115open"
     assert detect_p115_prefix("/media/光鸭云盘/电影") is None
 
@@ -432,16 +430,6 @@ async def test_cloud_strm_and_collision(tmp_path):
     assert await listing.fetch_source(strm_path) == \
         "/CloudNAS/115open/媒体/电影/片X {tmdb-201}/片X.mkv"
 
-
-def test_compare_stem_level():
-    report = compare_p115_listings(
-        ["/media/115open/电影/A/A.strm", "/media/115open/电影/B/B.strm"],
-        {"/media/115open/电影/A/A.strm": {"size": 10},
-         "/media/115open/电影/C/C.strm": {"size": 10}})
-    assert report["matched_count"] == 1
-    assert report["only_api_count"] == 1
-    assert report["only_mount_count"] == 1
-    assert report["consistent"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -657,7 +645,7 @@ def movie_recognition() -> Recognition:
 def p115_task(tmp_path, dry_run=0) -> dict:
     return {
         "id": 1, "name": "115open",
-        "watch_dir": "/CloudNAS/115open/Tesee",
+        "watch_dir": "/CloudNAS/115open/sylink",
         "target_root": "/CloudNAS/115open/媒体",
         "strm_root": str(tmp_path / "media" / "115open"),
         "dry_run": dry_run, "enabled": 1, "delete_empty_dir": 1,
@@ -666,7 +654,7 @@ def p115_task(tmp_path, dry_run=0) -> dict:
 
 def archive_spec() -> dict:
     return {
-        "Tesee": {"新片.2024.mkv": ("f-new", 100, "pc-new")},
+        "sylink": {"新片.2024.mkv": ("f-new", 100, "pc-new")},
         "媒体": {"电影": {}},
     }
 
@@ -684,8 +672,8 @@ async def test_archive_stability_gate(p115_db, p115_settings):
         settings=p115_settings)
     assert len(candidates) == 1
     assert candidates[0]["file_id"] == "f-new"
-    assert candidates[0]["path"] == "/CloudNAS/115open/Tesee/新片.2024.mkv"
-    assert "/CloudNAS/115open/Tesee" in dir_index
+    assert candidates[0]["path"] == "/CloudNAS/115open/sylink/新片.2024.mkv"
+    assert "/CloudNAS/115open/sylink" in dir_index
 
 
 async def test_archive_api_success(tmp_path, p115_settings):
@@ -698,7 +686,7 @@ async def test_archive_api_success(tmp_path, p115_settings):
     store.put_entries(target_cid, 1.0, "sig", "媒体/电影", [])
     store.save()
     result = await archive_file_api(
-        task, "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
+        task, "/CloudNAS/115open/sylink/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings, snapshot_store=store)
     assert result["status"] == "success", result
@@ -714,9 +702,9 @@ async def test_archive_api_success(tmp_path, p115_settings):
         str(Path(result["target_path"]).parent).replace(
             "/CloudNAS/115open/", ""))
     assert entry.parent_id == target_dir_cid
-    # Tesee 已空
-    Tesee_cid = client.dir_id_by_path("Tesee")
-    assert client.dirs[Tesee_cid] == []
+    # sylink 已空
+    sylink_cid = client.dir_id_by_path("sylink")
+    assert client.dirs[sylink_cid] == []
     # 目标目录链快照已失效（新实例读文件验证）
     store2 = make_store(tmp_path)
     assert store2.get_entries(target_cid, 1.0, "sig") is None
@@ -729,32 +717,32 @@ async def test_archive_move_verify_failure_removes_strm(
     client.move_noop = True
     task = p115_task(tmp_path)
     result = await archive_file_api(
-        task, "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
+        task, "/CloudNAS/115open/sylink/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings)
     assert result["status"] == "failed"
     assert not Path(result["strm_path"]).exists()
     located = client.find_entry("f-new")
     assert located is not None
-    assert located[0] == client.dir_id_by_path("Tesee")
+    assert located[0] == client.dir_id_by_path("sylink")
 
 
 async def test_archive_dry_run_no_mutation(tmp_path, p115_settings):
     client = FakeP115Client(archive_spec())
     task = p115_task(tmp_path, dry_run=1)
     result = await archive_file_api(
-        task, "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
+        task, "/CloudNAS/115open/sylink/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings)
     assert result["status"] == "dry_run"
     assert not Path(result["strm_path"]).exists()
     located = client.find_entry("f-new")
-    assert located[0] == client.dir_id_by_path("Tesee")
+    assert located[0] == client.dir_id_by_path("sylink")
 
 
 async def test_archive_plan_parity(tmp_path, p115_settings):
     """归档计划与挂载模式一致（同输入同 target）。"""
-    watch = tmp_path / "Tesee"
+    watch = tmp_path / "sylink"
     watch.mkdir(parents=True)
     (watch / "新片.2024.mkv").write_bytes(b"x")
     task = p115_task(tmp_path)
@@ -764,21 +752,14 @@ async def test_archive_plan_parity(tmp_path, p115_settings):
     async def recognizer(name, path):
         return movie_recognition()
 
-    # compare_archive_plans：API watch 有 1 个待归档文件，计划可出
-    task2 = p115_task(tmp_path)
-    report = await compare_archive_plans(
-        task2, p115_settings, client, recognizer)
-    assert report["ok"] is True
-    assert report["api_count"] == 1
-
     # 挂载侧路径为 tmp 路径，API 侧为逻辑路径：计划目标须一致
     from app.archiver import plan_archive_target
 
     mount_plan = plan_archive_target(
         task, "新片.2024.mkv", movie_recognition())
     result = await archive_file_api(
-        {**task, "watch_dir": "/CloudNAS/115open/Tesee"},
-        "/CloudNAS/115open/Tesee/新片.2024.mkv", "f-new",
+        {**task, "watch_dir": "/CloudNAS/115open/sylink"},
+        "/CloudNAS/115open/sylink/新片.2024.mkv", "f-new",
         movie_recognition(), client, "/CloudNAS/115open",
         settings=p115_settings)
     assert result["target_path"] == mount_plan["target_path"]
@@ -908,9 +889,9 @@ def test_settings_p115_toggles(app, client):
     html = client.get("/settings").text
     assert 'name="media_scan_api_115"' in html
     panel = client.get("/media-server").text
-    assert 'action="/settings/media-server/p115-compare"' in panel
+    assert 'action="/settings/media-server/p115-compare"' not in panel
     assert 'name="archive_api_115"' in html
-    assert 'action="/settings/archive-trigger/p115-compare"' in html
+    assert 'action="/settings/archive-trigger/p115-compare"' not in html
     # 关闭 115 API 扫描并改前缀
     resp = client.post(
         "/settings/media-server/save",
@@ -938,8 +919,6 @@ def test_settings_p115_toggles(app, client):
     resp = client.post(
         "/settings/archive-trigger/save",
         data={
-            "cd2_webhook_forward_url": "",
-            "cd2_path_prefix_map": '{"/115open": "/CloudNAS/115open"}',
             "archive_api_115_present": "1",
             "archive_api_115": "1",
         }, follow_redirects=False)
@@ -947,14 +926,3 @@ def test_settings_p115_toggles(app, client):
     assert app.state.settings.get("archive_api_115") == "1"
 
 
-def test_settings_p115_compare_endpoints(app, client):
-    resp = client.post(
-        "/settings/media-server/p115-compare", follow_redirects=False)
-    assert resp.status_code == 303
-    resp = client.get("/settings/media-server/p115-compare/status")
-    assert resp.status_code == 200
-    resp = client.post(
-        "/settings/archive-trigger/p115-compare", follow_redirects=False)
-    assert resp.status_code == 303
-    resp = client.get("/settings/archive-trigger/p115-compare/status")
-    assert resp.status_code == 200

@@ -1,4 +1,4 @@
-"""下载暂存上云测试（CD2 替代三期）：稳定门、秒传/真实上传核实
+"""下载暂存上云测试：稳定门、秒传/真实上传核实
 删本地、核实失败保留重试、同名同大小跳过、同名不同大小改名、
 空间守卫暂停/恢复/单文件超限、临时后缀跳过、失败超限 TG 一次、
 手动重试重置、设置页保存与状态展示。
@@ -34,7 +34,7 @@ GB = 1024 ** 3
 # ---------------------------------------------------------------------------
 
 class FakeStagingClient:
-    """内存 Tesee：upload_file 按 land 开关决定是否落盘。"""
+    """内存 sylink：upload_file 按 land 开关决定是否落盘。"""
 
     def __init__(self):
         self.entries: list[FileEntry] = []
@@ -49,12 +49,12 @@ class FakeStagingClient:
         self._counter += 1
         self.entries.append(FileEntry(
             id=f"f{self._counter}", name=name, size=size, is_dir=False,
-            parent_id="cid-Tesee",
+            parent_id="cid-sylink",
             raw={"sha1": sha1} if sha1 else {}))
 
     async def get_dir_id(self, name: str) -> str:
-        assert name == "Tesee"
-        return "cid-Tesee"
+        assert name == "sylink"
+        return "cid-sylink"
 
     async def list_dir(self, cid: str = "0") -> list[FileEntry]:
         self.list_calls += 1
@@ -344,7 +344,7 @@ def test_settings_staging_section_and_save(app, client):
         data={
             "staging_enabled": "1",
             "staging_dir": "/data/staging",
-            "staging_target_dir": "Tesee",
+            "staging_target_dir": "sylink",
             "staging_interval_sec": "90",
             "staging_stable_sec": "180",
             "staging_min_free_gb": "8",
@@ -359,7 +359,7 @@ def test_settings_staging_section_and_save(app, client):
         "/settings/staging/save",
         data={
             "staging_dir": "relative/path",
-            "staging_target_dir": "Tesee",
+            "staging_target_dir": "sylink",
             "staging_interval_sec": "60",
             "staging_stable_sec": "120",
             "staging_min_free_gb": "5",

@@ -449,3 +449,47 @@ def test_resolve_source_prefetch_stream_same_cache_key(tmp_path):
 def test_priority_constants_consistent():
     assert p115_module.PRIORITY_PLAYBACK == PRIORITY_PLAYBACK == 0
     assert p115_module.PRIORITY_BATCH == PRIORITY_BATCH == 1
+
+
+def test_gate_and_limiter_shared_across_event_loops():
+    """回归：同一门/限速器被两个事件循环并发共用不抛 bound-to-loop。
+
+    2026-12-10 光鸭 TG 转存失败：旧实现按 loop 重建 Condition，
+    跨线程竞态返回他 loop 的 cond，acquire/release 抛
+    "Lock bound to a different event loop"。
+    """
+    from app.tesee.clients.common import RateLimiter
+
+    gate = PrioritySerialGate(batch_interval=0.0, playback_interval=0.0)
+    limiter = RateLimiter(0.01)
+    errors: list[BaseException] = []
+    done: list[str] = []
+    lock = threading.Lock()
+
+    async def worker(name: str, rounds: int) -> None:
+        for _ in range(rounds):
+            await limiter.acquire()
+            await gate.acquire(PRIORITY_BATCH)
+            try:
+                await asyncio.sleep(0.005)
+            finally:
+                await gate.release()
+        with lock:
+            done.append(name)
+
+    def run_loop(name: str) -> None:
+        try:
+            asyncio.run(worker(name, 12))
+        except BaseException as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=run_loop, args=(f"loop-{i}",))
+               for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not any(t.is_alive() for t in threads), "跨 loop 门等待死锁"
+    assert errors == []
+    assert sorted(done) == ["loop-0", "loop-1", "loop-2"]

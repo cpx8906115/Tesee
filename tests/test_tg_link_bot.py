@@ -71,7 +71,7 @@ def make_service(bot_db, bot_settings, engine=None, coordinator=None):
         "target_root": "/CloudNAS/光鸭云盘/电影", "enabled": 1,
         "dry_run": 0})
     bot_db.create_task({
-        "name": "115open", "watch_dir": "/CloudNAS/115open/Tesee",
+        "name": "115open", "watch_dir": "/CloudNAS/115open/sylink",
         "target_root": "/CloudNAS/115open/电影", "enabled": 1,
         "dry_run": 0})
     return TgLinkBotService(
@@ -336,3 +336,38 @@ def test_settings_link_bot_panel(app, client):
             "tg_link_bot_present": "1", "tg_admin_ids": "abc",
         }, follow_redirects=False)
     assert "err=" in resp.headers["location"]
+
+
+def test_settings_tg_recent_clear_and_time_format(app, client):
+    import json as _json
+
+    app.state.settings.set("tg_link_bot_recent", _json.dumps([
+        {"at": "2026-12-10T16:12:47+08:00", "pan": "guangya",
+         "status": "failed", "text": "光鸭转存失败示例"},
+        {"at": "2026-12-10T15:55:19+08:00", "pan": "115",
+         "status": "ok", "text": "115 转存成功示例"},
+    ], ensure_ascii=False))
+    app.state.settings.set(
+        "tg_link_bot_last_poll_at", "2026-12-12T10:30:00+08:00")
+    html = client.get("/settings").text
+    # 时间本地格式 MM-DD HH:MM:SS，不输出 ISO 原串
+    from datetime import datetime
+
+    expect = datetime.fromisoformat(
+        "2026-12-10T16:12:47+08:00").astimezone().strftime("%m-%d %H:%M:%S")
+    assert expect in html
+    # TG 转存区块不输出 ISO 原串（审计区展示原始 JSON 值不在此列）
+    tg_block = html[html.index("最近 TG 转存"):html.index("启用 Telegram 通知")]
+    assert "2026-12-10T16:12:47" not in tg_block
+    expect_poll = datetime.fromisoformat(
+        "2026-12-12T10:30:00+08:00").astimezone().strftime("%m-%d %H:%M:%S")
+    assert expect_poll in html
+    # 一键清理按钮带条数
+    assert "一键清理（2）" in html
+    assert "/settings/notify/tg-recent/clear" in html
+    resp = client.post("/settings/notify/tg-recent/clear",
+                       follow_redirects=False)
+    assert resp.status_code == 303
+    assert app.state.settings.get("tg_link_bot_recent") == "[]"
+    html = client.get("/settings").text
+    assert "最近 TG 转存" not in html

@@ -137,7 +137,7 @@ def _make_old_db(tmp_path):
     conn.execute(
         "INSERT INTO play_records (id, server_id, item_id, item_name, user_name,"
         " client, result, drive, cloud_path, duration_ms, error, created)"
-        " VALUES (3, 7, '42', '测试电影', 'tester', 'Infuse', 'redirect', '115',"
+        " VALUES (3, 7, '42', '测试电影', 'Davide', 'Infuse', 'redirect', '115',"
         " '媒体/x.mkv', 120, '', '2026-12-08T01:00:00+00:00')")
     settings_rows = {
         "p115_cookie": cipher.encrypt_value("UID=old; CID=2; SEID=3; KID=4"),
@@ -189,7 +189,7 @@ def test_migration_idempotent_and_priority(tmp_path):
     assert settings_new.get_secret("guangya_token") == "gy-at-old"  # 镜像键同步
     assert settings_new.get("ua_strategy") == "fixed"
     assert settings_new.get("url_cache_expire") == "900"
-    assert settings_new.get("tg_notify_fail_302") == "0"
+    assert "tg_notify_fail_302" not in keys  # 已失效键不再迁移
     assert settings_new.get_secret("tg_bot_token") == ""
     assert settings_new.get("tg_chat_id") == ""
     assert settings_new.get("web_username") == "admin"

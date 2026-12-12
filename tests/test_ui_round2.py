@@ -358,8 +358,8 @@ def test_service_worker_route_and_registration(tmp_path):
     js = _js()
     assert 'navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION' in js
     assert '{ scope: "/" }' in js
-    assert 'var SW_VERSION = "20261211-12"' in js  # 占位常量与静态版本同源
-    assert 'const SW_VERSION = "20261211-12"' in sw
+    assert 'var SW_VERSION = "20261212-3"' in js  # 占位常量与静态版本同源
+    assert 'const SW_VERSION = "20261212-3"' in sw
 
 
 def test_offline_page_and_manifest(tmp_path):

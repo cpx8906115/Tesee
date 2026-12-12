@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261211-12"
+STATIC_VERSION = "20261212-3"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -80,9 +80,12 @@ def test_sidebar_groups_and_status_dots(tmp_path):
     app, client = _client(tmp_path)
     _seed_status_data(app)
     html = client.get("/").text
-    for group in ("概览", "归档", "同步", "115 秒传", "追更", "播放", "设置"):
+    for group in ("概览", "追更", "归档", "播放", "工具"):
         assert f'<span class="nav-group-label">{group}</span>' in html, group
-    for key in ("overall", "archive", "sync", "rapid", "tesee", "playback", "drives"):
+    # 设置为顶层独立条目，无组头
+    assert '<span class="nav-group-label">设置</span>' not in html
+    assert 'class="nav-standalone"' in html
+    for key in ("overall", "tesee", "archive", "playback", "rapid", "drives"):
         assert f'data-status-group="{key}"' in html, key
     # level -> 点颜色类（归档 3 次失败=error 红；同步 running 蓝；追更待转存=warn 黄）
     assert 'class="dot dot-error" data-status-group="archive"' in html
@@ -98,11 +101,11 @@ def test_sidebar_groups_and_status_dots(tmp_path):
 def test_sidebar_all_group_pages_linked(tmp_path):
     _app, client = _client(tmp_path)
     html = client.get("/").text
-    for href in ("/", "/mp/discover", "/tasks", "/history", "/recognize",
-                 "/mp/subtitles", "/mp/downloads", "/sync", "/p115", "/rapid",
-                 "/rapid/codes", "/clean", "/tesee/subs", "/pt/search",
+    for href in ("/", "/mp/discover", "/media", "/tasks", "/history", "/recognize",
+                 "/mp/subtitles", "/mp/downloads", "/sync", "/rapid",
+                 "/tesee/subs", "/pt/search",
                  "/tesee/transfers", "/tesee/checkins",
-                 "/playback/records", "/playback/cache",
+                 "/playback/records", "/playback/cache", "/media-server",
                  "/mp/assistant", "/settings"):
         assert f'href="{href}"' in html, href
     for old_href in ("/playback", "/playback/settings", "/accounts", "/tesee/settings",
@@ -122,10 +125,11 @@ def test_sidebar_current_page_highlight(tmp_path):
     html = client.get("/tasks").text
     assert 'class="active"' in _anchor(html, "/tasks")
     assert 'class="active"' not in _anchor(html, "/history")
-    # 秒传码子页：只高亮秒传码，不误亮秒传任务
+    # 秒传码子页：侧栏单入口「115 秒传」高亮，页内标签高亮秒传码
     html = client.get("/rapid/codes").text
-    assert 'class="active"' in _anchor(html, "/rapid/codes")
-    assert 'class="active"' not in _anchor(html, "/rapid")
+    assert 'class="active"' in _anchor(html, "/rapid")
+    assert 'class="btn btn-sm btn-primary" href="/rapid/codes"' in html
+    assert 'class="btn btn-sm btn-primary" href="/rapid"' not in html
     # 播放记录子页：只高亮播放记录
     html = client.get("/playback/records").text
     assert 'class="active"' in _anchor(html, "/playback/records")
@@ -248,8 +252,9 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     # 三大区块为可折叠抽屉，侧边栏分组亦可折叠
     for drawer in ("system", "biz", "media"):
         assert f'data-drawer="{drawer}"' in html, drawer
-    for group in ("overview", "archive", "sync", "rapid", "tesee", "playback", "media", "settings"):
+    for group in ("overview", "tesee", "archive", "playback", "tools"):
         assert f'data-nav-group="{group}"' in html, group
+    assert 'data-nav-group="settings"' not in html  # 设置已改为顶层条目
     assert "nav-group-toggle" in html
     # 旧区块已移除：状态总览、五组大卡、小卡、快捷操作、最近归档
     for gone in ("状态总览", "group-card", "mini-card", "overview-item",
@@ -410,7 +415,8 @@ def test_all_template_table_cells_have_data_labels():
     # 追更全部子页（订阅/详情/解锁/转存/签到/雷达）已改为紧凑记录卡，不再贡献 72 个表格单元格。
     # 2026-12-11 设置整合：媒体库/用户/API Key 表格随管理块迁到媒体面板
     # （库改为卡片表单，不再贡献表格单元格），阈值相应下调
-    assert checked >= 81, checked
+    # 2026-12-12 媒体面板播放活动改紧凑记录卡，不再贡献 5 个表格单元格
+    assert checked >= 76, checked
     discover = (templates / "mp_discover.html").read_text(encoding="utf-8")
     assert "<table" not in discover and "data-discover-grid" in discover
 

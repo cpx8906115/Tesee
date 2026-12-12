@@ -97,7 +97,7 @@ def test_playback_settings_p115_status(authed):
 def test_records_page(authed):
     db = authed.app.state.db
     db.add_play_record(server_id=1, item_id="42", item_name="测试电影",
-                             user_name="tester", client="Infuse", result="redirect",
+                             user_name="Davide", client="Infuse", result="redirect",
                              drive="115", cloud_path="媒体/x.mkv", duration_ms=120)
     resp = authed.get("/playback/records")
     assert "测试电影" in resp.text

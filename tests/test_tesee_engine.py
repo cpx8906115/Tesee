@@ -268,7 +268,7 @@ def test_candidate_is_new_movie():
 
 # ---------------------------------------------------------------------------
 def test_p115_target_dir_legacy_mapping():
-    """115 转存目标：遗留 MyHaven 映射 Tesee，未配置默认 Tesee。"""
+    """115 转存目标：遗留 MyHaven 映射 sylink，未配置默认 sylink。"""
     from app.tesee.engine.transfer import TransferEngine
 
     class FakeSettings:
@@ -279,12 +279,12 @@ def test_p115_target_dir_legacy_mapping():
             return self.values.get(key, default)
 
     legacy = TransferEngine(None, FakeSettings({"p115_target_dir": "MyHaven"}), {})
-    assert legacy._target_dir("115", None) == "Tesee"
+    assert legacy._target_dir("115", None) == "sylink"
     legacy_off = TransferEngine(
         None, FakeSettings({"p115_offline_dir": "MyHaven/离线"}), {})
-    assert legacy_off._target_dir("115", None, offline=True) == "Tesee"
+    assert legacy_off._target_dir("115", None, offline=True) == "sylink"
     empty = TransferEngine(None, FakeSettings({}), {})
-    assert empty._target_dir("115", None) == "Tesee"
+    assert empty._target_dir("115", None) == "sylink"
     custom = TransferEngine(None, FakeSettings({"p115_target_dir": "我的目录"}), {})
     assert custom._target_dir("115", None) == "我的目录"
     assert custom._target_dir("115", "显式目录") == "显式目录"

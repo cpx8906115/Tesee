@@ -240,7 +240,7 @@ async def test_docker_inspect_cache():
 def test_static_immutable_cache_and_gzip(tmp_path):
     app = _make_app(tmp_path)
     with TestClient(app, raise_server_exceptions=False) as client:
-        resp = client.get("/static/app.css?v=20261211-12",
+        resp = client.get("/static/app.css?v=20261212-3",
                           headers={"Accept-Encoding": "gzip"})
         assert resp.status_code == 200
         cache_control = resp.headers.get("cache-control", "")

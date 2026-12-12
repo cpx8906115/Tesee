@@ -113,6 +113,23 @@ def test_discover_slow_sources_page_still_opens(app, client):
     assert "刷新榜单" in page.text
 
 
+def test_discover_page_has_no_shared_tab_bar(app, client):
+    # 发现页单独一个页面：不挂 发现/字幕补全/下载/助手/设置 共享标签栏
+    app.state.mp_tmdb = FakeTMDBDiscover(board_items=[discover_item("缓存片", "100")])
+    app.state.mp_emby = FakeEmby()
+    page = client.get("/mp/discover?media_type=movie&board=trending_week")
+    assert page.status_code == 200
+    # 标签栏是 btn 样式链接（侧栏同名入口保留，不在此断言范围）
+    for href in ('btn-sm" href="/mp/subtitles"', 'btn-sm" href="/mp/downloads"',
+                 'btn-sm" href="/mp/assistant"', 'btn-sm" href="/settings#media"'):
+        assert href not in page.text
+    # 导航整合后字幕补全页同样去掉共享标签栏（靠侧栏切换）
+    subs = client.get("/mp/subtitles")
+    assert subs.status_code == 200
+    assert 'btn-sm" href="/mp/discover"' not in subs.text
+    assert 'btn-sm" href="/mp/downloads"' not in subs.text
+
+
 def test_discover_cache_hit_skips_board_request(app, client):
     from datetime import datetime, timedelta, timezone
 
@@ -346,3 +363,42 @@ def test_downloads_list_uses_compact_cards(app, client):
     assert 'class="dl-list"' in page.text
     assert 'class="dl-progress"' in page.text
     assert "50.0%" in page.text or "50%" in page.text
+
+
+def test_downloads_state_groups_and_cleanup_completed(app, client):
+    qb = FakeQB(torrents=[
+        make_torrent("h-dl", name="下载中任务", progress=0.5),
+        make_torrent("h-done1", name="已完成一", progress=1.0),
+        make_torrent("h-done2", name="已完成二", progress=1.0, state="stoppedUP"),
+        make_torrent("h-paused", name="暂停任务", progress=0.3, state="stoppedDL"),
+        make_torrent("h-queue", name="排队任务", progress=0.0, state="queuedDL"),
+        make_torrent("h-err", name="出错任务", progress=0.2, state="missingFiles"),
+        make_torrent("h-mp-done", name="MP已完成", category="moviepilot", progress=1.0),
+    ])
+    app.state.mp_qb = qb
+    page = client.get("/mp/downloads")
+    assert page.status_code == 200
+    for label, count in [("全部", 7), ("正在下载", 1), ("已完成", 3),
+                         ("已暂停", 1), ("排队·检查", 1), ("出错", 1)]:
+        assert f'{label} <span class="dl-chip-count">{count}</span>' in page.text
+    assert 'data-group="downloading"' in page.text
+    assert 'data-group="completed"' in page.text
+    assert 'data-group="error"' in page.text
+    # 清理按钮只数 tesee 已完成（2），确认文案注明不删文件
+    assert "一键清理已完成（2）" in page.text
+    assert "不删已下载文件" in page.text
+    resp = client.post("/mp/downloads/cleanup-completed", follow_redirects=False)
+    assert resp.status_code in (302, 303)
+    assert qb.actions == [("delete_many", ["h-done1", "h-done2"], False)]
+    remaining = {t["hash"] for t in qb.torrents}
+    assert remaining == {"h-dl", "h-paused", "h-queue", "h-err", "h-mp-done"}
+
+
+def test_downloads_cleanup_no_completed_hides_button(app, client):
+    qb = FakeQB(torrents=[make_torrent("h-dl", progress=0.5)])
+    app.state.mp_qb = qb
+    page = client.get("/mp/downloads")
+    assert "一键清理已完成" not in page.text
+    resp = client.post("/mp/downloads/cleanup-completed", follow_redirects=False)
+    assert resp.status_code in (302, 303)
+    assert qb.actions == []
