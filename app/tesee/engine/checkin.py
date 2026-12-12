@@ -17,15 +17,7 @@ from ...settings_util import await_maybe as _await_maybe, get_field as _g, setti
 log = logging.getLogger(__name__)
 
 from .transfer import classify_error, normalize_pan  # noqa: E402
-
-
-def _load_models():
-    try:
-        from .. import models  # type: ignore
-
-        return models
-    except Exception:
-        return None
+from .common import load_models as _load_models  # noqa: E402
 
 
 def _now_iso() -> str:

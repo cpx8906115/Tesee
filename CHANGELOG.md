@@ -8,6 +8,43 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.3] - 2026-12-12
+
+### Fixed / 修复
+
+- **Reliability.** The scheduled media scan is no longer starved by
+  restarts (it resumes from the persisted next-run time and catches
+  up when overdue); internal heartbeat keys no longer flood the
+  settings audit table; an overdue daily backup runs on startup and
+  failures notify via Telegram.
+- **可靠性。** 定时媒体扫描不再被重启饿死（按持久化的下次
+  运行时间恢复，逾期补跑）；内部心跳键不再写爆设置审计表；
+  每日备份逾期启动补跑，失败经 TG 告警。
+- **Global logs.** Slow-request entries are hidden from the default
+  view (still available under the System category or a toggle), so
+  business records are no longer buried.
+- **全局日志。** 慢请求默认隐藏（系统分类或开关下仍可查），
+  业务记录不再被刷屏淹没。
+
+### Changed / 优化
+
+- **Performance.** Discover enrichment only loads this page's
+  titles, the media-server status endpoint uses stale-while-
+  revalidate caching, and Guangya cold playback resolves paths via
+  a persistent cache.
+- **性能。** 发现页只查本页条目，媒体服务端状态接口改为
+  SWR 缓存，光鸭冷起播走持久化路径缓存。
+- **Telegram noise.** One episode update now sends a single merged
+  notification, and budget/points/unlock failures are deduplicated
+  per day/candidate across restarts.
+- **TG 降噪。** 一集更新合并为一条通知；预算/积分/解锁失败
+  按日/候选持久去重，重启不重复。
+- **Cleanup.** Dead code and duplicated helpers removed (about
+  1,600 lines net), `log_level` wired up, export exclusion list
+  expanded, and the 1.3.0–1.6.0 changelog entries backfilled.
+- **清理。** 删除死代码与重复实现（净约 1600 行），log_level
+  接线生效，导出排除表扩充，CHANGELOG 补齐 1.3.0–1.6.0。
+
 ## [1.8.2] - 2026-12-12
 
 ### Changed / 优化
@@ -190,6 +227,166 @@ Tesee 的重要变更记录于此文件。格式遵循
   0.3–0.9 秒（本地库标注+缓存先行）。双网盘冷起播均约 1.3
   秒。另清理约 300 行死代码。
 
+
+## [1.6.0] - 2026-12-11
+
+### Changed / 优化
+
+- **Built-in community license.** New installs are ready to use
+  immediately: an offline signed license token is bundled with the
+  release — permanent, full-featured, not machine-bound, no
+  activation code and no online re-verification (the license server
+  is never contacted, so it works fully offline). Upgrading from
+  v1.1.0–v1.5.0 takes over automatically, including expired or
+  revoked keys, without locking. The license page shows
+  “社区授权已内置 · 永久 · 全功能”; the license server stays up so
+  older versions' online verification is unaffected.
+- **社区授权内置。** 安装即用：离线签名授权随包内置，永久、
+  全功能、不绑机器，无需激活码、不再联网复核（永不联系授权
+  服务器，离线可用）。v1.1.0–v1.5.0 升级自动接管，含已过期/
+  已吊销的旧授权，不会锁死；授权页显示「社区授权已内置 ·
+  永久 · 全功能」。授权服务器继续运行，旧版本在线校验不受
+  影响。
+
+## [1.5.0] - 2026-12-11
+
+### Added / 新增
+
+- **PT site module.** NexusPHP site management (encrypted cookies),
+  multi-site search with free-first ranking, one-click push to
+  qBittorrent, PT subscriptions that chase missing episodes, and
+  daily automatic check-in.
+- **PT 站点模块。** NexusPHP 站点管理（cookie 加密存储）、
+  多站搜索（免费优先排序）、一键推送 qBittorrent、按缺集
+  追更的 PT 订阅、每日自动签到。
+- **RE0 source and 115 check-in.** RE0 （影巢） search, unlock and
+  transfer, check-in and Telegram direct access join the candidate
+  sources; 115 automatic check-in added.
+- **影巢来源与 115 签到。** 影巢搜索/解锁转存/签到与 TG 直达
+  接入候选源；新增 115 自动签到。
+- **Real media info and multi-version merging.** Media streams are
+  imported from Emby and lazily probed with ffprobe, so players
+  show real resolution/codec/audio tracks. The same episode from
+  two sources merges into one item with multiple versions. Library
+  covers are generated as poster montages.
+- **真实媒体信息与多版本合并。** 媒体流自 Emby 导入并以
+  ffprobe 懒探测补齐，播放器显示真实分辨率/编码/音轨；同一集
+  双来源合并为一条目多版本；媒体库封面为海报拼图生成。
+
+### Changed / 优化
+
+- Settings consolidated into a five-group center with separate
+  subscription-settings and PT-settings pages and a slimmer
+  sidebar; dashboard poster wall scrolls horizontally in two rows
+  and library grids load infinitely. Settings, dashboard and PT
+  search are much faster; `healthz` answers in milliseconds.
+- 设置整合为五组设置中心，订阅设置与 PT 设置独立成页，侧栏
+  更精简；仪表盘海报墙双行横滑、媒体库无限滚动。设置页/
+  仪表盘/PT 搜索大幅提速，`healthz` 毫秒级响应。
+
+### Fixed / 修复
+
+- Cast display, playback statistics, PT search garbled text and
+  long-title overflow, qBittorrent 5.x completion detection, dead
+  radar channels; subscription in-library checks now use the local
+  database.
+- 演职员显示、播放统计、PT 搜索乱码与长标题溢出、
+  qBittorrent 5.x 完成判定、失效雷达频道；订阅入库判定改查
+  本地库。
+
+### Removed / 移除
+
+- 云盘挂载工具 integration removed; archiving now polls the cloud
+  APIs directly.
+- 移除 云盘挂载工具 集成，归档改走网盘 API 轮询。
+
+## [1.4.1] - 2026-12-11
+
+### Added / 新增
+
+- One-click delete for archive history and playback records
+  (per-row delete and clear-all, records only, with confirmation).
+- 归档历史与播放记录一键删除（逐行删/清空，仅删记录，
+  带确认）。
+
+### Changed / 优化
+
+- Dashboard poster wall of the 12 most recently added movies/series
+  replaces the recent-activity card; dashboard cards and sidebar
+  groups collapse into drawers with persisted state; mobile list
+  cards are tighter.
+- 仪表盘以最近添加 12 部影视海报墙替代最近动态卡；仪表盘
+  卡片与侧栏分组可折叠且记忆状态；移动端列表卡更紧凑。
+
+## [1.4.0] - 2026-12-11
+
+### Added / 新增
+
+- Dedicated media-server panel at `/media-server`: library
+  management and root-directory editing, one-click scanning with
+  progress, cast/crew backfill progress, media-user and API-key
+  management, playback activity, and image maintenance.
+- 媒体服务端专属面板（`/media-server`）：媒体库管理与根目录
+  编辑、一键扫描与进度、演职员补全进度、媒体用户与 API
+  密钥管理、播放动态、图片维护。
+
+### Changed / 优化
+
+- Poster wall and home page cached for 30 seconds, series-detail
+  queries batched, images cached for seven days with 304 support,
+  indexes and count caching completed.
+- 海报墙与首页 30 秒缓存，剧集详情批量查询，图片 7 天长缓存
+  +304，索引与计数缓存补齐。
+
+## [1.3.1] - 2026-12-10
+
+### Fixed / 修复
+
+- Playback priority lane and cold-start fixes (115 cold start
+  14.2s → 1.7s, Guangya 0.5–1.5s); Guangya scan `.strm` mapping
+  and snapshot TTL fixes; CI test-stability fixes.
+- 播放优先通道与冷启动修复（115 冷起播 14.2 秒→1.7 秒、
+  光鸭 0.5–1.5 秒）；光鸭扫描 `.strm` 映射与快照 TTL 修复；
+  CI 测试稳定性修复。
+- Security fix for the `client_ip` forwarded-header trust boundary.
+- `client_ip` 转发头信任边界安全修复。
+
+### Changed / 优化
+
+- Settings center cleaned up (login-sessions panel removed, revoked
+  API keys deleted immediately); dashboard tunnel card removed;
+  known-stopped containers no longer counted as anomalies.
+- 设置中心清理（移除登录会话面板，吊销的 API 密钥立即
+  删除）；仪表盘移除隧道卡；已知停止的容器不再计异常。
+
+## [1.3.0] - 2026-12-10
+
+### Added / 新增
+
+- Built-in Emby-compatible media server on port 8140 with
+  multi-root libraries, TMDB cast/crew metadata and an Emby
+  importer; API-native 115/Guangya scanning and archiving with
+  snapshot caches (no FUSE mount required).
+- 内置 Emby 协议兼容媒体服务端（8140 端口）：多根目录
+  媒体库、TMDB 演职员元数据、Emby 导入器；115/光鸭扫描与
+  归档走原生 API + 快照缓存，无需 FUSE 挂载。
+- Direct unlock-and-transfer from resource-site links/posts via
+  Telegram bot or web UI; grouped archive notifications with
+  poster images; image maintenance (orphan cleanup, WebP, compact
+  sizes) and log cleanup; 17 discovery boards.
+- 资源站链接/帖子经 TG 机器人或网页直达解锁转存；归档通知
+  分组带海报图；图片维护（孤儿清理/WebP/紧凑尺寸）与日志
+  清理；17 个发现榜单。
+
+### Changed / 优化
+
+- Settings streamlined into a six-group Settings Center.
+- 设置整合为六组设置中心。
+
+### Removed / 移除
+
+- License environment-variable bypass removed.
+- 移除授权环境变量旁路。
 
 ## [1.2.0] - 2026-12-10
 
@@ -454,7 +651,7 @@ Tesee 的重要变更记录于此文件。格式遵循
   sidebar, live status bar, and a dashboard with one system card, business
   metrics, and a merged activity timeline.
   **统一媒体控制台（第一轮）**：归档（监控 → 识别 → 改名并生成 STRM → Emby 刷新
-  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（栖影/聚影轮询、解锁转存
+  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（积分资源站/聚影轮询、解锁转存
   审计、频道雷达、每日签到）与 Emby 播放反代（网盘直链 302）合并为单一应用，
   带侧边栏、实时状态栏，以及系统单卡 + 业务指标 + 合并活动时间线的仪表盘。
 - **Performance & settings round (round 2)**: status API ETag/304 caching,

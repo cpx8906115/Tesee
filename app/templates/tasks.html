@@ -31,7 +31,7 @@
   </div>
   <p class="hint">新任务默认停用且为演练（Dry-run）模式：只识别、写历史，不移动文件。确认识别无误后，在编辑页启用并关闭演练。</p>
   {% else %}
-  {{ empty_state("暂无归档任务", "新建第一个归档任务，指定监控目录与目标根目录即可开始。", action_href="/tasks/new", action_label="新建归档任务", icon="list") }}
+  {{ empty_state("暂无归档任务", "点右上角「新建任务」创建第一个归档任务，指定监控目录与目标根目录即可开始。", icon="list") }}
   {% endif %}
 </div>
 {% endblock %}

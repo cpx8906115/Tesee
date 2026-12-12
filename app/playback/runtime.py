@@ -63,7 +63,8 @@ class PlaybackRuntime:
         self.settings = settings
         self.license_manager = license_manager
         self.p115 = P115Drive(settings)
-        self.guangya = GuangyaDrive(settings, client=guangya_client)
+        # db 供光鸭 path->file_id 持久缓存（冷起播免逐段解析）
+        self.guangya = GuangyaDrive(settings, client=guangya_client, db=db)
         try:
             expire = float(settings.get_int("url_cache_expire", 86400) or 86400)
         except Exception:

@@ -17,14 +17,18 @@
       <label>级别
         <select name="level">
           <option value="">全部</option>
-          {% for lv in ["INFO", "WARNING", "ERROR", "DEBUG"] %}<option value="{{ lv }}" {% if level == lv %}selected{% endif %}>{{ lv }}</option>{% endfor %}
+          {% for lv, lv_label in [("INFO", "信息"), ("WARNING", "警告"), ("ERROR", "错误"), ("DEBUG", "调试")] %}<option value="{{ lv }}" {% if level == lv %}selected{% endif %}>{{ lv_label }}</option>{% endfor %}
         </select>
       </label>
       <label>关键词
         <input type="search" name="q" value="{{ q }}" placeholder="搜索消息或来源">
       </label>
     </div>
-    <div class="btn-row"><button class="btn" type="submit">筛选</button><span class="muted">共 {{ total }} 条</span></div>
+    <div class="btn-row">
+      <button class="btn" type="submit">筛选</button>
+      <label class="check"><input type="checkbox" name="slow" value="1" {% if slow or category == "system" %}checked{% endif %}> 显示慢请求（{{ slow_total }} 条）</label>
+      <span class="muted">共 {{ total }} 条{% if not slow and category != "system" and slow_total %}（慢请求已隐藏）{% endif %}</span>
+    </div>
   </form>
   {% if app_total %}
   <form method="post" action="/logs/clear" data-confirm="确定清空全部 {{ app_total }} 条应用日志？只清应用日志，归档/签到/播放等业务记录不清，删除后无法恢复。">
@@ -37,7 +41,7 @@
     <article class="log-row">
       <div class="record-meta">
         <span class="meta-item">{{ l.ts|ts_short }}</span>
-        <span class="pill pill-{{ l.badge }}">{{ l.level }}</span>
+        <span class="pill pill-{{ l.badge }}">{{ l.level_label or l.level }}</span>
         <span class="pill pill-muted">{{ l.category_label }}</span>
         {% if l.source %}<span class="meta-item">{{ l.source }}</span>{% endif %}
       </div>

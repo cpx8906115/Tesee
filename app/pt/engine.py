@@ -85,7 +85,30 @@ def score_candidate(
     return score
 
 
-class PtSubsEngine:
+class _SiteClientMixin:
+    """站点客户端构造 + 请求间隔（订阅/签到两引擎共用）。"""
+
+    settings: Any
+    _site_client_factory: Any
+    _request_interval: float | None
+
+    def _site_client(self, site: dict) -> Any:
+        if callable(self._site_client_factory):
+            return self._site_client_factory(site)
+        return NexusPHPClient(
+            site.get("base_url") or "",
+            models.get_site_cookie(self.settings, int(site["id"])),
+        )
+
+    async def _sleep_interval(self) -> None:
+        interval = self._request_interval
+        if interval is None:
+            interval = max(0, sget_int(self.settings, "pt_request_interval_sec", 1))
+        if interval:
+            await asyncio.sleep(float(interval))
+
+
+class PtSubsEngine(_SiteClientMixin):
     """PT 订阅轮询引擎。可注入站点客户端工厂 / qB / TMDB（测试 mock）。"""
 
     def __init__(
@@ -114,21 +137,6 @@ class PtSubsEngine:
         if callable(self._qb_factory):
             return self._qb_factory()
         return QBittorrentClient.from_settings(self.settings)
-
-    def _site_client(self, site: dict) -> Any:
-        if callable(self._site_client_factory):
-            return self._site_client_factory(site)
-        return NexusPHPClient(
-            site.get("base_url") or "",
-            models.get_site_cookie(self.settings, int(site["id"])),
-        )
-
-    async def _sleep_interval(self) -> None:
-        interval = self._request_interval
-        if interval is None:
-            interval = max(0, sget_int(self.settings, "pt_request_interval_sec", 1))
-        if interval:
-            await asyncio.sleep(float(interval))
 
     def _savepath(self, media_type: str) -> str:
         key = "pt_savepath_movie" if media_type == "movie" else "pt_savepath_tv"
@@ -598,7 +606,7 @@ def _checkin_elapsed_sec(checked_at: Any) -> float | None:
     return (now - parsed).total_seconds()
 
 
-class PtCheckinEngine:
+class PtCheckinEngine(_SiteClientMixin):
     """PT 站点每日签到：逐站 attendance，结果落 pt_checkins（site+date 唯一）。
 
     今日已有 ok/already 记录时跳过（不重复请求站点，force 亦然）；
@@ -620,21 +628,6 @@ class PtCheckinEngine:
         self._site_client_factory = site_client_factory
         self._request_interval = request_interval_sec
         self._retry_delay = retry_delay_sec
-
-    def _site_client(self, site: dict) -> Any:
-        if callable(self._site_client_factory):
-            return self._site_client_factory(site)
-        return NexusPHPClient(
-            site.get("base_url") or "",
-            models.get_site_cookie(self.settings, int(site["id"])),
-        )
-
-    async def _sleep_interval(self) -> None:
-        interval = self._request_interval
-        if interval is None:
-            interval = max(0, sget_int(self.settings, "pt_request_interval_sec", 1))
-        if interval:
-            await asyncio.sleep(float(interval))
 
     async def _attempt(self, site: dict) -> dict:
         client = self._site_client(site)

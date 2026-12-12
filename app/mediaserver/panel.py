@@ -6,8 +6,11 @@ API Key、播放活动、图片维护。写操作与设置中心一致走主应�
 AuthMiddleware 管理员会话守卫（本应用无独立 CSRF 令牌机制，
 表单同源 POST 与设置中心同口径）。
 
-轮询接口 /media-server/api/status 只读内存扫描状态与 30 秒缓存
-计数，不触发重查询；图片目录统计 60 秒缓存（后台线程刷新）。
+轮询接口 /media-server/api/status：重计数部分 30 秒 SWR 缓存
+（结构代际判定，过期/代际变化先回旧值、后台单飞刷新），扫描
+进度等内存态每请求实时叠加，不触发同步重查询；图片目录统计
+10 分钟缓存（后台线程刷新，A2 优化：15.7 万文件全 walk 不再
+每分钟跑）。
 """
 
 from __future__ import annotations
@@ -28,15 +31,41 @@ logger = logging.getLogger("mymedia.mediaserver.panel")
 
 router = APIRouter()
 
+# 上屏中文标签（内部值 movies/idle/mixed 等不直接展示）
+LIB_TYPE_LABELS = {"movies": "电影", "tvshows": "剧集", "mixed": "混合",
+                   "movie": "电影", "tv": "剧集"}
+SCAN_STATUS_LABELS = {"idle": "空闲", "running": "扫描中", "queued": "排队中",
+                      "pending": "排队中", "error": "出错", "failed": "失败",
+                      "done": "已完成", "completed": "已完成"}
+SCAN_PHASE_LABELS = {"listing": "列目录", "scanning": "扫描中",
+                     "deleting": "清理失效条目", "indexing": "建索引"}
 
-# 图片目录统计缓存（60 秒）：面板请求不触发全目录遍历，过期时
-# 后台线程刷新、本次先回旧值。
+
+# 图片目录统计缓存（10 分钟，A2 优化原 60 秒）：面板请求不触发
+# 全目录遍历，过期时后台线程刷新、本次先回旧值。图片增删后
+# 统计至多滞后 10 分钟（删孤儿等写操作会主动失效，见下方端点）。
+IMAGE_DIR_CACHE_TTL_SEC = 600.0
 _image_dir_cache: dict[str, Any] = {"at": 0.0, "data": None}
 _image_dir_lock = threading.Lock()
 _image_dir_refreshing = False
 
-# 根目录覆盖警告缓存：按 (library_id, 条目代际) 60 秒
+# 根目录覆盖警告缓存：按 (library_id, 结构代际) 60 秒。覆盖只
+# 依赖条目与根目录（结构写），播放进度写（items 代际）不再冲掉它。
 _coverage_cache: dict[tuple, tuple[float, dict]] = {}
+
+# status 重计数 SWR 缓存（A2 优化）：counts/各库计数与覆盖/
+# people/playback/image_dir 的聚合查询在扫描与播放进度持续写
+# 代际时恒冷（NAS 220-513ms/轮询）。改为 30 秒新鲜窗 + 结构
+# 代际判定：过期或代际变化先回旧值并后台单飞刷新，旧值年龄
+# 超过 SWR 上限才同步重算。扫描进度等内存态不入缓存、每请求
+# 实时叠加，轮询进度不冻结。
+STATUS_CACHE_TTL_SEC = 30.0
+STATUS_SWR_TTL_SEC = 300.0
+_status_cache: dict[str, Any] = {
+    "at": 0.0, "gen": None, "data": None, "db": None, "data_dir": ""}
+_status_cache_lock = threading.Lock()
+_status_compute_lock = threading.Lock()
+_status_refreshing = False
 
 
 def _db(request: Request) -> Any:
@@ -83,8 +112,17 @@ def _render(request: Request, name: str, **ctx: Any):
     return render_page(request, name, username=username, **ctx)
 
 
+def _structure_generation(db: Any) -> int:
+    fn = getattr(db, "ms_structure_generation", None) or getattr(
+        db, "ms_items_generation", None)
+    try:
+        return int(fn()) if callable(fn) else 0
+    except Exception:
+        return 0
+
+
 def _coverage(db: Any, library_id: int) -> dict:
-    key = (int(library_id), db.ms_items_generation())
+    key = (int(library_id), _structure_generation(db))
     hit = _coverage_cache.get(key)
     if hit is not None and time.monotonic() - hit[0] < 60.0:
         return hit[1]
@@ -100,30 +138,46 @@ def _coverage(db: Any, library_id: int) -> dict:
 
 
 def _image_dir_stats(data_dir: Any) -> dict[str, Any]:
-    """media-images 目录大小/文件数（60 秒缓存，后台刷新）。"""
+    """media-images 目录大小/文件数（10 分钟缓存，后台刷新）。"""
     global _image_dir_refreshing
     images_dir = Path(str(data_dir)) / "media-images"
     now = time.monotonic()
     with _image_dir_lock:
         cached = _image_dir_cache.get("data")
-        fresh = cached is not None and now - _image_dir_cache["at"] < 60.0
+        fresh = cached is not None and \
+            now - _image_dir_cache["at"] < IMAGE_DIR_CACHE_TTL_SEC
         need_refresh = not fresh and not _image_dir_refreshing
         if need_refresh:
             _image_dir_refreshing = True
 
     def _compute() -> dict[str, Any]:
+        # scandir 迭代（dirent 类型缓存 + entry.stat）替代
+        # os.walk + Path.stat：15.7 万文件少一层路径拼接开销。
         total_files = 0
         total_bytes = 0
-        if images_dir.is_dir():
-            for root, _dirs, files in os.walk(images_dir):
-                for name in files:
-                    try:
-                        total_bytes += (Path(root) / name).stat().st_size
-                        total_files += 1
-                    except OSError:
-                        continue
+        exists = images_dir.is_dir()
+        if exists:
+            stack = [str(images_dir)]
+            while stack:
+                current = stack.pop()
+                try:
+                    entries = os.scandir(current)
+                except OSError:
+                    continue
+                with entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_symlink() and entry.is_dir():
+                                continue  # 符号链接目录不 descend/不计数（同 os.walk）
+                            else:
+                                total_bytes += entry.stat().st_size
+                                total_files += 1
+                        except OSError:
+                            continue
         return {"files": total_files, "bytes": total_bytes,
-                "exists": images_dir.is_dir()}
+                "exists": exists}
 
     if need_refresh:
         def _refresh() -> None:
@@ -162,30 +216,52 @@ def _scan_view(runtime: Any) -> dict[str, Any]:
                 "auto_scan": {}, "people_backfill": {}}
 
 
-def _libraries_view(request: Request, runtime: Any,
-                    scan: dict[str, Any]) -> list[dict[str, Any]]:
-    db = _db(request)
-    scan_libs = scan.get("libraries") or {}
+def _libraries_base(db: Any) -> list[dict[str, Any]]:
+    """各库静态部分（名称/根目录/计数/覆盖）：入 SWR 缓存。"""
     out: list[dict[str, Any]] = []
     for lib in db.ms_list_libraries():
         lid = int(lib["id"])
         roots = db.ms_library_roots(lib)
         coverage = _coverage(db, lid)
-        state = scan_libs.get(str(lid)) or {}
+        lib_type = str(lib.get("lib_type") or "mixed")
         out.append({
             "id": lid,
             "name": str(lib.get("name") or ""),
-            "lib_type": str(lib.get("lib_type") or "mixed"),
+            "lib_type": lib_type,
+            "lib_type_label": LIB_TYPE_LABELS.get(lib_type, lib_type),
             "roots": roots,
             "roots_text": "\n".join(roots),
             "item_count": db.ms_count_items(library_id=lid),
             "uncovered": int(coverage.get("uncovered") or 0),
-            "scan_status": str(state.get("status") or "idle"),
+        })
+    return out
+
+
+def _libraries_view(request: Request, runtime: Any,
+                    scan: dict[str, Any],
+                    base: list[dict[str, Any]] | None = None,
+                    ) -> list[dict[str, Any]]:
+    """静态基底 + 实时扫描态叠加（扫描进度不入缓存）。"""
+    if base is None:
+        base = _libraries_base(_db(request))
+    scan_libs = scan.get("libraries") or {}
+    out: list[dict[str, Any]] = []
+    for entry in base:
+        state = scan_libs.get(str(entry["id"])) or {}
+        scan_status = str(state.get("status") or "idle")
+        progress = dict(state.get("progress") or {})
+        if progress.get("phase"):
+            progress["phase_label"] = SCAN_PHASE_LABELS.get(
+                str(progress["phase"]), str(progress["phase"]))
+        out.append({
+            **entry,
+            "scan_status": scan_status,
+            "scan_status_label": SCAN_STATUS_LABELS.get(scan_status, scan_status),
             "scan_started_at": str(state.get("started_at") or ""),
             "scan_finished_at": str(state.get("finished_at") or ""),
             "scan_error": str(state.get("error") or ""),
             "scan_pending": bool(state.get("pending")),
-            "progress": state.get("progress") or {},
+            "progress": progress,
         })
     return out
 
@@ -210,17 +286,13 @@ def _activity_view(db: Any) -> dict[str, Any]:
     return {"recent": rows, "stats": db.ms_playback_stats()}
 
 
-def _status_payload(request: Request) -> dict[str, Any]:
-    runtime = _runtime(request)
-    db = _db(request)
-    scan = _scan_view(runtime)
+def _status_heavy_compute(db: Any, data_dir: Any) -> dict[str, Any]:
+    """status 重计数部分（聚合查询）：SWR 缓存的计算函数。"""
     counts = db.ms_item_counts()
-    people = scan.get("people_backfill") or {}
-    if not people:
-        try:
-            people = db.ms_people_stats()
-        except Exception:
-            people = {}
+    try:
+        people = db.ms_people_stats()
+    except Exception:
+        people = {}
     return {
         "counts": {
             "movie": int(counts.get("movie") or 0),
@@ -229,16 +301,108 @@ def _status_payload(request: Request) -> dict[str, Any]:
             "episode": int(counts.get("episode") or 0),
             "person": int(counts.get("person") or 0),
         },
-        "libraries": _libraries_view(request, runtime, scan),
+        "libraries_base": _libraries_base(db),
+        "people": people,
+        "playback": db.ms_playback_stats(),
+        "image_dir": _image_dir_stats(data_dir),
+    }
+
+
+def _invalidate_status_cache() -> None:
+    """写操作（改根目录/删孤儿图）后主动失效，下个请求同步重算。"""
+    with _status_cache_lock:
+        _status_cache.update(
+            {"at": 0.0, "gen": None, "data": None, "db": None,
+             "data_dir": ""})
+
+
+def _status_heavy_cached(db: Any, data_dir: Any) -> dict[str, Any]:
+    """30 秒 SWR + 结构代际：新鲜直接回；过期/代际变化回旧值并
+    后台单飞刷新；无旧值或旧值超 SWR 上限才同步重算（单飞）。"""
+    global _status_refreshing
+    data_dir_key = str(data_dir)
+    generation = _structure_generation(db)
+    now = time.monotonic()
+    with _status_cache_lock:
+        hit = _status_cache.get("data")
+        same = _status_cache.get("db") is db and \
+            _status_cache.get("data_dir") == data_dir_key
+        age = now - float(_status_cache.get("at") or 0.0)
+        if hit is not None and same:
+            if age < STATUS_CACHE_TTL_SEC and \
+                    _status_cache.get("gen") == generation:
+                return hit
+            if age < STATUS_SWR_TTL_SEC:
+                need_refresh = not _status_refreshing
+                if need_refresh:
+                    _status_refreshing = True
+                stale = hit
+            else:
+                stale = None
+                need_refresh = False
+        else:
+            stale = None
+            need_refresh = False
+    if stale is not None:
+        if need_refresh:
+            def _refresh() -> None:
+                global _status_refreshing
+                try:
+                    data = _status_heavy_compute(db, data_dir)
+                    with _status_cache_lock:
+                        # 代际记计算前的值：计算期间有新写时下个
+                        # 请求再触发一轮 SWR，不误报新鲜。
+                        _status_cache.update({
+                            "at": time.monotonic(), "gen": generation,
+                            "data": data, "db": db,
+                            "data_dir": data_dir_key})
+                except Exception:
+                    logger.exception("status 缓存后台刷新失败")
+                finally:
+                    with _status_cache_lock:
+                        _status_refreshing = False
+
+            threading.Thread(
+                target=_refresh, name="panel-status-refresh",
+                daemon=True).start()
+        return stale
+    # 冷算单飞：并发冷请求只算一份，其余等结果后走缓存路径。
+    with _status_compute_lock:
+        with _status_cache_lock:
+            hit = _status_cache.get("data")
+            if hit is not None and _status_cache.get("db") is db and \
+                    _status_cache.get("data_dir") == data_dir_key and \
+                    time.monotonic() - float(
+                        _status_cache.get("at") or 0.0) < STATUS_SWR_TTL_SEC:
+                return hit
+        data = _status_heavy_compute(db, data_dir)
+        with _status_cache_lock:
+            _status_cache.update({
+                "at": time.monotonic(), "gen": generation, "data": data,
+                "db": db, "data_dir": data_dir_key})
+        return data
+
+
+def _status_payload(request: Request) -> dict[str, Any]:
+    runtime = _runtime(request)
+    db = _db(request)
+    scan = _scan_view(runtime)
+    heavy = _status_heavy_cached(
+        db, getattr(request.app.state, "data_dir", "./data"))
+    # 演职员回填进度是内存态：有则实时覆盖缓存里的 DB 统计。
+    people = scan.get("people_backfill") or dict(heavy.get("people") or {})
+    return {
+        "counts": dict(heavy.get("counts") or {}),
+        "libraries": _libraries_view(
+            request, runtime, scan, base=heavy.get("libraries_base")),
         "scan_running": bool(scan.get("running")),
         "listening": bool(scan.get("listening")),
         "port": scan.get("port"),
         "enabled": bool(scan.get("enabled")),
         "auto_scan": scan.get("auto_scan") or {},
         "people": people,
-        "playback": db.ms_playback_stats(),
-        "image_dir": _image_dir_stats(
-            getattr(request.app.state, "data_dir", "./data")),
+        "playback": dict(heavy.get("playback") or {}),
+        "image_dir": dict(heavy.get("image_dir") or {}),
     }
 
 
@@ -379,6 +543,7 @@ async def panel_library_roots(request: Request, library_id: int):
         logger.exception("面板保存根目录失败")
         return _redirect(err=f"保存失败：{exc}", anchor="libraries")
     _coverage_cache.clear()
+    _invalidate_status_cache()
     return _redirect(
         msg="根目录已保存，请点「立即扫描」按新根目录增量扫描",
         anchor="libraries")
@@ -524,6 +689,7 @@ async def panel_images_delete_orphans(request: Request):
     with _image_dir_lock:
         _image_dir_cache["at"] = 0.0
         _image_dir_cache["data"] = None
+    _invalidate_status_cache()
     msg = (f"已删除孤儿图片 {result['deleted']} 张，回收 "
            f"{human_bytes(int(result['bytes_reclaimed']))}；"
            f"删除清单已存 {Path(str(result['manifest'])).name}")

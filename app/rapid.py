@@ -42,6 +42,7 @@ import time
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
+from .settings_util import parse_iso as _parse_iso
 from .db import (
     RAPID_SUCCESS_STATUSES,
     Database,
@@ -934,18 +935,6 @@ def _execute_clean_run(db: Database, settings, task: dict, run_id: int,
 # ---------------------------------------------------------------------------
 # 到期判定与调度汇总
 # ---------------------------------------------------------------------------
-def _parse_iso(value: object) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _now_instant(now: datetime | None) -> datetime:
     """把 now 归一为 aware 时刻：naive 按本地时区解释。"""
     if now is None:

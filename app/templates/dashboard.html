@@ -30,7 +30,7 @@
   <summary class="system-panel-head drawer-head">
     <h2>当前系统情况</h2>
     <span class="badge badge-lg badge-{{ 'err' if sys.get('level') == 'error' else ('warn' if sys.get('level') == 'warn' else 'ok') }}" data-system-overall>{{ level_labels.get(sys.get("level", "ok"), "正常") }}</span>
-    <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at")|ts }}</span></span>
+    <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at")|ts_short }}</span></span>
     <span class="drawer-chevron" aria-hidden="true"></span>
   </summary>
   <div class="drawer-body">

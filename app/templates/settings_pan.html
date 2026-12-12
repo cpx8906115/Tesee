@@ -23,7 +23,7 @@
   <h2>网盘账号</h2>
 
   <h3 data-search="115 网盘">115 网盘 {{ pan_badge(pan.p115) }}</h3>
-  <p class="pan-status"><span class="muted">{{ pan.p115.message }}{% if pan.p115.last_verified %} · 最近验证 {{ pan.p115.last_verified }}{% endif %}{% if pan.p115.userid %} · 用户 {{ pan.p115.userid }}{% endif %}</span></p>
+  <p class="pan-status"><span class="muted">{{ pan.p115.message }}{% if pan.p115.last_verified %} · 最近验证 {{ pan.p115.last_verified|ts_short }}{% endif %}{% if pan.p115.userid %} · 用户 {{ pan.p115.userid }}{% endif %}</span></p>
   <div class="btn-row">
     <button class="btn btn-primary" type="button" id="p115-qr-start">扫码登录</button>
     <button class="btn btn-sm" type="button" data-test-service="p115">测试连接</button>
@@ -39,7 +39,7 @@
   </div>
 
   <h3 data-search="光鸭云盘">光鸭云盘 {{ pan_badge(pan.guangya) }}</h3>
-  <p class="pan-status"><span class="muted">{{ pan.guangya.message }}{% if pan.guangya.last_verified %} · 最近验证 {{ pan.guangya.last_verified }}{% endif %}</span>
+  <p class="pan-status"><span class="muted">{{ pan.guangya.message }}{% if pan.guangya.last_verified %} · 最近验证 {{ pan.guangya.last_verified|ts_short }}{% endif %}</span>
   <button class="btn btn-sm" type="button" data-test-service="guangya">测试连接</button>
   <span class="muted small" data-test-result="guangya"></span></p>
   {{ qr_block("guangya", "光鸭 App") }}
@@ -65,7 +65,7 @@
   </form>
 
   <h3 data-search="123 云盘">123 云盘 {{ pan_badge(pan.p123) }}</h3>
-  <p class="pan-status"><span class="muted">{{ pan.p123.message }}{% if pan.p123.last_verified %} · 最近验证 {{ pan.p123.last_verified }}{% endif %}{% if pan.p123.username %} · 账号 {{ pan.p123.username }}{% endif %}</span>
+  <p class="pan-status"><span class="muted">{{ pan.p123.message }}{% if pan.p123.last_verified %} · 最近验证 {{ pan.p123.last_verified|ts_short }}{% endif %}{% if pan.p123.username %} · 账号 {{ pan.p123.username }}{% endif %}</span>
   <button class="btn btn-sm" type="button" data-test-service="p123">测试连接</button>
   <span class="muted small" data-test-result="p123"></span></p>
   {{ qr_block("p123", "123 云盘 App") }}

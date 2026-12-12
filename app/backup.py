@@ -22,6 +22,9 @@
 定时自动备份：每日 03:30（本地时间）写入 ``data/backups/``，
 保留最近 7 份 ``auto-*``；口令取设置 ``backup_password``
 （设了加密、未设明文）。成功后写 ``last_backup_at`` 设置。
+启动时距上次备份超过 26 小时（或从未备份）立即补跑一轮，
+避免停机/重启恰好错过 03:30 后长期无备份；失败发 TG 告警
+（开关 tg_notify_backup，按日去重，见 main._backup_scheduler_loop）。
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import zipfile
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from .settings_util import sget as _settings_get
 from .settings_util import sget_secret as _settings_get_secret, sset as _sset_util
 
 logger = logging.getLogger("mymedia.backup")
@@ -49,6 +53,8 @@ _ENC_MAGIC = b"TESEE-BACKUP-ENC1\n"
 _PBKDF2_ITER = 260_000
 AUTO_BACKUP_TIME = time(3, 30)
 AUTO_BACKUP_KEEP = 7
+#: 启动补跑阈值：距上次备份超过该时长即视为过期（每日一备 + 2h 宽限）。
+AUTO_BACKUP_OVERDUE_SEC = 26 * 3600
 
 
 class BackupError(Exception):
@@ -334,6 +340,27 @@ def next_auto_backup_run(now: datetime) -> datetime:
     if candidate <= now:
         candidate += timedelta(days=1)
     return candidate
+
+
+def auto_backup_overdue(settings: Any, now: datetime | None = None) -> bool:
+    """距上次备份（last_backup_at）是否已超过 26 小时。
+
+    从未备份（键为空/非法）视为过期，启动补跑一轮；last_backup_at
+    为 UTC ISO（run_auto_backup/手动导出写入），naive 值按 UTC 解。
+    """
+    raw = str(_settings_get(settings, "last_backup_at", "") or "").strip()
+    if not raw:
+        return True
+    try:
+        last = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (moment - last).total_seconds() > AUTO_BACKUP_OVERDUE_SEC
 
 
 def prune_auto_backups(backups_dir: str | Path, keep: int = AUTO_BACKUP_KEEP) -> int:

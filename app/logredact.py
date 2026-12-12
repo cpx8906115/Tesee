@@ -217,3 +217,27 @@ def install_log_redaction(logger_names: tuple[str, ...] = REDACTED_LOGGERS) -> i
             handler.addFilter(RedactFilter())
             added += 1
     return added
+
+
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+#: 高频第三方 logger：非 DEBUG 时压到 WARNING，避免 httpx 每请求
+#: 一条 INFO 刷屏；用户显式选 DEBUG 时放行其 DEBUG 以便排障。
+_NOISY_LOGGERS = ("httpx", "httpcore")
+
+
+def apply_log_level(level: object) -> str:
+    """把设置中的 log_level 应用到 root/mymedia（启动与保存共用）。
+
+    非法值回落 INFO。返回实际生效的级别名。
+    """
+    name = str(level or "INFO").strip().upper()
+    if name not in LOG_LEVELS:
+        name = "INFO"
+    numeric = getattr(logging, name)
+    logging.getLogger().setLevel(numeric)
+    logging.getLogger("mymedia").setLevel(numeric)
+    noisy = logging.DEBUG if name == "DEBUG" else logging.WARNING
+    for noisy_name in _NOISY_LOGGERS:
+        logging.getLogger(noisy_name).setLevel(noisy)
+    return name

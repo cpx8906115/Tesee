@@ -3,7 +3,7 @@
 设计（沿用 MyHaven 的模式）：
 - WAL 模式、外键开启、行以 dict 返回。
 - 复用单条长连接并用一把锁串行化，保证调度循环 + Web 请求多线程下安全；
-  连接调优：cache_size=-8000（8MB 页缓存）、synchronous=NORMAL、
+  连接调优：cache_size=-64000（64MB 页缓存）、synchronous=NORMAL、
   busy_timeout=5000、temp_store=MEMORY。
 - 建表全部 ``IF NOT EXISTS``，幂等。
 
@@ -233,6 +233,21 @@ CREATE TABLE IF NOT EXISTS url_cache (
     created     TEXT,
     expires_at  REAL
 );
+
+-- 光鸭 path -> file_id 持久缓存（A2 优化）：含中间目录前缀，
+-- 冷起播（重启/内存缓存失效）免逐段 list_dir 解析（原 2.5-4.6s），
+-- 全路径命中只剩一次取链；同目录下一集靠父目录前缀命中只列一层。
+CREATE TABLE IF NOT EXISTS guangya_path_cache (
+    path       TEXT PRIMARY KEY,
+    file_id    TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    is_dir     INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_guangya_path_updated
+    ON guangya_path_cache(updated_at);
 
 CREATE INDEX IF NOT EXISTS idx_play_records_created ON play_records(created);
 CREATE INDEX IF NOT EXISTS idx_play_records_result ON play_records(result);
@@ -512,6 +527,7 @@ CREATE TABLE IF NOT EXISTS mp_download_archive_log (
     content_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL DEFAULT ''
 );
@@ -1345,9 +1361,10 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=30000")
-        # 页缓存 8MB（负数=KB）：状态聚合数十次查询的热点页常驻内存；
+        # 页缓存 64MB（负数=KB，A2 优化 8→64MB）：52k 条目库的索引/
+        # 分组热点页常驻内存，冷查询少落盘读；按需增长不预分配。
         # 临时表/B-TREE 放内存，减少 /tmp 落盘（容器 /tmp 为 tmpfs 亦受益）。
-        conn.execute("PRAGMA cache_size=-8000")
+        conn.execute("PRAGMA cache_size=-64000")
         conn.execute("PRAGMA temp_store=MEMORY")
         if not self._memory:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -1404,7 +1421,7 @@ class Database:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA cache_size=-8000")
+            conn.execute("PRAGMA cache_size=-64000")
             conn.execute("PRAGMA temp_store=MEMORY")
             yield conn
         finally:
@@ -2021,6 +2038,48 @@ class Database:
     def url_cache_prune_expired(self, now_ts: float) -> int:
         return self.execute(
             "DELETE FROM url_cache WHERE expires_at<=?", (float(now_ts),))
+
+    # -- 光鸭 path -> file_id 持久缓存（guangya_path_cache） --
+    def guangya_path_get_many(self, paths: Sequence[str]) -> dict[str, dict]:
+        """按云盘路径批量取缓存行，返回 {path: row}（缺失不含）。"""
+        clean = [str(p) for p in paths or [] if str(p)]
+        if not clean:
+            return {}
+        marks = ", ".join("?" for _ in clean)
+        rows = self.query_all(
+            f"SELECT * FROM guangya_path_cache WHERE path IN ({marks})",
+            tuple(clean))
+        return {str(r["path"]): r for r in rows}
+
+    def guangya_path_set_many(
+            self, entries: Sequence[tuple[str, str, str, int, bool]],
+            now_ts: float) -> None:
+        """批量 upsert (path, file_id, name, size, is_dir)。"""
+        rows = [(str(p), str(fid), str(name or ""), int(size or 0),
+                 1 if is_dir else 0, float(now_ts))
+                for p, fid, name, size, is_dir in entries or []
+                if str(p) and str(fid)]
+        if not rows:
+            return
+        with self.connection() as conn:
+            conn.executemany(
+                "INSERT INTO guangya_path_cache "
+                "(path, file_id, name, size, is_dir, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET "
+                "file_id=excluded.file_id, name=excluded.name, "
+                "size=excluded.size, is_dir=excluded.is_dir, "
+                "updated_at=excluded.updated_at", rows)
+
+    def guangya_path_delete(self, path: str) -> bool:
+        return self.execute(
+            "DELETE FROM guangya_path_cache WHERE path=?",
+            (str(path or ""),)) > 0
+
+    def guangya_path_prune(self, older_than_ts: float) -> int:
+        return self.execute(
+            "DELETE FROM guangya_path_cache WHERE updated_at<?",
+            (float(older_than_ts),))
 
     # -- 媒体服务端 ms_*（app.mediaserver） --------------------------------
     # 约定：条目 type 取 movie/series/season/episode；列表查询一律 SQL

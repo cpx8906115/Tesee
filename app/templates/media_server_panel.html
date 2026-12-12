@@ -37,14 +37,14 @@
   <h2>媒体库</h2>
   {% for lib in libraries %}
   <div class="ms-lib-card" data-ms-library="{{ lib.id }}">
-    <p class="small"><strong>{{ lib.name }}</strong>（{{ lib.lib_type }}）· 条目 <span data-ms-lib-count>{{ lib.item_count }}</span>
-      · 扫描状态：<span data-ms-lib-scan>{{ lib.scan_status }}{% if lib.scan_pending %}（已排队补跑）{% endif %}</span>
+    <p class="small"><strong>{{ lib.name }}</strong>（{{ lib.lib_type_label }}）· 条目 <span data-ms-lib-count>{{ lib.item_count }}</span>
+      · 扫描状态：<span data-ms-lib-scan>{{ lib.scan_status_label }}{% if lib.scan_pending %}（已排队补跑）{% endif %}</span>
       {% if lib.scan_finished_at %}· 上次完成 {{ lib.scan_finished_at|ts }}{% endif %}
       {% if lib.uncovered %}· <span class="flash-err">{{ lib.uncovered }} 条不在根目录之下</span>{% endif %}
     </p>
     <p class="muted small" data-ms-lib-progress>
       {% if lib.scan_status == "running" and lib.progress %}
-      正在扫描：{{ lib.progress.get("root") or "" }} {{ lib.progress.get("phase") or "" }}
+      正在扫描：{{ lib.progress.get("root") or "" }} {{ lib.progress.get("phase_label") or "" }}
       · 目录 {{ lib.progress.get("dirs_done") or 0 }}
       · 根 {{ lib.progress.get("roots_done") or 0 }}/{{ lib.progress.get("roots_total") or 0 }}
       {% elif lib.scan_error %}<span class="flash-err">{{ lib.scan_error }}</span>{% endif %}
@@ -54,7 +54,7 @@
         <label>名称<input name="name" value="{{ lib.name }}" required></label>
         <label>类型
           <select name="lib_type">
-            {% for t in ms_lib_types %}<option value="{{ t }}" {% if lib.lib_type == t %}selected{% endif %}>{{ ms_lib_type_labels[t] }}（{{ t }}）</option>{% endfor %}
+            {% for t in ms_lib_types %}<option value="{{ t }}" {% if lib.lib_type == t %}selected{% endif %}>{{ ms_lib_type_labels[t] }}</option>{% endfor %}
           </select>
         </label>
       </div>
@@ -79,7 +79,7 @@
         <label>新媒体库名称<input name="name" placeholder="如：电影" required></label>
         <label>类型
           <select name="lib_type">
-            {% for t in ms_lib_types %}<option value="{{ t }}">{{ ms_lib_type_labels[t] }}（{{ t }}）</option>{% endfor %}
+            {% for t in ms_lib_types %}<option value="{{ t }}">{{ ms_lib_type_labels[t] }}</option>{% endfor %}
           </select>
         </label>
       </div>
@@ -287,7 +287,7 @@
         <tbody>
           {% for lib in ms_import_report.libraries %}
           <tr>
-            <td data-label="媒体库">{{ lib.name or lib.library or lib.id or "—" }}{% if lib.mapped_type %} <span class="badge badge-muted">{{ lib.mapped_type }}</span>{% endif %}{% if lib.path %}<br><span class="muted small"><code>{{ lib.path }}</code></span>{% endif %}</td>
+            <td data-label="媒体库">{{ lib.name or lib.library or lib.id or "—" }}{% if lib.mapped_type %} <span class="badge badge-muted">{{ {"movies": "电影", "tvshows": "剧集", "mixed": "混合"}.get(lib.mapped_type, lib.mapped_type) }}</span>{% endif %}{% if lib.path %}<br><span class="muted small"><code>{{ lib.path }}</code></span>{% endif %}</td>
             <td data-label="条目">{{ lib["items"] if lib["items"] is not none else (lib.count if lib.count is not none else (lib.total if lib.total is not none else "—")) }}</td>
             <td data-label="播放状态">{{ lib.play_states if lib.play_states is not none else (lib.user_data if lib.user_data is not none else "—") }}</td>
             <td data-label="图片">{{ lib.images if lib.images is not none else (lib.image_hits if lib.image_hits is not none else "—") }}</td>
@@ -354,11 +354,11 @@
           var c = card.querySelector("[data-ms-lib-count]");
           if (c) c.textContent = lib.item_count;
           var s = card.querySelector("[data-ms-lib-scan]");
-          if (s) s.textContent = lib.scan_status + (lib.scan_pending ? "（已排队补跑）" : "");
+          if (s) s.textContent = (lib.scan_status_label || lib.scan_status) + (lib.scan_pending ? "（已排队补跑）" : "");
           var p = card.querySelector("[data-ms-lib-progress]");
           if (p) {
             if (lib.scan_status === "running" && lib.progress) {
-              p.textContent = "正在扫描：" + (lib.progress.root || "") + " " + (lib.progress.phase || "") +
+              p.textContent = "正在扫描：" + (lib.progress.root || "") + " " + (lib.progress.phase_label || "") +
                 " · 目录 " + (lib.progress.dirs_done || 0) +
                 " · 根 " + (lib.progress.roots_done || 0) + "/" + (lib.progress.roots_total || 0);
             } else if (lib.scan_error) {

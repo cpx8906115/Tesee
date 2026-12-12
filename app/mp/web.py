@@ -353,7 +353,12 @@ async def downloads_page(request: Request):
     logs = {row["hash"]: row for row in models.list_download_archive_logs(_db(request))}
     for torrent in torrents:
         log = logs.get(torrent["hash"])
-        torrent["archive_status"] = (log or {}).get("status", "")
+        _archive_labels = {"archived": "已归档", "partial": "部分归档",
+                           "dry_run": "预演", "failed": "归档失败",
+                           "error": "归档失败", "pending": "待归档",
+                           "skipped": "已跳过"}
+        _raw_archive = str((log or {}).get("status", "") or "")
+        torrent["archive_status"] = _archive_labels.get(_raw_archive, _raw_archive)
         torrent["archive_detail"] = (log or {}).get("detail", "")
         torrent["group"] = torrent_group(torrent)
     group_counts = [

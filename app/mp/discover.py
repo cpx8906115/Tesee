@@ -30,7 +30,14 @@ DISCOVER_ERROR_RETRY_SEC = 60
 DISCOVER_REQUEST_TIMEOUT_SEC = 8.0
 DISCOVER_TOTAL_TIMEOUT_SEC = 25.0
 DISCOVER_ENRICH_TIMEOUT_SEC = 3.0
-DISCOVER_REFRESH_CHECK_SEC = 10 * 60
+# A2 错峰：检查间隔 10 分钟 -> 60 秒（每轮仅 17 行缓存视图查询），
+# 配合每榜到期偏移（见 discover_board_offset_sec）与只刷到期榜，
+# 17 榜不再同刻齐发外部请求/写库，与 warm 快照 60 秒节流重存
+# 也不再固定同相位（检查周期与快照周期错开见 main 侧相位偏移）。
+DISCOVER_REFRESH_CHECK_SEC = 60
+#: 每榜到期偏移上限（秒）：expires = fetched + TTL + [0, 上限] 内
+#: 确定性偏移，榜单刷新摊到 5 分钟窗口；数据最大年龄约 15 分钟。
+DISCOVER_BOARD_OFFSET_MAX_SEC = 300
 TMDB_BOARD_PAGES = 3
 DOUBAN_PAGE_LIMIT = 50
 DOUBAN_PAGE_STARTS = (0, 50)
@@ -402,6 +409,10 @@ class DoubanClient:
         return await self.board(media_type, "hot")
 
 
+def _chunks(values: list, size: int = 500) -> list[list]:
+    return [values[i:i + size] for i in range(0, len(values), size)]
+
+
 async def enrich_items(
     db: Any,
     items: list[DiscoverItem],
@@ -409,38 +420,112 @@ async def enrich_items(
 ) -> list[DiscoverItem]:
     """标注是否已在库（本地媒体库按 tmdb_id 匹配）与是否已订阅（tesee_subs）。
 
-    已在库索引优先走本地 ms_items（一条索引查询毫秒级）；旧路径
-    经 Emby API 全库分页扫描在 Emby 退役后既慢又不可靠，仅作
-    本地库不可用时的兜底。
+    A2 优化：只查本页条目——ms_items 按本页 tmdb_id 走
+    idx_ms_items_tmdb 索引 IN 查询（旧实现全量拉 14522 行
+    movie/series 再逐行建 dict + 归一化标题表，NAS 热 309-703ms）。
+    豆瓣条目无 tmdb_id：已在库按本页标题精确名 IN 查询后归一化
+    比对（标点/空格变体不再命中，豆瓣标题与库内名通常一致）；
+    已订阅标题表只在有无 tmdb_id 条目时才建（订阅表本身很小）。
+    Emby 全库索引仅作本地库为空/不可用时的兜底（旧语义）。
     """
-    subs = subscribed_tmdb_keys(db)
-    library: dict[tuple[str, str], dict] = {}
-    try:
-        rows = db.query_all(
-            "SELECT type, tmdb_id, name FROM ms_items "
-            "WHERE type IN ('movie', 'series') AND tmdb_id > 0")
-        for row in rows:
-            media_type = "movie" if row["type"] == "movie" else "tv"
-            library.setdefault(
-                (media_type, str(row["tmdb_id"])),
-                {"Name": row.get("name") or ""})
-    except Exception:
-        library = {}
-    if not library and emby is not None:
-        try:
-            library = await emby.tmdb_index()
-        except Exception:
-            library = {}
-    # 豆瓣条目无 tmdb_id：按归一化标题兜底匹配已订阅/已在库
-    from ..tesee import models as tesee_models
     from .common import normalize_title
 
-    subs_by_title: dict[str, int] = {}
-    for sub in tesee_models.list_subs(db):
-        subs_by_title.setdefault(normalize_title(sub.title), sub.id)
+    tmdb_ids: list[int] = []
+    for item in items:
+        try:
+            value = int(str(item.tmdb_id).strip())
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in tmdb_ids:
+            tmdb_ids.append(value)
+    title_items = [item for item in items if not item.tmdb_id]
+
+    library: dict[tuple[str, str], dict] = {}
     library_by_title: dict[str, dict] = {}
-    for (_mt, _tid), entry in library.items():
-        library_by_title.setdefault(normalize_title(str(entry.get("Name") or "")), entry)
+    local_failed = False
+    try:
+        for chunk in _chunks(tmdb_ids):
+            marks = ", ".join("?" for _ in chunk)
+            rows = db.query_all(
+                "SELECT type, tmdb_id, name FROM ms_items "
+                f"WHERE tmdb_id IN ({marks}) "
+                "AND type IN ('movie', 'series')", tuple(chunk))
+            for row in rows:
+                media_type = "movie" if row["type"] == "movie" else "tv"
+                library.setdefault(
+                    (media_type, str(row["tmdb_id"])),
+                    {"Name": row.get("name") or ""})
+    except Exception:
+        library = {}
+        local_failed = True
+
+    emby_library: dict[tuple[str, str], dict] | None = None
+    if emby is not None and (local_failed or not library):
+        # 本页零命中不等于本地库为空：先廉价探活，本地有数据就
+        # 信本地（与旧语义一致），为空/查询失败才走 Emby 全库索引。
+        local_has_rows = False
+        if not local_failed:
+            try:
+                local_has_rows = db.query_one(
+                    "SELECT 1 AS x FROM ms_items "
+                    "WHERE type IN ('movie', 'series') AND tmdb_id > 0 "
+                    "LIMIT 1") is not None
+            except Exception:
+                local_has_rows = False
+        if not local_has_rows:
+            try:
+                emby_library = await emby.tmdb_index()
+            except Exception:
+                emby_library = None
+    if emby_library:
+        library = emby_library
+        if title_items:
+            for entry in library.values():
+                library_by_title.setdefault(
+                    normalize_title(str(entry.get("Name") or "")), entry)
+    elif title_items and not local_failed:
+        titles = sorted({item.title for item in title_items if item.title})
+        try:
+            for chunk in _chunks(titles):
+                marks = ", ".join("?" for _ in chunk)
+                rows = db.query_all(
+                    "SELECT name FROM ms_items "
+                    f"WHERE name IN ({marks}) "
+                    "AND type IN ('movie', 'series')", tuple(chunk))
+                for row in rows:
+                    name = str(row.get("name") or "")
+                    library_by_title.setdefault(
+                        normalize_title(name), {"Name": name})
+        except Exception:
+            library_by_title = {}
+
+    # 已订阅：本页 tmdb_id 走 idx_tesee_subs_tmdb；标题兜底仅
+    # 无 tmdb_id 条目时扫订阅表（小表）。同键多订阅口径与旧版
+    # 一致：tmdb 键后写覆盖、标题键先到先得（均按 id 序）。
+    subs: dict[tuple[str, str], int] = {}
+    subs_by_title: dict[str, int] = {}
+    try:
+        for chunk in _chunks([str(v) for v in tmdb_ids]):
+            marks = ", ".join("?" for _ in chunk)
+            rows = db.query_all(
+                "SELECT id, media_type, tmdb_id FROM tesee_subs "
+                f"WHERE tmdb_id IN ({marks}) ORDER BY id", tuple(chunk))
+            for row in rows:
+                subs[(str(row.get("media_type") or ""),
+                      str(row.get("tmdb_id") or ""))] = int(row["id"])
+        if title_items:
+            for row in db.query_all(
+                    "SELECT id, title FROM tesee_subs ORDER BY id"):
+                subs_by_title.setdefault(
+                    normalize_title(row.get("title")), int(row["id"]))
+    except Exception:
+        from ..tesee import models as tesee_models
+
+        subs = subscribed_tmdb_keys(db)
+        if title_items:
+            for sub in tesee_models.list_subs(db):
+                subs_by_title.setdefault(normalize_title(sub.title), sub.id)
+
     for item in items:
         if item.tmdb_id:
             key = (item.media_type, str(item.tmdb_id))
@@ -649,15 +734,36 @@ def discover_refresh_targets(settings: Any) -> list[tuple[str, str, str]]:
     return targets
 
 
+def discover_board_offset_sec(source: str, media_type: str,
+                              board: str) -> int:
+    """每榜确定性到期偏移 [0, DISCOVER_BOARD_OFFSET_MAX_SEC] 秒。
+
+    同榜恒定（crc32 键哈希，不用进程随机 hash）：各榜 expires
+    摊开、相位跨重启保持，刷新不再 17 榜同刻齐发。
+    """
+    import zlib
+
+    key = f"{source}|{media_type}|{board}".encode("utf-8")
+    return zlib.crc32(key) % (DISCOVER_BOARD_OFFSET_MAX_SEC + 1)
+
+
+def discover_due_targets(
+    db: Any, settings: Any, *, now: datetime | None = None
+) -> list[tuple[str, str, str]]:
+    """已过期且到重试时间的榜单（错峰后通常只是子集）。"""
+    due: list[tuple[str, str, str]] = []
+    for source, media_type, board in discover_refresh_targets(settings):
+        view = discover_cache_view(db, source, media_type, board, now=now)
+        if not view["fresh"] and view["retry_due"]:
+            due.append((source, media_type, board))
+    return due
+
+
 def discover_refresh_due(
     db: Any, settings: Any, *, now: datetime | None = None
 ) -> bool:
     """任一榜单缓存过期且到重试时间 → True（后台定时刷新判断）。"""
-    for source, media_type, board in discover_refresh_targets(settings):
-        view = discover_cache_view(db, source, media_type, board, now=now)
-        if not view["fresh"] and view["retry_due"]:
-            return True
-    return False
+    return bool(discover_due_targets(db, settings, now=now))
 
 
 async def refresh_discover_if_due(
@@ -668,10 +774,13 @@ async def refresh_discover_if_due(
     douban: Any,
     now: datetime | None = None,
 ) -> bool:
-    """有榜单过期才刷新一轮；未过期返回 False 不发请求。"""
-    if not discover_refresh_due(db, settings, now=now):
+    """只刷到期榜单（A2 错峰：旧实现一榜到期连带全 17 榜）；
+    无到期返回 False 不发请求。"""
+    due = discover_due_targets(db, settings, now=now)
+    if not due:
         return False
-    await refresh_discover_cache(db, settings, tmdb=tmdb, douban=douban)
+    await refresh_discover_cache(
+        db, settings, tmdb=tmdb, douban=douban, targets=due)
     return True
 
 
@@ -768,7 +877,10 @@ async def refresh_discover_cache(
             error="",
             fetched_at=_iso(now),
             attempted_at=_iso(now),
-            expires_at=_iso(now + timedelta(seconds=DISCOVER_CACHE_TTL_SEC)),
+            # 每榜到期偏移错峰（见 discover_board_offset_sec）
+            expires_at=_iso(now + timedelta(
+                seconds=DISCOVER_CACHE_TTL_SEC
+                + discover_board_offset_sec(source, media_type, board))),
         )
         results[models.discover_cache_key(source, media_type, board)] = {
             "status": "ok", "error": "", "count": len(payload)}

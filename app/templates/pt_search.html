@@ -30,7 +30,6 @@
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">搜索</button>
       {% if keyword %}<a class="btn btn-sm" href="/pt/subs?title={{ keyword | urlencode }}&media_type={{ media_type }}">订阅此标题</a>{% endif %}
-      <a class="btn btn-sm" href="/pt/settings">站点管理</a>
     </div>
   </form>
   {% for e in errors %}<p class="hint">⚠️ {{ e }}</p>{% endfor %}
@@ -66,9 +65,14 @@
     </article>
     {% endfor %}
   </div>
-  {% elif keyword and not errors %}
-  {{ empty_state("没有搜到结果", "换个关键词或检查站点 Cookie 是否有效。", icon="inbox", small=true) }}
-  {% elif not keyword %}
+  {% elif keyword and errors %}
+  {{ empty_state("搜索未返回结果", "上方站点报错时不会有结果：检查站点 Cookie 是否有效，或稍后重试；也可点「订阅此标题」等自动轮询。", icon="inbox", small=true) }}
+  {% elif keyword %}
+  {{ empty_state("没有搜到结果", "换个关键词（英文名/别名）再试，或点「订阅此标题」等自动轮询命中。", icon="inbox", small=true) }}
+  {% elif not sites %}
+  {{ empty_state("尚无可用 PT 站点", "先到上方「站点设置」添加并启用站点，再回来搜索。", icon="inbox", small=true) }}
+  {% else %}
+  {{ empty_state("输入关键词开始搜索", "在上方填写片名后点「搜索」，结果会按免费优先、做种数排序显示在这里。", icon="inbox", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

@@ -37,6 +37,7 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .settings_util import parse_iso as _parse_iso
 from .db import (
     Database,
     create_sync_run,
@@ -162,6 +163,30 @@ def _run_result(run_row: dict | None, already_running: bool = False) -> dict:
         "error": run_row.get("error") or "",
         "already_running": already_running,
     }
+
+
+def mark_interrupted_sync_runs(db: Database) -> int:
+    """启动时把卡死的 running 记录标记 interrupted（进程重启遗留）。
+
+    本进程正持任务锁的记录是真运行中，跳过。返回标记条数。
+    """
+    rows = db.query_all(
+        "SELECT id, task_id FROM sync_runs WHERE status='running'")
+    marked = 0
+    for row in rows:
+        lock = _task_lock(int(row.get("task_id") or 0))
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            update_sync_run(
+                db, int(row["id"]), status="interrupted",
+                finished_at=now_iso(),
+                error="运行中断（进程重启或异常退出），启动时已标记",
+            )
+            marked += 1
+        finally:
+            lock.release()
+    return marked
 
 
 def _begin_run(task: dict, db: Database, dry_run: bool) -> tuple[int | None, dict | None]:
@@ -725,18 +750,6 @@ def start_sync(task: dict, db: Database, dry_run_override: bool | None = None) -
 # ---------------------------------------------------------------------------
 # 调度与归档联动
 # ---------------------------------------------------------------------------
-def _parse_iso(value: object) -> datetime | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def is_due(task: dict, now: datetime | None = None) -> bool:
     """定时判定：enabled 且 interval_minutes>0，且距 last_run_at 已达间隔（从未运行视为到期）。"""
     if not _truthy(task.get("enabled"), default=False):

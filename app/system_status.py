@@ -33,7 +33,7 @@ CPU_LIMIT_CONSTRAINT_PCT = 29.0
 DEFAULT_PROC_ROOT = "/proc"
 DEFAULT_HOSTVOL1 = "/hostvol1"
 DEFAULT_DOCKER_SOCKET = "/var/run/docker.sock"
-LEVEL_ORDER = {"ok": 0, "running": 1, "warn": 2, "error": 3}
+from .settings_util import LEVEL_ORDER, worst_level as _worst_level  # noqa: E402,F401
 # 已知停止容器：有意停用保留回滚的旧服务，停止不算异常。
 # 名单由 settings `system_known_stopped_containers`（逗号分隔）配置，默认空。
 KNOWN_STOPPED_CONTAINERS: set[str] = set()
@@ -129,14 +129,6 @@ def _get_system_async_lock() -> asyncio.Lock:
 
 def _get_docker_async_lock() -> asyncio.Lock:
     return _loop_lock(_docker_async_locks)
-
-
-def _worst_level(levels: list[str]) -> str:
-    worst = "ok"
-    for level in levels:
-        if LEVEL_ORDER.get(level, 0) > LEVEL_ORDER.get(worst, 0):
-            worst = level
-    return worst
 
 
 def _pct_level(pct: float | None, *, warn: float = 80.0, error: float = 95.0) -> str:

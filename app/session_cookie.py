@@ -57,3 +57,9 @@ def parse_session_payload(secret: str,
     sid = data.get("sid")
     return {"u": user, "sid": sid if isinstance(sid, str) else "",
             "r": remember}
+
+
+def request_session_payload(request, cookie_name: str) -> dict | None:
+    """从请求 cookie 解析会话载荷（main/settings_center 共用）。"""
+    return parse_session_payload(
+        request.app.state.session_secret, request.cookies.get(cookie_name))

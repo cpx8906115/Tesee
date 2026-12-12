@@ -517,3 +517,29 @@ _TITLE_STRIP_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
 def normalize_title(text: Any) -> str:
     """标题归一化：小写、去空格标点，只留字母数字与 CJK。"""
     return _TITLE_STRIP_RE.sub("", str(text or "").lower())
+
+
+def parse_iso(value: object):
+    """ISO 时间串/datetime → aware datetime；非法返回 None（无时区按 UTC）。"""
+    from datetime import datetime, timezone
+
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+LEVEL_ORDER = {"ok": 0, "running": 1, "warn": 2, "error": 3}
+
+
+def worst_level(levels: list[str]) -> str:
+    worst = "ok"
+    for level in levels:
+        if LEVEL_ORDER.get(level, 0) > LEVEL_ORDER.get(worst, 0):
+            worst = level
+    return worst

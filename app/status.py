@@ -29,7 +29,7 @@ logger = logging.getLogger("mymedia.status")
 
 router = APIRouter()
 
-LEVEL_ORDER = {"ok": 0, "running": 1, "warn": 2, "error": 3}
+from .settings_util import LEVEL_ORDER, worst_level as _worst_level  # noqa: E402,F401
 
 # ---------------------------------------------------------------------------
 # /api/status 进程内 TTL 缓存（性能：状态聚合含数十次 SQLite 查询，
@@ -153,14 +153,6 @@ _RESULT_LABELS = {
     "ok": "成功", "done": "成功", "exists": "已存在", "pending": "待处理",
     "needs_login": "需重新登录", "needs_manual": "需手动处理",
 }
-
-
-def _worst_level(levels: list[str]) -> str:
-    worst = "ok"
-    for level in levels:
-        if LEVEL_ORDER.get(level, 0) > LEVEL_ORDER.get(worst, 0):
-            worst = level
-    return worst
 
 
 def _parse_ts(value: Any) -> datetime:

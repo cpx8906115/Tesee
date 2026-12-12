@@ -24,6 +24,9 @@ from typing import Any
 logger = logging.getLogger("mymedia.perf")
 
 SLOW_THRESHOLD_MS = 2000.0
+# 图片接口（海报墙批量拉图）冷启动常扎堆 ~2.1s，刚过通用阈值会批量
+# 落表刷屏；单独提高到 5s，真卡死仍记录。
+IMAGE_SLOW_THRESHOLD_MS = 5000.0
 WINDOW_SEC = 3600.0
 
 _SCHEMA = """
@@ -189,6 +192,8 @@ class PerfMiddleware:
                 threshold = float(
                     getattr(state, "perf_threshold_ms", SLOW_THRESHOLD_MS)
                     or SLOW_THRESHOLD_MS)
+                if "/image/" in str(scope.get("path") or ""):
+                    threshold = max(threshold, IMAGE_SLOW_THRESHOLD_MS)
                 if duration_ms > threshold:
                     db = getattr(state, "db", None)
                     if db is not None:

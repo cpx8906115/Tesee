@@ -61,7 +61,7 @@
           <td class="nowrap" data-label="季集">{% if r.season is not none and r.episode is not none %}S{{ "%02d"|format(r.season) }}E{{ "%02d"|format(r.episode) }}{% else %}—{% endif %}</td>
           <td class="nowrap" data-label="语言">{{ r.language or "—" }}</td>
           <td class="nowrap" data-label="字幕源">{{ r.provider }}</td>
-          <td data-label="状态"><span class="badge badge-{{ 'ok' if r.status == 'ok' else 'err' }}">{{ r.status }}</span></td>
+          <td data-label="状态"><span class="badge badge-{{ 'ok' if r.status == 'ok' else 'err' }}">{{ "成功" if r.status == "ok" else ("失败" if r.status in ("failed", "error") else r.status) }}</span></td>
           <td class="small" data-label="说明">{{ r.saved_path or r.error }}</td>
         </tr>
         {% endfor %}

@@ -24,7 +24,7 @@
   </form>
 
   <h3 data-search="日志 清理 数据清理 历史 转存 暂存 缓存 cleanup">日志与数据清理</h3>
-  <p class="hint">按「日志保留天数」（当前 {{ log_retention_days }} 天，0=不清理历史类）删除保留期之前的历史/转存/暂存记录与过期缓存；日志文件清理为原位截断。每日自动维护：日志超过 10MB 轮转（保留尾部 1MB）+ 保留期清理 + 图片统计刷新{% if maintenance_last_run %}（上次：{{ maintenance_last_run }}）{% endif %}。清理不触碰配置、密钥、媒体库条目与播放记录。</p>
+  <p class="hint">按「日志保留天数」（当前 {{ log_retention_days }} 天，0=不清理历史类）删除保留期之前的历史/转存/暂存记录与过期缓存；日志文件清理为原位截断。每日自动维护：日志超过 10MB 轮转（保留尾部 1MB）+ 保留期清理 + 图片统计刷新{% if maintenance_last_run %}（上次维护：{{ maintenance_last_run|ts_short }}）{% endif %}。清理不触碰配置、密钥、媒体库条目与播放记录。</p>
   {% if cleanup_items %}
   <div class="table-wrap">
     <table class="table">
@@ -125,7 +125,7 @@
 
   <h3 data-search="快照 回滚 恢复 snapshot rollback">配置快照与回滚</h3>
   {% if latest_snapshot %}
-  <p class="muted">最近快照：#{{ latest_snapshot.id }} · {{ latest_snapshot.ts }} · 来源 {{ latest_snapshot.source }}</p>
+  <p class="muted">最近快照：#{{ latest_snapshot.id }} · {{ latest_snapshot.ts|ts_short }} · 来源 {{ latest_snapshot.source }}</p>
   {% else %}
   <p class="muted">尚无快照（首次导入时自动生成）。</p>
   {% endif %}

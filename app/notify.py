@@ -27,6 +27,11 @@ TG_EVENT_KEYS = {
     "download": "tg_notify_download",
     "library_scan": "tg_notify_library_scan",
     "license": "tg_notify_license",
+    # 暂存上云（含空间告警/恢复、上云失败）：独立开关，不再误挂
+    # download（下载归档）开关。
+    "staging": "tg_notify_staging",
+    # 自动备份失败告警。
+    "backup": "tg_notify_backup",
 }
 
 _TRUE_VALUES = {"1", "true", "yes", "on", "y"}

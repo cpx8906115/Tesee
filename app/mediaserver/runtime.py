@@ -964,8 +964,58 @@ class MediaServerRuntime:
                     len(libraries), added)
         return result
 
+    @staticmethod
+    def _parse_auto_scan_ts(raw: Any) -> float | None:
+        """解析持久化的 ISO 时间为 epoch 秒；空/非法返回 None。"""
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+
+    def _auto_scan_due_ts(self, interval: float, now_ts: float,
+                          *, respect_persisted: bool) -> float:
+        """算下一次定时扫描的到期时刻（epoch 秒）。
+
+        启动（respect_persisted=True）：读持久化 media_auto_scan_next_at，
+        已过期则立即补跑（返回过去时刻）；但旧版本每次启动把 next_at
+        无条件推后一个间隔，持久值可能被推到远超「上次运行+间隔」，
+        故以 last_at+interval（无 last_at 时 now+interval）封顶取早者，
+        保证重启不再把扫描无限推后。无持久值时按 last_at+interval，
+        两者皆无（从未跑过）才排 now+interval。
+        间隔变更（respect_persisted=False）：按新间隔从上次运行重算，
+        上次已超新间隔则立即补跑。
+        """
+        last_ts = self._parse_auto_scan_ts(
+            sget(self.settings, "media_auto_scan_last_at", ""))
+        if respect_persisted:
+            persisted = self._parse_auto_scan_ts(
+                sget(self.settings, "media_auto_scan_next_at", ""))
+            if persisted is not None:
+                cap = (last_ts + interval) if last_ts is not None \
+                    else (now_ts + interval)
+                return min(persisted, cap)
+        if last_ts is not None:
+            return last_ts + interval
+        return now_ts + interval
+
+    def _persist_auto_scan_next(self, next_at_ts: float) -> None:
+        sset(self.settings, "media_auto_scan_next_at",
+             datetime.fromtimestamp(
+                 next_at_ts, tz=timezone.utc).isoformat())
+
     async def _auto_scan_loop(self) -> None:
-        """定时扫描调度循环：按间隔触发，设置变更在 30 秒内感知。"""
+        """定时扫描调度循环：按间隔触发，设置变更在 30 秒内感知。
+
+        启动先读持久化 next_at：未到期按原计划等（重启不推后），
+        已过期立即补跑一轮（负载门控在 run_auto_scan_once 内不变）；
+        跑完后下一次 = 完成时刻+间隔并持久化。
+        """
         next_at_ts: float | None = None
         last_interval: float | None = None
         while True:
@@ -978,20 +1028,27 @@ class MediaServerRuntime:
                         sset(self.settings, "media_auto_scan_next_at", "")
                     await asyncio.sleep(30)
                     continue
-                if next_at_ts is None or interval != last_interval:
-                    last_interval = interval
-                    next_at_ts = time.time() + interval
-                    from datetime import datetime, timezone
-
-                    sset(self.settings, "media_auto_scan_next_at",
-                         datetime.fromtimestamp(
-                             next_at_ts, tz=timezone.utc).isoformat())
+                if next_at_ts is None:
+                    # 启动（或刚从关闭切到开启）：尊重持久化计划/补跑过期
+                    next_at_ts = self._auto_scan_due_ts(
+                        interval, time.time(), respect_persisted=True)
+                    self._persist_auto_scan_next(next_at_ts)
+                elif interval != last_interval:
+                    next_at_ts = self._auto_scan_due_ts(
+                        interval, time.time(), respect_persisted=False)
+                    self._persist_auto_scan_next(next_at_ts)
+                last_interval = interval
                 remaining = next_at_ts - time.time()
                 if remaining > 0:
                     await asyncio.sleep(min(30.0, remaining))
                     continue
-                next_at_ts = None
+                # 先把内存中的下一次推到一个间隔后：本轮抛异常时不
+                # 30 秒后立刻重试同一轮；持久化仍等跑完再写，进程
+                # 中途退出则旧 next_at 已过期、重启补跑。
+                next_at_ts = time.time() + interval
                 await self.run_auto_scan_once()
+                next_at_ts = time.time() + interval
+                self._persist_auto_scan_next(next_at_ts)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1156,7 +1213,7 @@ class MediaServerRuntime:
             self._own_cache = DirectUrlCache(self.db, default_expire=expire)
             self._own_drives = {
                 "115": P115Drive(self.settings),
-                "guangya": GuangyaDrive(self.settings),
+                "guangya": GuangyaDrive(self.settings, db=self.db),
             }
         return self._own_cache, self._own_drives or {}
 

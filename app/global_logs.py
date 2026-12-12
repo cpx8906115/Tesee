@@ -3,7 +3,8 @@
 只读聚合，不新建表、不删数据。来源分类：
 应用(tesee_app_logs) / 追更(解锁+转存) / 归档(history) / 下载(qB归档日志) /
 签到(云盘+PT) / PT(推送记录) / 秒传同步 / 字幕 / 播放 / 系统(慢请求)。
-一键清理只清 tesee_app_logs（原追更日志页口径），其余来源是业务记录不清。
+慢请求量大易刷屏：默认视图（全部/级别筛选）排除，系统分类或勾选
+「显示慢请求」才看。一键清理只清 tesee_app_logs，其余来源是业务记录不清。
 """
 
 from __future__ import annotations
@@ -131,14 +132,20 @@ _SEGMENTS: list[tuple[str, str]] = [
 ]
 
 
-def _union_sql(category: str) -> str:
-    parts = [sql for cat, sql in _SEGMENTS if not category or cat == category]
+def _union_sql(category: str, include_slow: bool = False) -> str:
+    # 慢请求（system 段）默认排除，避免刷屏淹没业务日志；
+    # 选系统分类或显式 include_slow 时才纳入。
+    show_slow = include_slow or category == "system"
+    parts = [sql for cat, sql in _SEGMENTS
+             if (not category or cat == category)
+             and (show_slow or cat != "system")]
     return " UNION ALL ".join(parts)
 
 
 def query_global_logs(db: Any, category: str = "", level: str = "",
                       q: str = "", page: int = 1,
-                      page_size: int = PAGE_SIZE) -> tuple[list[dict], int]:
+                      page_size: int = PAGE_SIZE,
+                      include_slow: bool = False) -> tuple[list[dict], int]:
     """返回 (本页行, 总数)。表不存在等异常按空处理，不拖垮页面。"""
     where, params = [], []
     if level:
@@ -148,12 +155,14 @@ def query_global_logs(db: Any, category: str = "", level: str = "",
         where.append("(message LIKE ? OR source LIKE ?)")
         params += [f"%{q}%", f"%{q}%"]
     cond = (" WHERE " + " AND ".join(where)) if where else ""
-    base = f"SELECT * FROM ({_union_sql(category)}){cond}"
+    base = f"SELECT * FROM ({_union_sql(category, include_slow)}){cond}"
     try:
         row = db.query_one(f"SELECT COUNT(*) AS c FROM ({base})", params)
         total = int(row["c"]) if row else 0
+        # 各表时间格式不一（带时区 ISO / 本地串），datetime() 归一化后
+        # 再倒序，避免文本排序把新日志压下去。
         rows = db.query_all(
-            base + " ORDER BY ts DESC LIMIT ? OFFSET ?",
+            base + " ORDER BY datetime(ts) DESC, ts DESC LIMIT ? OFFSET ?",
             [*params, int(page_size), max(0, (page - 1) * page_size)])
     except Exception:
         logger.exception("全局日志查询失败")
@@ -164,7 +173,16 @@ def query_global_logs(db: Any, category: str = "", level: str = "",
 
 def count_app_logs(db: Any) -> int:
     try:
-        row = db.query_one("SELECT COUNT(*) AS c FROM tesee_app_logs")
+        from .tesee.models import count_logs
+
+        return count_logs(db)
+    except Exception:
+        return 0
+
+
+def count_slow_requests(db: Any) -> int:
+    try:
+        row = db.query_one("SELECT COUNT(*) AS c FROM slow_requests")
         return int(row["c"]) if row else 0
     except Exception:
         return 0
@@ -179,27 +197,36 @@ async def global_logs_page(request: Request):
     if level not in ("INFO", "WARNING", "ERROR", "DEBUG"):
         level = ""
     q = (request.query_params.get("q") or "").strip()[:100]
+    slow = (request.query_params.get("slow") or "") in ("1", "true", "on")
     try:
         page = max(1, int(request.query_params.get("page") or 1))
     except ValueError:
         page = 1
     db = request.app.state.db
-    rows, total = query_global_logs(db, category, level, q, page)
+    rows, total = query_global_logs(db, category, level, q, page,
+                                    include_slow=slow)
     total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     if page > total_pages and total:
         page = total_pages
-        rows, total = query_global_logs(db, category, level, q, page)
+        rows, total = query_global_logs(db, category, level, q, page,
+                                        include_slow=slow)
     badges = {"ERROR": "err", "WARNING": "warn", "INFO": "muted", "DEBUG": "muted"}
+    level_labels = {"ERROR": "错误", "WARNING": "警告", "INFO": "信息",
+                    "DEBUG": "调试", "CRITICAL": "严重"}
     labels = dict(CATEGORIES)
     for r in rows:
         r["badge"] = badges.get(str(r.get("level") or "").upper(), "muted")
+        r["level_label"] = level_labels.get(
+            str(r.get("level") or "").upper(), str(r.get("level") or ""))
         r["category_label"] = labels.get(r.get("category"), r.get("category"))
     lo = max(1, page - 2)
     hi = min(total_pages, lo + 4)
     query = "&".join(f"{k}={v}" for k, v in
-                     (("category", category), ("level", level), ("q", q)) if v)
+                     (("category", category), ("level", level), ("q", q),
+                      ("slow", "1" if slow else "")) if v)
     return _render(request, "global_logs.html", logs=rows, total=total,
                    category=category, level=level, q=q, categories=CATEGORIES,
+                   slow=slow, slow_total=count_slow_requests(db),
                    app_total=count_app_logs(db), page=page,
                    total_pages=total_pages, has_prev=page > 1,
                    has_next=page < total_pages,
@@ -211,7 +238,9 @@ async def global_logs_clear(request: Request):
     """一键清理：只清应用日志 tesee_app_logs，业务记录（归档/签到/播放等）不清。"""
     db = request.app.state.db
     try:
-        deleted = db.execute("DELETE FROM tesee_app_logs")
+        from .tesee.models import clear_logs
+
+        deleted = clear_logs(db)
     except Exception:
         logger.exception("清理应用日志失败")
         deleted = 0

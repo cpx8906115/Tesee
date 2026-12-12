@@ -1,486 +1,235 @@
-# Tesee Architecture
+# Tesee 设计文档
 
-This document describes the public architecture of Tesee: its modules, data
-flow, security model, and caching design. It intentionally contains no
-deployment-specific information. For installation and operation, see
-[README.md](README.md) and the [User Guide](docs/USER_GUIDE.md).
+Tesee 是自托管个人媒体自动化工具：发现 → 订阅追更 / PT 下载 → 云盘转存 →
+归档改名 + 生成 STRM → 内置媒体服务端（Emby 协议）直链播放，单容器承载
+全链路。当前版本 v1.8.3。本文只记录现行架构与取舍；版本变更见
+[CHANGELOG.md](CHANGELOG.md)，使用说明见 [README.zh-CN.md](README.zh-CN.md)。
 
-## 1. Goals and non-goals
+## 历史沿革（简表）
 
-Goals:
-
-- One self-hosted, single-user application covering the personal media
-  workflow: discover, obtain, archive, generate STRM files, track missing
-  episodes, and play through Emby.
-- Safe defaults: every destructive or spending action is previewable
-  (dry-run), gated, or confirmed before it happens.
-- Low operational weight: one process, one SQLite database, no external
-  queue or cache service, comfortable on low-power hardware.
-- Secrets encrypted at rest, never echoed to pages, and redacted from logs.
-
-Non-goals:
-
-- Multi-user accounts, public registration, or hosted operation.
-- Scraping or metadata authoring (Emby owns library metadata).
-- Media transcoding (Emby owns playback transcoding; Tesee only proxies or
-  redirects).
-- A plugin marketplace or arbitrary code execution. Extensibility is by
-  configuration, not by loading third-party code.
-
-## 2. System overview
-
-Tesee is a Python application built on FastAPI. A single process serves two
-HTTP listeners and runs all background schedulers:
-
-| Listener | Role |
+| 时间 | 里程碑 |
 |---|---|
-| Administration (`8120` by default) | Login, dashboard, settings, task management, JSON status APIs, health check. |
-| Media server (`8140` by default) | Built-in Emby-protocol-compatible media server: libraries, items, images, playback info with direct-link streaming, progress, and refresh notifications for Emby clients. |
+| 2026-12-08 | 归档核心（识别/归档/STRM 同步/115 秒传）成型；订阅追更（积分资源站/聚影/雷达/签到）并入，品牌统一为 Tesee；补齐发现榜单、字幕补全、下载管理、缺集扫描、AI 助手；设置中心、状态栏、移动端抽屉、日志脱敏、备份/恢复、双主题、全局搜索落地（v1.0.0） |
+| 2026-12-09 | 授权系统上线（Ed25519 令牌）；订阅防污染（完成判定以 TMDB 总集数为准、候选集号封顶、异名候选排除） |
+| 2026-12-10 | 内置媒体服务端上线（Emby 协议、8140、无转码），Emby 库导入与切流；115/光鸭归档 API 模式；TG 直达解锁 |
+| 2026-12-11 | PT 模块（NexusPHP 搜索/订阅/签到）、影巢 RE0 第四源、真实媒体流导入、多版本合并、图片分档治理；v1.6.0 起内置社区授权（离线、永久、全功能、不联系授权服务器）；发布至 v1.8.0（播放器接口提速、签到幂等与时间自定义、扫描新鲜度） |
 
-All durable state lives in one data directory: a SQLite database plus a
-key file used to encrypt stored secrets. Everything else — tasks,
-subscriptions, history, caches, settings — is a table in that database, so
-backup and restore are a directory copy (see the User Guide).
+## 现行架构
 
-External systems are only ever contacted because the user configured them:
-TMDB for metadata and charts, Emby for library queries and refresh,
-qBittorrent for downloads, cloud drives (115, Guangya, 123) for transfer
-and direct links, resource sources for subscription candidates, an
-OpenAI-compatible endpoint for optional AI features, OpenSubtitles for
-subtitle search, and Telegram for optional notifications.
+单进程 FastAPI 应用 + SQLite，管理端口 8120，媒体服务端独立监听 8140。
+后台调度在进程内多线程/事件循环运行，启动时延迟错峰（默认 30 秒，
+`TESEE_STARTUP_DELAY_SEC` 可调），先保证 Web 与健康检查可用。
 
-## 3. Module map
-
-The codebase is organised by feature area. Each area owns its routes,
-templates, and background work, and shares the database, settings store,
-and notification helpers.
-
-| Area | Responsibility |
-|---|---|
-| Web shell (`app/main.py`, templates, static assets) | Application startup, authentication guard, page rendering, the shared layout (sidebar, status bar), error pages, and the health endpoint. |
-| Settings (`app/config.py`, `app/settings_center.py`) | The settings store (plain and encrypted values), the six-group Settings (advanced options folded), validation, export/import with snapshots and rollback, and the change-audit trail. |
-| Archiving (`app/parser.py`, `app/tmdb.py`, `app/ai.py`, `app/recognize.py`, `app/archiver.py`, `app/watcher.py`) | Filename parsing, TMDB matching, optional AI parsing, the recognition pipeline, target-path generation and file moves, STRM generation, directory watching, and per-file history. |
-| STRM sync (`app/syncer.py`) | Recursive media scans, STRM mirroring and reuse, metadata copying, orphan detection, run records, and scheduling (manual, interval, archive-triggered). |
-| 115 rapid transfer (`app/rapid.py`, `app/clients/`, hashing and code helpers) | QR login session, streaming hash computation, rapid-upload checks, chunked-upload fallback, rapid-code import/export, recycle-bin and empty-folder cleanup. |
-| Subscriptions (`app/tesee/`) | Subscription and rule models, episode tracking, candidate scoring, source clients (resource sources, drives, radar, messaging), the unlock/transfer/check-in engines, retry handling, briefings, and its scheduler. |
-| Direct-link playback (`app/playback/`) | Drive direct-link drivers, link caching (`url_cache`), user-agent strategy, next-episode prefetch with keep-alive, and playback records (`play_records`, consumed by the media server). |
-| Discovery and assistance (`app/mp/`) | Discovery charts and their cache, subtitle completion, qBittorrent integration and download archiving, missing-episode library scans, and the AI assistant with its tool allowlist. |
-| Media server (`app/mediaserver/`) | The Emby-protocol API and web poster wall, the multi-root library scanner (mount and drive-API roots with per-directory snapshot caches), TMDB metadata and cast scraping, image sizing/WebP maintenance, the Emby importer, and scheduled incremental scans. |
-| Drive-API archiving (`app/archive_trigger.py`, `app/p115_archive.py`, `app/guangya_archive.py`, `app/staging_uploader.py`, `app/hdhaven_direct.py`) | Archive triggering (webhook receiver plus API polling), API-native 115/Guangya archiving, staging-folder rapid upload, and resource-site direct unlock-and-transfer. |
-| Maintenance (`app/maintenance.py`) | Daily log rotation, retention-based history/cache cleanup, and image-statistics cache refresh. |
-| Status and system views (`app/status.py`, `app/system_status.py`) | The aggregated per-group status behind the status bar and sidebar dots, and the dashboard system card (host, storage, containers where available). |
-| Cross-cutting (`app/db.py`, `app/crypto.py`, `app/notify.py`, `app/logredact.py`, `app/http_pool.py`, cache helpers) | Schema and queries, secret encryption, Emby refresh and Telegram notification, log redaction, shared HTTP connection pooling, and small in-process caches. |
-
-## 4. Data flow
-
-### 4.1 Archiving
-
-```text
-watch folder scan
-  -> stability check (size + mtime unchanged across two scans)
-  -> recognition
-       1. filename rules (season/episode, year, title cleanup)
-       2. TMDB search and scoring (title similarity, year, media type)
-       3. if below threshold and AI is enabled: AI parses the filename,
-          then TMDB is searched again
-       (a {tmdb-<id>} marker in the name short-circuits to step 2's target)
-  -> target path generation and safety checks
-  -> rename/move + STRM generation (skipped in dry-run)
-  -> history record
-  -> Emby library refresh + optional Telegram notice
-  -> trigger any STRM sync task covering the archived path
+```
+app/
+  main.py            Web 层装配：登录/仪表盘/归档/同步/秒传/设置路由 + 调度启动
+  config.py          SettingsStore：普通设置 + Fernet 加密设置，默认值表
+  db.py              SQLite schema 与迁移（幂等建表/加列/索引）
+  crypto.py          Fernet 凭据加密（data/secret.key，0600）
+  parser.py / recognize.py / tmdb.py / ai.py
+                     文件名规则解析 → TMDB 匹配 →（低置信）AI 辅助 → TMDB
+  archiver.py / watcher.py
+                     目标路径生成、移动/改名、STRM 生成；目录扫描与稳定性判定
+  syncer.py          STRM 同步引擎（镜像/沿用/孤儿清理/联动触发）
+  archive_trigger.py / p115_archive.py / guangya_archive.py
+                     转存后归档触发与 115/光鸭 API 归档模式
+  rapid.py           115 秒传与清理引擎
+  p115cipher.py / p115hash.py / p115code.py / clients/p115.py
+                     115 上传协议、流式哈希、秒传码、合并客户端（单一登录会话）
+  tesee/             订阅追更子包：clients（积分资源站/影巢/聚影/雷达/光鸭/123/TG）
+                     + engine（订阅/转存/签到/集数/简报）+ scheduler + web
+  pt/                PT 子包：NexusPHP 客户端、搜索/订阅/签到引擎、页面
+  mp/                发现榜单、下载（qB）、字幕补全、缺集扫描、AI 助手
+  playback/          直链解析与缓存、播放记录、网盘驱动（115/光鸭）
+  mediaserver/       Emby 协议媒体服务端：扫描入库、DTO、图片治理、多版本、
+                     真实媒体流、Emby 导入、网页媒体库
+  hdhaven_direct.py / re0_direct.py
+                     积分资源站/影巢直达解锁（TG/网页一键解锁转存）
+  tg_link_bot.py     TG 链接机器人（转发链接转存）
+  license.py         内置社区授权校验（离线 Ed25519）
+  settings_center.py / status.py / system_status.py
+                     设置中心、状态聚合、系统情况
+  backup.py / maintenance.py / logredact.py / perf.py
+                     备份恢复、日志与数据清理、日志脱敏、慢请求观测
+  templates/ static/ Jinja2 页面与静态资源（移动端紧凑卡片、本地时间格式）
+tests/               pytest 全 mock，不联网、不需真实密钥
 ```
 
-Recognition is deliberately conservative: below the confidence threshold a
-file is recorded as unmatched and left in place. Conflicting targets are
-skipped rather than overwritten. Each run processes a bounded number of
-files, sequentially, so a large backlog drains predictably instead of
-spiking disk and CPU use.
+数据流（追更主线）：发现/订阅 → 四源轮询匹配缺集候选 → 门控内解锁 →
+转存（115 落根级 `sylink` / 光鸭落归档目录）→ 归档识别改名 + STRM →
+媒体库扫描入库 → 播放器经 8140 取直链 302 播放，进度回写播放记录。
 
-### 4.2 STRM synchronisation
+## 导航与页面结构
 
-A sync run scans the media tree and, for each media file, decides between
-four outcomes for its mirror STRM: create, update, reuse (content already
-points at the same source), or skip (excluded). Reuse is decided by STRM
-*content*, not by filename, which makes sync idempotent over STRM trees
-produced by other tools. Orphan detection also reads content: a STRM is an
-orphan only when the source it references no longer exists; unreadable or
-URL-valued STRM files are conservatively kept. Only `.strm` files are
-eligible for deletion. Runs execute in a background thread with progress
-persisted incrementally, and a per-task lock prevents overlapping runs.
+侧边栏 5 组 + 设置独立条目（`app/templates/base.html`）：
 
-### 4.3 Rapid transfer
+- 概览：仪表盘 / 发现 / 媒体库
+- 追更：订阅 / PT / 签到 / 记录
+- 归档：归档任务 / 历史 / 下载 / 字幕补全 / 识别测试
+- 播放：播放记录 / 直链缓存 / 媒体服务端
+- 工具：STRM 同步 / 115 秒传 / 全局日志（`/logs`）/ 助手
+- 设置（独立条目，`/settings`）
 
-```text
-scan source directory
-  -> compare against the drive listing (same name + size = already present)
-  -> stream-hash each remaining file (full hash + leading-block hash)
-  -> ask the drive whether the content already exists (rapid hit)
-       hit  -> register the file in the target folder, done
-       miss -> chunked upload if the task allows it, else record "needs upload"
-  -> record per-file history; remember processed files for incremental runs
-```
+功能内标签：115 秒传（秒传任务/秒传码/清理任务/115 账号）、订阅
+（订阅/规则/缺集扫描/雷达/追更设置）、PT（搜索/订阅/站点设置）、记录
+（转存/解锁记录）；全局日志为工具组独立页（`/logs`），只读聚合
+应用/追更/归档/下载/签到/PT/秒传同步/字幕/播放/系统与慢请求等既有表，
+一键清理只清应用日志（`tesee_app_logs`）。分组标题带状态点（`/api/status` 各组 level）；
+桌面可折叠为图标栏（localStorage 记忆），移动端（≤860px）为抽屉导航，
+列表一律紧凑卡片，时间显示本地格式。顶栏状态徽标（积分/今日播放与命中率/
+待处理/网盘登录）服务端首屏渲染 + 30 秒轮询，失败保留旧值。
 
-Dry-run performs hashing and hit checks only. Cleanup tasks preview their
-deletion set, cap deletions per run, and re-verify each empty folder
-immediately before deleting it; the chosen root itself and non-empty
-folders are never deleted.
+设置归置：主设置页 `/settings` 五个锚点分组（常用/通知/媒体服务端/
+网盘与转存/系统与维护）；订阅设置 `/tesee/subs/settings`、PT 设置
+`/pt/settings` 在各自功能标签内；签到时间在签到页。旧设置入口保留 303
+跳转。新增设置项先归组，不再新增游离设置页。密钥键一律加密落库、页面只
+显示「已设置」、留空不改；同一密钥全站一份（TMDB、TG、115 会话跨
+归档/追更/播放共用）。
 
-### 4.4 Subscriptions
+## 订阅追更
 
-```text
-scheduler poll
-  -> for each active subscription: query configured sources for candidates
-  -> normalise candidates (episodes, quality, subtitles, point cost)
-  -> rule matching (episode range, quality floor, subtitle requirement,
-     per-episode point cap) with a human-readable explanation
-  -> drop candidates for episodes already owned; score the rest
-  -> gating check (auto-unlock switch + per-run and daily caps)
-  -> unlock (points recorded before/after) -> transfer to the bound drive
-  -> on transfer failure: schedule a backoff retry reusing the same unlock
-  -> update episode tracking; mark subscriptions caught-up or completed
-  -> notifications (new candidates, unlocks, transfers, daily briefing)
-```
+- **四源**：积分资源站 HDHaven、影巢 RE0、聚影、TG 频道雷达，默认优先级
+  `hdhaven > re0 > jying > radar`（`candidate_source_priority` 可调）。
+  单源失败只降级该源，不拖垮整轮检查。
+- **缺集口径**：完成判定以 TMDB 总集数为准；候选集号封顶于总集数；
+  异名（标题不符）候选不计入缺集数学；候选匹配硬否决年份不一致与续作
+  序号缺失（前作不得误配续作）。缺集集合未变时搜索指数退避（稳态请求量
+  约降一个数量级），新集/新候选出现自动恢复快节奏。
+- **候选评分**：分辨率/字幕/大小/来源优先级加权（权重存设置），规则可
+  限定集数范围、画质下限、字幕要求、单集积分上限；候选详情给出规则
+  命中/未命中解释。手动解锁单条与忽略均落库审计。
+- **解锁门控语义**（专项测试锁定）：`auto_unlock` 关，或
+  `unlock_daily_max` / `unlock_max_per_run` 任一为 0，即暂停解锁
+  （0 是暂停，不是无限）；手动解锁同样受门控。默认
+  `auto_unlock=0`、`unlock_daily_max=0`、`unlock_max_per_run=3`。
+  解锁前后积分记台账可审计。直达解锁另有单次积分上限
+  `hdhaven_direct_max_points` / `re0_direct_max_points`，默认 0 =
+  仅免费候选自动解锁，超限需人工确认。
+- **转存**：115 分享转存统一落根级 `sylink`（存量遗留目录设置映射到
+  `sylink`），光鸭转存后走归档链路；失败指数退避重试（上限可配），
+  解锁成功但转存失败凭台账链接重试、不重复扣分。转存完成触发归档
+  （API 列表轮询 + 定时兜底），归档后触发媒体库扫描。
+- **签到**：云盘源与 PT 两套独立时间，签到页直接自定义
+  （`checkin_time` 默认 06:13、`pt_checkin_time` 默认 07:30），调度
+  约 30 秒内感知变更、无需重启。「已经签到过了」按成功处理；当日成功
+  后不重试，真失败每日最多 3 次；判定用本地日期。签到页每站一张今日
+  状态卡，历史记录保留在后端。
 
-Episode ownership comes from Emby when it is configured, otherwise from
-successful transfer records. Candidate identity is stable across polls, so
-ignored candidates stay ignored and re-polled candidates update in place
-instead of duplicating.
+## PT 模块
 
-### 4.5 Direct-link playback
+NexusPHP 站点管理（cookie 加密存储、登录态检测）：多站搜索（免费优先
+排序、标题清洗防标记泄漏）、一键推送 qBittorrent（分类 `tesee`）、
+PT 订阅（缺集数学对媒体库/TMDB 总数、贪心覆盖、免费加权、做种数下限
+`pt_min_seeders` 可被订阅覆盖）、每日自动签到（失败才 TG 通知）。
+下载页按状态分类筛选，支持一键清理已完成（只移除 qB 任务记录、不删
+文件）；暂停/删除等写操作仅限 `tesee` 分类且二次确认。下载完成可自动
+归档（硬链接暂存后送归档管线，原件保留做种）。
 
-```text
-Emby client -> media server (8140) (browsing, metadata)
-playback request for a STRM item
-  -> resolve the item and its media source in the local library
-  -> map the STRM path to a drive driver
-  -> look up the direct-link cache
-       hit  -> 302 redirect to the cached link
-       miss -> request a fresh link (user-agent per strategy),
-               cache it, then 302
-  -> record the attempt and its outcome
-```
+## 归档与 STRM 同步
 
-Playback never fabricates a stream: if a direct link cannot be produced,
-the attempt is recorded as failed and the client sees the error. Link
-fetching is rate-limited per drive, and requests for the same item are
-coalesced so a burst of clients does not multiply drive requests. After a
-successful play, the next episode's link can be prefetched in the
-background.
+- 识别：文件夹带 `{tmdb-xxx}` 直接采用（置信度 1.0）；否则文件名规则
+  解析 → TMDB 搜索打分（标题归一化相似度 + 年份 + 类型，≥0.6 采用）；
+  低置信且任务开启 AI 时，AI 解析结构化标题/年份/季集后重试 TMDB；
+  仍失败记 unmatched 不动文件。识别测试页三段对照不落文件。
+- 归档：目标路径 `{标题} ({年份}) {tmdb-{id}}/Season {季}/{标题}.S{季:02d}E{集:02d}.{ext}`
+  （电影无 Season 层）；冲突跳过不覆盖；移动/删除前校验目标位于任务
+  根目录内；稳定性判定（大小/mtime 两次扫描不变）防处理未写完文件；
+  每轮限速。新任务默认未启用 + dry-run。
+- STRM 同步：递归镜像生成 STRM、复制元数据、排除词跳过。沿用判定以
+  内容为准（指向同一源文件即跳过不重写、统计单列）；孤儿判定以 STRM
+  内容指向的源是否还存在为准（只删指向已消失源的 .strm，URL/不可读
+  保守保留，永不删其他文件）。手动 + 定时间隔 + 归档成功联动触发，
+  同任务防重入，dry-run 只统计不落盘。
 
-### 4.6 Discovery, subtitles, downloads, assistant
+## 115 秒传
 
-Discovery charts are read from a local cache and refreshed in the
-background; library/subscription annotations are computed locally against
-Emby and the subscription tables. Subtitle completion scans Emby media
-streams and sidecar files for missing preferred-language subtitles,
-searches the configured provider by TMDB id plus season/episode, rejects
-episode mismatches outright, and writes the chosen subtitle beside the
-media file (resolving STRM paths first). Download integration treats
-qBittorrent as read-only except for the `tesee` category, and archives
-completed downloads by hard-linking (or copying) them into the same
-archiving pipeline used by the watcher, leaving originals seeding.
+任务模型 rapid_tasks/runs/history/states（增量跳过）与 clean_tasks/runs
+（回收站清空 + 空目录清理）。引擎：扫描源目录 → 与 115 目标清单比对 →
+流式算 SHA1/preid（前 128KiB 的 SHA1）→ 秒传初始化 → 命中完成 / 未命中
+按开关普通分片上传或标记需上传；子目录在 115 侧逐级建目录保持结构；
+dry-run 只算哈希查命中。清理安全边界：只删回收站内容与选定根目录子树内
+的空目录，绝不删根目录与非空目录、绝不删文件；单轮删除数有上限，删前
+复查仍为空，未启用时只允许预演。
 
-The AI assistant dispatches through a hard-coded tool registry. Read-only
-tools (subscription status, missing episodes, playback records, point
-balance, archive history) execute immediately. Write tools (create
-subscription, trigger a poll, start subtitle completion) create a pending
-action that only runs after explicit confirmation in the page, and the
-outcome is recorded. There is no dynamic tool loading and no shell or
-file-execution tool.
+协议要点（实现于 `p115cipher.py` / `clients/p115.py`，测试向量锁定）：
+cookie 家族二维码登录（微信小程序槽位）；秒传初始化走
+`uplb.115.com/4.0/initupload.php`，body 为 AES-128-CBC 加密的
+urlencode 明文（协议固定密钥材料、非标准填充），响应解密后做 115 式
+LZ4 解压；`status==2` 命中、`status==1` 需普通上传（OSS 分片 + 回调）、
+`status==7` 二次验证（按 sign_check 区间算 SHA1 重发）。115 请求全局
+串行限速（`p115_min_interval_sec` 默认 0.35 秒），网络错误退避重试。
+115 会话全站一份，秒传/转存/直链共用同一登录态。
 
-## 5. Storage design
+## 媒体服务端
 
-- **One SQLite database** holds settings, tasks, history, subscriptions,
-  candidates, unlock and transfer ledgers, playback records, caches, and
-  audit rows. The database runs in WAL mode with a busy timeout, so the
-  web layer and background threads share it safely.
-- **Schema evolution is additive.** New tables and columns are added with
-  idempotent migrations at startup; existing data is never rewritten in
-  place by an upgrade.
-- **Indexes follow the queries.** Status aggregation, history filtering,
-  retry scheduling, unlock de-duplication, and playback statistics each
-  have supporting indexes, verified with query-plan checks in tests.
-- **Ledgers are append-only.** Unlock, transfer, archive, and playback
-  history rows are records of what happened; corrections happen by adding
-  new rows (for example a retry updates status fields but keeps the
-  original unlock linkage), preserving an audit trail.
-- **Settings have two tiers.** Plain settings are stored as text; secret
-  settings are encrypted before storage (Section 6) and the store exposes
-  only “is set” checks to the presentation layer.
+Emby 协议兼容子集（auth/views/items/playbackinfo/stream/progress/
+resume/nextup/images 等），供 SenPlayer/Infuse 等播放器直连 8140；
+无转码，播放走 115/光鸭直链 302。TMDB 刮削（文件名/`{tmdb-xxx}` 匹配，
+补标题/简介/年份/评分/类型/海报/背景图）；演职员随条目返回。支持从
+Emby 迁移（library.db + metadata 预检/导入，见 README）。
 
-## 6. Security design
+- **多版本合并**（`mediaserver/versions.py`，DTO 层分组）：episode 按
+  （剧集祖先， 季， 集）、movie 按（媒体库， tmdb_id，无 tmdb 时规范化
+  文件 stem）分组，接口只出一个主条目，MediaSources 列全部版本并带
+  来源标签（115/光鸭/分辨率）；主版本按真实媒体流 → 分辨率 → 海报 →
+  id 选择。进度写主版本；Resume/NextUp/搜索均按组输出。
+- **真实媒体流**：`ms_media_streams` 落库，来源优先级 Emby 导入 /
+  ffprobe 懒探测（`media_probe_enabled`）> 文件名解析 > 占位；DTO 输出
+  真实 streams/Size/Bitrate。
+- **图片治理**（`mediaserver/image_maint.py`）：海报端点响应式 WebP
+  变体 `?w=185|342|780` + `srcset`；孤儿图片带清单（manifest）清理；
+  变体缓存上限 2 GiB、每日 LRU 淘汰；库封面为海报拼图。
+- **扫描与节流**：增量扫描 + 目录快照缓存（115/光鸭快照有效期 1 小时，
+  归档事件失效对应剧集快照）；定时扫描间隔 `media_auto_scan_hours`
+  （默认 6 小时，可调大降频防风控），执行前查 1 分钟负载、过高跳过
+  本轮；网盘请求串行限速（`drive_min_interval_sec` 默认 0.35 秒，
+  播放路径单独更短间隔）。搜索走内存索引 + 拼音首字母匹配。
+- **直链缓存**：TTL 上限 24 小时（长效链不截断），光鸭缓存键不随 UA
+  变化；播放成功后预取下一集直链续命；播放记录标记缓存命中。播放
+  记录与直链缓存各有管理页。
 
-### 6.1 Authentication
+## 内置授权
 
-Tesee is single-user. The first visit creates the administrator account at
-`/setup`; afterwards every page and API except the health check, login,
-and setup requires a signed session cookie. Passwords are hashed with
-Argon2id at the OWASP minimum recommended parameters (19 MiB memory, 2
-iterations, parallelism 1, 16-byte salt, 32-byte hash). Hashing and
-verification run in a thread pool so logins never block the event loop,
-and older hashes are transparently re-hashed at current parameters after
-a successful login.
+v1.6.0 起内置社区授权：离线 Ed25519 签名令牌随程序分发
+（type=bundled、不绑机器、永久、全功能），本地验签即生效，无激活页
+流程、不联系授权服务器；内置状态覆盖存量/已吊销令牌，升级永不锁机。
+设置页授权分组只展示内置状态。`app/license.py` 保留令牌解析/验签与
+功能位判定，旧版客户端的在线授权路径不再是现行口径。
 
-### 6.2 Secret storage
+## 安全与性能取舍
 
-Secrets (API keys, bot tokens, drive cookies/tokens, passwords) are
-encrypted with Fernet (AES-128-CBC with HMAC) using a key file stored in
-the data directory with owner-only permissions. Pages render secret
-fields as “set / not set” and treat an empty submission as “unchanged”,
-so a secret is never sent back to the browser. One stored secret is
-shared by all modules that need it, avoiding divergent copies. Settings
-export redacts secrets by default; an optional passphrase-encrypted
-export derives its key with PBKDF2 and encrypts the secret payload.
+约束：NAS 容器 CPU 配额小，取舍原则是安全下限不动、重复计算移出请求
+路径、批量工作限速不饿死播放与登录。
 
-### 6.3 Log redaction
+- **登录**：argon2id 取 OWASP 最低推荐档（内存 19 MiB、迭代 2、并行 1），
+  哈希/验证放线程池；同 IP 失败 5 次锁定 10 分钟；会话落库可踢下线，
+  改密失效其他会话；「记住我」30 天（cookie 与签名时效同步延长）。
+- **密钥**：Fernet 加密存储（`data/secret.key` 0600），页面不回显；
+  日志脱敏过滤器覆盖 root/httpx/uvicorn（URL 敏感参数、TG token 路径、
+  Authorization/Cookie 头、异常堆栈文本统一打码 `***`）；错误页不回显
+  堆栈。备份包可选口令整包加密，未设口令为明文快照并在界面标注，
+  明文包不携带 secret.key；每日 03:30 自动备份保留 7 份，恢复前自动
+  快照。
+- **AI 助手**：工具白名单硬编码，只读工具直执行、写工具建待确认动作卡；
+  白名单外一律拒绝，不做动态导入。AI 未配置/失败回落关键词路由。
+- **缓存与观测**：状态聚合 10 秒 TTL + 锁防击穿，ETag/304；静态资源
+  版本号 + immutable 长缓存，gzip 压缩；慢请求（>2 秒）落库观测；
+  全局日志（`/logs`）只读聚合各子系统记录表，慢请求默认隐藏可查；
+  日志保留期清理 + 应用日志一键清理，日志文件超限轮转。
+- **字幕**：OpenSubtitles 官方 REST（tmdb_id + 季集精确检索），Api-Key
+  与账号加密存储；匹配季集精确 + 标题相似度 + 语言优先级，只补缺失的
+  首选语言；每日自动补全默认关，单日上限 0 = 暂停。
 
-All log output passes through a redaction filter installed on the root,
-HTTP-client, and web-server loggers. It masks, among other things:
-sensitive query parameters (`token`, `api_key`, `password`, `secret`,
-session and signature values, drive link signatures), Telegram bot-token
-path segments and bare bot tokens, `Authorization` and API-key header
-values, cookie headers, passwords embedded in URLs, and sensitive keys in
-JSON/dict-shaped text. Exception tracebacks are redacted too, because
-HTTP client exceptions commonly embed full URLs. Redaction replaces
-values with `***` while keeping key names and structure, and it is
-idempotent. Error pages shown to users contain only a status code and
-friendly text — never stack traces or internals.
+## 已知限制
 
-### 6.4 Filesystem and action safety
-
-- Archive targets are resolved and checked to stay inside the task's
-  target root before any move; source cleanup only removes empty
-  directories and never the watch root itself.
-- STRM sync validates that media and STRM roots differ and are not nested,
-  and that every write/delete lands inside the STRM root.
-- Drive cleanup deletes only recycle-bin contents and empty folders under
-  the chosen root, with previews, caps, and pre-delete re-checks.
-- Subscription unlocking is gated and capped (see README Section 8), and
-  every spend is ledgered with before/after balances.
-- qBittorrent writes are limited to the `tesee` category and require
-  confirmation; the service layer rejects writes to other categories even
-  if the UI is bypassed.
-- The AI assistant's tool allowlist is hard-coded; write tools require
-  confirmation cards; there is no command-execution path.
-
-### 6.5 Network posture
-
-Tesee itself speaks plain HTTP and expects to sit behind your own
-reverse proxy or on a trusted LAN for anything beyond local use. The
-administration listener should not be exposed to the internet without
-HTTPS and, ideally, an additional access control layer. The User Guide
-covers reverse-proxy and HTTPS setups. Outbound requests go only to
-user-configured services, with per-service rate limiting and bounded
-retries with backoff.
-
-## 7. Caching and performance design
-
-Tesee targets modest hardware, so repeated work is moved out of the
-request path:
-
-- **Status aggregation cache.** The per-group status behind the status
-  bar and sidebar is aggregated from many small queries, then cached in
-  process for a few seconds with request coalescing, so the 30-second UI
-  poll and first-page renders share one computation. Responses carry a
-  strong ETag and support `304` replies.
-- **Chart cache.** Discovery charts persist in SQLite with a success TTL
-  and a short failure TTL that keeps stale entries visible while a
-  background refresh retries. Page loads never wait on chart sources.
-- **Metadata caches.** TMDB search results are cached in the database
-  (positive results for days, empty results briefly, failures not at
-  all). Emby item lookups use a short in-memory cache shared by playback
-  resolution and annotations, with concurrent-request coalescing.
-- **Direct-link cache.** Playback links are cached per item/drive until
-  their configured expiry (capped at 24 h; Guangya keys are
-  user-agent-independent); expired entries are pruned by index.
-  Next-episode prefetch refreshes links before they expire during
-  playback, and play records note cache hits.
-- **Search index.** Media search runs on an in-memory index built in
-  the background at startup (title prefix/substring plus pinyin
-  initials), so hot searches answer in milliseconds; the first
-  search after startup waits briefly for the initial build.
-- **Static assets.** Versioned URLs with immutable year-long cache
-  headers; HTML and JSON are never long-cached. Text responses are
-  gzip-compressed above a small size threshold. Playback media streams
-  bypass compression.
-- **Connection reuse.** A shared HTTP client pool keeps connections to
-  TMDB, Emby, and chart sources warm; long-lived media streams are
-  deliberately kept outside that pool.
-- **Startup staggering.** The web listener and health check start first;
-  background schedulers begin after a configurable delay (30 seconds by
-  default), avoiding a boot-time burst of scans before mounts and
-  services are ready. Shutdown cancels pending delayed starts cleanly.
-- **Bounded work.** Archive runs cap files per pass, sync and scan jobs
-  persist progress incrementally, and list pages paginate on the server,
-  keeping memory and latency predictable at large library sizes.
-
-## 8. Scheduling design
-
-Background work runs on in-process schedulers started by the application
-lifespan:
-
-| Job | Default rhythm | Notes |
-|---|---|---|
-| Archive watcher | Configurable poll interval | Stability-gated; bounded per run. |
-| STRM sync | Per-task interval (0 = manual only) | Also triggered by covering archives. |
-| Rapid transfer / cleanup | Per-task interval / daily time | Incremental; dry-run aware. |
-| Subscription poll | Configurable (tens of minutes) | Manual trigger available. |
-| Channel radar | Configurable (tens of minutes) | Feeds candidates into subscriptions. |
-| Check-in | Daily at a configured time | Per source, recorded. |
-| Transfer retries | Every minute for due retries | Exponential backoff, capped attempts. |
-| Daily briefing | Daily at a configured time | Optional Telegram message. |
-| Download completion watch | Configurable interval | Only `tesee`-category torrents. |
-| Subtitle completion | Daily, off by default | Capped per day, rate-limited. |
-
-A master switch can pause the subscription scheduler family without
-affecting archiving or playback. Manual triggers go through the same code
-paths as scheduled runs, so behaviour is identical and equally audited.
-
-## 9. Failure handling
-
-- **Per-item isolation.** A single bad file, candidate, or subtitle never
-  aborts a whole run; failures are recorded with reasons and the run
-  continues.
-- **Degrade, don't break.** If a chart source, Emby, or a drive is
-  unreachable, the affected card or feature shows its unavailable state
-  while the rest of the application keeps working. Status polling keeps
-  the last good values on transient errors.
-- **Restart safety.** Runs left in a “running” state by a process exit
-  are detected and marked failed on next start; incremental state (file
-  stability, rapid-transfer progress, transfer retries) survives restarts
-  because it lives in the database.
-- **Retries with backoff.** Network calls retry a bounded number of times
-  with increasing delay; transfer retries persist their schedule, so a
-  restart does not lose or duplicate them.
-- **Idempotency where it matters.** STRM reuse, candidate upserts,
-  unlock de-duplication, and transfer idempotency keys are all designed
-  so re-running a step converges instead of duplicating effects.
-
-## 10. Testing design
-
-The test suite is fully mocked: external services are replaced with fake
-transports and fixture payloads, so tests run offline with placeholder
-credentials. Coverage follows the risk areas: filename parsing and
-recognition scoring, archive path safety, STRM reuse/orphan rules,
-rapid-transfer hashing and code round-trips, subscription gating
-semantics (including “0 means paused”), candidate scoring and retry
-behaviour, playback redirect/fallback decisions, settings
-export/import/rollback, log-redaction patterns, and UI structure
-guarantees (navigation groups, status bindings, branding). Protocol-level
-helpers are locked with known-answer vectors computed independently in
-the tests.
-
-## 11. Known limitations
-
-- Recognition quality depends on filename quality; very obscure titles
-  can remain unmatched until renamed or annotated with a TMDB marker.
-- STRM sync is a full scan (no incremental index), so very large STRM
-  trees take minutes per run on slow mounts; runs are backgrounded and
-  coalesced, but they are not instant.
-- Subtitle completion can only write where the media directory is
-  writable; read-only mounts record failures instead.
-- Missing-episode expectations come from TMDB, so unaired episodes of
-  ongoing series appear as missing until they air.
-- Cloud-drive and resource-source integrations depend on those services'
-  behaviour; session expiry and upstream changes surface as “not signed
-  in” or failed-connection states that need a fresh login or a code
-  update.
-- Direct-link playback accelerates STRM items on supported drives;
-  other items play from local files through the media server.
-
-## 12. Round 3: observability, security, backup, themes, and CI
-
-Round 3 (v1.0.0) added production-hardening features without changing the
-core pipelines:
-
-- **Connection pooling**: the playback proxy's upstream requests go
-  through the shared HTTP pool (`app/http_pool.py`, streaming via
-  `aiter_bytes`); the synchronous 115 client reuses one session and is
-  normalised onto `to_thread`; AI, notifications, subtitles, and the
-  assistant share the same pool.
-- **Slow-request observability** (`app/perf.py`): an ASGI middleware
-  times every request; requests slower than 2 s are recorded in the
-  `slow_requests` table (query strings are never stored).
-  `GET /api/perf-summary` reports the last hour's request count, average
-  latency, and slowest paths; the dashboard system card shows the
-  slow-request count, and Settings → System carries a performance panel.
-- **Live container resources**: Docker stats are merged into the system
-  card (15-second cache) with per-container CPU/memory percentages;
-  memory above 90 % counts as abnormal. Without a Docker socket the
-  section degrades away silently.
-- **Playback prefetch**: after a successful play, the next episode's
-  direct link is prefetched into the link cache in the background
-  (`prefetch_next_episode`, on by default); playback records mark
-  `prefetch_hit` so the effect is measurable.
-- **Login rate limiting and server sessions** (`app/security.py`): five
-  failed logins from one IP lock it for 10 minutes (persisted in
-  `login_attempts`, audited; the client IP prefers
-  `CF-Connecting-IP`, then `X-Forwarded-For`). Sessions are stored in
-  the `sessions` table with a 30-second validation cache; the security
-  settings list sessions and can revoke them, and changing the password
-  invalidates other sessions. Cookies issued before this change carry
-  no session id and require one fresh login.
-- **Security headers**: page responses send `X-Content-Type-Options:
-  nosniff`, `Referrer-Policy`, `X-Frame-Options`, and a tightened CSP
-  (`script-src` still allows inline scripts for the existing inline
-  snippets; everything else is locked down).
-- **Backup and restore** (`app/backup.py`): a `.tesee-backup` package
-  bundles a consistent SQLite snapshot, a redacted settings export, and
-  a manifest; with a backup passphrase set, the whole package is
-  encrypted (PBKDF2 + Fernet). Restoring snapshots the current data
-  first. An automatic backup runs daily at 03:30 and keeps the last 7
-  copies; without a passphrase the package is plaintext and the UI says
-  so. The system card shows the last backup time.
-- **Global search** (`app/search.py`): `GET /api/search` returns grouped
-  results across subscriptions, archive history, tasks, settings, and
-  playback records; the top-bar search box debounces input and supports
-  keyboard navigation.
-- **Themes and shortcuts**: dark/light themes cover the whole UI via
-  CSS variables (a test asserts no hard-coded colours remain); the
-  preference lives in `localStorage` plus a cookie read before first
-  paint, and syncs through `GET/POST /api/prefs/theme`. Shortcuts:
-  `g d` / `g s` / `g p`, `/`, and `?` for the help overlay; they never
-  fire while typing in form fields.
-- **Versioning and CI**: `__version__` is `1.0.0` (shown in the footer
-  and system card); `CHANGELOG.md` is bilingual and follows Keep a
-  Changelog with Semantic Versioning. GitHub Actions runs the full
-  pytest suite on Python 3.12 (`.github/workflows/ci.yml`, including
-  workflow-YAML validation) and, on `v*` tags, builds and publishes
-  `linux/amd64` + `linux/arm64` images to GHCR
-  (`.github/workflows/docker.yml`).
-
-## 13. Media server and API-native operation (v1.3.0)
-
-The media server (`app/mediaserver/`) is a self-contained Emby-protocol
-implementation. Items live in `ms_*` tables; persons reuse the item table
-with `type='person'` and link through `ms_item_people`, so Emby `People`
-arrays, `/Persons` search, and person filmographies share one model.
-Libraries carry a JSON list of root paths; the scanner runs a per-root
-pipeline (list → upsert) and finalises deletions only after all roots,
-so cross-root series merge correctly and a failed root never deletes
-stock. Drive-API roots (115, Guangya) list through the drives' APIs
-with per-directory snapshot caches: a directory whose version signal
-(or, when the API reports no signal, entry signature) is unchanged is
-reused with zero requests; snapshots force a re-list after 30 days,
-and no-signal directories re-list after one hour. API roots require
-two consecutive absences before an item is deleted.
-
-Playback reuses the proxy's direct-link drivers: `PlaybackInfo`
-pre-resolves the current and next episode into the link cache, and the
-stream endpoint answers 302 to the drive CDN, so video bytes never
-transit the NAS. Archiving mirrors the same API-native design: the
-115/Guangya archive paths list, move, rename, and verify through the
-drives' APIs (writing the STRM locally first and rolling it back on
-failure), the staging uploader rapid-uploads organised downloads from
-a local folder, and the archive trigger polls drive APIs for changes
-when no mount exists. Resource-site direct transfer resolves a link,
-slug, or post text to a candidate, gates unlocking on a configurable
-point cap, and reuses the transfer engine and archive trigger.
-
-Image handling stores TMDB artwork at display sizes (poster w500,
-backdrop w1280, stills w300; a compact w342/w780 tier is available),
-optionally converts to WebP when smaller, and can scan for and delete
-orphan image files with an on-disk manifest. The license gate gains a
-`media` feature bit; license mode is decided only by constructor
-parameters — the former environment-variable bypass was removed.
+- 无转码：播放器必须能直放源编码；网盘限速直接影响起播（直链缓存与
+  下一集预取缓解）。
+- TMDB 识别依赖标题质量，极冷门条目可能 unmatched（历史页可重试或
+  改名重扫）；置信度阈值固定 0.6，界面不可调。
+- STRM 同步与媒体库扫描为增量/快照模式，但大库首扫仍以分钟计；
+  后台运行不阻塞界面，定时扫描受负载保护跳过。
+- 豆瓣榜单无 tmdb_id，在库/订阅标注按标题兜底，重名条目可能解析错位
+  （订阅详情可核对后重建）。
+- 字幕落盘依赖媒体目录可写；只读挂载时记录失败原因不中断整批。
+- 单用户、单容器设计：不做多用户与插件市场；PT 只做站点搜索/订阅/
+  签到，不做刷流保种。

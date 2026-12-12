@@ -704,7 +704,7 @@ html.js [data-skeleton-host]:not(.is-ready) [data-skeleton-content] { display: n
 .toast-info { border-color: var(--toast-info-border); }
 .toast-msg { flex: 1; min-width: 0; }
 .toast-close {
-  flex: 0 0 auto; width: 28px; height: 28px; border: none; border-radius: 6px;
+  flex: 0 0 auto; width: 32px; height: 32px; margin: -4px -4px 0 0; border: none; border-radius: 6px;
   background: transparent; color: inherit; cursor: pointer; font-size: 15px; line-height: 1;
 }
 .toast-close:hover { background: var(--toast-hover-bg); }

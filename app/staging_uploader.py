@@ -1,13 +1,13 @@
 """下载暂存上云：监视本地暂存目录，秒传到 115。
 
-链路：下载整理工具 整理目标改为 NAS 本地暂存目录（settings
+链路：外部整理工具把文件整理到 NAS 本地暂存目录（settings
 ``staging_dir``，默认 /data/staging）→ 本模块周期扫描暂存 →
 文件稳定后逐个秒传（rapid upload）到 115 ``staging_target_dir``
 （默认 sylink）→ 列表核实落盘（同名+大小一致）→ 删除本地暂存
 文件 → 现有归档链路（API 列举 sylink→识别→移动）照常处理。
 
 - 稳定门：mtime 距今超过 ``staging_stable_sec``（默认 120s），
-  或大小+mtime 连续两轮扫描不变，才处理（避免 MP 整理未完成
+  或大小+mtime 连续两轮扫描不变，才处理（避免整理未完成
   就上传）。隐藏文件与临时后缀（.part/.tmp/.!qB 等）跳过。
 - 同名冲突：sylink 已有同名同大小（sha1 可比时再比 sha1）
   视为已上传，删本地；同名不同大小改名加时间戳后缀上传，
@@ -251,11 +251,17 @@ def reset_failed(db: Any, upload_id: int | None = None) -> int:
 # ---------------------------------------------------------------------------
 
 async def _default_notifier(settings: Any, text: str) -> bool:
+    """暂存上云 TG 通知（空间告警/恢复、上云失败）。
+
+    走独立分事件开关 tg_notify_staging（未单独设置时回落总开关）；
+    此前误挂 download（下载归档）开关，关下载归档通知会连带关掉
+    空间告警，现归位。
+    """
     try:
         from .notify import tg_event_enabled, tg_send
         from .settings_center import sget, sget_secret
 
-        if not tg_event_enabled(settings, "download"):
+        if not tg_event_enabled(settings, "staging"):
             return False
         return await tg_send(
             sget_secret(settings, "tg_bot_token"),
@@ -593,7 +599,12 @@ def _finish_run(settings: Any, summary: dict[str, Any]) -> None:
             f"{summary.get('unstable', 0)}，失败 "
             f"{summary.get('failed', 0)}")
     _sset(settings, "staging_last_result", text)
-    logger.info("暂存上云一轮完成：%s", text)
+    # 空轮（无扫描/无动作）与关闭状态每分钟一轮：降 DEBUG 防刷屏；
+    # 有实际动作或空间暂停时仍 INFO 留痕。
+    busy = any(summary.get(k) for k in
+               ("scanned", "uploaded", "already", "unstable", "failed",
+                "paused_space"))
+    (logger.info if busy else logger.debug)("暂存上云一轮完成：%s", text)
 
 
 def staging_status(db: Any, settings: Any) -> dict[str, Any]:

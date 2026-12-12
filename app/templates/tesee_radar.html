@@ -10,6 +10,7 @@
 
 <div class="card">
   <h2>添加频道</h2>
+  <p class="hint">雷达只能扫描有公开预览的频道（浏览器打开 t.me/s/&lt;频道名&gt; 能看到帖子列表）。私密频道或关闭公开预览的频道不可用，扫描会被跳过并在下方标明。</p>
   <form method="post" action="/tesee/radar/channels" class="form">
     <div class="form-grid">
       <label>频道名<input name="name" placeholder="如 hdhavenpd（或粘贴 t.me 链接）" required></label>
@@ -33,12 +34,14 @@
     <article class="record-card">
       <div class="task-card-head">
         <span class="record-title"><a href="https://t.me/s/{{ c.name }}" target="_blank" rel="noopener">{{ c.name }}</a></span>
-        <span class="task-pills">{% if c.enabled %}<span class="pill pill-ok">启用</span>{% else %}<span class="pill pill-muted">停用</span>{% endif %}</span>
+        <span class="task-pills">{% if c.unavailable %}<span class="pill pill-err">不可用</span>{% elif c.enabled %}<span class="pill pill-ok">启用</span>{% else %}<span class="pill pill-muted">停用</span>{% endif %}</span>
       </div>
       <div class="record-meta">
         {% if c.label and c.label != c.name %}<span class="meta-item">{{ c.label }}</span>{% endif %}
         <span class="meta-item">进度 {{ c.last_id }}</span>
         <span class="meta-item">上次更新：{{ c.updated|ts }}</span>
+        {% if c.unavailable %}<span class="meta-item wrap">无公开预览，今日已跳过扫描（次日自动重试）；请换一个有公开预览的频道，或删除本频道</span>
+        {% elif c.enabled and not c.last_id %}<span class="meta-item wrap">尚未扫到帖子；若频道无公开预览将标为不可用</span>{% endif %}
       </div>
       <div class="record-actions">
         <form method="post" action="/tesee/radar/channels/{{ c.name }}/toggle"><button class="btn btn-sm" type="submit">{{ "停用" if c.enabled else "启用" }}</button></form>

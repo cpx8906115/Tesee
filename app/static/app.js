@@ -69,8 +69,20 @@
     toast.appendChild(msg);
     toast.appendChild(close);
     toastRoot().appendChild(toast);
-    var duration = typeof opts.duration === "number" ? opts.duration : (kind === "error" ? 7000 : 4500);
-    if (duration > 0) window.setTimeout(function () { dismissToast(toast); }, duration);
+    // 错误提示停留更久（12 秒）便于看清/截图，悬停或聚焦时暂停倒计时，× 可随时关闭
+    var duration = typeof opts.duration === "number" ? opts.duration : (kind === "error" ? 12000 : 4500);
+    if (duration > 0) {
+      var timer = window.setTimeout(function () { dismissToast(toast); }, duration);
+      var pause = function () { window.clearTimeout(timer); };
+      var resume = function () {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(function () { dismissToast(toast); }, duration);
+      };
+      toast.addEventListener("mouseenter", pause);
+      toast.addEventListener("mouseleave", resume);
+      toast.addEventListener("focusin", pause);
+      toast.addEventListener("focusout", resume);
+    }
     return toast;
   }
   window.teseeToast = teseeToast;
@@ -247,7 +259,7 @@
   window.setTimeout(markSystemSkeletonReady, 4000); // 系统数据迟迟未到也放行服务端渲染内容
 
   // ---------- PWA：service worker 注册（版本与静态版本号同源，协调者 bump 时同步 SW_VERSION） ----------
-  var SW_VERSION = "20261212-3"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
+  var SW_VERSION = "20261212-4"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION, { scope: "/" })
@@ -750,13 +762,14 @@
       var key = el.getAttribute("data-system-bind");
       var value = resolvePath(payload, key);
       if (value === null || value === undefined) return;
-      if (key === "generated_at") {
+      if (key === "generated_at" && /^\d{4}-\d{2}-\d{2}[T ]/.test(String(value))) {
+        // 仅 ISO 原串才解析；服务端已格式化的 "MM-DD HH:MM:SS" 直接上屏，
+        // 否则 new Date("12-12 …") 会被误解析成年份（2001-12-12）。
         var d = new Date(value);
         if (!isNaN(d)) {
           var pad = function (n) { return String(n).padStart(2, "0"); };
-          value = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" +
-            pad(d.getDate()) + " " + pad(d.getHours()) + ":" +
-            pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+          value = pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
+            pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
         }
       }
       el.textContent = String(value);

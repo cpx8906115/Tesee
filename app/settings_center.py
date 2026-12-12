@@ -79,11 +79,14 @@ TG_EVENT_LABELS = (
     ("unlock", "解锁"),
     ("transfer", "转存"),
     ("checkin", "签到"),
+    ("pt_checkin", "PT签到"),
     ("new_candidate", "新候选汇总通知"),
     ("daily_briefing", "每日追更简报"),
     ("subtitle", "字幕补全"),
     ("download", "下载归档"),
     ("library_scan", "缺集扫描"),
+    ("staging", "暂存上云（含空间告警）"),
+    ("backup", "备份失败告警"),
     ("license", "授权状态"),
 )
 
@@ -110,55 +113,10 @@ def _license_feature_labels() -> dict[str, str]:
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 # ---------------------------------------------------------------------------
-# 密码哈希（与 app.main 同格式：argon2 优先，pbkdf2 兜底；不反向依赖 main）
+# 密码哈希（app.passwords 统一实现；保留名字供 db/panel/emby_api 导入）
 # ---------------------------------------------------------------------------
 
-try:  # pragma: no cover - 环境差异
-    from argon2 import PasswordHasher as _PasswordHasher
-    from argon2.exceptions import VerificationError as _Argon2VerificationError
-
-    # OWASP 最低推荐档（与 app.main 一致）：低 CPU 容器下默认参数过慢。
-    _ph: Any = _PasswordHasher(memory_cost=19456, time_cost=2, parallelism=1)
-except Exception:  # pragma: no cover
-    _ph = None
-    _Argon2VerificationError = Exception  # type: ignore[assignment]
-
-_PBKDF2_ITER = 260_000
-
-
-def hash_password(password: str) -> str:
-    if _ph is not None:
-        return _ph.hash(password)
-    import hashlib
-
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), _PBKDF2_ITER)
-    return f"pbkdf2${_PBKDF2_ITER}${salt}${dk.hex()}"
-
-
-def verify_password(password: str, stored: str | None) -> bool:
-    if not stored:
-        return False
-    try:
-        if stored.startswith("$argon2"):
-            if _ph is None:
-                return False
-            try:
-                return bool(_ph.verify(stored, password))
-            except _Argon2VerificationError:
-                return False
-            except Exception:
-                return False
-        if stored.startswith("pbkdf2$"):
-            import hashlib
-            import hmac
-
-            _, iters, salt, hexhash = stored.split("$", 3)
-            dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(iters))
-            return hmac.compare_digest(dk.hex(), hexhash)
-        return False
-    except Exception:
-        return False
+from .passwords import hash_password, verify_password  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +167,9 @@ def _redirect_panel(anchor: str, msg: str | None = None,
 
 
 def _session_payload(request: Request) -> dict | None:
-    from .session_cookie import parse_session_payload
+    from .session_cookie import request_session_payload
 
-    return parse_session_payload(
-        request.app.state.session_secret, request.cookies.get(SESSION_COOKIE))
+    return request_session_payload(request, SESSION_COOKIE)
 
 
 def _current_session_id(request: Request) -> str:
@@ -407,25 +364,15 @@ async def _call_client(request: Request, coro: Any, timeout: float | None = None
 
 
 # ---------------------------------------------------------------------------
-# 媒体服务端（自建）：db.ms_* 契约适配层
+# 媒体服务端（自建）：db.ms_* 直调层
 #
-# 核心契约（app.mediaserver / app.db 的 ms_* 方法）：
-#   ms_list_libraries/ms_get_library/ms_create_library/ms_update_library/
-#   ms_delete_library；ms_list_users/ms_create_user/ms_update_user/
-#   ms_delete_user（password_hash 由调用方用 hash_password 生成后传入 data）；
-#   ms_get_item/ms_query_items/ms_resume/ms_recent/ms_list_subtitles。
-# 适配策略：优先调用 db 上的 ms_* 方法（按签名参数名映射别名后调用，
-# 兼容 data dict 与 kwargs 两种风格）；核心方法缺失时回落到同名表
-# （ms_libraries/ms_users/ms_items/ms_subtitles）的通用 SQL（按实际列
-# 交集写入），表不存在则按契约字段建表——核心落盘后方法优先，兜底自动停用。
+# 核心契约（app.db.Database 的 ms_* 方法）即唯一实现：本层只做
+# 行归一化与播放状态合并，不再保留签名自适应分发/SQL 兜底。
+# password_hash 由调用方用 hash_password 生成后传入 data。
 # ---------------------------------------------------------------------------
 
 MS_LIB_TYPES = ("movies", "tvshows", "mixed")
 MS_LIB_TYPE_LABELS = {"movies": "电影", "tvshows": "剧集", "mixed": "混合"}
-
-
-class MsUnavailable(RuntimeError):
-    """媒体服务端数据层不可用（核心未就绪且兜底失败）。"""
 
 
 def _ms_row(row: Any) -> dict[str, Any] | None:
@@ -462,363 +409,58 @@ def _ms_rows(rows: Any) -> list[dict[str, Any]]:
     return [one] if one is not None else []
 
 
-def _ms_method(db: Any, name: str) -> Any:
-    fn = getattr(db, name, None)
-    if callable(fn):
-        return fn
-    try:  # 模块级函数兜底（app.db.<name>(db, ...)）
-        from . import db as _db_mod
-
-        fn = getattr(_db_mod, name, None)
-        if callable(fn):
-            return lambda *a, **k: fn(db, *a, **k)
-    except Exception:
-        pass
-    return None
-
-
-def _ms_call(db: Any, name: str, *args: Any, **kwargs: Any) -> Any:
-    """按签名映射参数后调用 db.ms_*；签名不匹配时逐级降级尝试。
-
-    kwargs 为「规范名 -> 值」的候选池：按目标函数参数名取别名填充，
-    目标接受 **kwargs 时全量传入；TypeError 时尝试位置参数形态。
-    """
-    fn = _ms_method(db, name)
-    if fn is None:
-        raise MsUnavailable(f"db.{name} 不存在")
-    aliases = {
-        "library_id": ("library_id", "lib_id", "id"),
-        "item_id": ("item_id", "id"),
-        "user_id": ("user_id", "id"),
-        "parent_id": ("parent_id", "parent", "series_id"),
-        "search": ("search", "search_term", "query", "name_contains", "q"),
-        "search_term": ("search_term", "search", "query", "name_contains", "q"),
-        "limit": ("limit", "page_size", "count"),
-        "offset": ("offset", "start_index", "start"),
-        "start": ("start", "offset", "start_index"),
-        "types": ("types", "item_type", "type"),
-        "item_type": ("item_type", "type", "types", "include_item_types"),
-        "type": ("type", "item_type"),
-        "sort": ("sort", "sort_by", "order_by"),
-        "sort_by": ("sort_by", "sort", "order_by"),
-    }
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        params = {}
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    call_kw: dict[str, Any] = {}
-    positional: list[str] = []
-    if params:
-        positional = [
-            pname for pname, param in params.items()
-            if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                              inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ][:len(args)]
-        for pname, param in params.items():
-            if pname in ("self", "db") or pname in positional:
-                continue
-            for alias in aliases.get(pname, (pname,)):
-                if alias in kwargs and kwargs[alias] is not None:
-                    call_kw[pname] = kwargs[alias]
-                    break
-        if has_var_kw:
-            for key, value in kwargs.items():
-                if value is not None and key not in positional:
-                    call_kw.setdefault(key, value)
-    else:
-        call_kw = {k: v for k, v in kwargs.items() if v is not None}
-    attempts: list[tuple[tuple, dict]] = []
-    if args or call_kw:
-        attempts.append((args, call_kw))
-    if args and kwargs:
-        attempts.append((args, {k: v for k, v in kwargs.items()
-                                if v is not None and k not in positional}))
-    if args:
-        attempts.append((args, {}))
-    if not attempts:
-        attempts.append(((), {}))
-    last_exc: Exception | None = None
-    for a, k in attempts:
-        try:
-            return fn(*a, **k)
-        except TypeError as exc:
-            last_exc = exc
-            continue
-    raise MsUnavailable(f"db.{name} 调用失败：{last_exc}")
-
-
-def _ms_data_call(db: Any, name: str, data: dict[str, Any],
-                  ident: Any = None) -> Any:
-    """create/update 风格调用：优先 (data)/(id, data)，再试 kwargs 展开。"""
-    fn = _ms_method(db, name)
-    if fn is None:
-        raise MsUnavailable(f"db.{name} 不存在")
-    attempts: list[tuple[tuple, dict]] = []
-    if ident is not None:
-        attempts.append(((ident, data), {}))
-        attempts.append(((ident,), dict(data)))
-        attempts.append((({**data, "id": ident},), {}))
-    else:
-        attempts.append(((data,), {}))
-        attempts.append(((), dict(data)))
-    last_exc: Exception | None = None
-    for a, k in attempts:
-        try:
-            return fn(*a, **k)
-        except TypeError as exc:
-            last_exc = exc
-            continue
-    raise MsUnavailable(f"db.{name} 调用失败：{last_exc}")
-
-
-# --- 通用 SQL 兜底（核心 ms_* 方法缺失时） -----------------------------------
-
-_MS_FALLBACK_DDL = """
-CREATE TABLE IF NOT EXISTS ms_libraries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '',
-  lib_type TEXT NOT NULL DEFAULT 'mixed',
-  created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS ms_users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '',
-  password_hash TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS ms_items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  library_id INTEGER, parent_id INTEGER, series_id INTEGER,
-  type TEXT NOT NULL DEFAULT 'movie', name TEXT NOT NULL DEFAULT '',
-  year INTEGER, overview TEXT DEFAULT '', path TEXT DEFAULT '',
-  season_number INTEGER, episode_number INTEGER,
-  runtime_ticks INTEGER, playback_position_ticks INTEGER,
-  played INTEGER NOT NULL DEFAULT 0, play_count INTEGER NOT NULL DEFAULT 0,
-  genres TEXT DEFAULT '', community_rating REAL,
-  date_created TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS ms_subtitles (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  item_id INTEGER, index_no INTEGER NOT NULL DEFAULT 0,
-  path TEXT DEFAULT '', language TEXT DEFAULT '', codec TEXT DEFAULT ''
-);
-"""
-
-
-def _ms_ensure_fallback(db: Any) -> None:
-    try:
-        executescript = getattr(db, "executescript", None)
-        if callable(executescript):
-            executescript(_MS_FALLBACK_DDL)
-        else:  # 兜底 Database 无 executescript：逐条执行
-            for statement in _MS_FALLBACK_DDL.split(";"):
-                if statement.strip():
-                    db.execute(statement)
-    except Exception as exc:
-        raise MsUnavailable(f"媒体服务端数据表不可用：{exc}") from exc
-
-
-def _ms_table_exists(db: Any, table: str) -> bool:
-    try:
-        row = db.query_one(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (table,))
-        return row is not None
-    except Exception:
-        return False
-
-
-def _ms_enrich_playstate(db: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """SQL 兜底时把 ms_playstate（首个媒体用户）并入条目行。
-
-    核心 ms_* 方法通常自带播放状态合并；此函数仅服务兜底路径，
-    已有 position/played 字段的行不覆盖。
-    """
-    if not rows or not _ms_table_exists(db, "ms_playstate"):
-        return rows
-    try:
-        states = db.query_all(
-            "SELECT item_id, position_ticks, play_count, played "
-            "FROM ms_playstate ORDER BY user_id ASC")
-    except Exception:
-        return rows
-    by_item: dict[str, dict[str, Any]] = {}
-    for state in states:
-        by_item.setdefault(str(state.get("item_id")), dict(state))
-    for row in rows:
-        state = by_item.get(str(row.get("id")))
-        if not state:
-            continue
-        row.setdefault("position_ticks", state.get("position_ticks"))
-        row.setdefault("playback_position_ticks", state.get("position_ticks"))
-        if not row.get("played"):
-            row["played"] = state.get("played")
-        if not row.get("play_count"):
-            row["play_count"] = state.get("play_count")
-    return rows
-
-
-def _ms_columns(db: Any, table: str) -> set[str]:
-    try:
-        rows = db.query_all(f"PRAGMA table_info({table})")
-        return {str(r.get("name")) for r in rows if r.get("name")}
-    except Exception:
-        return set()
-
-
-def _ms_sql_insert(db: Any, table: str, data: dict[str, Any]) -> int:
-    _ms_ensure_fallback(db)
-    cols = _ms_columns(db, table)
-    payload = {k: v for k, v in data.items() if k in cols}
-    if not payload:
-        raise MsUnavailable(f"{table} 无可写列")
-    insert = getattr(db, "insert", None)
-    if callable(insert):
-        return int(insert(table, payload) or 0)
-    keys = list(payload.keys())
-    sql = (f"INSERT INTO {table} ({', '.join(keys)}) "
-           f"VALUES ({', '.join('?' for _ in keys)})")
-    result = db.execute(sql, tuple(payload[k] for k in keys))
-    if result:
-        return int(result)
-    row = db.query_one("SELECT last_insert_rowid() AS id")
-    return int(row["id"]) if row else 0
-
-
-def _ms_sql_update(db: Any, table: str, ident: Any, data: dict[str, Any]) -> bool:
-    _ms_ensure_fallback(db)
-    cols = _ms_columns(db, table)
-    payload = {k: v for k, v in data.items() if k in cols and k != "id"}
-    if not payload:
-        return False
-    sets = ", ".join(f"{k}=?" for k in payload)
-    db.execute(f"UPDATE {table} SET {sets} WHERE id=?",
-               (*payload.values(), ident))
-    return True
-
-
-def _ms_sql_list(db: Any, table: str, where: str = "",
-                 params: tuple = (), order: str = "id ASC") -> list[dict[str, Any]]:
-    _ms_ensure_fallback(db)
-    sql = f"SELECT * FROM {table}"
-    if where:
-        sql += f" WHERE {where}"
-    sql += f" ORDER BY {order}"
-    return [dict(r) for r in db.query_all(sql, params)]
-
-
-def _ms_sql_get(db: Any, table: str, ident: Any) -> dict[str, Any] | None:
-    _ms_ensure_fallback(db)
-    row = db.query_one(f"SELECT * FROM {table} WHERE id=?", (ident,))
-    return dict(row) if row is not None else None
-
-
-def _ms_sql_delete(db: Any, table: str, ident: Any) -> bool:
-    _ms_ensure_fallback(db)
-    db.execute(f"DELETE FROM {table} WHERE id=?", (ident,))
-    return True
-
-
 # --- 媒体库 / 用户 ------------------------------------------------------------
 
 def ms_list_libraries(db: Any) -> list[dict[str, Any]]:
-    try:
-        return _ms_rows(_ms_call(db, "ms_list_libraries"))
-    except MsUnavailable:
-        return _ms_sql_list(db, "ms_libraries")
+    return _ms_rows(db.ms_list_libraries())
 
 
 def ms_get_library(db: Any, library_id: Any) -> dict[str, Any] | None:
-    try:
-        return _ms_row(_ms_call(db, "ms_get_library", library_id,
-                                library_id=library_id))
-    except MsUnavailable:
-        return _ms_sql_get(db, "ms_libraries", library_id)
+    return _ms_row(db.ms_get_library(int(library_id)))
 
 
 def ms_create_library(db: Any, data: dict[str, Any]) -> int:
-    try:
-        result = _ms_data_call(db, "ms_create_library", data)
-        row = _ms_row(result)
-        return int((row or {}).get("id") or result or 0)
-    except MsUnavailable:
-        return _ms_sql_insert(db, "ms_libraries", data)
+    return int(db.ms_create_library(data) or 0)
 
 
 def ms_update_library(db: Any, library_id: Any, data: dict[str, Any]) -> bool:
-    try:
-        _ms_data_call(db, "ms_update_library", data, ident=library_id)
-        return True
-    except MsUnavailable:
-        return _ms_sql_update(db, "ms_libraries", library_id, data)
+    return bool(db.ms_update_library(int(library_id), data))
 
 
 def ms_delete_library(db: Any, library_id: Any) -> bool:
-    try:
-        _ms_call(db, "ms_delete_library", library_id, library_id=library_id)
-        return True
-    except MsUnavailable:
-        return _ms_sql_delete(db, "ms_libraries", library_id)
+    return bool(db.ms_delete_library(int(library_id)))
 
 
 def ms_list_users(db: Any) -> list[dict[str, Any]]:
-    try:
-        return _ms_rows(_ms_call(db, "ms_list_users"))
-    except MsUnavailable:
-        return _ms_sql_list(db, "ms_users")
+    return _ms_rows(db.ms_list_users())
 
 
 def ms_create_user(db: Any, data: dict[str, Any]) -> int:
-    try:
-        result = _ms_data_call(db, "ms_create_user", data)
-        row = _ms_row(result)
-        return int((row or {}).get("id") or result or 0)
-    except MsUnavailable:
-        return _ms_sql_insert(db, "ms_users", data)
+    return int(db.ms_create_user(data) or 0)
 
 
 def ms_update_user(db: Any, user_id: Any, data: dict[str, Any]) -> bool:
-    try:
-        _ms_data_call(db, "ms_update_user", data, ident=user_id)
-        return True
-    except MsUnavailable:
-        return _ms_sql_update(db, "ms_users", user_id, data)
+    return bool(db.ms_update_user(int(user_id), data))
 
 
 def ms_delete_user(db: Any, user_id: Any) -> bool:
-    try:
-        _ms_call(db, "ms_delete_user", user_id, user_id=user_id)
-        return True
-    except MsUnavailable:
-        return _ms_sql_delete(db, "ms_users", user_id)
+    return bool(db.ms_delete_user(int(user_id)))
 
 
 # --- API Key（外部系统调用刷新通知接口的凭据；明文只在生成时返回一次） -----
 
 def ms_list_api_keys(db: Any) -> list[dict[str, Any]]:
-    try:
-        return _ms_rows(_ms_call(db, "ms_list_api_keys"))
-    except MsUnavailable:
-        return _ms_sql_list(db, "ms_api_keys")
+    return _ms_rows(db.ms_list_api_keys())
 
 
 def ms_create_api_key(db: Any, name: str) -> tuple[int, str]:
     """生成 API Key，返回 (id, 明文)；明文不落库、不写日志。"""
-    fn = _ms_method(db, "ms_create_api_key")
-    if fn is None:
-        raise MsUnavailable("db.ms_create_api_key 不存在")
-    result = fn(str(name or ""))
-    key_id, raw = result
+    key_id, raw = db.ms_create_api_key(str(name or ""))
     return int(key_id), str(raw)
 
 
 def ms_revoke_api_key(db: Any, key_id: Any) -> bool:
-    try:
-        _ms_call(db, "ms_revoke_api_key", key_id, key_id=key_id)
-        return True
-    except MsUnavailable:
-        return _ms_sql_update(db, "ms_api_keys", key_id, {"revoked": 1})
+    return bool(db.ms_revoke_api_key(int(key_id)))
 
 
 # --- 条目 ---------------------------------------------------------------------
@@ -833,37 +475,18 @@ def _ms_default_user_id(db: Any) -> Any:
 
 
 def ms_get_item(db: Any, item_id: Any, user_id: Any = None) -> dict[str, Any] | None:
-    """取条目并合并播放状态：核心 ms_get_item 只回条目行，
-
-    播放状态经 ms_query_items(ids=[...], user_id=...) 的 ps_* 字段合并
-    （含 series_name 等联表字段），不可用时退 ms_get_playstate / SQL 兜底。
-    """
+    """取条目并合并播放状态（经 ms_query_items 的 ps_* 字段）。"""
     if user_id is None:
         user_id = _ms_default_user_id(db)
-    row: dict[str, Any] | None = None
-    try:
-        row = _ms_row(_ms_call(db, "ms_get_item", item_id, item_id=item_id))
-    except MsUnavailable:
-        row = _ms_sql_get(db, "ms_items", item_id)
+    row = _ms_row(db.ms_get_item(int(item_id)))
     if row is None:
         return None
-    enriched: dict[str, Any] | None = None
-    try:
-        rows, _total = _ms_normalize_query_result(_ms_call(
-            db, "ms_query_items", ids=[item_id], user_id=user_id,
-            limit=1))
-        enriched = rows[0] if rows else None
-    except MsUnavailable:
-        enriched = None
+    rows, _total = db.ms_query_items(ids=[int(item_id)], user_id=user_id, limit=1)
+    enriched = _ms_row(rows[0]) if rows else None
     if enriched is not None:
-        merged = {**row, **enriched}
-        return merged
+        return {**row, **enriched}
     if user_id is not None:
-        try:
-            state = _ms_row(_ms_call(db, "ms_get_playstate", user_id, item_id,
-                                     user_id=user_id, item_id=item_id))
-        except MsUnavailable:
-            state = None
+        state = _ms_row(db.ms_get_playstate(int(user_id), int(item_id)))
         if state:
             row.setdefault("position_ticks", state.get("position_ticks"))
             row.setdefault("ps_position_ticks", state.get("position_ticks"))
@@ -871,20 +494,7 @@ def ms_get_item(db: Any, item_id: Any, user_id: Any = None) -> dict[str, Any] | 
             row.setdefault("ps_played", state.get("played"))
             row.setdefault("play_count", state.get("play_count"))
             row.setdefault("ps_play_count", state.get("play_count"))
-            return row
-    _ms_enrich_playstate(db, [row])
     return row
-
-
-def _ms_normalize_query_result(result: Any) -> tuple[list[dict[str, Any]], int | None]:
-    if isinstance(result, tuple) and len(result) == 2:
-        items, total = result
-        return _ms_rows(items), _to_int(total, None)
-    if isinstance(result, dict):
-        items = _ms_rows(result)
-        total = _to_int(result.get("total", result.get("TotalRecordCount")), None)
-        return items, total
-    return _ms_rows(result), None
 
 
 def ms_query_items(db: Any, library_id: Any = None, parent_id: Any = None,
@@ -897,125 +507,45 @@ def ms_query_items(db: Any, library_id: Any = None, parent_id: Any = None,
         user_id = _ms_default_user_id(db)
     type_list = [str(t) for t in types] if types else (
         [item_type] if item_type else None)
-    kwargs: dict[str, Any] = {
-        "library_id": library_id, "parent_id": parent_id,
-        "search": search or None, "search_term": search or None,
-        "limit": limit, "offset": offset, "start": offset,
-        "item_type": item_type or None, "type": item_type or None,
-        "types": type_list,
-        "user_id": user_id, "recursive": recursive or None,
-    }
-    try:
-        return _ms_normalize_query_result(_ms_call(db, "ms_query_items", **kwargs))
-    except MsUnavailable:
-        _ms_ensure_fallback(db)
-        where, params = [], []
-        cols = _ms_columns(db, "ms_items")
-        if library_id is not None and "library_id" in cols:
-            where.append("library_id=?")
-            params.append(library_id)
-        if parent_id is not None and "parent_id" in cols:
-            where.append("parent_id=?")
-            params.append(parent_id)
-        if search and "name" in cols:
-            where.append("name LIKE ?")
-            params.append(f"%{search}%")
-        if type_list and "type" in cols:
-            marks = ", ".join("?" for _ in type_list)
-            where.append(f"type IN ({marks})")
-            params.extend(type_list)
-        elif item_type and "type" in cols:
-            where.append("type=?")
-            params.append(item_type)
-        where_sql = " AND ".join(where)
-        total_row = db.query_one(
-            "SELECT COUNT(*) AS c FROM ms_items"
-            + (f" WHERE {where_sql}" if where_sql else ""), tuple(params))
-        total = int(total_row["c"]) if total_row else 0
-        sql = "SELECT * FROM ms_items" + (f" WHERE {where_sql}" if where_sql else "")
-        sql += " ORDER BY name ASC, id ASC"
-        if limit is not None:
-            sql += " LIMIT ? OFFSET ?"
-            params = [*params, int(limit), int(offset or 0)]
-        rows = [dict(r) for r in db.query_all(sql, tuple(params))]
-        return _ms_enrich_playstate(db, rows), total
+    rows, total = db.ms_query_items(
+        library_id=library_id, parent_id=parent_id, recursive=recursive,
+        types=type_list, search=search or None, start=int(offset or 0),
+        limit=limit, user_id=user_id)
+    return _ms_rows(rows), _to_int(total, None)
 
 
 def ms_resume(db: Any, user_id: Any = None, limit: int = 24) -> list[dict[str, Any]]:
-    try:
-        return _ms_rows(_ms_call(db, "ms_resume", user_id=user_id, limit=limit))
-    except MsUnavailable:
-        _ms_ensure_fallback(db)
-        if _ms_table_exists(db, "ms_playstate"):
-            rows = db.query_all(
-                "SELECT i.*, p.position_ticks AS position_ticks, "
-                "p.played AS played, p.play_count AS play_count "
-                "FROM ms_playstate p JOIN ms_items i ON i.id = p.item_id "
-                "WHERE p.position_ticks > 0 AND COALESCE(p.played, 0) = 0 "
-                "ORDER BY p.last_played_at DESC, i.id DESC LIMIT ?",
-                (int(limit),))
-            return [dict(r) for r in rows]
-        cols = _ms_columns(db, "ms_items")
-        if "playback_position_ticks" not in cols:
-            return []
-        rows = db.query_all(
-            "SELECT * FROM ms_items WHERE playback_position_ticks > 0 "
-            "ORDER BY updated_at DESC, id DESC LIMIT ?", (int(limit),))
-        return [dict(r) for r in rows]
+    if user_id is None:
+        user_id = _ms_default_user_id(db)
+    if user_id is None:
+        return []
+    return _ms_rows(db.ms_resume(int(user_id), limit=limit))
 
 
 def ms_children(db: Any, parent_id: Any, user_id: Any = None) -> list[dict[str, Any]]:
     if user_id is None:
         user_id = _ms_default_user_id(db)
-    try:
-        return _ms_rows(_ms_call(db, "ms_children", parent_id,
-                                 parent_id=parent_id, user_id=user_id))
-    except MsUnavailable:
-        rows, _total = ms_query_items(db, parent_id=parent_id, limit=10000,
-                                      user_id=user_id)
-        return rows
+    return _ms_rows(db.ms_children(int(parent_id), user_id=user_id))
 
 
 def ms_recent(db: Any, limit: int = 24, library_id: Any = None,
               user_id: Any = None) -> list[dict[str, Any]]:
     if user_id is None:
         user_id = _ms_default_user_id(db)
-    try:
-        return _ms_rows(_ms_call(db, "ms_recent", limit=limit,
-                                 library_id=library_id, user_id=user_id))
-    except MsUnavailable:
-        _ms_ensure_fallback(db)
-        cols = _ms_columns(db, "ms_items")
-        order_col = "added_at" if "added_at" in cols else (
-            "date_created" if "date_created" in cols else "id")
-        rows = db.query_all(
-            f"SELECT * FROM ms_items ORDER BY {order_col} DESC, id DESC LIMIT ?",
-            (int(limit),))
-        return _ms_enrich_playstate(db, [dict(r) for r in rows])
+    return _ms_rows(db.ms_recent(limit=limit, library_id=library_id,
+                                 user_id=user_id))
 
 
 def ms_list_subtitles(db: Any, item_id: Any) -> list[dict[str, Any]]:
-    try:
-        return _ms_rows(_ms_call(db, "ms_list_subtitles", item_id,
-                                 item_id=item_id))
-    except MsUnavailable:
-        try:
-            return _ms_sql_list(db, "ms_subtitles", "item_id=?", (item_id,),
-                                order="index_no ASC, id ASC")
-        except Exception:
-            return []
+    return _ms_rows(db.ms_list_subtitles(int(item_id)))
 
 
 def ms_library_item_count(db: Any, library_id: Any) -> int | None:
     try:
-        top_count = getattr(db, "ms_library_top_count", None)
-        if callable(top_count) and library_id is not None:
-            return int(top_count(int(library_id)))
+        if library_id is not None:
+            return int(db.ms_library_top_count(int(library_id)))
         _items, total = ms_query_items(db, library_id=library_id, limit=1)
-        if total is not None:
-            return total
-        items, _t = ms_query_items(db, library_id=library_id)
-        return len(items)
+        return total
     except Exception:
         return None
 
@@ -1102,8 +632,23 @@ REDACTED = "__REDACTED__"
 SNAPSHOT_FORMAT = "tesee-settings-snapshot"
 _PBKDF2_EXPORT_ITER = 260_000
 
-_EXPORT_EXCLUDED = {"session_secret", "web_password_hash", "mp_subtitle_last_auto_date",
-                    "last_backup_at"}
+# 永不导出：会话/密码哈希 + 运行时状态与机器身份键（导入到另一台
+# 机器会带入过期状态或冒充原机身份；授权令牌绑机器、媒体服务 ID
+# 与光鸭设备 ID 同理）。账号凭据类（cookie/token）仍可加密导出迁移。
+_EXPORT_EXCLUDED = {
+    "session_secret", "web_password_hash", "mp_subtitle_last_auto_date",
+    "last_backup_at",
+    # 运行时状态
+    "maintenance_last_run", "license_reject_reason",
+    "license_last_verified_at", "license_last_verify_result",
+    "license_last_error", "image_stats_cache", "image_webp_progress",
+    "image_webp_stop", "staging_last_run_at", "staging_last_result",
+    "staging_space_alert_active", "tg_link_bot_last_poll_at",
+    "tg_link_bot_last_message_at", "tg_link_bot_recent",
+    # 机器身份 / 绑机令牌
+    "media_server_id", "guangya_device_id", "guangya_smid",
+    "license_token", "license_eol_token",
+}
 _EXPORT_EXTRA_KEYS = {
     "scheduler_autostart", "subs_interval_sec", "radar_interval_sec",
     "unlock_per_run_max", "checkin_time", "guangya_phone",
@@ -1338,6 +883,10 @@ def apply_import(settings: Any, db: Any, values: dict[str, Any],
         sset(settings, "checkin_time", f"{hour:02d}:{minute:02d}")
         sset(settings, "checkin_hour", str(hour))
         sset(settings, "checkin_minute", str(minute))
+    if "log_level" in applied_values:
+        from .logredact import apply_log_level
+
+        apply_log_level(applied_values["log_level"])
     counts = {"applied": 0, "skipped": 0, "failed": 0}
     for entry in report:
         counts[entry["status"]] += 1
@@ -1363,6 +912,9 @@ def rollback_latest_snapshot(settings: Any, db: Any) -> dict[str, Any]:
     pre_id = create_settings_snapshot(db, settings, "pre-rollback")
     audit_source_var.set("settings/rollback")
     settings.restore_raw({str(k): str(v) for k, v in rows.items()})
+    from .logredact import apply_log_level
+
+    apply_log_level(sget(settings, "log_level", "INFO"))
     return {"ok": True, "snapshot_id": snap.get("id"), "snapshot_ts": snap.get("ts"),
             "snapshot_source": snap.get("source"), "pre_rollback_snapshot_id": pre_id}
 
@@ -1456,10 +1008,20 @@ def _settings_page_context(request: Request) -> dict[str, Any]:
     try:
         from .db import latest_settings_snapshot, list_settings_audit
 
-        settings_audit = list_settings_audit(_db(request), 20)
+        def _source_label(raw: Any) -> str:
+            text = str(raw or "")
+            known = {"import": "配置导入", "pre-rollback": "回滚前自动",
+                     "settings-store": "设置保存", "rollback": "回滚恢复"}
+            if text in known:
+                return known[text]
+            return "设置保存" if text.startswith("/settings") else text
+
+        settings_audit = [dict(row, source=_source_label(row.get("source")))
+                          for row in list_settings_audit(_db(request), 20)]
         _snap = latest_settings_snapshot(_db(request))
         latest_snapshot = (
-            {"id": _snap["id"], "ts": _snap["ts"], "source": _snap["source"]}
+            {"id": _snap["id"], "ts": _snap["ts"],
+             "source": _source_label(_snap["source"])}
             if _snap else None)
     except Exception:
         settings_audit, latest_snapshot = [], None
@@ -2442,7 +2004,15 @@ def _tg_link_bot_recent(settings: Any) -> tuple[list[dict[str, Any]], int]:
     if not isinstance(items, list):
         return [], 0
     records = [item for item in items if isinstance(item, dict)]
-    shown = [dict(item, at=_fmt_local_time(item.get("at")))
+    pan_labels = {"guangya": "光鸭", "p115": "115", "p123": "123"}
+    status_labels = {"ok": "成功", "success": "成功", "done": "成功",
+                     "failed": "失败", "error": "失败", "pending": "待处理",
+                     "skipped": "已跳过", "duplicate": "重复"}
+    shown = [dict(item, at=_fmt_local_time(item.get("at")),
+                  pan=pan_labels.get(str(item.get("pan") or ""),
+                                     str(item.get("pan") or "")),
+                  status=status_labels.get(str(item.get("status") or ""),
+                                           str(item.get("status") or "")))
              for item in records[:5]]
     return shown, len(records)
 
@@ -2967,85 +2537,14 @@ async def settings_playback_save(request: Request, url_cache_expire: str = Form(
 
 @router.post("/settings/subs")
 async def settings_subs_save(request: Request):
+    from .subs_settings import save_subs_settings
+
     form = await request.form()
-    settings = _settings(request)
-
-    def _int_field(name: str) -> int | None:
-        raw = str(form.get(name) or "").strip()
-        if raw == "":
-            return None
-        value = _to_int(raw)
-        return value if value is not None and value >= 0 else -1
-
-    for name in ("unlock_daily_max", "unlock_max_per_run", "unlock_max_points_per_item",
-                 "unlock_min_balance_reserve", "transfer_delay_sec", "p115_offline_daily_max",
-                 "transfer_retry_max", "transfer_retry_base_sec"):
-        value = _int_field(name)
-        if value is None:
-            continue
-        if value < 0:
-            return _redirect_path("/tesee/subs/settings", err=f"{name} 须为非负整数")
-        sset(settings, name, str(value))
-    per_run = _int_field("unlock_max_per_run")
-    if per_run is not None and per_run >= 0:
-        sset(settings, "unlock_per_run_max", str(per_run))
-
-    for minute_key, sec_keys in (
-        ("subs_interval_minutes", ("subs_poll_interval_sec", "subs_interval_sec")),
-        ("radar_interval_minutes", ("radar_poll_interval_sec", "radar_interval_sec")),
-    ):
-        minutes = _to_int(form.get(minute_key))
-        if minutes is None:
-            continue
-        if minutes <= 0:
-            return _redirect_path("/tesee/subs/settings", err="调度间隔须为正整数（分钟）")
-        for key in sec_keys:
-            sset(settings, key, str(minutes * 60))
-
-    checkin_time = str(form.get("checkin_time") or "").strip()
-    if checkin_time:
-        match = re.match(r"^(\d{1,2}):(\d{2})$", checkin_time)
-        if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-            return _redirect_path("/tesee/subs/settings", err="签到时刻格式应为 HH:MM")
-        hh, mm = int(match.group(1)), int(match.group(2))
-        sset(settings, "checkin_hour", str(hh))
-        sset(settings, "checkin_minute", str(mm))
-        sset(settings, "checkin_time", f"{hh:02d}:{mm:02d}")
-
-    for key in ("guangya_target_dir", "guangya_offline_dir", "p115_target_dir",
-                "p115_offline_dir", "p123_target_dir", "p123_offline_dir",
-                "candidate_source_priority"):
-        if form.get(key) is not None:
-            sset(settings, key, str(form.get(key) or "").strip())
-
-    briefing_time = str(form.get("daily_briefing_time") or "").strip()
-    if briefing_time:
-        match = re.match(r"^(\d{1,2}):(\d{2})$", briefing_time)
-        if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-            return _redirect_path("/tesee/subs/settings", err="简报时刻格式应为 HH:MM")
-        sset(settings, "daily_briefing_time",
-             f"{int(match.group(1)):02d}:{int(match.group(2)):02d}")
-
-    for key in ("candidate_score_weight_resolution", "candidate_score_weight_subtitle",
-                "candidate_score_weight_size", "candidate_score_weight_source"):
-        raw = str(form.get(key) or "").strip()
-        if raw == "":
-            continue
-        try:
-            value = float(raw)
-        except ValueError:
-            return _redirect_path("/tesee/subs/settings", err="候选评分权重须为非负数")
-        if value < 0:
-            return _redirect_path("/tesee/subs/settings", err="候选评分权重须为非负数")
-        sset(settings, key, str(value))
-
-    # 复选框：未勾选即 0（门控语义：auto_unlock 关或上限为 0 即暂停）
-    sset(settings, "auto_unlock", "1" if form.get("auto_unlock") else "0")
-    sset(settings, "checkin_enabled", "1" if form.get("checkin_enabled") else "0")
-    sset(settings, "p115_checkin_enabled", "1" if form.get("p115_checkin_enabled") else "0")
-    sset(settings, "re0_checkin_enabled", "1" if form.get("re0_checkin_enabled") else "0")
-    sset(settings, "tg_notify_daily_briefing",
-         "1" if form.get("tg_notify_daily_briefing") else "0")
+    err = save_subs_settings(
+        form, _settings(request),
+        extra_checkboxes=("p115_checkin_enabled", "re0_checkin_enabled"))
+    if err:
+        return _redirect_path("/tesee/subs/settings", err=err)
     return _redirect_path("/tesee/subs/settings", msg="订阅设置已保存")
 
 
@@ -3084,12 +2583,9 @@ async def settings_system_save(request: Request):
     scheduler_on = "1" if form.get("tesee_scheduler_enabled") else "0"
     sset(settings, "tesee_scheduler_enabled", scheduler_on)
     sset(settings, "scheduler_autostart", scheduler_on)
-    try:
-        numeric = getattr(logging, level)
-        logging.getLogger().setLevel(numeric)
-        logging.getLogger("mymedia").setLevel(numeric)
-    except Exception:
-        pass
+    from .logredact import apply_log_level
+
+    apply_log_level(level)
     return _redirect_anchor("system", msg="系统设置已保存（调度总开关重启后生效）")
 
 

@@ -42,6 +42,42 @@ SENSITIVE_HINTS = (
 
 MASK = "********"
 
+#: 内部心跳/运行状态键：由调度与轮询高频写入（TG 长轮询、暂存上云
+#: 每轮、自动扫描调度等），不是用户配置变更，不写 settings_audit
+#: （否则审计表日增数千行，淹没真正的配置变更）。只豁免审计，
+#: 值照常落库供面板展示。新增高频状态键时登记到这里。
+AUDIT_EXEMPT_KEYS = frozenset({
+    # TG 收链接机器人轮询/待确认状态
+    "tg_link_bot_last_poll_at",
+    "tg_link_bot_last_message_at",
+    "tg_link_bot_recent",
+    "tg_hdhaven_pending",
+    "tg_re0_pending",
+    # 下载暂存上云每轮状态
+    "staging_last_run_at",
+    "staging_last_result",
+    "staging_space_alert_active",
+    # 媒体库定时扫描调度状态
+    "media_auto_scan_next_at",
+    "media_auto_scan_last_at",
+    "media_auto_scan_last_result",
+    # 维护/备份/签到简报等每日状态
+    "maintenance_last_run",
+    "last_backup_at",
+    "backup_failure_alert_date",
+    "checkin_brief_sent_date",
+    "mp_subtitle_last_auto_date",
+    # 登录态探活/刷新状态
+    "p115_check_at",
+    "p115_check_ok",
+    "p115_login_at",
+    "guangya_token_expires_at",
+    "guangya_verified_at",
+    "jying_login_cooldown_until",
+    # TG 通知持久去重状态（订阅引擎按日/按候选去重）
+    "tg_notify_dedup_state",
+})
+
 # 全部默认值以字符串形式存放（settings 表 value 为 TEXT）。
 DEFAULT_SETTINGS: dict[str, str] = {
     "tmdb_api_key": "",
@@ -280,7 +316,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
         '{"/media/115open": "媒体", "/CloudNAS/115open": ""}'),
     "p115_min_interval_sec": "0.35",
     # ---- 下载暂存上云 ----
-    # 下载整理工具 整理目标改本地暂存目录，Tesee 监视暂存并秒传
+    # 外部整理工具把文件整理到本地暂存目录，Tesee 监视暂存并秒传
     # 到 115 sylink，核实落盘后删本地文件，随后归档链路照常。
     # staging_min_free_gb：暂存所在文件系统剩余空间低于此值
     # 时暂停上传并 TG 告警一次（恢复自动继续）。
@@ -500,8 +536,12 @@ class SettingsStore:
 
         覆盖面：所有经 set/set_secret/delete 的写入（含设置中心各分组保存、
         导入、回滚与内部调用）；_store 直写（session_secret 引导）不审计。
+        内部心跳/运行状态键（AUDIT_EXEMPT_KEYS）不审计，防审计表被
+        TG 轮询、暂存每轮状态等高频写入淹没。
         审计失败绝不阻断设置写入。
         """
+        if key in AUDIT_EXEMPT_KEYS:
+            return
         if old_effective == new_effective:
             return
         try:

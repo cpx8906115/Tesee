@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 from ...settings_util import SETTING_METHODS_SECRET_FIRST, await_maybe as _await_maybe, setting_value
+from ..engine.common import load_models as _load_models
 from ..errors import error_kind, make_error
 
 log = logging.getLogger(__name__)
@@ -110,15 +111,6 @@ def _parse_links(text: str, hrefs: list[str]) -> list:
 # ---------------------------------------------------------------------------
 # tg_state 读写（models 优先，SQL 兜底）
 # ---------------------------------------------------------------------------
-def _load_models():
-    try:
-        from .. import models  # type: ignore
-
-        return models
-    except Exception:
-        return None
-
-
 def tg_state_get(db: Any, key: str, default: Any = None) -> Any:
     models = _load_models()
     if models is not None:

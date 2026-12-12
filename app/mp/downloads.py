@@ -340,6 +340,11 @@ async def archive_download_files(
     return results
 
 
+#: qB 归档失败重试上限（failed/partial 累计达上限后停重试并告警一次；
+#: 设置 qb_archive_retry_max 可覆盖，0/负数视为用默认值）
+ARCHIVE_RETRY_MAX = 5
+
+
 async def run_archive_monitor(
     db: Any,
     settings: Any,
@@ -353,7 +358,11 @@ async def run_archive_monitor(
     if not sget_bool(settings, "qb_archive_enabled", False):
         return {"skipped": True, "reason": "qb_archive_enabled 未开启"}
     torrents = await qb.list_torrents(category=TESEE_CATEGORY)
-    summary: dict[str, Any] = {"checked": len(torrents), "archived": 0, "failed": 0, "details": []}
+    retry_max = sget_int(settings, "qb_archive_retry_max", ARCHIVE_RETRY_MAX)
+    if retry_max <= 0:
+        retry_max = ARCHIVE_RETRY_MAX
+    summary: dict[str, Any] = {"checked": len(torrents), "archived": 0, "failed": 0,
+                               "skipped_retry_cap": 0, "details": []}
     for torrent in torrents:
         if not torrent.get("completed"):
             continue
@@ -361,6 +370,11 @@ async def run_archive_monitor(
         existing = models.get_download_archive_log(db, torrent_hash)
         if existing and existing.get("status") == "archived":
             continue
+        prev_attempts = int((existing or {}).get("attempts") or 0)
+        if existing and existing.get("status") in ("failed", "partial") \
+                and prev_attempts >= retry_max:
+            summary["skipped_retry_cap"] += 1
+            continue  # 已达重试上限：停重试（达上限时已告警一次）
         if existing and existing.get("status") in ("failed", "partial"):
             # 失败节流：1 小时内不重试，避免每轮重复识别刷历史
             from datetime import datetime, timezone
@@ -372,6 +386,20 @@ async def run_archive_monitor(
                 age = 3601
             if age < 3600:
                 continue
+        async def _record(status: str, detail: str) -> None:
+            attempts = prev_attempts + 1 if status in ("failed", "partial") else 0
+            models.upsert_download_archive_log(
+                db, torrent_hash, name=torrent.get("name", ""),
+                category=TESEE_CATEGORY, content_path=content_path,
+                status=status, detail=detail, attempts=attempts,
+            )
+            if attempts >= retry_max and prev_attempts < retry_max:
+                await tg_notify(
+                    settings, "download",
+                    f"⚠️ qB 归档重试已达上限（{attempts}/{retry_max}），停止重试："
+                    f"《{torrent.get('name', '')}》\n{detail[:300]}",
+                )
+
         content_path = torrent.get("content_path") or (
             f"{torrent.get('save_path')}/{torrent.get('name')}"
             if torrent.get("save_path") else ""
@@ -381,20 +409,12 @@ async def run_archive_monitor(
                 and truthy(task.get("dry_run"), default=True):
             continue  # 任务仍是演练模式：不重复预演；切实跑后下一轮自动归档
         if task is None:
-            models.upsert_download_archive_log(
-                db, torrent_hash, name=torrent.get("name", ""),
-                category=TESEE_CATEGORY, content_path=content_path,
-                status="failed", detail="未找到可用归档任务，请先在任务页创建归档任务",
-            )
+            await _record("failed", "未找到可用归档任务，请先在任务页创建归档任务")
             summary["failed"] += 1
             continue
         files = collect_video_files(content_path)
         if not files:
-            models.upsert_download_archive_log(
-                db, torrent_hash, name=torrent.get("name", ""),
-                category=TESEE_CATEGORY, content_path=content_path,
-                status="failed", detail="下载路径下未找到视频文件",
-            )
+            await _record("failed", "下载路径下未找到视频文件")
             summary["failed"] += 1
             continue
         results = await archive_download_files(
@@ -414,11 +434,7 @@ async def run_archive_monitor(
             f"{r['file_name']}: {r['status']}"
             + (f"（{r['error']}）" if r.get("error") else "")
             for r in results)
-        models.upsert_download_archive_log(
-            db, torrent_hash, name=torrent.get("name", ""),
-            category=TESEE_CATEGORY, content_path=content_path,
-            status=status, detail=detail,
-        )
+        await _record(status, detail)
         summary["details"].append({"hash": torrent_hash, "status": status, "files": len(files)})
         if status in ("archived", "partial", "dry_run"):
             summary["archived"] += 1

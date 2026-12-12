@@ -1,5 +1,5 @@
-<section class="card settings-section" id="staging" data-search="下载暂存上云 staging 下载整理工具 整理 sylink 秒传">
-  <h2>下载暂存上云（下载整理工具 整理 → 115）</h2>
+<section class="card settings-section" id="staging" data-search="下载暂存上云 staging 整理 sylink 秒传">
+  <h2>下载暂存上云（本地暂存 → 115）</h2>
   <p class="muted small">状态：{% if staging.enabled %}已开启{% else %}已关闭{% endif %} · 暂存目录 <code>{{ staging.dir }}</code>{% if not staging.dir_exists %}（尚不存在，首轮扫描自动创建）{% endif %}{% if staging.free_gb is not none %} · 剩余 {{ "%.1f"|format(staging.free_gb) }}GB{% endif %}{% if staging.space_alert %} · <span class="flash-err">空间告警中，上传暂停</span>{% endif %} · 待处理 {{ staging.pending_count }} · 失败 {{ staging.failed_count }}{% if staging.last_run_at %} · 上次扫描 {{ staging.last_run_at }}（{{ staging.last_result }}）{% endif %}</p>
 
   <form method="post" action="/settings/staging/save" class="form">
@@ -7,7 +7,7 @@
       <label class="check" data-search="staging_enabled 开关"><input type="checkbox" name="staging_enabled" value="1" {% if staging.enabled %}checked{% endif %}> 启用暂存上云</label>
       <label data-search="staging_dir 暂存目录">暂存目录（容器内路径）
         <input name="staging_dir" value="{{ staging.dir }}">
-        <span class="hint">须同时挂进 下载整理工具 容器（其整理目标）与 Tesee 容器。默认 /data/staging（宿主机 /vol1/1000/docker/tesee/data/staging）。</span>
+        <span class="hint">外部整理工具把文件整理到此目录，Tesee 监视并秒传上云；该目录须同时挂进整理工具与 Tesee 容器。默认 /data/staging。</span>
       </label>
       <label data-search="staging_target_dir 115 目标目录 sylink">115 目标目录
         <input name="staging_target_dir" value="{{ staging.target_dir }}">

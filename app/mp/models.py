@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS mp_download_archive_log (
     content_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL DEFAULT '',
     updated TEXT NOT NULL DEFAULT ''
 );
@@ -110,6 +111,16 @@ def ensure_tables(db: Any) -> None:
             stmt = stmt.strip()
             if stmt:
                 db.execute(stmt)
+    # 存量库迁移：mp_download_archive_log.attempts（归档重试计数）
+    try:
+        cols = {r["name"] for r in db.query_all(
+            "PRAGMA table_info(mp_download_archive_log)")}
+        if cols and "attempts" not in cols:
+            db.execute(
+                "ALTER TABLE mp_download_archive_log "
+                "ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
     try:
         db._mp_tables_ensured = True
     except Exception:
@@ -343,6 +354,7 @@ def upsert_download_archive_log(
     content_path: str = "",
     status: str = "",
     detail: str = "",
+    attempts: int | None = None,
 ) -> int:
     ensure_tables(db)
     existing = get_download_archive_log(db, torrent_hash)
@@ -350,9 +362,10 @@ def upsert_download_archive_log(
     if existing:
         db.execute(
             "UPDATE mp_download_archive_log SET name=?, category=?, content_path=?, "
-            "status=?, detail=?, updated=? WHERE hash=?",
-            (name, category, content_path, status, str(detail or "")[:1000], now,
-             str(torrent_hash)),
+            "status=?, detail=?, attempts=?, updated=? WHERE hash=?",
+            (name, category, content_path, status, str(detail or "")[:1000],
+             int(existing.get("attempts") or 0) if attempts is None else int(attempts),
+             now, str(torrent_hash)),
         )
         return int(existing["id"])
     return db.insert(
@@ -364,6 +377,7 @@ def upsert_download_archive_log(
             "content_path": content_path,
             "status": status,
             "detail": str(detail or "")[:1000],
+            "attempts": 0 if attempts is None else int(attempts),
             "created": now,
             "updated": now,
         },

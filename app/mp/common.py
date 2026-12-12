@@ -6,6 +6,12 @@ from typing import Any
 from ..settings_util import TRUTHY_OK_Y, is_set, normalize_title, sget, sget_bool, sget_float
 from ..settings_util import sget_int, sget_secret, sset as _sset_util, sset_secret, to_int, truthy as _truthy_util
 
+# 转出供 mp/pt 子包统一从 .common 导入
+__all__ = [
+    "is_set", "normalize_title", "sget", "sget_bool", "sget_float", "sget_int",
+    "sget_secret", "sset", "sset_secret", "to_int", "truthy",
+]
+
 
 def sset(settings: Any, key: str, value: Any) -> None:
     _sset_util(settings, key, value, dict_mode="str")
