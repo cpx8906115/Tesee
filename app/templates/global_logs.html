@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% block title %}全局日志 · Tesee{% endblock %}
+{% block content %}
+<h1 class="page-title">全局日志</h1>
+
+<div class="btn-row" style="margin-bottom:12px">
+  {% for key, label in categories %}
+  <a class="btn btn-sm{% if category == key %} btn-primary{% endif %}" href="/logs{% if key %}?category={{ key }}{% endif %}">{{ label }}</a>
+  {% endfor %}
+</div>
+
+<div class="card">
+  <form method="get" action="/logs" class="form">
+    <input type="hidden" name="category" value="{{ category }}">
+    <div class="form-grid">
+      <label>级别
+        <select name="level">
+          <option value="">全部</option>
+          {% for lv in ["INFO", "WARNING", "ERROR", "DEBUG"] %}<option value="{{ lv }}" {% if level == lv %}selected{% endif %}>{{ lv }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>关键词
+        <input type="search" name="q" value="{{ q }}" placeholder="搜索消息或来源">
+      </label>
+    </div>
+    <div class="btn-row"><button class="btn" type="submit">筛选</button><span class="muted">共 {{ total }} 条</span></div>
+  </form>
+  {% if app_total %}
+  <form method="post" action="/logs/clear" data-confirm="确定清空全部 {{ app_total }} 条应用日志？只清应用日志，归档/签到/播放等业务记录不清，删除后无法恢复。">
+    <div class="btn-row"><button class="btn btn-danger" type="submit">一键清理应用日志（{{ app_total }} 条）</button></div>
+  </form>
+  {% endif %}
+  {% if logs %}
+  <div class="log-list">
+    {% for l in logs %}
+    <article class="log-row">
+      <div class="record-meta">
+        <span class="meta-item">{{ l.ts|ts_short }}</span>
+        <span class="pill pill-{{ l.badge }}">{{ l.level }}</span>
+        <span class="pill pill-muted">{{ l.category_label }}</span>
+        {% if l.source %}<span class="meta-item">{{ l.source }}</span>{% endif %}
+      </div>
+      <div class="record-sub">{{ l.message }}</div>
+    </article>
+    {% endfor %}
+  </div>
+  {% set pager_base = "/logs" %}
+  {% include "_pager.html" %}
+  {% else %}
+  {{ empty_state("暂无日志", "各子系统的日志与记录会聚合显示在这里。", icon="list", small=true) }}
+  {% endif %}
+</div>
+{% endblock %}

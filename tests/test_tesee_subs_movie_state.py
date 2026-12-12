@@ -220,7 +220,7 @@ def test_tesee_pages_use_compact_record_cards():
     templates = ROOT / "app" / "templates"
     for name in ("tesee_subs.html", "tesee_sub_detail.html", "tesee_unlocks.html",
                  "tesee_transfers.html", "tesee_checkins.html", "tesee_radar.html",
-                 "tesee_logs.html"):
+                 "global_logs.html"):
         text = (templates / name).read_text(encoding="utf-8")
         assert "<table" not in text, f"{name} 仍用表格转卡片"
         assert ("record-card" in text or "log-row" in text) and "pill pill-" in text, name

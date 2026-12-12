@@ -14,7 +14,7 @@
       <label data-search="qb_download_dir 下载目录">下载目录<input name="qb_download_dir" value="{{ qb_download_dir }}" placeholder="留空用 qB 默认目录"></label>
       <label data-search="qb_poll_interval_sec 监控间隔（秒）">监控间隔（秒）<input name="qb_poll_interval_sec" type="number" min="30" value="{{ qb_poll_interval_sec }}"></label>
     </div>
-    <label class="check" data-search="qb_archive_enabled 下载完成自动归档（tesee 分类任务完成后送入归档管线）"><input type="checkbox" name="qb_archive_enabled" value="1" {% if qb_archive_enabled %}checked{% endif %}> 下载完成自动归档（tesee 分类任务完成后送入归档管线）</label>
+    <label class="check" data-search="qb_archive_enabled 下载完成自动归档（先上云 115 再归档，tesee 分类任务完成后秒传到 115 媒体目录并生成 STRM；上云失败保留本地归档待重试，qB 原件保留做种）"><input type="checkbox" name="qb_archive_enabled" value="1" {% if qb_archive_enabled %}checked{% endif %}> 下载完成自动归档（先上云 115 再归档；上云失败保留本地待重试，qB 原件保留做种）</label>
     <label data-search="qb_archive_task_id 归档任务（分类） 自动选择（下载目录匹配的任务，否则第一个启用任务） （ ）">归档任务（分类）
       <select name="qb_archive_task_id">
         <option value="0" {% if qb_archive_task_id == 0 %}selected{% endif %}>自动选择（下载目录匹配的任务，否则第一个启用任务）</option>

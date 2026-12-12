@@ -6562,6 +6562,9 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     # 最后添加即最外层，压缩全部响应；小于 500 字节不压缩。
     app.add_middleware(GZipMiddleware, minimum_size=500)
     app.include_router(router)
+    from .global_logs import router as _global_logs_router
+
+    app.include_router(_global_logs_router)
     # 授权：激活页 /license 与 /api/license/status
     from .license import router as _license_router
 

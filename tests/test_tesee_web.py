@@ -643,14 +643,15 @@ def test_logs_clear_one_click(app, client):
     db = app.state.db
     for i in range(3):
         models.add_log(db, "INFO", "test", f"日志 {i}")
-    page = client.get("/tesee/logs")
+    page = client.get("/logs")
     assert page.status_code == 200
     assert "一键清理" in page.text
-    assert "共 3 条" in page.text
-    resp = client.post("/tesee/logs/clear", follow_redirects=False)
+    assert "一键清理应用日志（3 条）" in page.text
+    assert "全局日志" in page.text
+    resp = client.post("/logs/clear", follow_redirects=False)
     assert resp.status_code == 303
     assert models.count_logs(db) == 0
-    page = client.get("/tesee/logs")
+    page = client.get("/logs?category=app")
     assert "暂无日志" in page.text
     assert "一键清理" not in page.text
 
@@ -660,7 +661,7 @@ def test_logs_clear_requires_login(app, client):
     db = app.state.db
     models.add_log(db, "INFO", "test", "不应被未登录清理")
     fresh = TestClient(app)
-    resp = fresh.post("/tesee/logs/clear", follow_redirects=False)
+    resp = fresh.post("/logs/clear", follow_redirects=False)
     assert resp.status_code == 303
     assert resp.headers["location"].startswith("/login")
     assert models.count_logs(db) == 1

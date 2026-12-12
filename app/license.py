@@ -627,7 +627,7 @@ ALWAYS_ALLOW_PREFIXES: tuple[str, ...] = (
     "/static/", "/healthz", "/login", "/logout", "/setup", "/favicon.ico",
     "/sw.js", "/license", "/api/license", "/settings", "/api/status",
     "/api/system-status", "/api/perf-summary", "/api/search", "/api/prefs",
-    "/accounts", "/tesee/accounts", "/tesee/settings", "/tesee/logs",
+    "/accounts", "/tesee/accounts", "/tesee/settings", "/logs",
     "/mp/settings", "/playback/settings", "/playback/records",
     "/playback/cache", "/p115", "/oauth/",
 )

@@ -50,7 +50,7 @@
   ("/pt/subs", "PT", "订阅"),
   ("/tesee/transfers", "追更", "记录"),
   ("/tesee/unlocks", "记录", "解锁记录"),
-  ("/tesee/logs", "记录", "日志"),
+  ("/logs", "工具", "全局日志"),
   ("/tesee/checkins", "追更", "签到"),
   ("/tesee/accounts", "设置", "网盘账号"),
   ("/tesee/settings", "订阅", "追更设置"),
@@ -104,7 +104,7 @@
       <a href="/tesee/subs" title="订阅" class="{% if current_path.startswith('/tesee/subs') or current_path.startswith('/tesee/rules') or current_path.startswith('/tesee/radar') or current_path.startswith('/mp/library-scan') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 16H6c1.5-1.8 2-3.5 2-6a4 4 0 0 1 8 0c0 2.5.5 4.2 2 6z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg></span><span class="nav-label">订阅</span></a>
       <a href="/pt/search" title="PT" class="{% if current_path.startswith('/pt/') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M6 10l6 6 6-6M4 21h16"/></svg></span><span class="nav-label">PT</span></a>
       <a href="/tesee/checkins" title="签到" class="{% if current_path.startswith('/tesee/checkins') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4M9 16l2 2 4-4"/></svg></span><span class="nav-label">签到</span></a>
-      <a href="/tesee/transfers" title="记录" class="{% if current_path.startswith('/tesee/transfers') or current_path.startswith('/tesee/unlocks') or current_path.startswith('/tesee/logs') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg></span><span class="nav-label">记录</span></a>
+      <a href="/tesee/transfers" title="记录" class="{% if current_path.startswith('/tesee/transfers') or current_path.startswith('/tesee/unlocks') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h13M14 4l4 4-4 4M20 16H7M10 12l-4 4 4 4"/></svg></span><span class="nav-label">记录</span></a>
       </div>
       </div>
       <div class="nav-group-block" data-nav-group="archive">
@@ -131,6 +131,7 @@
       <a href="/sync" title="STRM 同步" class="{% if current_path.startswith('/sync') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.7M4 12a8 8 0 0 1 13.7-5.7"/><path d="M18 3v4h-4M6 21v-4h4"/></svg></span><span class="nav-label">STRM 同步</span></a>
       <a href="/rapid" title="115 秒传" class="{% if current_path.startswith('/rapid') or current_path.startswith('/p115') or current_path.startswith('/clean') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span><span class="nav-label">115 秒传</span></a>
       <a href="/mp/assistant" title="助手" class="{% if current_path.startswith('/mp/assistant') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"/></svg></span><span class="nav-label">助手</span></a>
+      <a href="/logs" title="全局日志" class="{% if current_path.startswith('/logs') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h6M9 16h6"/></svg></span><span class="nav-label">全局日志</span></a>
       </div>
       </div>
       <a href="/settings" title="设置" class="nav-standalone{% if current_path == '/settings' %} active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg></span><span class="nav-label">设置</span>{{ dot("drives", "网盘账号") }}</a>

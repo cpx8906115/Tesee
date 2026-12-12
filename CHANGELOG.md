@@ -8,6 +8,33 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.2] - 2026-12-12
+
+### Changed / 优化
+
+- **Global logs.** The follow-up log page was replaced by a global
+  log (Tools → Global Logs) aggregating application, follow-up,
+  archive, download, check-in, PT, rapid-sync, subtitle, playback
+  and system records in one time-ordered list with category, level
+  and keyword filters. The old URL redirects to the new page;
+  one-click clearing still only clears application logs.
+- **全局日志。** 追更日志页改为全局日志（工具 → 全局日志），
+  聚合应用、追更、归档、下载、签到、PT、秒传同步、字幕、
+  播放与系统记录，统一时间倒序，支持分类/级别/关键词筛选；
+  旧地址自动跳转，一键清理仍只清应用日志。
+- **Download archive uploads first.** Completed qBittorrent
+  downloads are now rapid-uploaded to 115 and verified before the
+  cloud STRM is written, so no local archive copy is kept; the qB
+  source stays for seeding, and upload failures fall back to a
+  local archive with automatic retry.
+- **下载先上云再归档。** qB 下载完成后先秒传上云 115 并核实
+  落盘，再写云端 STRM 入库，不再保留本地归档副本；qB 原件
+  保留做种，上云失败回退本地归档并自动重试。
+
+- **Check-in brief once a day.** The daily check-in brief is sent
+  at most once per day; restarts no longer re-send it.
+- **签到简报每天只发一次，重启不重复。**
+
 ## [1.8.1] - 2026-12-12
 
 ### Changed / 优化
@@ -270,7 +297,7 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 - License activation (client side): Tesee now requires a license key
   verified online by the license server (default
-  `the official license server`, overridable via `TESEE_LICENSE_SERVER`).
+  `https://license.899215.xyz`, overridable via `TESEE_LICENSE_SERVER`).
   Activation binds a machine fingerprint (persisted UUID plus hostname
   and machine-id hash); the server issues an Ed25519-signed token that
   Tesee verifies locally and re-verifies daily. Core features (archive
@@ -285,7 +312,7 @@ Tesee 的重要变更记录于此文件。格式遵循
   License section in Settings. License state changes can notify via
   Telegram (new "license" event toggle).
   新增授权激活（客户端）：Tesee 核心功能需授权 key 联网验证后使用
-  （默认官方授权服务器，可用环境变量
+  （默认授权服务器 https://license.899215.xyz，可用环境变量
   TESEE_LICENSE_SERVER 覆盖）。激活绑定机器指纹（持久化 UUID +
   hostname 与 machine-id 哈希），服务器签发 Ed25519 签名令牌，本地
   验签、每日复验；归档与 STRM 同步、订阅追更、播放反代、115 秒传、
@@ -427,7 +454,7 @@ Tesee 的重要变更记录于此文件。格式遵循
   sidebar, live status bar, and a dashboard with one system card, business
   metrics, and a merged activity timeline.
   **统一媒体控制台（第一轮）**：归档（监控 → 识别 → 改名并生成 STRM → Emby 刷新
-  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（积分资源站/聚影轮询、解锁转存
+  与 Telegram 推送）、STRM 同步、115 秒传、订阅追更（栖影/聚影轮询、解锁转存
   审计、频道雷达、每日签到）与 Emby 播放反代（网盘直链 302）合并为单一应用，
   带侧边栏、实时状态栏，以及系统单卡 + 业务指标 + 合并活动时间线的仪表盘。
 - **Performance & settings round (round 2)**: status API ETag/304 caching,

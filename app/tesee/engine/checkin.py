@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from ...settings_util import await_maybe as _await_maybe, get_field as _g, setting_value as _setting
+from ...settings_util import await_maybe as _await_maybe, get_field as _g, setting_value as _setting, sset as _sset
 
 log = logging.getLogger(__name__)
 
@@ -92,9 +92,10 @@ class CheckinEngine:
             self.clients[str(key)] = client
         self.notify = notify
 
-    async def _notify(self, text: str):
+    async def _notify(self, text: str) -> bool:
+        """发送 TG 简报；返回是否真的发出（开关关/未配置/失败均为 False）。"""
         if self.notify is None:
-            return
+            return False
         # 签到事件开关（未单独设置时回落 tg_notify_enabled 总开关）
         try:
             from ...notify import tg_event_enabled
@@ -104,11 +105,13 @@ class CheckinEngine:
             raw = _setting(self.settings, "tg_notify_enabled", "")
             enabled = str(raw).strip().lower() not in ("0", "false", "no", "off")
         if not enabled:
-            return
+            return False
         try:
             await _await_maybe(self.notify(text))
+            return True
         except Exception:
             log.exception("签到通知发送失败")
+            return False
 
     def _client(self, name: str) -> Any:
         return self.clients.get(name)
@@ -344,5 +347,16 @@ class CheckinEngine:
             else:
                 lines.append(f"· {label}：❌ {r.get('message') or '签到失败'}")
         text = "\n".join(lines)
-        await self._notify(text)
-        return {**results, "text": text}
+        # 简报每天只发一次：持久化标记 checkin_brief_sent_date，
+        # 发送成功才标记。调度启动补跑/定时触发（force=False）当日
+        # 已发过则不再发——容器多次重建时补跑只查签到状态、
+        # 不再重复刷「今日已签到」简报。手动触发（force=True，
+        # TG 命令/面板立即执行）是用户当场要求，照常发送并刷新标记。
+        brief_sent = False
+        already_sent = str(_setting(self.settings, "checkin_brief_sent_date", "") or "") == _today()
+        if force or not already_sent:
+            brief_sent = await self._notify(text)
+            if brief_sent:
+                _sset(self.settings, "checkin_brief_sent_date", _today(),
+                      on_error="log")
+        return {**results, "text": text, "brief_sent": brief_sent}

@@ -56,7 +56,7 @@ def test_sidebar_five_groups_and_items(client):
     assert _group_labels(sidebar, "archive") == [
         "归档任务", "历史", "下载", "字幕补全", "识别测试"]
     assert _group_labels(sidebar, "playback") == ["播放记录", "直链缓存", "媒体服务端"]
-    assert _group_labels(sidebar, "tools") == ["STRM 同步", "115 秒传", "助手"]
+    assert _group_labels(sidebar, "tools") == ["STRM 同步", "115 秒传", "助手", "全局日志"]
     # 设置为顶层独立条目：无组头/折叠，位于工具组之后
     assert 'data-nav-group="settings"' not in sidebar
     assert 'id="nav-items-settings"' not in sidebar
@@ -120,7 +120,7 @@ def test_function_tabs_kept(client):
     for label in ("搜索", "订阅", "站点设置"):
         assert f">{label}</a>" in page.text
     page = client.get("/tesee/transfers")
-    for label in ("转存", "解锁记录", "日志"):
+    for label in ("转存", "解锁记录"):
         assert f">{label}</a>" in page.text
 
 

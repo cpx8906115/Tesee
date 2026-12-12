@@ -203,6 +203,120 @@ async def test_archive_monitor_dry_run_then_real(env, tmp_path):
     assert models.get_download_archive_log(db, "h-dry")["status"] == "archived"
 
 
+class _FakeP115:
+    """内存版 115：ensure_dir_path/list_dir/upload_file。"""
+
+    def __init__(self, fail_upload=False):
+        self.dirs = {}  # api path -> cid
+        self.files = {}  # cid -> list[entry]
+        self.uploads = []
+        self.fail_upload = fail_upload
+
+    async def ensure_dir_path(self, path):
+        cid = self.dirs.setdefault(path, f"cid-{len(self.dirs)}")
+        self.files.setdefault(cid, [])
+        return cid
+
+    async def list_dir(self, cid):
+        return list(self.files.get(cid, []))
+
+    async def upload_file(self, path, pid, filename=None):
+        if self.fail_upload:
+            raise RuntimeError("115 上传失败（模拟）")
+        from types import SimpleNamespace
+
+        name = filename or Path(path).name
+        size = Path(path).stat().st_size
+        self.uploads.append((path, pid, name))
+        self.files.setdefault(pid, []).append(SimpleNamespace(
+            id=f"f-{len(self.uploads)}", name=name, size=size,
+            is_dir=False))
+        return {"mode": "rapid", "pickcode": "pc", "sha1": "", "size": size}
+
+
+def _cloud_env(env, tmp_path):
+    db, settings = env
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir()
+    media_file = download_dir / "Test.Movie.2024.1080p.mkv"
+    media_file.write_bytes(b"video-content")
+    prefix = tmp_path / "115open"
+    create_task(db, name="115open", watch_dir=str(prefix / "sylink"),
+                target_root=str(prefix / "媒体"),
+                strm_root=str(tmp_path / "strm"),
+                enabled=1, dry_run=0, use_ai=0)
+    settings.set("qb_archive_enabled", "1")
+    settings.set("media_p115_mount_prefix", str(prefix))
+    qb = FakeQB(torrents=[make_torrent(
+        "h-cloud", name="Test.Movie.2024", category="tesee",
+        progress=1.0, content_path=str(media_file))])
+    return db, settings, qb, media_file, prefix
+
+
+async def test_archive_monitor_cloud_first(env, tmp_path):
+    """115 任务先上云：云端落盘+STRM，无本地归档副本，原件保留。"""
+    db, settings, qb, media_file, prefix = _cloud_env(env, tmp_path)
+    fake = _FakeP115()
+    summary = await run_archive_monitor(
+        db, settings, qb, tmdb_factory=lambda: _FakeCoreTMDB(),
+        p115_factory=lambda: fake)
+    assert summary["archived"] == 1, summary
+    assert len(fake.uploads) == 1
+    assert fake.uploads[0][2] == "测试电影(2024).mkv"
+    # 无本地归档副本，qB 原件保留做种
+    assert not list((prefix / "媒体").rglob("*.mkv"))
+    assert media_file.exists()
+    strms = list((tmp_path / "strm").rglob("*.strm"))
+    assert len(strms) == 1
+    assert strms[0].read_text(encoding="utf-8").endswith(
+        "媒体/电影/测试电影 (2024) {tmdb-4242}/测试电影(2024).mkv")
+    assert models.get_download_archive_log(db, "h-cloud")["status"] == "archived"
+
+
+async def test_archive_monitor_cloud_fail_fallback_retry(env, tmp_path):
+    """上云失败回退本地归档记 failed；重试成功后删本地副本。"""
+    db, settings, qb, media_file, prefix = _cloud_env(env, tmp_path)
+    fake = _FakeP115(fail_upload=True)
+    summary = await run_archive_monitor(
+        db, settings, qb, tmdb_factory=lambda: _FakeCoreTMDB(),
+        p115_factory=lambda: fake)
+    assert summary["failed"] == 1, summary
+    log = models.get_download_archive_log(db, "h-cloud")
+    assert log["status"] == "failed" and "上云失败" in log["detail"]
+    # 本地副本保留、原件保留
+    local_copies = list((prefix / "媒体").rglob("*.mkv"))
+    assert len(local_copies) == 1 and media_file.exists()
+    # 绕过 1 小时节流后重试，上云恢复
+    db.execute(
+        "UPDATE mp_download_archive_log SET updated='2000-01-01T00:00:00+00:00'")
+    fake.fail_upload = False
+    summary2 = await run_archive_monitor(
+        db, settings, qb, tmdb_factory=lambda: _FakeCoreTMDB(),
+        p115_factory=lambda: fake)
+    assert summary2["archived"] == 1, summary2
+    assert len(fake.uploads) == 1
+    assert not list((prefix / "媒体").rglob("*.mkv"))  # 本地副本已删
+    assert media_file.exists()  # qB 原件仍保留
+    assert models.get_download_archive_log(db, "h-cloud")["status"] == "archived"
+
+
+async def test_archive_monitor_cloud_conflict(env, tmp_path):
+    """云端已有同名不同大小：skipped_conflict，不覆盖不上云。"""
+    db, settings, qb, media_file, prefix = _cloud_env(env, tmp_path)
+    fake = _FakeP115()
+    from types import SimpleNamespace
+
+    cid = await fake.ensure_dir_path(
+        "媒体/电影/测试电影 (2024) {tmdb-4242}")
+    fake.files[cid].append(SimpleNamespace(
+        id="old", name="测试电影(2024).mkv", size=999, is_dir=False))
+    summary = await run_archive_monitor(
+        db, settings, qb, tmdb_factory=lambda: _FakeCoreTMDB(),
+        p115_factory=lambda: fake)
+    assert fake.uploads == []
+    assert models.get_download_archive_log(db, "h-cloud")["status"] == "failed"
+
+
 async def test_archive_monitor_disabled(env):
     db, settings = env
     qb = FakeQB(torrents=[make_torrent("h1")])

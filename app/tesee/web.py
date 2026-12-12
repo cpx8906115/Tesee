@@ -1627,27 +1627,6 @@ async def job_run(request: Request, name: str):
     return _redirect(JOB_PAGES[name], msg=msg)
 
 
-@router.get("/logs")
-async def logs_page(request: Request):
-    level = (request.query_params.get("level") or "").upper()
-    db = _db(request)
-    rows = []
-    for log in models.list_logs(db, limit=200, level=level or None):
-        d = log.to_dict()
-        d["badge"] = {"ERROR": "err", "WARNING": "warn", "INFO": "muted", "DEBUG": "muted"}.get(
-            str(d.get("level") or "").upper(), "muted")
-        rows.append(d)
-    return _render(request, "tesee_logs.html", logs=rows, level=level,
-                   total=models.count_logs(db))
-
-
-@router.post("/logs/clear")
-async def logs_clear(request: Request):
-    """一键清理：清空日志页展示的全部应用日志（tesee_app_logs）。"""
-    deleted = models.clear_logs(_db(request))
-    return _redirect("/tesee/logs", msg=f"已清理 {deleted} 条日志")
-
-
 # ---------------------------------------------------------------------------
 # 账号绑定
 # ---------------------------------------------------------------------------

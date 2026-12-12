@@ -53,7 +53,7 @@ def test_sidebar_tesee_group_has_four_items(client):
 def test_old_routes_still_200(client):
     for path in ("/tesee/subs", "/tesee/rules", "/tesee/radar", "/mp/library-scan",
                  "/pt/search", "/pt/subs", "/tesee/transfers", "/tesee/unlocks",
-                 "/tesee/logs", "/tesee/checkins"):
+                 "/logs", "/tesee/checkins"):
         resp = client.get(path)
         assert resp.status_code == 200, path
 
@@ -67,7 +67,7 @@ def test_old_routes_still_200(client):
     ("/pt/subs", "/pt/subs"),
     ("/tesee/transfers", "/tesee/transfers"),
     ("/tesee/unlocks", "/tesee/unlocks"),
-    ("/tesee/logs", "/tesee/logs"),
+    
 ])
 def test_tab_highlight(client, path, href):
     page = client.get(path)
@@ -90,17 +90,20 @@ def test_pt_tabs_present(client):
 
 def test_records_tabs_present(client):
     page = client.get("/tesee/transfers")
-    for label in ("转存", "解锁记录", "日志"):
+    for label in ("转存", "解锁记录"):
         assert f">{label}</a>" in page.text
+    assert ">日志</a>" not in page.text
 
 
 def test_crumbs_reflect_merged_structure(client):
     page = client.get("/tesee/rules")
     assert '<span class="crumb-group">订阅</span>' in page.text
     assert '<span class="crumb-current">规则</span>' in page.text
-    page = client.get("/tesee/logs")
-    assert '<span class="crumb-group">记录</span>' in page.text
-    assert '<span class="crumb-current">日志</span>' in page.text
+    page = client.get("/logs")
+    assert '<span class="crumb-group">工具</span>' in page.text
+    assert '<span class="crumb-current">全局日志</span>' in page.text
+    resp = client.get("/tesee/logs", follow_redirects=False)
+    assert resp.status_code == 303 and resp.headers["location"] == "/logs"
     page = client.get("/pt/subs")
     assert '<span class="crumb-group">PT</span>' in page.text
 
