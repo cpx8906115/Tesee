@@ -23,6 +23,10 @@ from ...settings_util import (SETTING_METHODS_SECRET_LAST, await_maybe as _await
                              get_field as _g, setting_bool, setting_int, setting_int_any)
 from ...settings_util import setting_raw, setting_value
 from ..errors import error_kind, make_error
+from .common import link_url as _link_url, load_models as _load_models
+from .common import parse_links as _parse_links  # noqa: F401  (保留名字兼容)
+from .common import today_start_epoch as _today_start_epoch
+from .common import ts_epoch as _ts_epoch
 
 log = logging.getLogger(__name__)
 
@@ -145,15 +149,6 @@ def _setting_bool(settings: Any, key: str, default: bool = True) -> bool:
     return setting_bool(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
-def _load_models():
-    try:
-        from .. import models  # type: ignore
-
-        return models
-    except Exception:
-        return None
-
-
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -177,36 +172,6 @@ def retry_backoff_seconds(retry_count: int, base_sec: int = 60, cap_sec: int = 3
     base = max(1, int(base_sec or 60))
     cap = max(base, int(cap_sec or 3600))
     return min(cap, base * (2 ** max(0, int(retry_count or 0))))
-
-
-def _ts_epoch(ts: Any) -> float:
-    if isinstance(ts, (int, float)):
-        return float(ts)
-    if isinstance(ts, str):
-        s = ts.strip()
-        if not s:
-            return 0.0
-        try:
-            return float(s)
-        except ValueError:
-            pass
-        try:
-            return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            pass
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(s[:19], fmt).timestamp()
-            except ValueError:
-                continue
-    return 0.0
-
-
-def _today_start_epoch() -> float:
-    # 全库时间格式为 UTC ISO（db.now_iso），「今日」按 UTC 日界对齐
-    from datetime import timezone
-
-    return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 def _make_result(
@@ -249,12 +214,6 @@ def _result_message(result: Any, default: str = "") -> str:
     return str(msg) if msg else default
 
 
-def _link_url(link: Any) -> str:
-    if isinstance(link, str):
-        return link
-    return str(_g(link, "url", "href", "link", "share_url", "raw", default="") or "")
-
-
 def _link_pan(link: Any) -> str:
     return normalize_pan(_g(link, "pan", "pan_type", "type", default="") or "")
 
@@ -289,18 +248,6 @@ def _normalize_link(link: Any) -> Any:
             code=_link_code(link), password=_link_code(link), raw=_link_url(link),
         )
     return link
-
-
-def _parse_links(text: str, hrefs: list[str] | None = None) -> list:
-    try:
-        return list(parse_share_links(text, hrefs or []) or [])  # type: ignore[arg-type]
-    except TypeError:
-        try:
-            return list(parse_share_links(text) or [])  # type: ignore[arg-type]
-        except Exception:
-            return []
-    except Exception:
-        return []
 
 
 # ---------------------------------------------------------------------------

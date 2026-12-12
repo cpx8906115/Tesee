@@ -17,8 +17,13 @@ from typing import Any
 from ...settings_util import (SETTING_METHODS_SECRET_LAST, await_maybe as _await_maybe,
                              get_field as _g, setting_bool, setting_int, setting_int_any)
 from ...settings_util import setting_raw, setting_value
+from ...settings_util import sset as _sset_util
 from ...settings_util import TRUTHY_CN_NO_Y, truthy
 from ..errors import make_error as make_client_error
+from .common import link_url as _link_url, load_models as _load_models
+from .common import parse_links as _parse_links, res_rank
+from .common import today_start_epoch as _today_start_epoch
+from .common import ts_epoch as _ts_epoch
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +92,7 @@ except Exception:  # pragma: no cover
 try:
     from .links import parse_share_links  # type: ignore
 except Exception:  # pragma: no cover
-    from ..clients.radar import parse_share_links  # type: ignore
+    from ..clients.radar import parse_share_links  # type: ignore  # noqa: F401
 
 
 from .transfer import classify_error, normalize_pan  # noqa: E402
@@ -140,40 +145,8 @@ def _truthy(val: Any, default: bool = False) -> bool:
     return truthy(val, default, true_values=TRUTHY_CN_NO_Y, empty_default=True)
 
 
-def _load_models():
-    try:
-        from .. import models  # type: ignore
-
-        return models
-    except Exception:
-        return None
-
-
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _ts_epoch(ts: Any) -> float:
-    if isinstance(ts, (int, float)):
-        return float(ts)
-    if isinstance(ts, str):
-        s = ts.strip()
-        if not s:
-            return 0.0
-        try:
-            return float(s)
-        except ValueError:
-            pass
-        try:
-            return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            pass
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(s[:19], fmt).timestamp()
-            except ValueError:
-                continue
-    return 0.0
 
 
 def _iso_at(epoch: float) -> str:
@@ -206,11 +179,13 @@ def missing_signature(media_type: Any, missing: Any,
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _today_start_epoch() -> float:
-    # 全库时间格式为 UTC ISO（db.now_iso），「今日」按 UTC 日界对齐
-    from datetime import timezone
-
-    return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+def _dedup_date_ordinal(raw: Any) -> int:
+    """去重状态日期串（YYYY-MM-DD）转 ordinal；非法返回 0（会被清理）。"""
+    try:
+        return datetime.strptime(str(raw or "")[:10], "%Y-%m-%d") \
+            .date().toordinal()
+    except (TypeError, ValueError):
+        return 0
 
 
 def _rows(db: Any, sql: str, params: tuple = ()) -> list[dict]:
@@ -260,12 +235,6 @@ def _add_log(db: Any, level: str, source: str, message: str):
     )
 
 
-def _link_url(link: Any) -> str:
-    if isinstance(link, str):
-        return link
-    return str(_g(link, "url", "href", "link", "share_url", "raw", default="") or "")
-
-
 def _link_pan(link: Any) -> str:
     return normalize_pan(_g(link, "pan", "pan_type", "type", default="") or "")
 
@@ -303,37 +272,9 @@ def _candidate_link(candidate: Any) -> Any:
     return link
 
 
-def _parse_links(text: str, hrefs: list[str] | None = None) -> list:
-    try:
-        return list(parse_share_links(text, hrefs or []) or [])  # type: ignore[arg-type]
-    except TypeError:
-        try:
-            return list(parse_share_links(text) or [])  # type: ignore[arg-type]
-        except Exception:
-            return []
-    except Exception:
-        return []
-
-
 # ---------------------------------------------------------------------------
 # 分辨率 / 大小 / 集数解析
 # ---------------------------------------------------------------------------
-def res_rank(res: Any) -> int:
-    """分辨率等级：480p=1, 720p=2, 1080p=3, 2160p/4K=4，未知=0。"""
-    s = str(res or "").lower()
-    if not s:
-        return 0
-    if "2160" in s or "4k" in s or "uhd" in s:
-        return 4
-    if "1080" in s:
-        return 3
-    if "720" in s:
-        return 2
-    if "480" in s or "360" in s:
-        return 1
-    return 0
-
-
 def candidate_res_rank(candidate: Any) -> int:
     rank = res_rank(_g(candidate, "res", "resolution", "quality", default=""))
     if rank:
@@ -735,6 +676,8 @@ class SubsEngine:
         self.notify = notify
         self._run_unlocks = 0
         self._notified_keys: set[str] = set()
+        # 本轮已发合并更新通知的订阅：随后的「已追平」通知不再重复发
+        self._merged_notified_sub_ids: set[Any] = set()
         # 本轮新候选汇总（run_once 收集，轮末合并一条 TG）
         self._round_new_candidates: list[dict[str, Any]] = []
         # 本轮请求治理：同轮相同查询去重缓存与按源请求计数
@@ -788,6 +731,70 @@ class SubsEngine:
             await _await_maybe(self.notify(text))
         except Exception:
             log.exception("TG 通知发送失败 event=%s", event)
+
+    # -- TG 降噪：持久去重（预算/积分/解锁失败按日、按候选） --
+    #: 去重状态设置键：JSON {去重键: 日期}，内部状态键免审计。
+    _DEDUP_SETTING_KEY = "tg_notify_dedup_state"
+
+    def _notify_dedup_claim(self, key: str,
+                            events: tuple[str, ...] = ("unlock",)) -> bool:
+        """持久去重认领：同 key 当天首次返回 True（应发送）并落库。
+
+        此前只用内存 _notified_keys 且每轮清空，预算/积分不足通知
+        每 30 分钟重复发；现落 settings 跨轮次/重启去重，按本地
+        日期滚动（次日同 key 可再发一条）。过期条目顺手清理。
+        通知通道未配置/相关开关全关时不认领（开关打开后仍能收到）。
+        """
+        if self.notify is None or not any(
+                self._tg_enabled(event) for event in events):
+            return False
+        today = datetime.now().astimezone().date().isoformat()
+        state: dict[str, str] = {}
+        raw = _setting(self.settings, self._DEDUP_SETTING_KEY, "")
+        if raw:
+            try:
+                parsed = json.loads(str(raw))
+                if isinstance(parsed, dict):
+                    state = {str(k): str(v) for k, v in parsed.items()}
+            except (TypeError, ValueError):
+                state = {}
+        # 只保留近 7 天条目，防状态无限膨胀
+        cutoff = (datetime.now().astimezone().date().toordinal() - 7)
+        state = {
+            k: v for k, v in state.items()
+            if _dedup_date_ordinal(v) >= cutoff
+        }
+        if state.get(key) == today:
+            return False
+        state[key] = today
+        if len(state) > 500:
+            state = dict(sorted(state.items(), key=lambda kv: kv[1])[-500:])
+        _sset_util(self.settings, self._DEDUP_SETTING_KEY,
+                   json.dumps(state, ensure_ascii=False),
+                   on_error="log", dict_mode="str")
+        # 同轮内存集合保留：settings 写失败时同轮仍去重
+        if key in self._notified_keys:
+            return False
+        self._notified_keys.add(key)
+        return True
+
+    async def _notify_merged_transfer(self, text: str) -> bool:
+        """一集更新的合并通知（解锁+转存只发这一条）。
+
+        转存引擎侧通知已在调用时以 notify=False 抑制；本条同时
+        代表解锁与转存结果，任一分开关（unlock/transfer）开着
+        就发送，两者都关才静默。返回是否实际发送。
+        """
+        if self.notify is None:
+            return False
+        if not (self._tg_enabled("unlock") or self._tg_enabled("transfer")):
+            return False
+        try:
+            await _await_maybe(self.notify(text))
+            return True
+        except Exception:
+            log.exception("合并转存通知发送失败")
+            return False
 
     # -- 解锁门控 --
     def unlock_gate_status(self) -> tuple[bool, str]:
@@ -1545,7 +1552,9 @@ class SubsEngine:
                 await self._notify(
                     f"🎉 《{title}》已完结：{result['reason']}，已入库 {fields['owned_eps_count']} 集。"
                 )
-            else:
+            elif _g(sub, "id") not in self._merged_notified_sub_ids:
+                # 本轮刚发过合并更新通知（含已追至第 n 集）时不重复发；
+                # 非转存触发的追平（如本地入库扫描发现）仍通知。
                 await self._notify(
                     f"✅ 《{title}》{result['reason']}，已追平最新候选集数。"
                 )
@@ -1792,6 +1801,9 @@ class SubsEngine:
         title = str(_g(sub, "title", default="") or _g(candidate, "title", default="") or "")
         cand_title = str(_g(candidate, "title", default="") or title)
         slug = str(_g(candidate, "slug", "id", default="") or "")
+        # TG 持久去重的候选标识（按候选去重用；slug 缺失退候选行 id/标题）
+        cand_key = slug or str(_g(cand_row, "id", default="") or "") \
+            or cand_title
         link = _candidate_link(candidate)
         extra_links: list = []
         outcome: dict[str, Any] = {"source": source, "title": cand_title, "action": "skipped", "reason": ""}
@@ -1825,9 +1837,9 @@ class SubsEngine:
                     return outcome
             daily_max = _setting_int(self.settings, "unlock_daily_max", 50)
             if self._count_unlocks_today() >= daily_max:
-                key = f"budget:{_g(sub, 'id')}"
-                if key not in self._notified_keys:
-                    self._notified_keys.add(key)
+                # 持久去重：同订阅同日只提醒一次（手动解锁不去重）
+                if manual or self._notify_dedup_claim(
+                        f"budget:{_g(sub, 'id')}"):
                     await self._notify(f"⚠️ 今日解锁预算已达上限（{daily_max}），《{title}》新资源待明日处理。")
                 outcome.update(action="deferred", reason="今日解锁预算已满")
                 return outcome
@@ -1842,16 +1854,18 @@ class SubsEngine:
             max_per_item = _setting_int(self.settings, "unlock_max_points_per_item", 0)
             if max_per_item > 0 and cost is not None and cost > max_per_item:
                 self._set_candidate_status(cand_row, "skipped")
-                await self._notify(
-                    f"⚠️ 积分超单条上限：《{title}》新资源需 {cost} 积分（上限 {max_per_item}），已跳过。"
-                )
+                if manual or self._notify_dedup_claim(
+                        f"over_cap:{_g(sub, 'id')}:{cand_key}"):
+                    await self._notify(
+                        f"⚠️ 积分超单条上限：《{title}》新资源需 {cost} 积分（上限 {max_per_item}），已跳过。"
+                    )
                 outcome.update(action="skipped", reason="积分超单条上限")
                 return outcome
             reserve = _setting_int(self.settings, "unlock_min_balance_reserve", 0)
             if points_before is not None and cost is not None and points_before - cost < reserve:
-                key = f"reserve:{_g(sub, 'id')}"
-                if key not in self._notified_keys:
-                    self._notified_keys.add(key)
+                # 持久去重：同候选同日只提醒一次（积分回升后次日再提醒）
+                if manual or self._notify_dedup_claim(
+                        f"reserve:{_g(sub, 'id')}:{cand_key}"):
                     await self._notify(
                         f"⚠️ 积分不足：《{title}》新资源需 {cost} 积分，当前 {points_before}"
                         f"（保留 {reserve}），已跳过。"
@@ -1875,7 +1889,10 @@ class SubsEngine:
                 )
                 if status in ("invalid", "not_implemented"):
                     self._set_candidate_status(cand_row, "skipped")
-                await self._notify(f"❌ 解锁失败（{status}）：《{title}》{cand_title} {str(exc)[:120]}")
+                # 持久去重：同候选同失败状态同日只提醒一次
+                if manual or self._notify_dedup_claim(
+                        f"unlock_fail:{_g(sub, 'id')}:{cand_key}:{status}"):
+                    await self._notify(f"❌ 解锁失败（{status}）：《{title}》{cand_title} {str(exc)[:120]}")
                 outcome.update(action="unlock_failed", reason=status)
                 return outcome
 
@@ -1901,7 +1918,9 @@ class SubsEngine:
                     res=str(_g(candidate, "res", "resolution", default="") or ""),
                     status="error", error=msg[:300],
                 )
-                await self._notify(f"❌ 解锁失败：《{title}》{cand_title} {msg[:120]}")
+                if manual or self._notify_dedup_claim(
+                        f"unlock_fail:{_g(sub, 'id')}:{cand_key}:error"):
+                    await self._notify(f"❌ 解锁失败：《{title}》{cand_title} {msg[:120]}")
                 outcome.update(action="unlock_failed", reason=msg)
                 return outcome
 
@@ -1961,13 +1980,27 @@ class SubsEngine:
                     offline_pref = pref if pref in ("p115", "guangya") else None
                 one_pan = offline_pref
             try:
-                transfer_result = await self.transfer_engine.transfer_link(
-                    one_link,
-                    target_pan=one_pan,
-                    sub=sub,
-                    source=source,
-                    unlock_id=unlock_id,
-                )
+                # notify=False：抑制转存引擎自己的「✅ 已转存」通知，
+                # 本引擎在全部链接处理完后合并发一条更新通知
+                # （一集更新只发一条，不再两引擎各发一条）。
+                try:
+                    transfer_result = await self.transfer_engine.transfer_link(
+                        one_link,
+                        target_pan=one_pan,
+                        sub=sub,
+                        source=source,
+                        unlock_id=unlock_id,
+                        notify=False,
+                    )
+                except TypeError:
+                    # 旧签名转存引擎（无 notify 参数）兜底
+                    transfer_result = await self.transfer_engine.transfer_link(
+                        one_link,
+                        target_pan=one_pan,
+                        sub=sub,
+                        source=source,
+                        unlock_id=unlock_id,
+                    )
             except Exception as exc:
                 self._log("error", f"转存调用异常 《{title}》：{exc}")
                 outcome.update(action="transfer_failed", reason=str(exc)[:200])
@@ -1983,9 +2016,10 @@ class SubsEngine:
             state, state_reason = self._sub_progress_reason(sub, candidate, seen_rows)
             self._update_sub_state(sub, state, state_reason)
             pan = _link_pan(link)
-            await self._notify(
-                f"✅ 《{title}》更新（{new_reason}），已转存到{PAN_LABELS.get(pan, pan or '网盘')}。{state_reason}"
-            )
+            if await self._notify_merged_transfer(
+                    f"✅ 《{title}》更新（{new_reason}），已转存到{PAN_LABELS.get(pan, pan or '网盘')}。{state_reason}"):
+                # 本轮已通知更新：随后的「已追平」不再重复发一条
+                self._merged_notified_sub_ids.add(_g(sub, "id"))
             outcome.update(action="transferred", reason=state_reason)
             outcome["transferred_pairs"] = candidate_episode_pairs(
                 candidate, self._sub_season(sub))
@@ -2015,6 +2049,13 @@ class SubsEngine:
                     self._set_candidate_status(cand_row, "unlocked", unlock_id=unlock_id)
                 self._update_sub_state(sub, None, f"转存失败（{status}）")
                 outcome.update(action="transfer_failed", reason=f"{status}: {msg}")
+            # 合并失败通知一条（转存引擎侧已抑制）：同候选同状态
+            # 同日持久去重，终态/普通失败都不再每轮重复发。
+            if manual or self._notify_dedup_claim(
+                    f"transfer_fail:{_g(sub, 'id')}:{cand_key}:{status}",
+                    events=("unlock", "transfer")):
+                await self._notify_merged_transfer(
+                    f"❌ 《{title}》更新（{new_reason}）转存失败（{status}）：{msg[:120]}")
         return outcome
 
     async def process_candidate(
@@ -2296,6 +2337,7 @@ class SubsEngine:
             return summary
         self._run_unlocks = 0
         self._notified_keys = set()
+        self._merged_notified_sub_ids = set()
         self._round_new_candidates = []
         self._round_search_cache = {}
         self._round_tmdb_cache = {}
@@ -2718,6 +2760,7 @@ class SubsEngine:
             return summary
         self._run_unlocks = 0
         self._notified_keys = set()
+        self._merged_notified_sub_ids = set()
 
         radar_client = self._client("radar")
         if radar_client is None:

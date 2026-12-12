@@ -1539,10 +1539,20 @@ def _channels_with_state(request: Request) -> list[dict[str, Any]]:
         state = {str(r.get("channel")): r for r in models.list_radar_state(_db(request))}
     except Exception:
         state = {}
+    # 引擎确认无公开预览的频道当日跳过（radar_dead_channels: {频道: 日期}），
+    # 页面据此明示「不可用」，避免用户以为雷达在正常扫描却一直无结果。
+    try:
+        dead = json.loads(_sget(_settings(request), "radar_dead_channels", "") or "{}")
+    except Exception:
+        dead = {}
+    if not isinstance(dead, dict):
+        dead = {}
+    today = date.today().isoformat()
     for ch in channels:
         st = state.get(ch["name"]) or {}
         ch["last_id"] = _to_int(st.get("last_id"), 0) or 0
         ch["updated"] = str(st.get("updated") or "")
+        ch["unavailable"] = bool(ch.get("enabled")) and dead.get(ch["name"]) == today
     return channels
 
 
@@ -2020,88 +2030,16 @@ async def settings_page(request: Request):
 
 @router.post("/settings")
 async def settings_save(request: Request):
+    from ..subs_settings import save_subs_settings
+
     form = await request.form()
-    settings = _settings(request)
-
-    def _int_field(name: str) -> int | None:
-        raw = str(form.get(name) or "").strip()
-        if raw == "":
-            return None
-        v = _to_int(raw)
-        return v if v is not None and v >= 0 else -1
-
-    for name in ("unlock_daily_max", "unlock_max_per_run", "unlock_max_points_per_item",
-                 "unlock_min_balance_reserve", "transfer_delay_sec", "p115_offline_daily_max",
-                 "transfer_retry_max", "transfer_retry_base_sec"):
-        v = _int_field(name)
-        if v is None:
-            continue
-        if v < 0:
-            return _redirect("/tesee/subs/settings", err=f"{name} 须为非负整数")
-        _sset(settings, name, str(v))
-    # 与引擎别名键对齐
-    per_run = _int_field("unlock_max_per_run")
-    if per_run is not None and per_run >= 0:
-        _sset(settings, "unlock_per_run_max", str(per_run))
-
-    for minute_key, sec_keys in (
-        ("subs_interval_minutes", ("subs_poll_interval_sec", "subs_interval_sec")),
-        ("radar_interval_minutes", ("radar_poll_interval_sec", "radar_interval_sec")),
-    ):
-        minutes = _to_int(form.get(minute_key))
-        if minutes is None:
-            continue
-        if minutes <= 0:
-            return _redirect("/tesee/subs/settings", err="调度间隔须为正整数（分钟）")
-        for k in sec_keys:
-            _sset(settings, k, str(minutes * 60))
-
-    checkin_time = str(form.get("checkin_time") or "").strip()
-    if checkin_time:
-        m = re.match(r"^(\d{1,2}):(\d{2})$", checkin_time)
-        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
-            return _redirect("/tesee/subs/settings", err="签到时刻格式应为 HH:MM")
-        hh, mm = int(m.group(1)), int(m.group(2))
-        _sset(settings, "checkin_hour", str(hh))
-        _sset(settings, "checkin_minute", str(mm))
-        _sset(settings, "checkin_time", f"{hh:02d}:{mm:02d}")
-
-    for key in ("guangya_target_dir", "guangya_offline_dir", "p115_target_dir",
-                "p115_offline_dir", "p123_target_dir", "p123_offline_dir",
-                "tg_allowed_user_ids", "candidate_source_priority"):
-        if form.get(key) is not None:
-            _sset(settings, key, str(form.get(key) or "").strip())
-
-    briefing_time = str(form.get("daily_briefing_time") or "").strip()
-    if briefing_time:
-        m = re.match(r"^(\d{1,2}):(\d{2})$", briefing_time)
-        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
-            return _redirect("/tesee/subs/settings", err="简报时刻格式应为 HH:MM")
-        _sset(settings, "daily_briefing_time", f"{int(m.group(1)):02d}:{int(m.group(2)):02d}")
-
-    for key in ("candidate_score_weight_resolution", "candidate_score_weight_subtitle",
-                "candidate_score_weight_size", "candidate_score_weight_source"):
-        raw = str(form.get(key) or "").strip()
-        if raw == "":
-            continue
-        try:
-            value = float(raw)
-        except ValueError:
-            return _redirect("/tesee/subs/settings", err="候选评分权重须为非负数")
-        if value < 0:
-            return _redirect("/tesee/subs/settings", err="候选评分权重须为非负数")
-        _sset(settings, key, str(value))
-
-    # 复选框：未勾选即 0（门控语义：auto_unlock 关或上限为 0 即暂停）
-    _sset(settings, "auto_unlock", "1" if form.get("auto_unlock") else "0")
-    _sset(settings, "checkin_enabled", "1" if form.get("checkin_enabled") else "0")
-    _sset(settings, "tg_notify_enabled", "1" if form.get("tg_notify_enabled") else "0")
-    _sset(settings, "tg_notify_new_candidate", "1" if form.get("tg_notify_new_candidate") else "0")
-    _sset(settings, "tg_notify_daily_briefing", "1" if form.get("tg_notify_daily_briefing") else "0")
-    scheduler_on = "1" if form.get("tesee_scheduler_enabled") else "0"
-    _sset(settings, "tesee_scheduler_enabled", scheduler_on)
-    _sset(settings, "scheduler_autostart", scheduler_on)
-
+    err = save_subs_settings(
+        form, _settings(request),
+        extra_text_keys=("tg_allowed_user_ids",),
+        extra_checkboxes=("tg_notify_enabled", "tg_notify_new_candidate"),
+        scheduler_checkbox=True)
+    if err:
+        return _redirect("/tesee/subs/settings", err=err)
     _log_event(request, "INFO", "追更设置已保存")
     return _redirect("/tesee/subs/settings", msg="追更设置已保存")
 

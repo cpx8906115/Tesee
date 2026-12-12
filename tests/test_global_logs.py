@@ -67,6 +67,41 @@ def test_global_logs_clear_only_app_logs(app, client):
     assert total >= 3  # 归档/签到/播放业务记录不清
 
 
+def test_slow_requests_hidden_by_default(app, client):
+    _seed(app.state.db)
+    for i in range(5):
+        app.state.db.execute(
+            "INSERT INTO slow_requests (method,path,duration_ms,status_code,created) "
+            "VALUES (?,?,?,?,?)",
+            ("GET", f"/media/api/items/{i}/image/Primary", 2119, 200,
+             "2026-12-12T08:00:00+00:00"))
+    # 默认视图与 WARNING 筛选都不刷屏
+    page = client.get("/logs")
+    assert "慢请求已隐藏" in page.text and "/image/Primary" not in page.text
+    page = client.get("/logs?level=WARNING")
+    assert "/image/Primary" not in page.text
+    # 系统分类与显式开关可看
+    assert "/image/Primary" in client.get("/logs?category=system").text
+    assert "/image/Primary" in client.get("/logs?slow=1").text
+    rows, total = query_global_logs(app.state.db)
+    assert all(r["category"] != "system" for r in rows)
+    rows, total = query_global_logs(app.state.db, include_slow=True)
+    assert sum(1 for r in rows if r["category"] == "system") == 5
+
+
+def test_mixed_ts_formats_sort_desc(app, client):
+    db = app.state.db
+    # 本地串 16:39（无时区）与 UTC ISO 02:17+00:00（=10:17 本地）：
+    # 文本排序会把带 T 的旧日志顶到前面，归一化后新日志在前。
+    db.execute("INSERT INTO history (file_name,status,title,created) VALUES (?,?,?,?)",
+               ("new.mkv", "success", "新归档", "2026-12-12 16:39:00"))
+    db.execute("INSERT INTO slow_requests (method,path,duration_ms,status_code,created) "
+               "VALUES (?,?,?,?,?)",
+               ("GET", "/old-slow", 3000, 200, "2026-12-12T02:17:24+00:00"))
+    rows, _ = query_global_logs(db, include_slow=True)
+    assert rows[0]["message"].startswith("新归档")
+
+
 def test_old_tesee_logs_redirects(client):
     resp = client.get("/tesee/logs?level=ERROR", follow_redirects=False)
     assert resp.status_code == 303

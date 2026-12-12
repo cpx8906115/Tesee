@@ -22,7 +22,6 @@ from app.backup import (
 from app.db import Database
 from app.main import create_app
 from app.perf import RequestMetrics, perf_summary, record_slow_request, slow_count_1h
-from app.playback.cache import DirectUrlCache
 from app.system_status import build_system_status, fetch_container_stats, parse_docker_stats
 from tests.playback_helpers import FakeDrive, db, settings  # noqa: F401
 

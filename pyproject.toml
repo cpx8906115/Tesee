@@ -1,0 +1,15 @@
+# Ruff 静态检查（CI 执行 `ruff check app tests`）。
+# 规则集刻意保守：只拦语法错误、未定义名、未用导入等硬伤，
+# 不引入全量风格规则（存量代码风格债另行治理，避免 CI 一上来全红）。
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E9",   # 语法错误
+    "F63",  # 断言/比较误用
+    "F7",   # 语法级错误（break/return 位置等）
+    "F82",  # 未定义名
+    "F401", # 未用导入
+]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import socket
 import sqlite3
 import time
 
@@ -137,7 +136,7 @@ def _make_old_db(tmp_path):
     conn.execute(
         "INSERT INTO play_records (id, server_id, item_id, item_name, user_name,"
         " client, result, drive, cloud_path, duration_ms, error, created)"
-        " VALUES (3, 7, '42', '测试电影', 'Davide', 'Infuse', 'redirect', '115',"
+        " VALUES (3, 7, '42', '测试电影', 'user', 'Infuse', 'redirect', '115',"
         " '媒体/x.mkv', 120, '', '2026-12-08T01:00:00+00:00')")
     settings_rows = {
         "p115_cookie": cipher.encrypt_value("UID=old; CID=2; SEID=3; KID=4"),

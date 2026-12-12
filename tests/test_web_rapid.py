@@ -371,7 +371,7 @@ def test_rapid_history_page_with_labels(app, client, fake_115):
     do_setup(client)
     task_id = create_rapid_task(client)
     db = app.state.db
-    main._ensure_rapid_tables(db)
+    # rapid 表由 db.init() 正式 schema 建好（兜底建表已删）
     db.execute(
         "INSERT INTO rapid_history (task_id, file_name, size, status, target_path, "
         "duration_ms, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

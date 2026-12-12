@@ -24,6 +24,7 @@ import re
 from typing import Any, Iterable
 
 from .episodes import extract_episodes, parse_episode_range, parse_season
+from .common import res_rank  # noqa: F401  (共享实现，保留名字)
 from ...settings_util import get_field as _g
 
 EpisodePair = tuple[int, int]
@@ -360,22 +361,6 @@ DEFAULT_SOURCE_PRIORITY = ("hdhaven", "re0", "jying", "radar")
 _ZH_SUBTITLE_WORDS = ("中字", "中文", "国语", "双语", "简中", "繁中", "中英")
 _SUBTITLE_WORDS = ("字幕", "外挂", "内封", "内嵌")
 _NO_SUBTITLE_WORDS = ("无字幕", "生肉", "raw", "无字")
-
-
-def res_rank(res: Any) -> int:
-    """分辨率等级：480p=1, 720p=2, 1080p=3, 2160p/4K=4，未知=0。"""
-    s = str(res or "").lower()
-    if not s:
-        return 0
-    if "2160" in s or "4k" in s or "uhd" in s:
-        return 4
-    if "1080" in s:
-        return 3
-    if "720" in s:
-        return 2
-    if "480" in s or "360" in s:
-        return 1
-    return 0
 
 
 def _candidate_text(candidate: Any) -> str:

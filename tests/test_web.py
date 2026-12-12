@@ -343,7 +343,7 @@ def test_recognize_page_three_segments(app, client, monkeypatch):
     monkeypatch.setattr(main, "category_for", lambda match, rules: "电影")
     monkeypatch.setattr(
         main, "build_target_relpath",
-        lambda match, parsed, rules: "电影/测试电影 (2024)/Test.Movie.2024.1080p.mkv",
+        lambda match, season, episode, ext, subdir: "电影/测试电影 (2024)/Test.Movie.2024.1080p.mkv",
     )
 
     app.state.settings.set_secret("tmdb_api_key", "fake-tmdb-key")
