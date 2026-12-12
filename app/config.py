@@ -61,7 +61,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 调度间隔（秒）
     "subs_poll_interval_sec": "1800",
     "radar_poll_interval_sec": "1200",
-    "tg_poll_interval_sec": "5",
     "tesee_scheduler_enabled": "1",
     "checkin_enabled": "1",
     "p115_checkin_enabled": "1",
@@ -73,10 +72,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 网盘目标目录
     "guangya_target_dir": "来自：分享",
     "guangya_offline_dir": "来自：离线",
-    # 115 根下无 115open 文件夹（CD2 /CloudNAS/115open 即 115 根），
-    # 归档 watch 的 API 路径是根级 Tesee。
-    "p115_target_dir": "Tesee",
-    "p115_offline_dir": "Tesee",
+    # 115 根下无 115open 文件夹（逻辑路径 /CloudNAS/115open 即 115 根），
+    # 归档 watch 的 API 路径是根级 sylink。
+    "p115_target_dir": "sylink",
+    "p115_offline_dir": "sylink",
     "p123_target_dir": "MyHaven",
     "p123_offline_dir": "MyHaven/离线",
     # 解锁预算（门控语义与 Tesee 一致：auto_unlock 关或单轮/每日上限为 0 即暂停；
@@ -142,7 +141,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "log_level": "INFO",
     "log_retention_days": "90",
     "maintenance_last_run": "",
-    "maintenance_last_summary": "",
     # ---- 播放（直链） ----
     # 直链缓存上限（秒）：实际 TTL 取链路有效期与此上限较小值；
     # 115 链实测约 17 天、光鸭链约 15 分钟，上限 1 天不截断长链、
@@ -255,9 +253,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "subs_tmdb_backfill_interval_sec": "21600",
     "tmdb_cache_ttl_sec": "3600",
     # ---- 归档触发 ----
-    # ---- CD2 替代一期：光鸭 API 原生化 ----
+    # ---- 光鸭 API 原生化 ----
     # media_scan_api_guangya / archive_api_guangya：光鸭库扫描与 GY
-    # 归档是否走光鸭 API（关=回退挂载遍历/文件操作，双跑期对照用）；
+    # 归档是否走光鸭 API（关=回退挂载遍历/文件操作）；
     # media_guangya_mount_prefix：媒体库光鸭根的挂载前缀（逻辑路径
     # 去掉该前缀即光鸭云内相对路径）。
     # media_guangya_api_bases：挂载前缀 -> 光鸭 API 目录基底（JSON
@@ -268,11 +266,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "media_guangya_mount_prefix": "/media/光鸭云盘",
     "media_guangya_api_bases": (
         '{"/media/光鸭云盘": "media", "/CloudNAS/光鸭云盘": ""}'),
-    "guangya_compare_last_at": "",
-    "guangya_compare_last_result": "",
-    "gy_compare_last_at": "",
-    "gy_compare_last_result": "",
-    # ---- CD2 替代二期：115 API 原生化 ----
+    # ---- 115 API 原生化 ----
     # media_scan_api_115 / archive_api_115：115 库扫描与 115open
     # 归档是否走 115 API（关=回退挂载遍历/文件操作）；
     # media_p115_api_bases：挂载前缀 -> 115 API 目录基底（JSON
@@ -285,18 +279,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "media_p115_api_bases": (
         '{"/media/115open": "媒体", "/CloudNAS/115open": ""}'),
     "p115_min_interval_sec": "0.35",
-    "p115_compare_last_at": "",
-    "p115_compare_last_result": "",
-    "p115_archive_compare_last_at": "",
-    "p115_archive_compare_last_result": "",
-    # ---- CD2 替代三期：下载暂存上云 ----
+    # ---- 下载暂存上云 ----
     # 下载整理工具 整理目标改本地暂存目录，Tesee 监视暂存并秒传
-    # 到 115 Tesee，核实落盘后删本地文件，随后归档链路照常。
+    # 到 115 sylink，核实落盘后删本地文件，随后归档链路照常。
     # staging_min_free_gb：暂存所在文件系统剩余空间低于此值
     # 时暂停上传并 TG 告警一次（恢复自动继续）。
     "staging_enabled": "1",
     "staging_dir": "/data/staging",
-    "staging_target_dir": "Tesee",
+    "staging_target_dir": "sylink",
     "staging_interval_sec": "60",
     "staging_stable_sec": "120",
     "staging_min_free_gb": "5",

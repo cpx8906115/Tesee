@@ -7,12 +7,7 @@
   <a class="btn btn-primary" href="/clean/new">新建清理任务</a>
 </div>
 
-<div class="btn-row" style="margin-bottom:16px">
-  <a class="btn btn-sm" href="/rapid">秒传任务</a>
-  <a class="btn btn-sm" href="/rapid/codes">秒传码</a>
-  <a class="btn btn-sm btn-primary" href="/clean">清理任务</a>
-  <a class="btn btn-sm" href="/p115">115 账号</a>
-</div>
+{% include "rapid_tabs.html" %}
 
 {% if not rapid_ready %}
 <div class="flash flash-warn">秒传模块未就绪，清理任务可先配置，引擎就绪后即可运行。</div>

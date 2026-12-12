@@ -28,7 +28,7 @@ from .drives.base import DirectUrl, DriveError
 #: 链路无明确有效期时的默认缓存秒数（20 分钟）。
 UNKNOWN_TTL_DEFAULT = 1200.0
 #: 冷解析默认超时（秒）：光鸭大目录逐段解析在限流下可达 70s+，
-#: 25s 会误杀冷起播（CD2 撤除后无挂载兜底）；90s 内完成即可，
+#: 25s 会误杀冷起播（无挂载兜底）；90s 内完成即可，
 #: 完成后写入缓存，后续播放秒开，预热覆盖下一集。
 DEFAULT_FETCH_TIMEOUT = 90.0
 #: 直链不绑 UA 的网盘：缓存键不含 UA，各客户端共用同一条。

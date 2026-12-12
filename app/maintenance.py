@@ -316,7 +316,6 @@ def maintenance_daily(
         logger.debug("每日图片统计刷新失败", exc_info=True)
     try:
         settings.set("maintenance_last_run", summary["ran_at"])
-        settings.set_json("maintenance_last_summary", summary)
     except Exception:
         pass
     return summary

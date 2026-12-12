@@ -21,7 +21,6 @@ from typing import Any
 
 from .cache import DirectUrlCache
 from .drives.base import (
-    PRIORITY_BATCH,
     PRIORITY_PLAYBACK,
     DriveClient,
     DriveError,
@@ -93,7 +92,7 @@ async def resolve_source_direct_url(
     媒体服务端播放解析与预热共用同一实现与同一缓存：
     - 源为 http(s) URL：直接 redirect（drive="http"）。
     - ``cloud_file_id`` 非空（光鸭 API 扫描回填）：优先按 file_id
-      直接取链，跳过逐段路径解析（CD2 撤除后仍可用）；失败回落
+      直接取链，跳过逐段路径解析；失败回落
       下面的路径映射解析。
     - 源命中映射规则：经网盘驱动取直链，``ua`` 为实际取链 UA
       （调用方先经 :func:`effective_ua` 计算）。

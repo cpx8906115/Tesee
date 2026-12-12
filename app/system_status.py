@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import logging
 import os
 import re
@@ -23,6 +22,7 @@ from fastapi import APIRouter, Request
 
 from .playback.runtime import today_play_stats
 from .status import etag_json_response
+from .settings_util import format_duration as _format_duration, format_size
 
 logger = logging.getLogger("mymedia.system_status")
 
@@ -150,37 +150,11 @@ def _pct_level(pct: float | None, *, warn: float = 80.0, error: float = 95.0) ->
 
 
 def format_bytes(value: int | float | None) -> str:
-    if value is None:
-        return "—"
-    amount = float(value)
-    units = ("B", "KB", "MB", "GB", "TB", "PB")
-    unit = units[0]
-    for unit in units:
-        if amount < 1024 or unit == units[-1]:
-            break
-        amount /= 1024
-    if unit == "B":
-        return f"{int(amount)} B"
-    return f"{amount:.1f} {unit}"
+    return format_size(value, style="dash1_pb")
 
 
 def format_duration(seconds: float | int | None) -> str:
-    if seconds is None:
-        return "—"
-    total = max(0, int(float(seconds)))
-    days, rem = divmod(total, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, secs = divmod(rem, 60)
-    parts: list[str] = []
-    if days:
-        parts.append(f"{days} 天")
-    if hours:
-        parts.append(f"{hours} 小时")
-    if minutes:
-        parts.append(f"{minutes} 分钟")
-    if not parts:
-        parts.append(f"{secs} 秒")
-    return " ".join(parts[:3])
+    return _format_duration(seconds, style="long")
 
 
 def _read_text(path: Path) -> str:
@@ -333,72 +307,6 @@ def build_storage_status(
         "level": _worst_level([vol1["level"], system["level"]]),
         "vol1": vol1,
         "system": system,
-    }
-
-
-def _extract_task_view(raw: Any) -> dict[str, Any]:
-    data = raw if isinstance(raw, dict) else {}
-    pct = data.get("pct")
-    if pct is None:
-        pct = data.get("percent") or data.get("percentage") or data.get("progress")
-    try:
-        pct_value = float(pct) if pct not in (None, "") else None
-    except (TypeError, ValueError):
-        pct_value = None
-    eta = str(data.get("eta") or data.get("eta_at") or data.get("finish_at") or "")
-    rate = data.get("rate")
-    if rate is None:
-        rate = data.get("rate_pct_per_hour") or data.get("rate_per_hour")
-    return {
-        "pct": round(pct_value, 2) if pct_value is not None else None,
-        "pct_display": f"{pct_value:.1f}%" if pct_value is not None else "—",
-        "eta": eta,
-        "eta_display": eta or "—",
-        "rate": rate,
-        "rate_display": f"{float(rate):.3f}%/小时" if isinstance(rate, (int, float)) else str(rate or "—"),
-        "completed": bool(data.get("completed") or data.get("complete")),
-        "status": str(data.get("status") or data.get("state") or ""),
-    }
-
-
-def build_extraction_status(hostvol1: str | Path = DEFAULT_HOSTVOL1) -> dict[str, Any]:
-    path = Path(hostvol1) / "1000" / "docker" / "strm-guard" / "progress.json"
-    try:
-        data = json.loads(_read_text(path))
-        if not isinstance(data, dict):
-            raise ValueError("progress.json 不是对象")
-    except Exception:
-        return {
-            "available": False,
-            "level": "warn",
-            "path": str(path),
-            "guard_mode": "",
-            "guard_mode_display": "不可用",
-            "complete": False,
-            "mediainfo": _extract_task_view({}),
-            "fingerprint": _extract_task_view({}),
-        }
-    media_raw = data.get("mediainfo") or data.get("media_info") or {
-        "pct": data.get("mediainfo_pct"), "eta": data.get("mediainfo_eta"),
-        "rate": data.get("mediainfo_rate"),
-    }
-    finger_raw = data.get("fingerprint") or data.get("intro_fingerprint") or {
-        "pct": data.get("fingerprint_pct"), "eta": data.get("fingerprint_eta"),
-        "rate": data.get("fingerprint_rate"),
-    }
-    complete = bool(data.get("complete") or data.get("completed"))
-    guard_mode = str(data.get("guard_mode") or data.get("mode") or "")
-    level = "ok" if complete else ("warn" if guard_mode in ("paused", "throttled") else "running")
-    return {
-        "available": True,
-        "level": level,
-        "path": str(path),
-        "guard_mode": guard_mode,
-        "guard_mode_display": guard_mode or "normal",
-        "complete": complete,
-        "mediainfo": _extract_task_view(media_raw),
-        "fingerprint": _extract_task_view(finger_raw),
-        "updated_at": str(data.get("updated_at") or data.get("sampled_at") or ""),
     }
 
 

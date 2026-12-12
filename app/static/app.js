@@ -247,7 +247,7 @@
   window.setTimeout(markSystemSkeletonReady, 4000); // 系统数据迟迟未到也放行服务端渲染内容
 
   // ---------- PWA：service worker 注册（版本与静态版本号同源，协调者 bump 时同步 SW_VERSION） ----------
-  var SW_VERSION = "20261211-12"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
+  var SW_VERSION = "20261212-3"; // 占位常量：与模板 ?v= 静态版本号一致，bump 时同步修改 sw.js 内同名常量
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("/sw.js?v=" + SW_VERSION, { scope: "/" })
@@ -747,8 +747,18 @@
   function applySystemStatus(payload) {
     if (!payload || payload.ok !== true) return;
     document.querySelectorAll("[data-system-bind]").forEach(function (el) {
-      var value = resolvePath(payload, el.getAttribute("data-system-bind"));
+      var key = el.getAttribute("data-system-bind");
+      var value = resolvePath(payload, key);
       if (value === null || value === undefined) return;
+      if (key === "generated_at") {
+        var d = new Date(value);
+        if (!isNaN(d)) {
+          var pad = function (n) { return String(n).padStart(2, "0"); };
+          value = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" +
+            pad(d.getDate()) + " " + pad(d.getHours()) + ":" +
+            pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+        }
+      }
       el.textContent = String(value);
     });
     document.querySelectorAll("[data-system-width]").forEach(function (el) {
@@ -896,4 +906,24 @@
       try { localStorage.setItem(key, drawer.open ? "1" : "0"); } catch (e) { /* 忽略 */ }
     });
   });
+
+  // ---------- 下载页状态分类过滤 ----------
+  var dlChips = document.querySelectorAll("[data-dl-filter]");
+  if (dlChips.length) {
+    var dlItems = document.querySelectorAll(".dl-item[data-group]");
+    var dlEmpty = document.querySelector(".dl-filter-empty");
+    dlChips.forEach(function (chip) {
+      chip.addEventListener("click", function () {
+        var key = chip.getAttribute("data-dl-filter");
+        dlChips.forEach(function (c) { c.classList.toggle("is-active", c === chip); });
+        var visible = 0;
+        dlItems.forEach(function (item) {
+          var show = key === "all" || item.getAttribute("data-group") === key;
+          item.hidden = !show;
+          if (show) visible += 1;
+        });
+        if (dlEmpty) dlEmpty.hidden = visible !== 0;
+      });
+    });
+  }
 })();

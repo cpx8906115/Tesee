@@ -234,6 +234,9 @@ button.nav-group-toggle { width: 100%; background: none; border: 0; cursor: poin
 button.nav-group-toggle:hover { color: var(--text); }
 .nav-chevron { margin-left: auto; width: 8px; height: 8px; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(45deg); transition: transform var(--transition-fast); flex: none; }
 .nav-group-block.is-collapsed .nav-chevron { transform: rotate(-45deg); }
+/* 顶层独立条目（如设置）：无组头，与上方分组留间隔，状态点靠右 */
+.nav a.nav-standalone { margin-top: 14px; }
+.nav a.nav-standalone .dot { margin-left: auto; }
 .sidebar-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--sidebar-foot-border); padding-top: 12px; margin-top: 10px; }
 .sidebar-user { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -1170,6 +1173,14 @@ html[data-theme="light"] .theme-toggle .icon-moon { display: inline-flex; }
 }
 
 /* 下载任务列表：紧凑卡片（进度条 + 元信息一行） */
+.dl-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.dl-filters { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.dl-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 5px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--card-2); color: var(--text); font-size: 13px; cursor: pointer; }
+.dl-chip:hover { border-color: var(--accent); }
+.dl-chip.is-active { background: var(--accent); border-color: transparent; color: var(--on-accent); }
+.dl-chip-count { font-variant-numeric: tabular-nums; opacity: .75; }
+.dl-cleanup-form { margin: 0; flex: 0 0 auto; }
+.dl-item[hidden], .dl-filter-empty[hidden] { display: none; }
 .dl-list { display: flex; flex-direction: column; gap: 10px; }
 .dl-item { display: flex; gap: var(--space-3); align-items: flex-start; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card-2); padding: 10px 12px; }
 .dl-item-main { flex: 1 1 auto; min-width: 0; }

@@ -1,4 +1,4 @@
-"""光鸭 API 扫描列表（CD2 替代一期）：不经 FUSE 挂载递归列光鸭目录，
+"""光鸭 API 扫描列表：不经 FUSE 挂载递归列光鸭目录，
 产出与挂载遍历一致的逻辑路径清单，供 scanner 增量 diff 共用。
 
 - 库根识别：库路径位于光鸭挂载前缀（设置 media_guangya_mount_prefix，
@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..tesee.clients.common import FileEntry
-from .scanner import SUBTITLE_EXTS, VIDEO_EXTS, _walk_library
+from .scanner import SUBTITLE_EXTS, VIDEO_EXTS
 
 logger = logging.getLogger("mymedia.mediaserver.guangya_scan")
 
@@ -697,77 +697,3 @@ async def list_guangya_library(
         request_count=stats.requests, cache_hits=stats.cache_hits,
         _client=client, _snapshot_store=store,
         _dir_id_by_path=dir_id_by_path)
-
-
-# ---------------------------------------------------------------------------
-# 对照校验：API 列表 vs 挂载遍历
-# ---------------------------------------------------------------------------
-
-def compare_listings(
-    api_meta: dict[str, dict], mount_meta: dict[str, dict],
-    sample_limit: int = 20,
-) -> dict:
-    """纯比对：仅 API 有 / 仅挂载有 / 大小不一致（计数 + 样本）。"""
-    api_paths = set(api_meta)
-    mount_paths = set(mount_meta)
-    only_api = sorted(api_paths - mount_paths)
-    only_mount = sorted(mount_paths - api_paths)
-    size_mismatch = []
-    for path in sorted(api_paths & mount_paths):
-        api_size = int((api_meta.get(path) or {}).get("size") or 0)
-        mount_size = int((mount_meta.get(path) or {}).get("size") or 0)
-        if api_size != mount_size:
-            size_mismatch.append({
-                "path": path, "api_size": api_size,
-                "mount_size": mount_size})
-    return {
-        "api_count": len(api_paths),
-        "mount_count": len(mount_paths),
-        "only_api_count": len(only_api),
-        "only_mount_count": len(only_mount),
-        "size_mismatch_count": len(size_mismatch),
-        "only_api": only_api[:sample_limit],
-        "only_mount": only_mount[:sample_limit],
-        "size_mismatch": size_mismatch[:sample_limit],
-        "consistent": not only_api and not only_mount and not size_mismatch,
-    }
-
-
-def mount_listing_meta(lib_root: str) -> dict[str, dict]:
-    """挂载遍历的 path -> {size}（对照用；含全部媒体与字幕文件）。"""
-    root = Path(lib_root)
-    media_files, subtitles = _walk_library(root)
-    meta: dict[str, dict] = {}
-    paths = list(media_files)
-    for subs in subtitles.values():
-        paths.extend(subs)
-    for path in paths:
-        try:
-            size = Path(path).stat().st_size
-        except OSError:
-            size = -1
-        meta[path] = {"size": size}
-    return meta
-
-
-async def compare_guangya_library(
-    client: Any, library: dict, mount_prefix: str,
-    settings: Any = None,
-) -> dict:
-    """对单个光鸭库跑 API 列表 + 挂载遍历并比对（挂载遍历同步执行，
-    调用方应在线程中跑本函数或接受其耗时）。"""
-    import asyncio
-
-    listing = await list_guangya_library(
-        client, library, mount_prefix, settings=settings)
-    mount_meta = await asyncio.to_thread(
-        mount_listing_meta, str(library.get("path") or ""))
-    report = compare_listings(listing.file_meta, mount_meta)
-    report.update({
-        "library_id": int(library.get("id") or 0),
-        "library_name": str(library.get("name") or ""),
-        "api_base": guangya_api_base(mount_prefix, settings),
-        "dir_count": listing.dir_count,
-        "request_count": listing.request_count,
-    })
-    return report

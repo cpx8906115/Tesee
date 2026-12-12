@@ -19,10 +19,10 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from ..web_util import redirect_to, render_page
 
 logger = logging.getLogger("mymedia.mediaserver.panel")
 
@@ -69,36 +69,18 @@ def _runtime(request: Request) -> Any:
 
 def _redirect(msg: str | None = None, err: str | None = None,
               anchor: str = "") -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = "/media-server" + (("?" + urlencode(qs)) if qs else "")
-    if anchor:
-        url += f"#{anchor}"
-    return RedirectResponse(url, status_code=303)
+    return redirect_to("/media-server", msg, err, anchor=anchor or None)
 
 
 def _render(request: Request, name: str, **ctx: Any):
-    templates = request.app.state.templates
-    from ..status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": "",
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "ui_status": ui_status_context(request),
-    }
+    username = ""
     try:
         from ..main import _username
 
-        base["username"] = _username(request)
+        username = _username(request)
     except Exception:
         pass
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base)
+    return render_page(request, name, username=username, **ctx)
 
 
 def _coverage(db: Any, library_id: int) -> dict:
@@ -289,7 +271,7 @@ async def media_server_panel(request: Request):
     from .image_maint import human_bytes, load_image_stats_cache
     from .tmdb_meta import webp_supported
 
-    # 库类型/图片明细/Emby 导入/对照校验视图（与原设置页小节同口径，
+    # 库类型/图片明细/Emby 导入视图（与原设置页小节同口径，
     # 管理功能统一收归本面板）
     try:
         from ..settings_center import media_panel_extra_view

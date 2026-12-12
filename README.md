@@ -75,7 +75,7 @@ Tesee is designed for a home server, NAS, or small VPS. It stores its data in a 
 ### 2.9 PT sites and additional sources
 
 - A built-in PT module manages NexusPHP sites you configure (cookies encrypted at rest): multi-site search with free-first ranking, one-click push to qBittorrent under the `tesee` category, PT subscriptions that compute missing episodes against the local library and TMDB totals with greedy episode coverage, and daily automatic check-in per site (only failures notify; "already checked in" counts as success and a site is never retried after a same-day success). No site domains are baked in.
-- Subscription sources include RE0 （影巢） alongside the existing points-based sources, sharing the same unlock gating, points ledger, transfer engine and daily check-in. 115 accounts also get an automatic daily points check-in. Check-in times are set right on the Check-ins page — one control for the cloud-drive sources (default 06:30) and one for PT sites (default 07:30), each showing its next run; the page shows one status card per source.
+- Subscription sources include RE0 （影巢） alongside the existing points-based sources, sharing the same unlock gating, points ledger, transfer engine and daily check-in. 115 accounts also get an automatic daily points check-in. Check-in times are set right on the Check-ins page — one control for the cloud-drive sources (default 06:13) and one for PT sites (default 07:30), each showing its next run; the page shows one status card per source.
 - The built-in media server exposes real media streams (imported from an existing Emby library, then lazily probed with ffprobe), merges multi-drive copies of the same episode or movie into one item with selectable sources, and generates a 2×2 poster-montage cover per library. Playback through the media server feeds the dashboard play statistics.
 
 ### 2.10 Themes, global search, and keyboard shortcuts
@@ -193,7 +193,7 @@ Release images are published to the GitHub Container Registry (GHCR) for `linux/
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or pull a specific version
-docker pull ghcr.io/cpx8906115/tesee:v1.8.0
+docker pull ghcr.io/cpx8906115/tesee:v1.8.1
 ```
 
 With Compose, replace `build: .` with the image reference (ports, volumes, and environment stay the same):
@@ -213,7 +213,7 @@ services:
       - /srv/media:/media
 ```
 
-The current version is v1.6.0 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
+The current version is v1.8.1 (shown in the footer and on the dashboard system card; see [CHANGELOG.md](CHANGELOG.md) for changes).
 
 ## 5. Configuration: the Settings
 
@@ -290,7 +290,7 @@ Recommended rollout: bind your accounts, create subscriptions with gating still 
 
 ## 9. User interface tour
 
-Tesee uses a single layout everywhere. On desktop, a left sidebar groups the pages: Overview (Dashboard), Discovery, Archiving (tasks, history, recognition test, subtitles, downloads), Sync, 115 Rapid (account, tasks, codes, cleanup), Subscriptions (subscriptions, rules, unlock ledger, transfers, check-ins, radar, missing-episode scan, accounts, logs), Playback (records, link cache, settings), Assistant, and Settings. A coloured dot beside each group summarises its health: green for normal, blue for running, yellow for attention, red for a problem. The sidebar can collapse to icons, and the choice is remembered by the browser.
+Tesee uses a single layout everywhere. On desktop, a left sidebar groups the pages: Overview (dashboard, discover, media library), Following (subscriptions, PT, check-ins, records), Archiving (tasks, history, downloads, subtitles, recognition test), Playback (play records, link cache, media server), Tools (STRM sync, 115 rapid, assistant), plus a standalone Settings entry at the bottom. A coloured dot beside each group summarises its health: green for normal, blue for running, yellow for attention, red for a problem. The sidebar can collapse to icons, and the choice is remembered by the browser.
 
 A status bar stays at the top of every page. It shows the current location (group / page), your resource-source point balance, today's playback count and direct-link hit rate, a pending-items counter that highlights when something needs attention, and small badges for each cloud drive's login state. It refreshes itself every 30 seconds without reloading the page.
 

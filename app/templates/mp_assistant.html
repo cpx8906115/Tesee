@@ -4,7 +4,6 @@
 <div class="page-head">
   <h1 class="page-title">AI 助手</h1>
 </div>
-{% include "mp_nav.html" %}
 
 <div class="card">
   <p class="hint">助手只能使用白名单工具：查订阅状态、查缺集、查播放记录、查积分资源站积分、查归档历史；
@@ -20,7 +19,6 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">试试问：「我的订阅状态」「哪些剧缺集」「查一下积分」「建订阅《示例剧》」。</p>
   {% endif %}
   <form method="post" action="/mp/assistant/chat" class="form">
     <label>消息<input name="message" placeholder="例如：哪些剧缺集？" autocomplete="off"></label>

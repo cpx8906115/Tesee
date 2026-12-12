@@ -48,6 +48,8 @@ from ..playback.resolve import effective_ua, mappings_json_for_db, resolve_sourc
 from ..playback.strm import is_http_url, is_strm_path, read_strm_source
 from . import scanner as scanner_mod
 from .tmdb_meta import build_meta_client, wrap_meta_client
+from ..settings_util import sget as _sget_util, sget_bool as _sget_bool_util, sget_int as _sget_int_util
+from ..settings_util import sset as _sset_util
 
 logger = logging.getLogger("mymedia.mediaserver.runtime")
 
@@ -114,57 +116,19 @@ def _show_dir_names_from_paths(paths: Any) -> list[str]:
 
 def sget(settings: Any, key: str, default: str = "") -> str:
     """兼容 SettingsStore 与 dict 两种 settings 形态的读取。"""
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        value = settings.get(key, default)
-        return default if value is None else str(value)
-    try:
-        return str(settings.get(key, default) or "")
-    except Exception:
-        return default
+    return _sget_util(settings, key, default, falsy_blank=True, retry_key_only=False)
 
 
 def sset(settings: Any, key: str, value: Any) -> None:
-    if settings is None:
-        return
-    if isinstance(settings, dict):
-        settings[key] = value
-        return
-    try:
-        settings.set(key, value)
-    except Exception:
-        logger.debug("设置写回失败：%s", key, exc_info=True)
+    _sset_util(settings, key, value, on_error="log", dict_mode="raw")
 
 
 def sget_bool(settings: Any, key: str, default: bool = False) -> bool:
-    if settings is not None and not isinstance(settings, dict):
-        getter = getattr(settings, "get_bool", None)
-        if callable(getter):
-            try:
-                return bool(getter(key, default))
-            except Exception:
-                pass
-    raw = sget(settings, key, "").strip().lower()
-    if raw in ("1", "true", "yes", "on", "y"):
-        return True
-    if raw in ("0", "false", "no", "off", "n"):
-        return False
-    return default
+    return _sget_bool_util(settings, key, default, mode="both", falsy_blank=True)
 
 
 def sget_int(settings: Any, key: str, default: int = 0) -> int:
-    if settings is not None and not isinstance(settings, dict):
-        getter = getattr(settings, "get_int", None)
-        if callable(getter):
-            try:
-                return int(getter(key, default))
-            except Exception:
-                pass
-    try:
-        return int(float(sget(settings, key, "") or default))
-    except (TypeError, ValueError):
-        return default
+    return _sget_int_util(settings, key, default, falsy_blank=True)
 
 
 @dataclass

@@ -19,31 +19,11 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Request
+from .settings_util import sget as _sget, sget_secret as _sget_secret
 
 logger = logging.getLogger("mymedia.accounts")
 
 router = APIRouter()
-
-
-def _sget(settings: Any, key: str, default: str = "") -> str:
-    try:
-        value = settings.get(key, default)
-    except TypeError:
-        try:
-            value = settings.get(key)
-        except Exception:
-            return default
-    except Exception:
-        return default
-    return default if value is None else str(value)
-
-
-def _sget_secret(settings: Any, key: str) -> str:
-    try:
-        value = settings.get_secret(key)
-    except Exception:
-        value = _sget(settings, key, "")
-    return "" if value is None else str(value)
 
 
 def _p115_status(settings: Any) -> dict[str, Any]:

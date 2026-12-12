@@ -27,12 +27,13 @@ from .discover import (
     enrich_cached_items, normalize_discover_params,
     resolve_douban_item, schedule_discover_refresh,
 )
-from .downloads import ConfirmationRequired, NotTeseeTask, guarded_write, run_archive_monitor
+from .downloads import ConfirmationRequired, NotTeseeTask, cleanup_completed, guarded_write, run_archive_monitor
 from .emby import EmbyClient, EmbyError
 from .library_scan import first_missing_season, report_to_csv, scan_library
-from .qbittorrent import QBittorrentClient
+from .qbittorrent import STATE_GROUPS, QBittorrentClient, torrent_group
 from .subs_service import create_subscription
 from .subtitles import fill_subtitle_for_item, make_provider, run_auto_fill, scan_missing_subtitles
+from ..web_util import redirect_to as _redirect, render_page as _render
 
 logger = logging.getLogger("mymedia.mp.web")
 
@@ -43,37 +44,13 @@ router = APIRouter(prefix="/mp")
 # 通用辅助
 # ---------------------------------------------------------------------------
 
+
 def _db(request: Request) -> Any:
     return request.app.state.db
 
 
 def _settings(request: Request) -> Any:
     return request.app.state.settings
-
-
-def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    from ..status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": sget(_settings(request), "web_username", "admin") or "admin",
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "ui_status": ui_status_context(request),
-    }
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base, status_code=status_code)
-
-
-def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = path + (("?" + urlencode(qs)) if qs else "")
-    return RedirectResponse(url, status_code=303)
 
 
 def _emby(request: Request) -> Any:
@@ -378,9 +355,21 @@ async def downloads_page(request: Request):
         log = logs.get(torrent["hash"])
         torrent["archive_status"] = (log or {}).get("status", "")
         torrent["archive_detail"] = (log or {}).get("detail", "")
+        torrent["group"] = torrent_group(torrent)
+    group_counts = [
+        {"key": key, "label": label,
+         "count": sum(1 for t in torrents if t["group"] == key)}
+        for key, label, _states in STATE_GROUPS
+    ]
+    cleanup_count = sum(
+        1 for t in torrents
+        if t.get("is_tesee") and t["group"] == "completed"
+        and float(t.get("progress") or 0) >= 1.0
+    )
     return _render(
         request, "mp_downloads.html",
         torrents=torrents, error=error,
+        group_counts=group_counts, cleanup_count=cleanup_count,
         qb_url=sget(settings, "qb_url", ""),
         qb_username=sget(settings, "qb_username", ""),
         qb_password_set=is_set(settings, "qb_password"),
@@ -437,6 +426,20 @@ async def downloads_action(
     except Exception as exc:
         return _redirect("/mp/downloads", err=f"操作失败：{str(exc)[:200]}")
     return _redirect("/mp/downloads", msg=f"任务「{torrent.get('name', '')}」已{action_labels[action]}")
+
+
+@router.post("/downloads/cleanup-completed")
+async def downloads_cleanup_completed(request: Request):
+    try:
+        removed = await cleanup_completed(_qb(request))
+    except Exception as exc:
+        return _redirect("/mp/downloads", err=f"清理失败：{str(exc)[:200]}")
+    if not removed:
+        return _redirect("/mp/downloads", msg="没有可清理的已完成任务")
+    return _redirect(
+        "/mp/downloads",
+        msg=f"已清理 {removed} 个已完成任务（只移除任务记录，未删文件）",
+    )
 
 
 @router.post("/downloads/monitor")

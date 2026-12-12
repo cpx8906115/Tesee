@@ -5,7 +5,6 @@
 <div class="page-head">
   <h1 class="page-title">发现</h1>
 </div>
-{% include "mp_nav.html" %}
 
 <div class="card" data-skeleton-host aria-busy="true">
   <div class="skeleton-block" data-skeleton="discover" aria-hidden="true">
@@ -93,7 +92,6 @@
   {% elif not error %}
   {{ empty_state("榜单为空", "榜单数据刷新后会显示在这里，可稍后重试或手动刷新。", icon="film") }}
   {% endif %}
-  <p class="hint">榜单来源：TMDB（今日/本周热门、热门推荐、正在上映/播出、即将上映、高分榜）与豆瓣（热门、最新、高分）；榜单每 10 分钟自动更新，也可手动刷新。豆瓣条目建订阅时会自动按标题在 TMDB 解析。已入库按 Emby 的 TMDB ID 匹配。</p>
   </div>
 </div>
 <script>

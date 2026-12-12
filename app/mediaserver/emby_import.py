@@ -53,6 +53,7 @@ from .scanner import subtitle_language
 from .tmdb_meta import (
     download_image_result, fetch_poster_backdrop, is_oversized_image,
     normalize_image_size_mode, wrap_meta_client)
+from ..settings_util import TRUTHY_BASIC, to_int, truthy
 
 logger = logging.getLogger("mymedia.mediaserver.emby_import")
 
@@ -75,6 +76,7 @@ _MARKER_NAME_MAP = {
 # ---------------------------------------------------------------------------
 # 基础工具
 # ---------------------------------------------------------------------------
+
 
 def _open_ro(path: str | Path) -> sqlite3.Connection:
     uri = f"file:{quote(str(path))}?mode=ro"
@@ -145,8 +147,6 @@ def canonical_guid(value: Any) -> str:
     if re.fullmatch(r"[0-9a-f]{32}", nodash):
         return nodash
     return text
-
-
 
 
 def _parse_json_blob(value: Any) -> dict:
@@ -244,11 +244,7 @@ def _emby_datetime(value: Any) -> str:
 
 
 def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    return str(value or "").strip().lower() in ("1", "true", "yes")
+    return truthy(value, true_values=TRUTHY_BASIC, other_as_str=True)
 
 
 def _marker_field(marker_type: Any, name: Any) -> str | None:
@@ -905,12 +901,7 @@ def _analyze(
 
 
 def _to_int_or_none(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
+    return to_int(value, None)
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@
     {% endfor %}
     您的浏览器不支持 HTML5 视频播放。
   </video>
-  <p class="muted small media-player-hint" id="media-player-hint">直链播放（无转码）；进度每 10 秒自动保存，暂停或播完时也会上报。{% if subtitles %}字幕可在播放器字幕菜单中切换。{% endif %}</p>
+  <p class="muted small media-player-hint" id="media-player-hint"></p>
   <div class="btn-row">
     {% if next_episode %}<a class="btn btn-primary" href="/media/play/{{ next_episode.id }}">下一集：{{ next_episode.title }}</a>{% endif %}
     <a class="btn" href="/media/items/{{ item.id }}">条目详情</a>

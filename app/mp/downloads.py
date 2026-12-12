@@ -1,6 +1,6 @@
-"""下载器联动服务：与 下载整理工具 共存口径 + 下载完成自动归档。
+"""下载器联动服务：qB 任务管理口径 + 下载完成自动归档。
 
-共存口径（与 下载整理工具 共用同一 qB 实例时）：
+管理口径：
 - 列表默认只读展示全部任务；
 - Tesee 只管理自己添加的任务（添加时打分类 ``tesee``）；
 - 暂停/继续/删除等写操作仅限 tesee 分类任务，且须页面二次确认
@@ -30,7 +30,7 @@ from ..tmdb import TMDBClient
 from ..ai import AIClient
 from . import models
 from .common import sget, sget_bool, sget_int, sget_secret, tg_notify, truthy
-from .qbittorrent import TESEE_CATEGORY, QBError
+from .qbittorrent import TESEE_CATEGORY, QBError, torrent_group
 
 
 class ConfirmationRequired(Exception):
@@ -48,7 +48,7 @@ async def guarded_write(qb: Any, torrent_hash: str, action: str, *, confirm: boo
     if torrent is None:
         raise QBError("任务不存在")
     if torrent.get("category") != TESEE_CATEGORY:
-        raise NotTeseeTask("该任务不属于 Tesee 分类（可能由 下载整理工具 管理），已拒绝操作")
+        raise NotTeseeTask("该任务不属于 Tesee 分类，已拒绝操作")
     if not confirm:
         raise ConfirmationRequired("写操作需要二次确认")
     if action == "pause":
@@ -60,6 +60,19 @@ async def guarded_write(qb: Any, torrent_hash: str, action: str, *, confirm: boo
     else:
         raise QBError(f"未知操作 {action}")
     return torrent
+
+
+async def cleanup_completed(qb: Any) -> int:
+    """一键清理已完成任务：仅 tesee 分类、分类为「已完成」且进度 100%，
+    只移除 qB 任务记录，不删已下载文件。返回清理个数。"""
+    torrents = await qb.list_torrents(category=TESEE_CATEGORY)
+    hashes = [
+        t["hash"] for t in torrents
+        if torrent_group(t) == "completed" and float(t.get("progress") or 0) >= 1.0
+    ]
+    if hashes:
+        await qb.delete_many(hashes, delete_files=False)
+    return len(hashes)
 
 
 def collect_video_files(content_path: str) -> list[Path]:

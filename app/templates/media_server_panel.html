@@ -27,9 +27,9 @@
   <p class="muted small">
     监听端口：<strong data-ms-port>{{ status.port or "—" }}</strong> ·
     状态：<strong data-ms-listening>{{ "监听中" if status.listening else "未监听" }}</strong> ·
-    自动扫描：上次 <span data-ms-auto-last>{{ status.auto_scan.get("last_at") or "—" }}</span>
+    自动扫描：上次 <span data-ms-auto-last>{{ status.auto_scan.get("last_at")|ts }}</span>
     {% if status.auto_scan.get("last_result") %}（{{ status.auto_scan.get("last_result") }}）{% endif %}
-    · 下次 <span data-ms-auto-next>{{ status.auto_scan.get("next_at") or "—" }}</span>
+    · 下次 <span data-ms-auto-next>{{ status.auto_scan.get("next_at")|ts }}</span>
   </p>
 </section>
 
@@ -39,7 +39,7 @@
   <div class="ms-lib-card" data-ms-library="{{ lib.id }}">
     <p class="small"><strong>{{ lib.name }}</strong>（{{ lib.lib_type }}）· 条目 <span data-ms-lib-count>{{ lib.item_count }}</span>
       · 扫描状态：<span data-ms-lib-scan>{{ lib.scan_status }}{% if lib.scan_pending %}（已排队补跑）{% endif %}</span>
-      {% if lib.scan_finished_at %}· 上次完成 {{ lib.scan_finished_at }}{% endif %}
+      {% if lib.scan_finished_at %}· 上次完成 {{ lib.scan_finished_at|ts }}{% endif %}
       {% if lib.uncovered %}· <span class="flash-err">{{ lib.uncovered }} 条不在根目录之下</span>{% endif %}
     </p>
     <p class="muted small" data-ms-lib-progress>
@@ -99,7 +99,7 @@
     人物 <span data-ms-people="people">{{ p.get("people") or 0 }}</span> ·
     链接 <span data-ms-people="links">{{ p.get("links") or 0 }}</span>
     · 状态：<span data-ms-people="running">{{ "运行中" if p.get("running") else "空闲" }}</span>
-    {% if p.get("last_run_at") %}· 上轮 {{ p.get("last_run_at") }}{% endif %}
+    {% if p.get("last_run_at") %}· 上轮 {{ p.get("last_run_at")|ts }}{% endif %}
   </p>
   <div class="media-progress" aria-hidden="true"><span class="media-progress-fill" data-ms-people-bar style="width: {{ (100 * (p.get("fetched") or 0) / (p.get("works") or 1)) | round(1) }}%"></span></div>
   <form method="post" action="/media-server/people-backfill" class="inline-form">
@@ -111,20 +111,22 @@
   <h2>播放活动</h2>
   <p class="muted small">继续观看 <span data-ms-playback="resumable">{{ activity.stats.resumable }}</span> · 已播 <span data-ms-playback="played">{{ activity.stats.played }}</span> · 收藏 <span data-ms-playback="favorite">{{ activity.stats.favorite }}</span> · 记录共 <span data-ms-playback="total">{{ activity.stats.total }}</span></p>
   {% if activity.recent %}
-  <div class="table-wrap"><table class="table">
-    <thead><tr><th>条目</th><th>用户</th><th>进度</th><th>状态</th><th>最近播放</th></tr></thead>
-    <tbody>
+  <div class="rec-list">
     {% for row in activity.recent %}
-      <tr>
-        <td data-label="条目"><a href="/media/items/{{ row.item_id }}">{{ row.item_name }}</a></td>
-        <td data-label="用户">{{ row.user_name }}</td>
-        <td data-label="进度">{{ row.progress_pct }}%</td>
-        <td data-label="状态">{{ "已播" if row.played else "进行中" }}{% if row.play_count %} · {{ row.play_count }} 次{% endif %}</td>
-        <td data-label="最近播放">{{ row.last_played_at }}</td>
-      </tr>
+    <article class="rec-item">
+      <div class="rec-item-head">
+        <span class="rec-item-title"><a href="/media/items/{{ row.item_id }}">{{ row.item_name }}</a></span>
+        <span class="badge {{ "badge-ok" if row.played else "badge-muted" }}">{{ "已播" if row.played else "进行中" }}</span>
+      </div>
+      <div class="rec-meta">
+        <span>{{ row.user_name }}</span>
+        <span>进度 {{ row.progress_pct }}%</span>
+        {% if row.play_count %}<span>{{ row.play_count }} 次</span>{% endif %}
+        <span>最近播放 {{ row.last_played_at|ts_short }}</span>
+      </div>
+    </article>
     {% endfor %}
-    </tbody>
-  </table></div>
+  </div>
   {% else %}
   <p class="muted">暂无播放记录。</p>
   {% endif %}
@@ -137,7 +139,7 @@
     {% for user in users %}
     <div class="ms-user-row">
       <span class="ms-user-name">{{ user.name }}{% if user.is_admin %} <span class="badge badge-info">管理员</span>{% endif %}{% if not user.has_password %} <span class="badge badge-warn">未设密码</span>{% endif %}
-        <span class="muted small">创建 {{ user.created_at or "—" }} · 最近登录 {{ user.last_seen or "—" }} · 播放记录 {{ user.playstate_count }}</span>
+        <span class="muted small">创建 {{ user.created_at|ts }} · 最近登录 {{ user.last_seen|ts }} · 播放记录 {{ user.playstate_count }}</span>
       </span>
       <form method="post" action="/media-server/users/{{ user.id }}/password" class="ms-user-pw-form">
         <input name="password" type="password" autocomplete="new-password" placeholder="新密码（至少 4 位）" aria-label="为 {{ user.name }} 设置新密码">
@@ -167,7 +169,7 @@
     <thead><tr><th>名称</th><th>创建时间</th><th>最近使用</th><th>操作</th></tr></thead>
     <tbody>
     {% for key in api_keys %}
-      <tr><td data-label="名称">{{ key.name }}</td><td data-label="创建时间">{{ key.created_at or "—" }}</td><td data-label="最近使用">{{ key.last_used_at or "—" }}</td>
+      <tr><td data-label="名称">{{ key.name }}</td><td data-label="创建时间">{{ key.created_at|ts }}</td><td data-label="最近使用">{{ key.last_used_at|ts }}</td>
       <td data-label="操作"><form method="post" action="/media-server/api-keys/{{ key.id }}/revoke" data-confirm="吊销 API Key「{{ key.name }}」？"><button class="btn btn-sm btn-danger" type="submit">吊销</button></form></td></tr>
     {% endfor %}
     </tbody>
@@ -185,7 +187,7 @@
   <h2>图片维护</h2>
   <p class="muted small">图片目录：<span data-ms-image-dir>{{ status.image_dir.files }} 个文件 · {{ status.image_dir.bytes_text }}</span>（60 秒缓存统计）</p>
   {% if image_stats %}
-  <p class="muted small">统计：共 {{ image_stats.total_files }} 张（{{ image_stats_bytes_text }}），被引用 {{ image_stats.referenced_files }} 张，孤儿 {{ image_stats.orphan_files }} 张（{{ image_orphan_bytes_text }}）。上次扫描：{{ image_stats.scanned_at }}{% if image_stats.missing_referenced %}；引用指向缺失文件 {{ image_stats.missing_referenced }} 条（扫描补图可修复）{% endif %}</p>
+  <p class="muted small">统计：共 {{ image_stats.total_files }} 张（{{ image_stats_bytes_text }}），被引用 {{ image_stats.referenced_files }} 张，孤儿 {{ image_stats.orphan_files }} 张（{{ image_orphan_bytes_text }}）。上次扫描：{{ image_stats.scanned_at|ts }}{% if image_stats.missing_referenced %}；引用指向缺失文件 {{ image_stats.missing_referenced }} 条（扫描补图可修复）{% endif %}</p>
   {% if ms_image_stats %}
   <div class="form-grid">
     <div>
@@ -220,56 +222,12 @@
   {% if not webp_supported %}
   <p class="muted small">当前环境 Pillow 无 WebP 支持，批量转换不可用。</p>
   {% else %}
-  <p class="muted small">{% if webp_running %}转换运行中…{% elif webp_progress.get("finished_at") %}上次完成：{{ webp_progress.get("finished_at") }}{% endif %}
+  <p class="muted small">{% if webp_running %}转换运行中…{% elif webp_progress.get("finished_at") %}上次完成：{{ webp_progress.get("finished_at")|ts }}{% endif %}
   {% if webp_progress.get("converted") is defined %}已转 {{ webp_progress.get("converted") }} 张（跳过 {{ webp_progress.get("skipped") or 0 }}、失败 {{ webp_progress.get("failed") or 0 }}），回收 {{ webp_reclaimed_text }}。{% endif %}</p>
   <div class="btn-row">
     <form method="post" action="/media-server/images/webp/start" class="inline-form"><button class="btn btn-sm btn-primary" type="submit" {% if webp_running %}disabled{% endif %}>启动批量转 WebP</button></form>
     <form method="post" action="/media-server/images/webp/stop" class="inline-form"><button class="btn btn-sm" type="submit" {% if not webp_running %}disabled{% endif %}>停止转换</button></form>
   </div>
-  {% endif %}
-</section>
-
-<section class="card" id="compare" aria-label="对照校验">
-  <h2>对照校验（API vs 挂载）</h2>
-  <h3>光鸭对照校验</h3>
-  <p class="muted small">对全部光鸭库同时跑 API 列表与挂载遍历，输出差异（仅 API 有 / 仅挂载有 / 大小不一致）。</p>
-  <form method="post" action="/settings/media-server/guangya-compare" class="form">
-    <div class="btn-row">
-      <button class="btn btn-sm" type="submit" {% if ms_compare_running %}disabled{% endif %}>{% if ms_compare_running %}对照校验运行中…{% else %}开始对照校验{% endif %}</button>
-    </div>
-  </form>
-  {% if ms_compare_last_at %}<p class="muted small">上次对照（{{ ms_compare_last_at }}）：{{ ms_compare_last_result }}</p>{% endif %}
-  {% if ms_compare_report %}
-  {% for rep in ms_compare_report %}
-  <div class="ms-lib-card">
-    <p class="small"><strong>{{ rep.library_name }}</strong>
-    {% if rep.error %}：<span class="flash-err">{{ rep.error }}</span>
-    {% else %}：API {{ rep.api_count }} / 挂载 {{ rep.mount_count }}，仅API {{ rep.only_api_count }}、仅挂载 {{ rep.only_mount_count }}、大小不一致 {{ rep.size_mismatch_count }}{% if rep.consistent %}，<strong>一致</strong>{% endif %}（目录 {{ rep.dir_count }}，API 请求约 {{ rep.request_count }}）{% endif %}</p>
-    {% if rep.only_api %}<p class="muted small">仅 API 有（样本）：{{ rep.only_api | join("；") }}</p>{% endif %}
-    {% if rep.only_mount %}<p class="muted small">仅挂载有（样本）：{{ rep.only_mount | join("；") }}</p>{% endif %}
-    {% if rep.size_mismatch %}<p class="muted small">大小不一致（样本）：{% for m in rep.size_mismatch %}{{ m.path }}（API {{ m.api_size }} / 挂载 {{ m.mount_size }}）{% if not loop.last %}；{% endif %}{% endfor %}</p>{% endif %}
-  </div>
-  {% endfor %}
-  {% endif %}
-
-  <h3>115 对照校验</h3>
-  <p class="muted small">对全部 115 库同时跑 API 列表与挂载遍历，按文件名干（stem）比对（云视频与本地 STRM 字节数不可比，不比大小）。</p>
-  <form method="post" action="/settings/media-server/p115-compare" class="form">
-    <div class="btn-row">
-      <button class="btn btn-sm" type="submit" {% if ms_p115_compare_running %}disabled{% endif %}>{% if ms_p115_compare_running %}对照校验运行中…{% else %}开始 115 对照校验{% endif %}</button>
-    </div>
-  </form>
-  {% if ms_p115_compare_last_at %}<p class="muted small">上次对照（{{ ms_p115_compare_last_at }}）：{{ ms_p115_compare_last_result }}</p>{% endif %}
-  {% if ms_p115_compare_report %}
-  {% for rep in ms_p115_compare_report %}
-  <div class="ms-lib-card">
-    <p class="small"><strong>{{ rep.library_name }}</strong>
-    {% if rep.error %}：<span class="flash-err">{{ rep.error }}</span>
-    {% else %}：API {{ rep.api_count }} / 挂载 {{ rep.mount_count }}，匹配 {{ rep.matched_count }}、仅API {{ rep.only_api_count }}、仅挂载 {{ rep.only_mount_count }}{% if rep.consistent %}，<strong>一致</strong>{% endif %}（目录 {{ rep.dir_count }}，API 请求约 {{ rep.request_count }}，快照命中 {{ rep.cache_hits }}{% if rep.collisions %}，同名冲突跳过 {{ rep.collisions }}{% endif %}）{% endif %}</p>
-    {% if rep.only_api %}<p class="muted small">仅 API 有（样本）：{{ rep.only_api | join("；") }}</p>{% endif %}
-    {% if rep.only_mount %}<p class="muted small">仅挂载有（样本）：{{ rep.only_mount | join("；") }}</p>{% endif %}
-  </div>
-  {% endfor %}
   {% endif %}
 </section>
 

@@ -19,6 +19,7 @@ import logging
 import time
 from pathlib import Path
 from typing import Any
+from .settings_util import sget, truthy as _truthy
 
 
 logger = logging.getLogger("mymedia.archive_trigger")
@@ -36,27 +37,7 @@ SOURCE_LABELS = {
 
 
 def _sget(settings: Any, key: str, default: str = "") -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        value = settings.get(key, default)
-        return default if value is None else str(value)
-    try:
-        return str(settings.get(key, default) or "")
-    except Exception:
-        return default
-
-
-def _truthy(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
-    return bool(value)
+    return sget(settings, key, default, falsy_blank=True, retry_key_only=False)
 
 
 def normalize_path(value: Any) -> str:
@@ -253,8 +234,8 @@ class ArchiveTriggerCoordinator:
     async def _api_signature(self, task: dict) -> Any:
         """API 归档任务的轮询签名：经网盘 API 列 watch 目录顶层。
 
-        CD2 撤除后挂载签名失效（目录为空），115/光鸭 API 任务改走
-        API 列举：115 列 Tesee、光鸭列「来自：分享」，签名格式与
+        挂载签名已失效（目录为空），115/光鸭 API 任务改走
+        API 列举：115 列 sylink、光鸭列「来自：分享」，签名格式与
         挂载版一致（条目名/类型/修改时间/大小 + 未处理数）。列举
         失败返回 None（本轮跳过，下轮重试），不误触发。
         """
@@ -270,8 +251,8 @@ class ArchiveTriggerCoordinator:
                 from .tesee.clients.p115 import P115Client
 
                 client = P115Client(self.settings)
-                Tesee_cid = await client.get_dir_id("Tesee")
-                entries = await client.list_dir(Tesee_cid)
+                sylink_cid = await client.get_dir_id("sylink")
+                entries = await client.list_dir(sylink_cid)
                 sig = tuple(sorted(
                     (e.name, bool(e.is_dir), int(e.modified or 0),
                      int(e.size or 0)) for e in entries))

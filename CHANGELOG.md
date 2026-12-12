@@ -8,6 +8,25 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.1] - 2026-12-12
+
+### Changed / 优化
+
+- **Redundancy cleanup.** Removed explanatory panel copy and dead
+  code (orphan templates, unreferenced functions, stale settings
+  keys), merged duplicated helper implementations into shared
+  modules, and rewrote the README/DESIGN docs to match the current
+  navigation and feature set — about 1,900 lines net removed with
+  no behavior change. Sidebar navigation was consolidated,
+  downloads gained status filters and one-click cleanup of
+  completed tasks, logs and TG transfer records gained one-click
+  clearing, and login gained a 30-day "remember me".
+- **冗余清理。** 删除面板说明文案与死代码（孤儿模板、零引用
+  函数、失效设置键），重复实现合并为公共模块，README/DESIGN
+  按现导航与功能重写——净删约 1900 行，行为不变。侧栏导航
+  整合，下载页新增状态分类与已完成一键清理，日志与 TG 转存
+  记录新增一键清理，登录新增 30 天「记住我」。
+
 ## [1.8.0] - 2026-12-11
 
 ### Changed / 优化
@@ -60,14 +79,14 @@ Tesee 的重要变更记录于此文件。格式遵循
   retried all day. Once a site succeeds, it is not retried that
   day; genuine failures retry at most 3 times daily. Check-in
   times are customizable on the check-in page itself — cloud-drive
-  sources (default 06:30) and PT sites (default 07:30) each have
+  sources (default 06:13) and PT sites (default 07:30) each have
   their own control with a next-run readout, no settings detour.
   The check-in page shows one status card per site; the history
   section is removed (records are still kept internally).
 - **每日签到幂等。**「已经签到过了」类回复（影巢）改为按成功
   处理，不再整日重试；当日成功后不再重复签到，真失败每日最多
   重试 3 次。签到时间可在签到页直接自定义——云盘源（默认
-  06:30）与 PT 站点（默认 07:30）各一个控件并回显下次运行
+  06:13）与 PT 站点（默认 07:30）各一个控件并回显下次运行
   时间，不再跳转设置。签到页每站只留一张今日状态卡，历史栏
   已删除（后端记录仍保留）。
 - **Guangya scan freshness.** Directory snapshots expire after 1 h
@@ -251,7 +270,7 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 - License activation (client side): Tesee now requires a license key
   verified online by the license server (default
-  the official license server, overridable via `TESEE_LICENSE_SERVER`).
+  `the official license server`, overridable via `TESEE_LICENSE_SERVER`).
   Activation binds a machine fingerprint (persisted UUID plus hostname
   and machine-id hash); the server issues an Ed25519-signed token that
   Tesee verifies locally and re-verifies daily. Core features (archive

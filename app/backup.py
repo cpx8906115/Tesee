@@ -38,6 +38,7 @@ import zipfile
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from .settings_util import sget_secret as _settings_get_secret, sset as _sset_util
 
 logger = logging.getLogger("mymedia.backup")
 
@@ -353,21 +354,8 @@ def prune_auto_backups(backups_dir: str | Path, keep: int = AUTO_BACKUP_KEEP) ->
     return removed
 
 
-def _settings_get_secret(settings: Any, key: str) -> str:
-    try:
-        return str(settings.get_secret(key) or "")
-    except Exception:
-        try:
-            return str(settings.get(key, "") or "")
-        except Exception:
-            return ""
-
-
 def _settings_set(settings: Any, key: str, value: str) -> None:
-    try:
-        settings.set(key, value)
-    except Exception:
-        logger.exception("设置写入失败 key=%s", key)
+    _sset_util(settings, key, value, on_error="log", dict_mode="none")
 
 
 def run_auto_backup(db_path: str | Path, data_dir: str | Path, settings: Any,

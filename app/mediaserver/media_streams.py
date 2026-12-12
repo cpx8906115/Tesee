@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 from fractions import Fraction
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from functools import lru_cache
+from ..settings_util import to_int
 
 _VIDEO_CODECS = (
     (r"hevc|h\.?265|x265", "hevc"),
@@ -143,10 +144,7 @@ def _parse_filename_streams_text(text: str) -> list[dict]:
 
 
 def _to_int(value: Any) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
+    return to_int(value, 0)
 
 
 def _to_float(value: Any) -> float:

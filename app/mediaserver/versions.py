@@ -16,11 +16,12 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from .media_streams import parse_filename_streams
+from functools import lru_cache
+from ..settings_util import to_int
 
 _EXTS = (
     ".strm", ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts",
@@ -29,16 +30,7 @@ _EXTS = (
 
 
 def _to_int(value: Any) -> int:
-    if isinstance(value, int):
-        return value
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        pass
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
+    return to_int(value, 0, exact_int=True)
 
 
 @lru_cache(maxsize=16384)
@@ -154,8 +146,6 @@ def order_versions(
             r, media_map.get(_to_int(r.get("id"))),
             scores.get(_to_int(r.get("id")))),
         reverse=True)
-
-
 
 
 def _resolution_label(row: dict, media_info: dict | None) -> str:

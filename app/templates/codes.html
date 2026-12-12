@@ -6,12 +6,7 @@
   <a class="btn" href="/rapid">返回秒传任务</a>
 </div>
 
-<div class="btn-row" style="margin-bottom:16px">
-  <a class="btn btn-sm" href="/rapid">秒传任务</a>
-  <a class="btn btn-sm btn-primary" href="/rapid/codes">秒传码</a>
-  <a class="btn btn-sm" href="/clean">清理任务</a>
-  <a class="btn btn-sm" href="/p115">115 账号</a>
-</div>
+{% include "rapid_tabs.html" %}
 
 {% if not rapid_ready %}
 <div class="flash flash-warn">秒传模块未就绪，秒传码导出/导入暂不可用。</div>
@@ -22,7 +17,6 @@
 
 <div class="card">
   <h2>导出秒传码</h2>
-  <p class="muted">从秒传历史生成秒传码（每行一条），可分享给他人导入到自己的 115。</p>
   <form method="get" action="/rapid/codes/export" class="form">
     <div class="form-grid">
       <label>来源任务
@@ -48,12 +42,11 @@
 
 <div class="card">
   <h2>导入秒传码</h2>
-  <p class="muted">粘贴秒传码（每行一条），选择 115 目标目录后导入：命中的文件会秒传到目标目录。</p>
   <form method="post" action="/rapid/codes/import" class="form">
     <label>秒传码
       <textarea name="codes_text" rows="8" class="mono" spellcheck="false" placeholder="每行一条秒传码，如：文件名|大小|SHA1|…" required></textarea>
     </label>
-    <label>115 目标目录<span class="hint">点「浏览 115 目录」逐级选择。</span>
+    <label>115 目标目录
       <input id="import_target_path" name="target_path" value="/" placeholder="/">
     </label>
     <input type="hidden" id="import_target_cid" name="target_cid" value="0">

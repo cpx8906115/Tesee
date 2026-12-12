@@ -43,7 +43,7 @@ from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
 from fastapi import APIRouter, FastAPI, Form, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -52,6 +52,11 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import URLSafeTimedSerializer
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from .settings_util import (TRUTHY_OK, format_duration, format_size, sget, sget_bool as _sget_bool_util,
+                           sget_int, sget_secret, sset as _sset_util, sset_secret as _sset_secret_util,
+                           to_int as _to_int, truthy)
+from .settings_util import await_maybe as _maybe_await
+from .web_util import redirect_to as _redirect, render_page as _render
 
 logger = logging.getLogger("mymedia.web")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -80,27 +85,13 @@ VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".flv", ".
 # 通用辅助（不依赖核心层）
 # ---------------------------------------------------------------------------
 
+
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _truthy(v: Any) -> bool:
-    if isinstance(v, bool):
-        return v
-    if v is None:
-        return False
-    if isinstance(v, (int, float)):
-        return v != 0
-    return str(v).strip().lower() in ("1", "true", "yes", "on", "ok")
-
-
-def _to_int(v: Any, default: int | None = None) -> int | None:
-    try:
-        if v is None or (isinstance(v, str) and v.strip() == ""):
-            return default
-        return int(float(v))
-    except Exception:
-        return default
+    return truthy(v, true_values=TRUTHY_OK, other_as_str=True)
 
 
 def _row(r: Any) -> dict[str, Any] | None:
@@ -155,68 +146,17 @@ def _obj_to_dict(obj: Any, fields: list[str] | None = None) -> dict[str, Any] | 
 
 # --- Settings 防御性读写 ---
 
-def sget(settings: Any, key: str, default: str = "") -> str:
-    try:
-        v = settings.get(key, default)
-    except TypeError:
-        try:
-            v = settings.get(key)
-        except Exception:
-            return default
-    except Exception:
-        return default
-    return default if v is None else str(v)
-
-
-def sget_secret(settings: Any, key: str) -> str:
-    try:
-        v = settings.get_secret(key)
-    except Exception:
-        try:
-            v = settings.get(key, "")
-        except Exception:
-            v = ""
-    return "" if v is None else str(v)
-
 
 def sset(settings: Any, key: str, value: str) -> None:
-    try:
-        settings.set(key, value)
-    except Exception:
-        logger.exception("settings.set 失败 key=%s", key)
+    _sset_util(settings, key, value, on_error="log", dict_mode="none")
 
 
 def sset_secret(settings: Any, key: str, value: str) -> None:
-    try:
-        settings.set_secret(key, value)
-    except Exception:
-        try:
-            settings.set(key, value)
-        except Exception:
-            logger.exception("settings.set_secret 失败 key=%s", key)
-
-
-def sget_int(settings: Any, key: str, default: int = 0) -> int:
-    try:
-        return int(settings.get_int(key, default))
-    except Exception:
-        pass
-    try:
-        return int(float(sget(settings, key, str(default))))
-    except Exception:
-        return default
+    _sset_secret_util(settings, key, value, on_error="log", dict_mode="none", secret_fallback=True)
 
 
 def sget_bool(settings: Any, key: str, default: bool = False) -> bool:
-    try:
-        return bool(settings.get_bool(key, default))
-    except Exception:
-        raw = sget(settings, key, "").strip().lower()
-        if raw in ("1", "true", "yes", "on"):
-            return True
-        if raw in ("0", "false", "no", "off"):
-            return False
-        return default
+    return _sget_bool_util(settings, key, default, mode="both_no_y")
 
 
 # --- DB 直查辅助（计数 / file_states 重置等 Web 层直操作） ---
@@ -1407,32 +1347,11 @@ _RUN_INT_FIELDS = ("total", "rapid_ok", "uploaded", "skipped", "need_upload", "f
 
 
 def _fmt_size(value: Any) -> str:
-    try:
-        n = float(value)
-    except (TypeError, ValueError):
-        return "—"
-    if n < 0:
-        return "—"
-    units = ["B", "KB", "MB", "GB", "TB"]
-    i = 0
-    while n >= 1024 and i < len(units) - 1:
-        n /= 1024
-        i += 1
-    if i == 0:
-        return f"{int(n)} B"
-    return f"{n:.1f} {units[i]}"
+    return format_size(value, style="dash1")
 
 
 def _fmt_duration_sec(value: Any) -> str:
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        return "—"
-    if seconds < 0:
-        return "—"
-    if seconds < 60:
-        return f"{seconds:.1f} 秒"
-    return f"{int(seconds // 60)} 分 {int(seconds % 60)} 秒"
+    return format_duration(value, style="dash_sec")
 
 
 def _rapid_run_status_meta(status: Any) -> tuple[str, str]:
@@ -1539,15 +1458,11 @@ def _apply_latest_rapid_run(task: dict[str, Any], latest_raw: dict[str, Any] | N
     return task
 
 
-
-
 def _enrich_rapid_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """批量版：一次查询取全部任务最新运行记录（替代逐任务 N+1）。"""
     latest_map = _latest_runs_map(db, "rapid_runs", tasks)
     return [_apply_latest_rapid_run(t, latest_map.get(int(t["id"])), _rapid_running)
             for t in tasks]
-
-
 
 
 def _enrich_clean_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2109,18 +2024,10 @@ def _apply_latest_sync_run(task: dict[str, Any],
     return task
 
 
-
-
 def _enrich_sync_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """批量版：一次查询取全部同步任务最新运行记录（替代逐任务 N+1）。"""
     latest_map = _latest_runs_map(db, "sync_runs", tasks)
     return [_apply_latest_sync_run(t, latest_map.get(int(t["id"]))) for t in tasks]
-
-
-async def _maybe_await(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 async def _process_task(task_raw: Any, db: Any, settings: Any) -> list[dict[str, Any]]:
@@ -2217,6 +2124,16 @@ def _fmt_ts(value: Any) -> str:
     dt = _parse_ts(value)
     if dt is not None:
         return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return str(value)[:19].replace("T", " ")
+
+
+def _fmt_ts_short(value: Any) -> str:
+    """紧凑卡片时间：本地 MM-DD HH:MM:SS。"""
+    if value is None or value == "":
+        return "—"
+    dt = _parse_ts(value)
+    if dt is not None:
+        return dt.strftime("%m-%d %H:%M:%S")
     return str(value)[:19].replace("T", " ")
 
 
@@ -2677,15 +2594,16 @@ def _serializer(secret: str) -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(secret, salt=SESSION_SALT)
 
 
-def make_session_cookie(secret: str, username: str, session_id: str = "") -> str:
-    """签名会话 cookie：载荷含用户名与服务端会话 id（sid）。"""
-    from .security import make_session_cookie as _make
+def make_session_cookie(secret: str, username: str, session_id: str = "",
+                        remember: bool = False) -> str:
+    """签名会话 cookie：载荷含用户名、服务端会话 id（sid）与记住我标记。"""
+    from .session_cookie import make_session_cookie as _make
 
-    return _make(secret, username, session_id)
+    return _make(secret, username, session_id, remember=remember)
 
 
-def _session_payload(request: Request) -> dict[str, str] | None:
-    from .security import parse_session_payload
+def _session_payload(request: Request) -> dict | None:
+    from .session_cookie import parse_session_payload
 
     return parse_session_payload(
         request.app.state.session_secret, request.cookies.get(SESSION_COOKIE))
@@ -2800,7 +2718,7 @@ async def _maintenance_loop(app: FastAPI) -> None:
     """每日维护：日志轮转（>10MB）+ 保留期清理 + 图片统计刷新。
 
     启动后先等 5 分钟跑一轮，之后每 24 小时一轮；单轮失败只记
-    日志不退出。结果落 settings maintenance_last_run/summary。
+    日志不退出。结果落 settings maintenance_last_run。
     """
     from .maintenance import maintenance_daily
 
@@ -2945,34 +2863,16 @@ def _has_password(request: Request) -> bool:
     return bool(sget(_settings(request), "web_password_hash", ""))
 
 
-def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = path + (("?" + urlencode(qs)) if qs else "")
-    return RedirectResponse(url, status_code=303)
+def _set_session(request: Request, response: RedirectResponse, username: str,
+                 remember: bool = False) -> RedirectResponse:
+    """新建服务端会话并下发带 sid 的签名 cookie。
 
-
-def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    from .status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": _username(request),
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "ui_status": ui_status_context(request),
-    }
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base, status_code=status_code)
-
-
-def _set_session(request: Request, response: RedirectResponse, username: str) -> RedirectResponse:
-    """新建服务端会话并下发带 sid 的签名 cookie。"""
+    remember=True 时 cookie Max-Age 与签名时效同步延长到 30 天，
+    否则保持 7 天。顺带写「上次登录用户名」cookie 供登录页预填
+    （只存用户名，不存密码；登出不清除）。
+    """
     from .security import client_ip, ua_summary
+    from .session_cookie import LAST_USER_COOKIE, LAST_USER_MAX_AGE, REMEMBER_MAX_AGE
 
     session_id = ""
     session_store = getattr(request.app.state, "session_store", None)
@@ -2981,8 +2881,14 @@ def _set_session(request: Request, response: RedirectResponse, username: str) ->
             username, ip=client_ip(request), ua=ua_summary(request))
     response.set_cookie(
         SESSION_COOKIE,
-        make_session_cookie(request.app.state.session_secret, username, session_id),
-        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax", path="/",
+        make_session_cookie(request.app.state.session_secret, username,
+                            session_id, remember=remember),
+        max_age=REMEMBER_MAX_AGE if remember else COOKIE_MAX_AGE,
+        httponly=True, samesite="lax", path="/",
+    )
+    response.set_cookie(
+        LAST_USER_COOKIE, username,
+        max_age=LAST_USER_MAX_AGE, httponly=True, samesite="lax", path="/",
     )
     return response
 
@@ -3768,19 +3674,25 @@ async def setup_submit(request: Request, username: str = Form("admin"),
     hashed = await asyncio.to_thread(hash_password, password)
     sset(settings, "web_password_hash", hashed)
     logger.info("首次设置完成，管理员账号 %s 已创建", username)
-    return _set_session(request, _redirect("/", msg="设置完成，欢迎使用 Tesee"), username)
+    return _set_session(request, _redirect("/", msg="设置完成，欢迎使用 Tesee"), username,
+                        remember=True)
 
 
 @router.get("/login")
 async def login_page(request: Request):
     if not _has_password(request):
         return _redirect("/setup")
-    return _render(request, "login.html", next=request.query_params.get("next", "/"))
+    from .session_cookie import LAST_USER_COOKIE
+
+    return _render(request, "login.html", next=request.query_params.get("next", "/"),
+                   last_username=request.cookies.get(LAST_USER_COOKIE, ""),
+                   remember_checked=True)
 
 
 @router.post("/login")
 async def login_submit(request: Request, username: str = Form(""), password: str = Form(""),
-                       next: str = Form("/")):
+                       next: str = Form("/"), remember: str = Form("")):
+    remember_checked = remember == "1"
     if not _has_password(request):
         return _redirect("/setup")
     from .security import client_ip
@@ -3794,7 +3706,8 @@ async def login_submit(request: Request, username: str = Form(""), password: str
             return _render(
                 request, "login.html", status_code=429,
                 error=f"登录尝试过多，该 IP 已锁定，请 {minutes} 分钟后再试",
-                next=next)
+                next=next, last_username=(username or "").strip(),
+                remember_checked=remember_checked)
     stored = sget(_settings(request), "web_password_hash", "")
     # argon2 验证为 CPU 重活：放线程池执行，登录期间 /healthz 等
     # 请求不被阻塞；旧参数哈希验证通过后顺带 rehash 到新档。
@@ -3809,15 +3722,19 @@ async def login_submit(request: Request, username: str = Form(""), password: str
                 return _render(
                     request, "login.html", status_code=429,
                     error=f"登录失败次数过多，该 IP 已锁定，请 {minutes} 分钟后再试",
-                    next=next)
+                    next=next, last_username=(username or "").strip(),
+                    remember_checked=remember_checked)
             error = f"用户名或密码错误（还可尝试 {int(result.get('remaining') or 0)} 次）"
-        return _render(request, "login.html", status_code=401, error=error, next=next)
+        return _render(request, "login.html", status_code=401, error=error, next=next,
+                       last_username=(username or "").strip(),
+                       remember_checked=remember_checked)
     if throttle is not None:
         throttle.record_success(ip)
     if new_hash:
         sset(_settings(request), "web_password_hash", new_hash)
     target = next if next.startswith("/") and not next.startswith("//") else "/"
-    return _set_session(request, _redirect(target, msg="登录成功"), _username(request))
+    return _set_session(request, _redirect(target, msg="登录成功"), _username(request),
+                        remember=remember_checked)
 
 
 @router.post("/logout")
@@ -6228,7 +6145,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                     logger.info("MP 调度已启动")
                 except Exception:
                     logger.exception("MP 调度启动失败")
-            # 下载暂存上云（CD2 替代三期）：监视暂存目录秒传 115
+            # 下载暂存上云：监视暂存目录秒传 115
             app.state.staging_task = asyncio.create_task(_staging_loop(app))
             # 发现榜单定时刷新（每 10 分钟检查过期榜单）
             app.state.discover_task = asyncio.create_task(_discover_loop(app))
@@ -6516,6 +6433,7 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     app = FastAPI(title="Tesee", lifespan=lifespan)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.filters["ts"] = _fmt_ts
+    templates.env.filters["ts_short"] = _fmt_ts_short
 
     app.state.db = db
     app.state.settings = settings

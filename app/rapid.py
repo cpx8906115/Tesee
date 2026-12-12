@@ -65,6 +65,7 @@ from .db import (
     update_rapid_task,
     upsert_rapid_state,
 )
+from .settings_util import to_int, truthy as _truthy
 
 try:  # A 未就位时用占位异常类，集成后自动使用真实 P115Error
     from .clients.p115 import P115Error
@@ -85,6 +86,7 @@ _MAX_CLEAN_DIRS = 5000
 # ---------------------------------------------------------------------------
 # 延迟 import 包装（测试可 monkeypatch）
 # ---------------------------------------------------------------------------
+
 def _hash_file(path: str | Path, progress_cb=None) -> dict:
     from .p115hash import hash_file
 
@@ -140,33 +142,8 @@ def _client(settings, client_factory=None):
     return factory(settings) if takes_arg else factory()
 
 
-def _truthy(value: object, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
-    return bool(value)
-
-
 def _to_int(value: object, default: int = 0) -> int:
-    if value is None or value == "":
-        return default
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
-        return value  # 直接保留，避免 mtime_ns 等大整数经 float 丢精度
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        pass
-    try:
-        return int(float(value))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
+    return to_int(value, default, exact_int=True)
 
 
 _locks_guard = threading.Lock()
@@ -1073,14 +1050,3 @@ def run_due(db: Database, settings, client_factory=None,
         "clean_ran": len(clean_results),
         "ran": len(rapid_results) + len(clean_results),
     }
-
-
-def rapid_scheduler_loop(db: Database, settings, stop_event: threading.Event,
-                         tick_sec: float = 60.0, client_factory=None) -> None:
-    """后台调度线程：周期调用 run_due。stop_event 置位即退出。"""
-    while not stop_event.is_set():
-        try:
-            run_due(db, settings, client_factory=client_factory)
-        except Exception:
-            pass  # 调度异常不退出线程，下一轮重试
-        stop_event.wait(tick_sec)

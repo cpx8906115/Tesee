@@ -25,13 +25,12 @@
 {% set vol1 = storage.get("vol1") or {} %}
 {% set sysdisk = storage.get("system") or {} %}
 {% set containers = sys.get("containers") or {} %}
-{% set extraction = sys.get("extraction") or {} %}
 {% set appst = sys.get("app") or {} %}
 <details class="card system-single drawer" data-drawer="system" open data-system-panel data-system-single-card data-skeleton-host data-skeleton-wait="system" aria-label="当前系统情况" aria-busy="true">
   <summary class="system-panel-head drawer-head">
     <h2>当前系统情况</h2>
     <span class="badge badge-lg badge-{{ 'err' if sys.get('level') == 'error' else ('warn' if sys.get('level') == 'warn' else 'ok') }}" data-system-overall>{{ level_labels.get(sys.get("level", "ok"), "正常") }}</span>
-    <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at") or "—" }}</span></span>
+    <span class="system-updated">更新于 <span data-system-bind="generated_at">{{ sys.get("generated_at")|ts }}</span></span>
     <span class="drawer-chevron" aria-hidden="true"></span>
   </summary>
   <div class="drawer-body">
@@ -150,7 +149,7 @@
       <span class="biz-item-head">{{ gdot("tesee", "追更") }}<span class="biz-name">追更</span></span>
       <span class="biz-num"><span data-status-bind="tesee.subs_enabled">{{ tesee_stats.subs_enabled }}</span><span class="stat-sub"> / {{ tesee_stats.subs_total }}</span></span>
       <span class="biz-sub">追更订阅 · 今日解锁 {{ tesee_stats.unlocks_today }} · 待转存 <span data-status-bind="tesee.transfers_pending">{{ tesee_stats.transfers_pending }}</span></span>
-      <span class="biz-sub">积分资源站 积分余额：{{ tesee_stats.points_display }}</span>
+      <span class="biz-sub">HDHaven 积分余额：{{ tesee_stats.points_display }}</span>
     </a>
     <a class="biz-item" href="/playback/records">
       <span class="biz-item-head">{{ gdot("playback", "播放") }}<span class="biz-name">播放</span></span>

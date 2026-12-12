@@ -1,13 +1,12 @@
-"""115 归档 API 模式（CD2 替代二期）：115open 任务的 watch 列表、
-移动、重命名走 115 API，不再依赖 CD2 FUSE 挂载的文件操作。
+"""115 归档 API 模式：115open 任务的 watch 列表、
+移动、重命名走 115 API，不依赖 FUSE 挂载的文件操作。
 
 - 识别：watch_dir 位于 115 前缀（/CloudNAS/115open 或
   /media/115open）之下且设置 archive_api_115 开启时走 API 模式。
 - 路径：115 API 根无「115open」文件夹，/CloudNAS/115open 即
-  API 根（Tesee 在根级、媒体树在 媒体/ 下）；/media/115open
+  API 根（sylink 在根级、媒体树在 媒体/ 下）；/media/115open
   对应基底「媒体」。映射见 mediaserver/p115_scan.py。
-- 计划：与挂载模式共用 archiver.plan_archive_target，目标路径
-  一致（双跑对照据此断言）。
+- 计划：与挂载模式共用 archiver.plan_archive_target，目标路径一致。
 - 执行顺序：先写 STRM（本地 /media/115open 树小文本）→ API
   移动 → 必要时重命名 → 列表核实落点（最多 3 次）；失败回删
   STRM，源文件留在 watch 目录待下轮重试。dry_run 只出计划，
@@ -27,8 +26,9 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .archiver import VIDEO_EXTS, _truthy, plan_archive_target
-from .db import Database, get_file_state, upsert_file_state
+from .archiver import (_truthy, plan_archive_target,
+                       scan_candidates_api_core)
+from .db import Database
 from .mediaserver.guangya_scan import cloud_rel_path
 from .mediaserver.p115_scan import (
     P115ScanError,
@@ -137,32 +137,8 @@ async def scan_candidates_api(
     settings: Any = None,
 ) -> tuple[list[dict], dict[str, str]]:
     """API 版候选扫描：稳定性两遍语义与挂载模式一致（file_states）。"""
-    files, dir_index = await list_watch_files(
-        client, task, prefix, settings=settings)
-    candidates: list[dict] = []
-    for info in files:
-        if Path(info["path"]).suffix.lower() not in VIDEO_EXTS:
-            continue
-        key = info["path"]
-        size, mtime = int(info["size"]), float(info["mtime"])
-        row = get_file_state(db, key)
-        if row is None:
-            upsert_file_state(db, key, size, mtime, stable_count=0,
-                              processed=0)
-            continue
-        same = (int(row.get("size") or 0) == size
-                and float(row.get("mtime") or 0.0) == mtime)
-        if same:
-            stable = int(row.get("stable_count") or 0) + 1
-            processed = int(row.get("processed") or 0)
-        else:
-            stable = 0
-            processed = 0
-        upsert_file_state(db, key, size, mtime, stable_count=stable,
-                          processed=processed)
-        if stable >= 1 and not processed:
-            candidates.append(info)
-    return candidates, dir_index
+    return await scan_candidates_api_core(
+        task, db, client, prefix, list_watch_files, settings=settings)
 
 
 async def _delete_empty_dirs_api(
@@ -282,61 +258,3 @@ async def archive_file_api(
         result["status"] = "failed"
         result["error"] = str(exc)
         return result
-
-
-async def compare_archive_plans(
-    task: dict, settings: Any, client: Any, recognizer,
-) -> dict:
-    """115 对照：同一批待归档文件，挂载列表与 API 列表分别出计划比对。
-
-    ``recognizer`` 为 async (name, hint_path) -> Recognition。
-    挂载侧只读列目录（不写 file_states），两侧都只算计划不执行。
-    """
-    prefix = p115_archive_prefix(task, settings)
-    if prefix is None:
-        return {"ok": False, "error": "该任务 watch_dir 不在 115 前缀下"}
-    watch = Path(str(task.get("watch_dir") or ""))
-    mount_files = sorted(
-        str(p) for p in watch.rglob("*")
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTS) \
-        if watch.is_dir() else []
-    api_files, _dirs = await list_watch_files(
-        client, task, prefix, settings=settings)
-    api_paths = sorted(
-        f["path"] for f in api_files
-        if Path(f["path"]).suffix.lower() in VIDEO_EXTS)
-
-    async def _plans(paths: list[str]) -> dict[str, str]:
-        plans: dict[str, str] = {}
-        for path in paths:
-            recognition = await recognizer(Path(path).name, path)
-            plan = plan_archive_target(task, Path(path).name, recognition)
-            plans[path] = plan["target_path"] if plan["status"] == "planned" \
-                else f"[{plan['status']}]"
-        return plans
-
-    mount_plans = await _plans(mount_files)
-    api_plans = await _plans(api_paths)
-    only_mount = sorted(set(mount_plans) - set(api_plans))
-    only_api = sorted(set(api_plans) - set(mount_plans))
-    plan_mismatch = [
-        {"path": p, "mount_target": mount_plans[p],
-         "api_target": api_plans[p]}
-        for p in sorted(set(mount_plans) & set(api_plans))
-        if mount_plans[p] != api_plans[p]
-    ]
-    return {
-        "ok": True,
-        "task_id": int(task.get("id") or 0),
-        "task_name": str(task.get("name") or ""),
-        "api_base": p115_api_base(prefix, settings),
-        "mount_count": len(mount_plans),
-        "api_count": len(api_plans),
-        "only_mount_count": len(only_mount),
-        "only_api_count": len(only_api),
-        "plan_mismatch_count": len(plan_mismatch),
-        "only_mount": only_mount[:20],
-        "only_api": only_api[:20],
-        "plan_mismatch": plan_mismatch[:20],
-        "consistent": not only_mount and not only_api and not plan_mismatch,
-    }

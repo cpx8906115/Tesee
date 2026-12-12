@@ -91,17 +91,6 @@ class _LicenseMiddleware:
         await self.app(scope, receive, send)
 
 
-def _strip_emby_prefix(path: str) -> str:
-    lowered = path.lower()
-    if lowered.startswith("/emby/"):
-        return path[5:]
-    if lowered == "/emby":
-        return "/"
-    return path
-
-
-
-
 def extract_token(request: Request) -> str:
     token = request.query_params.get("api_key") or ""
     if token:
@@ -1233,7 +1222,6 @@ def make_emby_app(runtime: Any) -> FastAPI:
         # 同季号重复季行（导入与扫描两条路径）只返回一行，
         # 优先有单集子项者，避免播放器选中空季
         seasons = _dedupe_season_rows(seasons, uid)
-        fields = {f.lower() for f in _split_csv(_q(query, "Fields"))}
         return items_response(
             seasons, len(seasons), 0, uid, extract_token(request),
             include_people=True)
@@ -1255,7 +1243,6 @@ def make_emby_app(runtime: Any) -> FastAPI:
         limit = _q_int(query, "Limit", 10000) or 10000
         # 播放器单集页由此列表构建：Fields 含 People 或缺省时都带
         # 演职员（单集继承所属剧集）
-        fields = {f.lower() for f in _split_csv(_q(query, "Fields"))}
         include_people = True  # 单集列表恒带演职员（继承剧集）
         season_raw = _q(query, "SeasonId")
         items: list[dict] | None = None

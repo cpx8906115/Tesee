@@ -52,6 +52,7 @@ import httpx
 from fastapi import APIRouter, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from .settings_util import sget, sget_secret, sset as _sset, sset_secret as _sset_secret
 
 logger = logging.getLogger("mymedia.license")
 
@@ -146,6 +147,7 @@ _HTTP_TIMEOUT = httpx.Timeout(connect=8.0, read=15.0, write=10.0, pool=8.0)
 # 令牌编解码与验签
 # ---------------------------------------------------------------------------
 
+
 def _b64url_decode(text: str) -> bytes:
     raw = str(text or "").strip()
     raw += "=" * (-len(raw) % 4)
@@ -202,46 +204,13 @@ def is_bundled_payload(payload: dict[str, Any]) -> bool:
 # 设置访问小工具（兼容 SettingsStore 与测试替身）
 # ---------------------------------------------------------------------------
 
+
 def _sget(settings: Any, key: str, default: str = "") -> str:
-    if settings is None:
-        return default
-    fn = getattr(settings, "get", None)
-    if callable(fn):
-        try:
-            value = fn(key, default)
-            return default if value is None else str(value)
-        except Exception:
-            return default
-    if isinstance(settings, dict):
-        value = settings.get(key, default)
-        return default if value is None else str(value)
-    return default
+    return sget(settings, key, default, retry_key_only=False)
 
 
 def _sget_secret(settings: Any, key: str) -> str:
-    fn = getattr(settings, "get_secret", None)
-    if callable(fn):
-        try:
-            return str(fn(key) or "")
-        except Exception:
-            return ""
-    return _sget(settings, key, "")
-
-
-def _sset(settings: Any, key: str, value: str) -> None:
-    fn = getattr(settings, "set", None)
-    if callable(fn):
-        fn(key, value)
-    elif isinstance(settings, dict):
-        settings[key] = value
-
-
-def _sset_secret(settings: Any, key: str, value: str) -> None:
-    fn = getattr(settings, "set_secret", None)
-    if callable(fn):
-        fn(key, value)
-    else:
-        _sset(settings, key, value)
+    return sget_secret(settings, key, fallback=False)
 
 
 # ---------------------------------------------------------------------------

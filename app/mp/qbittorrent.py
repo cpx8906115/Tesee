@@ -32,6 +32,8 @@ _STATE_LABELS = {
     "forcedUP": "强制做种",
     "pausedDL": "已暂停",
     "pausedUP": "已完成（暂停）",
+    "stoppedDL": "已暂停",
+    "stoppedUP": "已完成（暂停）",
     "checkingDL": "校验中",
     "checkingUP": "校验中",
     "checkingResumeData": "校验恢复数据",
@@ -41,7 +43,26 @@ _STATE_LABELS = {
     "unknown": "未知",
 }
 
-COMPLETED_STATES = {"uploading", "stalledUP", "queuedUP", "forcedUP", "pausedUP", "checkingUP"}
+COMPLETED_STATES = {"uploading", "stalledUP", "queuedUP", "forcedUP", "pausedUP", "stoppedUP", "checkingUP"}
+
+# 下载页状态分类：全部 qB state 归入五类，未知状态落「出错」不漏任务。
+STATE_GROUPS = [
+    ("downloading", "正在下载", {"downloading", "stalledDL", "metaDL", "forcedDL"}),
+    ("completed", "已完成", {"uploading", "stalledUP", "queuedUP", "forcedUP", "pausedUP", "stoppedUP"}),
+    ("paused", "已暂停", {"pausedDL", "stoppedDL"}),
+    ("queued", "排队·检查", {"queuedDL", "checkingDL", "checkingUP", "checkingResumeData", "moving"}),
+    ("error", "出错", {"error", "missingFiles", "unknown"}),
+]
+_GROUP_BY_STATE = {state: key for key, _label, states in STATE_GROUPS for state in states}
+
+
+def state_group(state: str) -> str:
+    """qB state → 下载页分类 key；未知/空状态归「出错」，保证不漏任务。"""
+    return _GROUP_BY_STATE.get(str(state or ""), "error")
+
+
+def torrent_group(torrent: dict) -> str:
+    return str(torrent.get("group") or state_group(str(torrent.get("state") or "")))
 
 
 def normalize_torrent(raw: dict) -> dict:
@@ -62,6 +83,7 @@ def normalize_torrent(raw: dict) -> dict:
         "size": int(raw.get("size") or 0),
         "eta": int(raw.get("eta") or 0),
         "completed": progress >= 1.0 or state in COMPLETED_STATES,
+        "group": state_group(state),
         "is_tesee": str(raw.get("category") or "") == TESEE_CATEGORY,
     }
 
@@ -215,16 +237,36 @@ class QBittorrentClient:
         if not self._add_ok(resp):
             raise QBError(f"添加种子失败：{resp.text.strip()[:120]}")
 
+    async def _post_renamed(self, new_path: str, old_path: str, torrent_hash: str) -> None:
+        """qB 5.x 端点改名（pause→stop、resume→start，旧端点返回 404）：
+        优先 5.x 新端点，404 时回退 4.x 旧端点兼容旧版 qB。"""
+        try:
+            await self._call("POST", new_path, data={"hashes": torrent_hash})
+        except QBError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            await self._call("POST", old_path, data={"hashes": torrent_hash})
+
     async def pause(self, torrent_hash: str) -> None:
-        await self._call("POST", "/api/v2/torrents/pause", data={"hashes": torrent_hash})
+        await self._post_renamed(
+            "/api/v2/torrents/stop", "/api/v2/torrents/pause", torrent_hash)
 
     async def resume(self, torrent_hash: str) -> None:
-        await self._call("POST", "/api/v2/torrents/resume", data={"hashes": torrent_hash})
+        await self._post_renamed(
+            "/api/v2/torrents/start", "/api/v2/torrents/resume", torrent_hash)
 
     async def delete(self, torrent_hash: str, delete_files: bool = False) -> None:
         await self._call(
             "POST", "/api/v2/torrents/delete",
             data={"hashes": torrent_hash, "deleteFiles": "true" if delete_files else "false"},
+        )
+
+    async def delete_many(self, hashes: list[str], delete_files: bool = False) -> None:
+        if not hashes:
+            return
+        await self._call(
+            "POST", "/api/v2/torrents/delete",
+            data={"hashes": "|".join(hashes), "deleteFiles": "true" if delete_files else "false"},
         )
 
     async def version(self) -> str:

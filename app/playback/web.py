@@ -8,17 +8,16 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import RedirectResponse
 
 from ..notify import tg_send
 from .drives.base import DriveError
+from ..web_util import redirect_to, render_page
 
 logger = logging.getLogger("mymedia.playback.web")
 
@@ -43,6 +42,7 @@ TG_EVENT_FIELDS = (
 # 通用辅助（与主应用同风格，不反向依赖 app.main）
 # ---------------------------------------------------------------------------
 
+
 def _settings(request: Request) -> Any:
     return request.app.state.settings
 
@@ -56,46 +56,18 @@ def _runtime(request: Request) -> Any:
 
 
 def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = path + (("?" + urlencode(qs)) if qs else "")
-    return RedirectResponse(url, status_code=303)
+    return redirect_to(path, msg, err)
 
 
 def _redirect_settings(anchor: str, msg: str | None = None, err: str | None = None,
                        extra: dict[str, str] | None = None) -> RedirectResponse:
     """跳回设置中心对应分组（播放设置已统一归置到 /settings）。"""
-    qs: dict[str, str] = dict(extra or {})
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = "/settings" + (("?" + urlencode(qs)) if qs else "") + f"#{anchor}"
-    return RedirectResponse(url, status_code=303)
+    return redirect_to("/settings", msg, err, anchor=anchor, extra=extra)
 
 
 def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    settings = _settings(request)
-    try:
-        username = settings.get("web_username", "admin") or "admin"
-    except Exception:
-        username = "admin"
-    from ..status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": username,
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "result_labels": RESULT_LABELS,
-        "ui_status": ui_status_context(request),
-    }
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base, status_code=status_code)
+    return render_page(request, name, status_code,
+                       extra_base={"result_labels": RESULT_LABELS}, **ctx)
 
 
 @router.get("")

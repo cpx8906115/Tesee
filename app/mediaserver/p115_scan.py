@@ -1,8 +1,8 @@
-"""115 API 原生列举：目录快照增量 + 逻辑路径合成（CD2 替代二期）。
+"""115 API 原生列举：目录快照增量 + 逻辑路径合成。
 
 路径口径（2026-12-10 实测）：115 API 根目录没有「115open」
 文件夹，挂载 /CloudNAS/115open 即 115 根目录本身；媒体树在
-「媒体/」下（媒体/电影、媒体/电视剧/国产剧 等），Tesee 在根级。
+「媒体/」下（媒体/电影、媒体/电视剧/国产剧 等），sylink 在根级。
 故挂载前缀映射：/media/115open -> API 基底「媒体」，
 /CloudNAS/115open -> API 基底「」（根）。库根
 /media/115open/电影 <-> API 路径 媒体/电影。
@@ -16,7 +16,7 @@
 cloud_file_id 语义：115 直链只认 pickcode（fid 无法取链），故
 file_meta 的 file_id 存 pickcode（写入 ms_items.cloud_file_id 作
 直链键；pickcode 在移动/重命名后不变），fid 另存于 meta["fid"]
-供归档/对照使用。
+供归档使用。
 
 快照增量（仿光鸭）：库根每轮新鲜列举 1 次；子目录版本信号
 （条目 te/tu/t/upt 最大值）与快照一致且未满 7 天时整棵子树
@@ -29,7 +29,6 @@ file_meta 的 file_id 存 pickcode（写入 ms_items.cloud_file_id 作
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -40,8 +39,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..tesee.clients.common import FileEntry
-from .guangya_scan import cloud_rel_path, mount_listing_meta
+from .guangya_scan import cloud_rel_path
 from .scanner import SUBTITLE_EXTS, VIDEO_EXTS
+from ..settings_util import sget
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,10 @@ DEFAULT_P115_API_BASES = {
 }
 
 
+def _sget(settings: Any, key: str, default: str = "") -> str:
+    return sget(settings, key, default, key_only_first=True)
+
+
 class P115ScanError(Exception):
     """115 API 列举失败：调用方应中止本根扫描且不删除存量条目。"""
 
@@ -61,18 +65,6 @@ class P115ScanError(Exception):
 # ---------------------------------------------------------------------------
 # 前缀 / 基底映射
 # ---------------------------------------------------------------------------
-
-def _sget(settings: Any, key: str, default: str = "") -> str:
-    if settings is None:
-        return default
-    getter = getattr(settings, "get", None)
-    if callable(getter):
-        try:
-            value = getter(key)
-        except TypeError:
-            value = getter(key, default)
-        return default if value is None else str(value)
-    return default
 
 
 def p115_mount_prefixes(settings: Any = None) -> list[str]:
@@ -641,63 +633,3 @@ async def list_p115_library(
         mount_prefix=mount_prefix, api_base=base, root_id=root_id,
         _client=client, _snapshot_store=store,
         _dir_id_by_path=dir_id_by_path)
-
-
-# ---------------------------------------------------------------------------
-# 对照校验：API 列表 vs 挂载遍历（stem 级）
-# ---------------------------------------------------------------------------
-
-def _stem_of(path: str) -> str:
-    return str(Path(path).with_suffix(""))
-
-
-def compare_p115_listings(
-    api_media_files: list[str], mount_meta: dict[str, dict],
-    sample_limit: int = 20,
-) -> dict:
-    """stem 级比对：API 逻辑 .strm 路径集 vs 挂载 .strm 路径集。
-
-    大小不比（云视频字节数与本地 STRM 字节数不可比）。
-    """
-    api_stems = {_stem_of(p): p for p in api_media_files}
-    mount_stems = {
-        _stem_of(p): p for p in mount_meta
-        if str(p).lower().endswith(".strm")}
-    only_api = sorted(set(api_stems) - set(mount_stems))
-    only_mount = sorted(set(mount_stems) - set(api_stems))
-    return {
-        "api_count": len(api_stems),
-        "mount_count": len(mount_stems),
-        "matched_count": len(set(api_stems) & set(mount_stems)),
-        "only_api_count": len(only_api),
-        "only_mount_count": len(only_mount),
-        "only_api": [api_stems[s] for s in only_api[:sample_limit]],
-        "only_mount": [mount_stems[s] for s in only_mount[:sample_limit]],
-        "consistent": not only_api and not only_mount,
-    }
-
-
-async def compare_p115_library(
-    client: Any, library: dict, mount_prefix: str,
-    settings: Any = None,
-    snapshot_store: P115SnapshotStore | None = None,
-) -> dict:
-    """对单个 115 库跑 API 列表 + 挂载遍历并做 stem 级比对。"""
-    listing = await list_p115_library(
-        client, library, mount_prefix, settings=settings,
-        snapshot_store=snapshot_store)
-    mount_meta = await asyncio.to_thread(
-        mount_listing_meta, str(library.get("path") or ""))
-    report = compare_p115_listings(listing.media_files, mount_meta)
-    report.update({
-        "library_id": int(library.get("id") or 0),
-        "library_name": str(library.get("name") or ""),
-        "root_path": str(library.get("path") or ""),
-        "api_base": listing.api_base,
-        "dir_count": listing.dir_count,
-        "file_count": listing.file_count,
-        "request_count": listing.request_count,
-        "cache_hits": listing.cache_hits,
-        "collisions": listing.collisions,
-    })
-    return report

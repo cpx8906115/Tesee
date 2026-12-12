@@ -5,7 +5,6 @@
 <div class="page-head">
   <h1 class="page-title">下载</h1>
 </div>
-{% include "mp_nav.html" %}
 
 <div class="card">
   <h2>添加下载</h2>
@@ -22,8 +21,8 @@
     <dt>下载目录</dt><dd>{{ download_dir or "（qB 默认）" }}</dd>
     <dt>完成自动归档</dt><dd>{{ "开" if archive_enabled else "关" }}</dd>
   </dl>
-  <p class="hint">Tesee 添加的任务统一打分类 <strong>tesee</strong>；与 下载整理工具 共用同一 qB 时，本页只读展示全部任务，
-    暂停/删除等操作仅限 tesee 分类任务且需二次确认。qB 地址与账号等配置在设置下载器分组修改，本页只读展示状态。</p>
+  <p class="hint">Tesee 添加的任务统一打分类 <strong>tesee</strong>；本页展示 qB 全部任务，
+    暂停/删除等操作仅限 tesee 分类任务且需二次确认。</p>
   <div class="btn-row">
     <a class="btn btn-sm" href="/settings#downloader">去设置修改下载器配置</a>
     <form method="post" action="/mp/downloads/monitor" class="js-scan">
@@ -36,9 +35,24 @@
   <h2>任务列表</h2>
   {% if error %}<p class="hint">{{ error }}</p>{% endif %}
   {% if torrents %}
+  <div class="dl-toolbar">
+    <div class="dl-filters" role="tablist" aria-label="任务状态分类">
+      <button type="button" class="dl-chip is-active" data-dl-filter="all">全部 <span class="dl-chip-count">{{ torrents|length }}</span></button>
+      {% for g in group_counts %}
+      <button type="button" class="dl-chip" data-dl-filter="{{ g.key }}">{{ g.label }} <span class="dl-chip-count">{{ g.count }}</span></button>
+      {% endfor %}
+    </div>
+    {% if cleanup_count %}
+    <form method="post" action="/mp/downloads/cleanup-completed" class="dl-cleanup-form"
+          onsubmit="return confirm('确定清理 {{ cleanup_count }} 个已完成任务？只移除 qB 任务记录，不删已下载文件。')">
+      <button class="btn btn-sm btn-danger" type="submit">一键清理已完成（{{ cleanup_count }}）</button>
+    </form>
+    {% endif %}
+  </div>
+  <p class="hint dl-filter-empty" hidden>该分类下暂无任务。</p>
   <div class="dl-list">
     {% for t in torrents %}
-    <article class="dl-item">
+    <article class="dl-item" data-group="{{ t.group }}">
       <div class="dl-item-main">
         <div class="dl-item-name">{{ t.name }}</div>
         <div class="dl-item-path muted small">{{ t.content_path or t.save_path }}</div>

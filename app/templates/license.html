@@ -6,11 +6,6 @@
 {% set bundled = lic.get("bundled") %}
 <div class="page-head">
   <h1>授权状态</h1>
-  {% if bundled %}
-  <p class="muted">社区授权已内置：安装即用、永久、全功能。授权令牌随发布包离线签名下发，启动时本地验签，不联网、不绑定机器，也不需要输入激活码。</p>
-  {% else %}
-  <p class="muted">Tesee 核心功能需要授权 key 激活后使用。激活后本机绑定机器指纹，授权服务器每日自动复验；服务器连不上时有宽限期，不会立即停用。</p>
-  {% endif %}
 </div>
 <section class="card license-hero">
   <div class="license-hero-head">
@@ -53,12 +48,7 @@
   {% endif %}
 </section>
 
-{% if bundled %}
-<section class="card">
-  <h2>无需任何操作</h2>
-  <p class="muted">本版本已内置社区授权：永久、全功能、离线验签。旧版本输入过的激活 key 与令牌会被内置授权覆盖，不会出现锁定；授权服务器不再被本版本访问。</p>
-</section>
-{% elif state in ("unlicensed", "expired", "revoked") %}
+{% if state in ("unlicensed", "expired", "revoked") %}
 <section class="card">
   <h2>输入授权 key 激活</h2>
   <form method="post" action="/license/activate" class="form">

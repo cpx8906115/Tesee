@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import RedirectResponse
@@ -21,6 +20,8 @@ from ..mp.qbittorrent import QBittorrentClient
 from . import models
 from .engine import PtCheckinEngine, PtSubsEngine, push_manual_download
 from .nexus import NexusPHPClient, PTError, normalize_base_url
+from ..settings_util import format_size
+from ..web_util import redirect_to as _redirect, render_page as _render
 
 logger = logging.getLogger("mymedia.pt.web")
 
@@ -33,30 +34,6 @@ def _db(request: Request) -> Any:
 
 def _settings(request: Request) -> Any:
     return request.app.state.settings
-
-
-def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    from ..status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": sget(_settings(request), "web_username", "admin") or "admin",
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "ui_status": ui_status_context(request),
-    }
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base, status_code=status_code)
-
-
-def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    return RedirectResponse(path + (("?" + urlencode(qs)) if qs else ""), status_code=303)
 
 
 def _redirect_settings(msg: str | None = None, err: str | None = None) -> RedirectResponse:
@@ -130,12 +107,7 @@ def pt_settings_view(request: Request, settings: Any) -> dict:
 
 
 def _human_bytes(n: int) -> str:
-    value = float(n or 0)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
-        value /= 1024
-    return f"{value:.1f} TB"
+    return format_size(n, style="plain1")
 
 
 # ---------------------------------------------------------------------------

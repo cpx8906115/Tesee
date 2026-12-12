@@ -8,7 +8,7 @@
   解锁上限。资源积分 <= 上限直接解锁；超过则返回 ``needs_confirm``
   （带积分与余额），调用方确认后以 ``confirm=True`` 重新调用；
 - 解锁写 ``tesee_unlock_log``（source=hdhaven_direct），转存走
-  TransferEngine（光鸭 -> 来自：分享，115 -> Tesee，沿用引擎默认
+  TransferEngine（光鸭 -> 来自：分享，115 -> sylink，沿用引擎默认
   目标目录），转存记录 detail 补记 slug 与积分消耗；
 - 已有成功解锁记录的 slug 直接复用其链接，不重复解锁扣分。
 """
@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .tesee.engine.links import HDHavenTarget
+from .settings_util import get_field as _g, sget_int, to_int
 
 logger = logging.getLogger("mymedia.hdhaven_direct")
 
@@ -36,33 +37,12 @@ _PAN_TASK_HINTS = {
 }
 
 
-def _g(obj: Any, *names: str, default: Any = None) -> Any:
-    for name in names:
-        if isinstance(obj, dict) and obj.get(name) not in (None, ""):
-            return obj[name]
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return default
-
-
 def _to_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+    return to_int(value, default)
 
 
 def _setting_int(settings: Any, key: str, default: int) -> int:
-    if settings is None:
-        return default
-    try:
-        raw = settings.get(key, "")
-    except Exception:
-        return default
-    if raw in (None, ""):
-        return default
-    return _to_int(raw, default)
+    return sget_int(settings, key, default, use_get_int=False)
 
 
 def normalize_direct_pan(value: Any) -> str:

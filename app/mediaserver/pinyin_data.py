@@ -1490,11 +1490,6 @@ _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 _POLY_RE = re.compile("[" + re.escape("".join(sorted(_POLY))) + "]")
 
 
-def char_initials(ch: str) -> str:
-    """单字全部拼音首字母（主读音在首位）；无拼音返回空串。"""
-    return _INITIALS_MAP.get(ch, "")
-
-
 @lru_cache(maxsize=131072)
 def text_initials(text: str) -> tuple[str, dict[int, str] | None, str]:
     """文本 -> (主首字母串, 多音字位置->全部首字母, 可用首字母集合串)。

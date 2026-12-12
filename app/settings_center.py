@@ -33,7 +33,6 @@ import re
 import secrets
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -42,6 +41,10 @@ from .accounts import drive_account_statuses
 from .config import (DEFAULT_SETTINGS, audit_source_var, effective_checkin_hhmm,
                      format_checkin_hhmm, is_sensitive_key)
 from .notify import TG_EVENT_KEYS, tg_event_enabled, tg_send
+from .settings_util import (is_set as _is_set_util, sget, sget_bool as _sget_bool_util, sget_int,
+                           sget_secret, sset as _sset_util, sset_secret as _sset_secret_util,
+                           to_int as _to_int)
+from .web_util import redirect_to, render_page as _render
 
 logger = logging.getLogger("mymedia.settings_center")
 
@@ -54,7 +57,6 @@ def _spawn_background(coro: Any) -> asyncio.Task:
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     return task
-
 
 
 async def _audit_source_dep(request: Request) -> None:
@@ -171,84 +173,20 @@ def _db(request: Request) -> Any:
     return request.app.state.db
 
 
-def sget(settings: Any, key: str, default: str = "") -> str:
-    try:
-        value = settings.get(key, default)
-    except TypeError:
-        try:
-            value = settings.get(key)
-        except Exception:
-            return default
-    except Exception:
-        return default
-    return default if value is None else str(value)
-
-
-def sget_secret(settings: Any, key: str) -> str:
-    try:
-        value = settings.get_secret(key)
-    except Exception:
-        value = sget(settings, key, "")
-    return "" if value is None else str(value)
-
-
 def sset(settings: Any, key: str, value: Any) -> None:
-    try:
-        settings.set(key, value)
-    except Exception:
-        logger.exception("settings.set 失败 key=%s", key)
+    _sset_util(settings, key, value, on_error="log", dict_mode="none")
 
 
 def sset_secret(settings: Any, key: str, value: str) -> None:
-    try:
-        settings.set_secret(key, value)
-    except Exception:
-        try:
-            settings.set(key, value)
-        except Exception:
-            logger.exception("settings.set_secret 失败 key=%s", key)
-
-
-def sget_int(settings: Any, key: str, default: int = 0) -> int:
-    try:
-        return int(settings.get_int(key, default))
-    except Exception:
-        pass
-    try:
-        return int(float(sget(settings, key, str(default))))
-    except Exception:
-        return default
+    _sset_secret_util(settings, key, value, on_error="log", dict_mode="none", secret_fallback=True)
 
 
 def sget_bool(settings: Any, key: str, default: bool = False) -> bool:
-    try:
-        return bool(settings.get_bool(key, default))
-    except Exception:
-        raw = sget(settings, key, "").strip().lower()
-        if raw in ("1", "true", "yes", "on"):
-            return True
-        if raw in ("0", "false", "no", "off"):
-            return False
-        return default
+    return _sget_bool_util(settings, key, default, mode="both_no_y")
 
 
 def is_set(settings: Any, key: str) -> bool:
-    fn = getattr(settings, "is_set", None)
-    if callable(fn):
-        try:
-            return bool(fn(key))
-        except Exception:
-            pass
-    return bool(sget_secret(settings, key).strip())
-
-
-def _to_int(value: Any, default: int | None = None) -> int | None:
-    try:
-        if value is None or (isinstance(value, str) and value.strip() == ""):
-            return default
-        return int(float(value))
-    except Exception:
-        return default
+    return _is_set_util(settings, key, strip=True)
 
 
 def _username(request: Request) -> str:
@@ -257,43 +195,28 @@ def _username(request: Request) -> str:
 
 def _redirect_anchor(anchor: str, msg: str | None = None, err: str | None = None,
                      extra: dict[str, str] | None = None) -> RedirectResponse:
-    qs: dict[str, str] = dict(extra or {})
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = "/settings" + (("?" + urlencode(qs)) if qs else "") + f"#{anchor}"
-    return RedirectResponse(url, status_code=303)
+    return redirect_to("/settings", msg, err, anchor=anchor, extra=extra)
 
 
 def _redirect_path(path: str, msg: str | None = None,
                    err: str | None = None) -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = path + (("?" + urlencode(qs)) if qs else "")
-    return RedirectResponse(url, status_code=303)
+    return redirect_to(path, msg, err)
 
 
 def _redirect_panel(anchor: str, msg: str | None = None,
                     err: str | None = None) -> RedirectResponse:
-    """媒体管理操作完成后回媒体服务端面板（管理功能唯一入口）。"""
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = "/media-server" + (("?" + urlencode(qs)) if qs else "") + f"#{anchor}"
-    return RedirectResponse(url, status_code=303)
+    return redirect_to("/media-server", msg, err, anchor=anchor)
+
+
+def _session_payload(request: Request) -> dict | None:
+    from .session_cookie import parse_session_payload
+
+    return parse_session_payload(
+        request.app.state.session_secret, request.cookies.get(SESSION_COOKIE))
 
 
 def _current_session_id(request: Request) -> str:
-    from .security import parse_session_payload
-
-    payload = parse_session_payload(
-        request.app.state.session_secret, request.cookies.get(SESSION_COOKIE))
+    payload = _session_payload(request)
     return payload.get("sid", "") if payload else ""
 
 
@@ -302,8 +225,20 @@ def _session_store(request: Request) -> Any:
 
 
 def _set_session(request: Request, response: RedirectResponse, username: str) -> RedirectResponse:
-    """续期当前会话：sid 有效则保留（改名同步会话行），否则新建会话。"""
-    from .security import client_ip, make_session_cookie, ua_summary
+    """续期当前会话：sid 有效则保留（改名同步会话行），否则新建会话。
+
+    记住我标记随续期保留（30 天时效不被设置页操作打回 7 天）。
+    """
+    from .security import client_ip, ua_summary
+    from .session_cookie import (
+        LAST_USER_COOKIE,
+        LAST_USER_MAX_AGE,
+        REMEMBER_MAX_AGE,
+        make_session_cookie,
+    )
+
+    payload = _session_payload(request)
+    remember = bool(payload and payload.get("r"))
 
     session_id = _current_session_id(request)
     store = _session_store(request)
@@ -315,8 +250,14 @@ def _set_session(request: Request, response: RedirectResponse, username: str) ->
                 username, ip=client_ip(request), ua=ua_summary(request))
     response.set_cookie(
         SESSION_COOKIE,
-        make_session_cookie(request.app.state.session_secret, username, session_id),
-        max_age=COOKIE_MAX_AGE, httponly=True, samesite="lax", path="/",
+        make_session_cookie(request.app.state.session_secret, username,
+                            session_id, remember=remember),
+        max_age=REMEMBER_MAX_AGE if remember else COOKIE_MAX_AGE,
+        httponly=True, samesite="lax", path="/",
+    )
+    response.set_cookie(
+        LAST_USER_COOKIE, username,
+        max_age=LAST_USER_MAX_AGE, httponly=True, samesite="lax", path="/",
     )
     return response
 
@@ -326,21 +267,6 @@ def _kick_other_sessions(request: Request) -> int:
     if store is None:
         return 0
     return store.delete_others(_current_session_id(request))
-
-
-def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    from .status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": _username(request),
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "ui_status": ui_status_context(request),
-    }
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base, status_code=status_code)
 
 
 def _list_tasks(request: Request) -> list[dict[str, Any]]:
@@ -1195,7 +1121,7 @@ _INT_RANGES: dict[str, tuple[int, int]] = {
     "transfer_retry_base_sec": (0, 86400), "transfer_retry_max_delay_sec": (0, 604800),
     "subs_poll_interval_sec": (60, 604800), "subs_interval_sec": (60, 604800),
     "radar_poll_interval_sec": (60, 604800), "radar_interval_sec": (60, 604800),
-    "tg_poll_interval_sec": (1, 3600), "checkin_hour": (0, 23), "checkin_minute": (0, 59),
+    "checkin_hour": (0, 23), "checkin_minute": (0, 59),
     "hdhaven_daily_max": (1, 100000), "hdhaven_direct_max_points": (0, 100000),
     "re0_direct_max_points": (0, 100000),
     "subtitle_daily_max": (0, 10000),
@@ -1592,11 +1518,12 @@ def _settings_page_context(request: Request) -> dict[str, Any]:
         tg_allowed_user_ids=sget(settings, "tg_allowed_user_ids", ""),
         tg_link_bot_enabled=sget_bool(settings, "tg_link_bot_enabled", False),
         tg_admin_ids=sget(settings, "tg_admin_ids", ""),
-        tg_link_bot_last_poll_at=sget(
-            settings, "tg_link_bot_last_poll_at", ""),
-        tg_link_bot_last_message_at=sget(
-            settings, "tg_link_bot_last_message_at", ""),
-        tg_link_bot_recent=_tg_link_bot_recent(settings),
+        tg_link_bot_last_poll_at=_fmt_local_time(sget(
+            settings, "tg_link_bot_last_poll_at", "")),
+        tg_link_bot_last_message_at=_fmt_local_time(sget(
+            settings, "tg_link_bot_last_message_at", "")),
+        tg_link_bot_recent=_tg_link_bot_recent(settings)[0],
+        tg_link_bot_recent_total=_tg_link_bot_recent(settings)[1],
         tg_notify_enabled=sget_bool(settings, "tg_notify_enabled", True),
         tg_events=[
             {"event": event, "key": TG_EVENT_KEYS[event], "label": label,
@@ -1607,7 +1534,7 @@ def _settings_page_context(request: Request) -> dict[str, Any]:
         **_media_server_view(request, settings),
         # 归档触发（轮询）
         **_archive_trigger_view(request, settings),
-        # 下载暂存上云（CD2 替代三期）
+        # 下载暂存上云
         **_staging_view(request, settings),
         # 播放
         ua_strategy=sget(settings, "ua_strategy", "client"),
@@ -1884,7 +1811,7 @@ def _ms_auto_scan_result_text(settings: Any) -> str:
     """上次自动扫描结果文案：时间 · 扫描库数 · 新增条目数（或跳过原因）。"""
     import json as _json
 
-    last_at = sget(settings, "media_auto_scan_last_at", "")
+    last_at = _fmt_local_time(sget(settings, "media_auto_scan_last_at", ""))
     if not last_at:
         return "尚未执行"
     result: dict[str, Any] = {}
@@ -1908,7 +1835,7 @@ def _ms_auto_scan_result_text(settings: Any) -> str:
 
 def _media_server_view(request: Request, settings: Any) -> dict[str, Any]:
     """媒体服务端配置视图（设置中心只管服务配置；库/用户/API Key/
-    图片维护/导入/对照等管理功能统一在 /media-server 面板）。"""
+    图片维护/导入等管理功能统一在 /media-server 面板）。"""
     runtime = _ms_runtime(request)
     scan_view = _ms_scan_status_view(runtime)
     auto_scan_hours = sget_int(settings, "media_auto_scan_hours", 6)
@@ -1947,7 +1874,7 @@ def _media_server_view(request: Request, settings: Any) -> dict[str, Any]:
 
 
 def media_panel_extra_view(request: Request, settings: Any) -> dict[str, Any]:
-    """媒体服务端面板附加视图：库类型、图片维护明细、Emby 导入与对照校验。
+    """媒体服务端面板附加视图：库类型、图片维护明细与 Emby 导入。
 
     管理功能统一在 /media-server 面板呈现，本函数供面板组装上下文；
     底层状态仍存 app.state / settings，与原设置页小节同口径。
@@ -1966,23 +1893,6 @@ def media_panel_extra_view(request: Request, settings: Any) -> dict[str, Any]:
         "ms_import_metadata_dir": str(import_state.get("metadata_dir")
                                       or "/data/emby-import/metadata"),
         "ms_import_target_user": str(import_state.get("target_user") or ""),
-        "ms_compare_running": bool(
-            (getattr(request.app.state, "ms_compare_state", None)
-             or {}).get("running")),
-        "ms_compare_report": getattr(
-            request.app.state, "ms_compare_report", None),
-        "ms_compare_last_at": sget(settings, "guangya_compare_last_at", ""),
-        "ms_compare_last_result": sget(
-            settings, "guangya_compare_last_result", ""),
-        "ms_p115_compare_running": bool(
-            (getattr(request.app.state, "ms_p115_compare_state", None)
-             or {}).get("running")),
-        "ms_p115_compare_report": getattr(
-            request.app.state, "ms_p115_compare_report", None),
-        "ms_p115_compare_last_at": sget(
-            settings, "p115_compare_last_at", ""),
-        "ms_p115_compare_last_result": sget(
-            settings, "p115_compare_last_result", ""),
     }
 
 
@@ -2501,17 +2411,40 @@ async def settings_media_server_api_key_revoke(request: Request, key_id: int):
 # 归档触发（定时轮询）：分组视图与保存端点
 # ---------------------------------------------------------------------------
 
-def _tg_link_bot_recent(settings: Any) -> list[dict[str, Any]]:
-    """TG 收链接机器人最近转存记录（settings JSON，最多展示 5 条）。"""
+def _fmt_local_time(value: Any) -> str:
+    """ISO 时间串 → 本地格式 MM-DD HH:MM:SS；解析失败原样返回。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    from datetime import datetime
+
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone()
+    return parsed.strftime("%m-%d %H:%M:%S")
+
+
+def _tg_link_bot_recent(settings: Any) -> tuple[list[dict[str, Any]], int]:
+    """TG 收链接机器人最近转存记录（settings JSON，最多展示 5 条）。
+
+    返回 (展示条目, 存储总条数)；条目时间已格式化为本地
+    MM-DD HH:MM:SS，不输出 ISO 原串。
+    """
     import json as _json
 
     try:
         items = _json.loads(sget(settings, "tg_link_bot_recent", "[]") or "[]")
     except (TypeError, ValueError):
-        return []
+        return [], 0
     if not isinstance(items, list):
-        return []
-    return [item for item in items if isinstance(item, dict)][:5]
+        return [], 0
+    records = [item for item in items if isinstance(item, dict)]
+    shown = [dict(item, at=_fmt_local_time(item.get("at")))
+             for item in records[:5]]
+    return shown, len(records)
 
 
 def _archive_trigger_view(request: Request, settings: Any) -> dict[str, Any]:
@@ -2553,25 +2486,8 @@ def _archive_trigger_view(request: Request, settings: Any) -> dict[str, Any]:
         "archive_tasks": rows,
         "archive_api_guangya": sget_bool(
             settings, "archive_api_guangya", True),
-        "gy_compare_running": bool(
-            (getattr(request.app.state, "gy_compare_state", None)
-             or {}).get("running")),
-        "gy_compare_report": getattr(
-            request.app.state, "gy_compare_report", None),
-        "gy_compare_last_at": sget(settings, "gy_compare_last_at", ""),
-        "gy_compare_last_result": sget(
-            settings, "gy_compare_last_result", ""),
         "archive_api_115": sget_bool(
             settings, "archive_api_115", True),
-        "p115_compare_running": bool(
-            (getattr(request.app.state, "p115_compare_state", None)
-             or {}).get("running")),
-        "p115_compare_report": getattr(
-            request.app.state, "p115_compare_report", None),
-        "p115_compare_last_at": sget(
-            settings, "p115_archive_compare_last_at", ""),
-        "p115_compare_last_result": sget(
-            settings, "p115_archive_compare_last_result", ""),
     }
 
 
@@ -2588,210 +2504,6 @@ async def settings_archive_trigger_save(request: Request):
              "1" if str(form.get("archive_api_115") or "")
              .strip().lower() in ("1", "true", "yes", "on") else "0")
     return _redirect_anchor("archive-trigger", msg="归档触发设置已保存")
-
-
-async def _run_gy_compare(request: Request) -> None:
-    """后台 GY 对照：光鸭任务挂载计划 vs API 计划（只算计划不执行）。"""
-    from datetime import datetime, timezone
-
-    from .guangya_archive import compare_archive_plans, guangya_archive_prefix
-    from .parser import extract_tmdb_hint
-    from .recognize import recognize
-
-    state = request.app.state.gy_compare_state
-    settings = _settings(request)
-    db = _db(request)
-    try:
-        from .ai import AIClient
-        from .tmdb import TMDBClient
-        from .tesee.clients.guangya import GuangyaClient
-
-        client = GuangyaClient(settings)
-        tmdb = TMDBClient(sget_secret(settings, "tmdb_api_key"))
-        reports: list[dict] = []
-        for task in db.list_tasks():
-            if guangya_archive_prefix(task, settings) is None:
-                continue
-            use_ai = str(task.get("use_ai", 1)).strip().lower() not in (
-                "0", "false", "no", "off")
-            ai = AIClient(
-                sget(settings, "ai_base_url", ""),
-                sget(settings, "ai_model", ""),
-                sget_secret(settings, "ai_api_key"),
-            ) if use_ai else None
-
-            async def _recognizer(name: str, path: str, _ai=ai,
-                                  _use_ai=use_ai):
-                return await recognize(
-                    name, extract_tmdb_hint(path), tmdb, _ai,
-                    use_ai=_use_ai)
-
-            try:
-                reports.append(await compare_archive_plans(
-                    task, settings, client, _recognizer))
-            except Exception as exc:  # noqa: BLE001
-                reports.append({
-                    "ok": False,
-                    "task_name": str(task.get("name") or ""),
-                    "error": str(exc),
-                })
-        if not reports:
-            reports = [{"ok": False, "task_name": "（无光鸭任务）",
-                        "error": "没有 watch_dir 位于光鸭前缀下的归档任务"}]
-        request.app.state.gy_compare_report = reports
-        parts = []
-        for rep in reports:
-            if not rep.get("ok"):
-                parts.append(
-                    f"{rep.get('task_name') or '任务'}：失败（{rep.get('error')}）")
-            else:
-                parts.append(
-                    f"{rep.get('task_name')}：挂载 {rep.get('mount_count', 0)} / "
-                    f"API {rep.get('api_count', 0)}，仅挂载 "
-                    f"{rep.get('only_mount_count', 0)}、仅API "
-                    f"{rep.get('only_api_count', 0)}、计划不一致 "
-                    f"{rep.get('plan_mismatch_count', 0)}"
-                    + ("，一致" if rep.get("consistent") else "，有差异"))
-        sset(settings, "gy_compare_last_at",
-             datetime.now(timezone.utc).astimezone().isoformat(
-                 timespec="seconds"))
-        sset(settings, "gy_compare_last_result", "；".join(parts))
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("GY 对照失败")
-        state["error"] = f"GY 对照失败：{exc}"
-    finally:
-        state["running"] = False
-
-
-@router.post("/settings/archive-trigger/gy-compare")
-async def settings_archive_trigger_gy_compare(request: Request):
-    state = getattr(request.app.state, "gy_compare_state", None)
-    if state is None:
-        state = {"running": False, "error": ""}
-        request.app.state.gy_compare_state = state
-    if state.get("running"):
-        return _redirect_anchor(
-            "archive-trigger", err="GY 对照正在运行，请稍后再看结果")
-    state["running"] = True
-    state["error"] = ""
-    _spawn_background(_run_gy_compare(request))
-    return _redirect_anchor(
-        "archive-trigger",
-        msg="GY 对照已在后台启动（逐个识别待归档文件，需一些时间），"
-            "完成后本节显示结果")
-
-
-@router.get("/settings/archive-trigger/gy-compare/status")
-async def settings_archive_trigger_gy_compare_status(request: Request):
-    state = getattr(request.app.state, "gy_compare_state", None) or {}
-    return JSONResponse({
-        "running": bool(state.get("running")),
-        "error": str(state.get("error") or ""),
-        "has_report": bool(
-            getattr(request.app.state, "gy_compare_report", None)),
-    })
-
-
-async def _run_p115_archive_compare(request: Request) -> None:
-    """后台 115 对照：115 任务挂载计划 vs API 计划（只算计划不执行）。"""
-    from datetime import datetime, timezone
-
-    from .p115_archive import compare_archive_plans, p115_archive_prefix
-    from .parser import extract_tmdb_hint
-    from .recognize import recognize
-
-    state = request.app.state.p115_compare_state
-    settings = _settings(request)
-    db = _db(request)
-    try:
-        from .ai import AIClient
-        from .tmdb import TMDBClient
-        from .tesee.clients.p115 import P115Client
-
-        client = P115Client(settings)
-        tmdb = TMDBClient(sget_secret(settings, "tmdb_api_key"))
-        reports: list[dict] = []
-        for task in db.list_tasks():
-            if p115_archive_prefix(task, settings) is None:
-                continue
-            use_ai = str(task.get("use_ai", 1)).strip().lower() not in (
-                "0", "false", "no", "off")
-            ai = AIClient(
-                sget(settings, "ai_base_url", ""),
-                sget(settings, "ai_model", ""),
-                sget_secret(settings, "ai_api_key"),
-            ) if use_ai else None
-
-            async def _recognizer(name: str, path: str, _ai=ai,
-                                  _use_ai=use_ai):
-                return await recognize(
-                    name, extract_tmdb_hint(path), tmdb, _ai,
-                    use_ai=_use_ai)
-
-            try:
-                reports.append(await compare_archive_plans(
-                    task, settings, client, _recognizer))
-            except Exception as exc:  # noqa: BLE001
-                reports.append({
-                    "ok": False,
-                    "task_name": str(task.get("name") or ""),
-                    "error": str(exc),
-                })
-        if not reports:
-            reports = [{"ok": False, "task_name": "（无 115 任务）",
-                        "error": "没有 watch_dir 位于 115 前缀下的归档任务"}]
-        request.app.state.p115_compare_report = reports
-        parts = []
-        for rep in reports:
-            if not rep.get("ok"):
-                parts.append(
-                    f"{rep.get('task_name') or '任务'}：失败（{rep.get('error')}）")
-            else:
-                parts.append(
-                    f"{rep.get('task_name')}：挂载 {rep.get('mount_count', 0)} / "
-                    f"API {rep.get('api_count', 0)}，仅挂载 "
-                    f"{rep.get('only_mount_count', 0)}、仅API "
-                    f"{rep.get('only_api_count', 0)}、计划不一致 "
-                    f"{rep.get('plan_mismatch_count', 0)}"
-                    + ("，一致" if rep.get("consistent") else "，有差异"))
-        sset(settings, "p115_archive_compare_last_at",
-             datetime.now(timezone.utc).astimezone().isoformat(
-                 timespec="seconds"))
-        sset(settings, "p115_archive_compare_last_result", "；".join(parts))
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("115 归档对照失败")
-        state["error"] = f"115 对照失败：{exc}"
-    finally:
-        state["running"] = False
-
-
-@router.post("/settings/archive-trigger/p115-compare")
-async def settings_archive_trigger_p115_compare(request: Request):
-    state = getattr(request.app.state, "p115_compare_state", None)
-    if state is None:
-        state = {"running": False, "error": ""}
-        request.app.state.p115_compare_state = state
-    if state.get("running"):
-        return _redirect_anchor(
-            "archive-trigger", err="115 对照正在运行，请稍后再看结果")
-    state["running"] = True
-    state["error"] = ""
-    _spawn_background(_run_p115_archive_compare(request))
-    return _redirect_anchor(
-        "archive-trigger",
-        msg="115 对照已在后台启动（逐个识别待归档文件，需一些时间），"
-            "完成后本节显示结果")
-
-
-@router.get("/settings/archive-trigger/p115-compare/status")
-async def settings_archive_trigger_p115_compare_status(request: Request):
-    state = getattr(request.app.state, "p115_compare_state", None) or {}
-    return JSONResponse({
-        "running": bool(state.get("running")),
-        "error": str(state.get("error") or ""),
-        "has_report": bool(
-            getattr(request.app.state, "p115_compare_report", None)),
-    })
 
 
 @router.post("/settings/archive-trigger/tasks/{task_id}/interval")
@@ -2811,7 +2523,7 @@ async def settings_archive_trigger_task_interval(
     return _redirect_anchor("archive-trigger", msg="轮询间隔已更新")
 
 
-# --- 下载暂存上云（CD2 替代三期） ---------------------------------------------
+# --- 下载暂存上云 ---------------------------------------------
 
 def _staging_view(request: Request, settings: Any) -> dict[str, Any]:
     from .staging_uploader import staging_status
@@ -2821,6 +2533,9 @@ def _staging_view(request: Request, settings: Any) -> dict[str, Any]:
     except Exception:
         logger.exception("暂存上云状态读取失败")
         status = {}
+    if status.get("last_run_at"):
+        status = dict(status,
+                      last_run_at=_fmt_local_time(status["last_run_at"]))
     return {"staging": status}
 
 
@@ -2831,7 +2546,7 @@ async def settings_staging_save(request: Request):
     staging_dir = str(form.get("staging_dir") or "").strip() or "/data/staging"
     if not staging_dir.startswith("/"):
         return _redirect_anchor("staging", err="暂存目录须为绝对路径")
-    target_dir = str(form.get("staging_target_dir") or "").strip() or "Tesee"
+    target_dir = str(form.get("staging_target_dir") or "").strip() or "sylink"
     interval = _to_int(str(form.get("staging_interval_sec") or "").strip(), None)
     if interval is None or not (10 <= interval <= 86400):
         return _redirect_anchor("staging", err="扫描间隔须为 10–86400 秒")
@@ -2977,220 +2692,6 @@ async def settings_media_server_import_status(request: Request):
         "running": bool(state.get("running")),
         "error": str(state.get("error") or ""),
         "has_report": isinstance(report, dict),
-    })
-
-
-# ---------------------------------------------------------------------------
-# 光鸭对照校验（CD2 替代一期双跑对照）
-# ---------------------------------------------------------------------------
-
-def _compare_summary_text(reports: list[dict]) -> str:
-    parts = []
-    for rep in reports:
-        if rep.get("error"):
-            parts.append(f"{rep.get('library_name') or '库'}：失败（{rep['error']}）")
-            continue
-        parts.append(
-            f"{rep.get('library_name') or '库'}：API {rep.get('api_count', 0)} / "
-            f"挂载 {rep.get('mount_count', 0)}，仅API {rep.get('only_api_count', 0)}、"
-            f"仅挂载 {rep.get('only_mount_count', 0)}、"
-            f"大小不一致 {rep.get('size_mismatch_count', 0)}"
-            + ("，一致" if rep.get("consistent") else "，有差异"))
-    return "；".join(parts)
-
-
-async def _run_guangya_compare(request: Request) -> None:
-    """后台对照：对全部光鸭库跑 API 列表 vs 挂载遍历，结果存 app.state
-    与 settings（摘要）。挂载遍历在线程内执行，不阻塞事件循环。"""
-    from datetime import datetime, timezone
-
-    from .mediaserver.guangya_scan import (
-        compare_guangya_library,
-        detect_guangya_prefix,
-    )
-
-    state = request.app.state.ms_compare_state
-    settings = _settings(request)
-    db = _db(request)
-    runtime = getattr(request.app.state, "mediaserver", None)
-    try:
-        if runtime is not None:
-            client = runtime._guangya_client()
-        else:
-            from .tesee.clients.guangya import GuangyaClient
-
-            client = GuangyaClient(settings)
-        reports: list[dict] = []
-        for library in ms_list_libraries(db):
-            for root in db.ms_library_roots(library):
-                prefix = detect_guangya_prefix(root, settings)
-                if prefix is None:
-                    continue
-                root_library = dict(library)
-                root_library["path"] = root
-                try:
-                    rep = await compare_guangya_library(
-                        client, root_library, prefix, settings=settings)
-                    rep["library_name"] = (
-                        f"{library.get('name') or '库'}（{root}）")
-                    reports.append(rep)
-                except Exception as exc:  # noqa: BLE001 - 单根失败不中断
-                    reports.append({
-                        "library_id": int(library.get("id") or 0),
-                        "library_name": (
-                            f"{library.get('name') or '库'}（{root}）"),
-                        "error": str(exc),
-                    })
-        if not reports:
-            reports = [{"library_name": "（无光鸭库）",
-                        "error": "没有路径位于光鸭挂载前缀下的媒体库"}]
-        request.app.state.ms_compare_report = reports
-        sset(settings, "guangya_compare_last_at",
-             datetime.now(timezone.utc).astimezone().isoformat(
-                 timespec="seconds"))
-        sset(settings, "guangya_compare_last_result",
-             _compare_summary_text(reports))
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("光鸭对照校验失败")
-        state["error"] = f"对照校验失败：{exc}"
-    finally:
-        state["running"] = False
-
-
-@router.post("/settings/media-server/guangya-compare")
-async def settings_media_server_guangya_compare(request: Request):
-    state = getattr(request.app.state, "ms_compare_state", None)
-    if state is None:
-        state = {"running": False, "error": ""}
-        request.app.state.ms_compare_state = state
-    if state.get("running"):
-        return _redirect_panel(
-            "compare", err="光鸭对照校验正在运行，请稍后再看结果")
-    state["running"] = True
-    state["error"] = ""
-    _spawn_background(_run_guangya_compare(request))
-    return _redirect_panel(
-        "compare",
-        msg="光鸭对照校验已在后台启动（挂载遍历 5 万级文件需数分钟），"
-            "完成后本节显示差异报告")
-
-
-@router.get("/settings/media-server/guangya-compare/status")
-async def settings_media_server_guangya_compare_status(request: Request):
-    state = getattr(request.app.state, "ms_compare_state", None) or {}
-    return JSONResponse({
-        "running": bool(state.get("running")),
-        "error": str(state.get("error") or ""),
-        "has_report": bool(
-            getattr(request.app.state, "ms_compare_report", None)),
-    })
-
-
-# ---------------------------------------------------------------------------
-# 115 对照校验（CD2 替代二期双跑对照，stem 级）
-# ---------------------------------------------------------------------------
-
-def _p115_compare_summary_text(reports: list[dict]) -> str:
-    parts = []
-    for rep in reports:
-        if rep.get("error"):
-            parts.append(f"{rep.get('library_name') or '库'}：失败（{rep['error']}）")
-            continue
-        parts.append(
-            f"{rep.get('library_name') or '库'}：API {rep.get('api_count', 0)} / "
-            f"挂载 {rep.get('mount_count', 0)}，匹配 {rep.get('matched_count', 0)}、"
-            f"仅API {rep.get('only_api_count', 0)}、"
-            f"仅挂载 {rep.get('only_mount_count', 0)}"
-            + ("，一致" if rep.get("consistent") else "，有差异"))
-    return "；".join(parts)
-
-
-async def _run_p115_compare(request: Request) -> None:
-    """后台对照：对全部 115 库跑 API 列表 vs 挂载遍历（stem 级）。"""
-    from datetime import datetime, timezone
-
-    from .mediaserver.p115_scan import (
-        compare_p115_library,
-        detect_p115_prefix,
-    )
-
-    state = request.app.state.ms_p115_compare_state
-    settings = _settings(request)
-    db = _db(request)
-    runtime = getattr(request.app.state, "mediaserver", None)
-    try:
-        if runtime is not None:
-            client = runtime._p115_client()
-            store = runtime._p115_snapshot_store()
-        else:
-            from .tesee.clients.p115 import P115Client
-
-            client = P115Client(settings)
-            store = None
-        reports: list[dict] = []
-        for library in ms_list_libraries(db):
-            for root in db.ms_library_roots(library):
-                prefix = detect_p115_prefix(root, settings)
-                if prefix is None:
-                    continue
-                root_library = dict(library)
-                root_library["path"] = root
-                try:
-                    rep = await compare_p115_library(
-                        client, root_library, prefix, settings=settings,
-                        snapshot_store=store)
-                    rep["library_name"] = (
-                        f"{library.get('name') or '库'}（{root}）")
-                    reports.append(rep)
-                except Exception as exc:  # noqa: BLE001 - 单根失败不中断
-                    reports.append({
-                        "library_id": int(library.get("id") or 0),
-                        "library_name": (
-                            f"{library.get('name') or '库'}（{root}）"),
-                        "error": str(exc),
-                    })
-        if not reports:
-            reports = [{"library_name": "（无 115 库）",
-                        "error": "没有路径位于 115 挂载前缀下的媒体库"}]
-        request.app.state.ms_p115_compare_report = reports
-        sset(settings, "p115_compare_last_at",
-             datetime.now(timezone.utc).astimezone().isoformat(
-                 timespec="seconds"))
-        sset(settings, "p115_compare_last_result",
-             _p115_compare_summary_text(reports))
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("115 对照校验失败")
-        state["error"] = f"对照校验失败：{exc}"
-    finally:
-        state["running"] = False
-
-
-@router.post("/settings/media-server/p115-compare")
-async def settings_media_server_p115_compare(request: Request):
-    state = getattr(request.app.state, "ms_p115_compare_state", None)
-    if state is None:
-        state = {"running": False, "error": ""}
-        request.app.state.ms_p115_compare_state = state
-    if state.get("running"):
-        return _redirect_panel(
-            "compare", err="115 对照校验正在运行，请稍后再看结果")
-    state["running"] = True
-    state["error"] = ""
-    _spawn_background(_run_p115_compare(request))
-    return _redirect_panel(
-        "compare",
-        msg="115 对照校验已在后台启动（首次列举需建快照，挂载遍历亦需时间），"
-            "完成后本节显示差异报告")
-
-
-@router.get("/settings/media-server/p115-compare/status")
-async def settings_media_server_p115_compare_status(request: Request):
-    state = getattr(request.app.state, "ms_p115_compare_state", None) or {}
-    return JSONResponse({
-        "running": bool(state.get("running")),
-        "error": str(state.get("error") or ""),
-        "has_report": bool(
-            getattr(request.app.state, "ms_p115_compare_report", None)),
     })
 
 
@@ -3412,6 +2913,16 @@ async def settings_notify_tg_test(request: Request):
     if ok:
         return _redirect_anchor("notify", msg="TG 测试消息已发送")
     return _redirect_anchor("notify", err="TG 测试失败，请检查 token 与 chat id")
+
+
+@router.post("/settings/notify/tg-recent/clear")
+async def settings_notify_tg_recent_clear(request: Request):
+    """一键清理「最近 TG 转存」记录（settings JSON 列表清空）。"""
+    settings = _settings(request)
+    _shown, total = _tg_link_bot_recent(settings)
+    sset(settings, "tg_link_bot_recent", "[]")
+    return _redirect_anchor(
+        "notify", msg=f"已清理 {total} 条 TG 转存记录")
 
 
 # ---------------------------------------------------------------------------

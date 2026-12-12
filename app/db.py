@@ -1059,8 +1059,20 @@ def now_iso() -> str:
 
 
 def today_str() -> str:
-    """今天的日期字符串 ``YYYY-MM-DD``（UTC；Tesee 签到去重用）。"""
+    """今天的日期字符串 ``YYYY-MM-DD``（UTC；与 UTC ts 的 substr 统计对齐用）。"""
     return datetime.now(timezone.utc).date().isoformat()
+
+
+def local_today_str(now: datetime | None = None) -> str:
+    """本地日期字符串 ``YYYY-MM-DD``（服务器时区，部署为 Asia/Shanghai）。
+
+    签到「当日」口径：调度按本地时刻运行（如 06:30）、站点按本地日界
+    重置、签到页按本地日期展示，故签到去重必须用本地日期。用 UTC
+    日期会在本地 00:00–08:00 窗口把昨日成功误判为今日已签，导致
+    当日漏签（2026-12-12 实测：06:30 运行被昨日 UTC 成功挡下）。
+    """
+    current = now or datetime.now().astimezone()
+    return current.astimezone().date().isoformat()
 
 
 def _to_int_flag(value: Any) -> int:

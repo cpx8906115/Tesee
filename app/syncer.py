@@ -47,6 +47,7 @@ from .db import (
     update_sync_run,
     update_sync_task,
 )
+from .settings_util import truthy as _truthy
 
 VIDEO_EXT_TEMPLATE = "mkv;mp4;avi;ts;m2ts;mov;wmv;flv;webm;m4v;mpg;mpeg;rmvb"
 AUDIO_EXT_TEMPLATE = "mp3;flac;wav;aac;mka;ogg;wma;dsf;dff;m4b"
@@ -63,6 +64,7 @@ _WORD_SPLIT_RE = re.compile(r"[;,\n]+")
 # ---------------------------------------------------------------------------
 # 参数解析小工具
 # ---------------------------------------------------------------------------
+
 def parse_exts(raw: object) -> set[str]:
     """解析扩展名配置：字符串（分号/逗号/空白分隔，可带点）或 list → {".mkv", ...}。"""
     items: list[str] = []
@@ -89,18 +91,6 @@ def parse_exclude_words(raw: object) -> list[str]:
     else:
         items = _WORD_SPLIT_RE.split(str(raw))
     return [w.strip() for w in items if w and w.strip()]
-
-
-def _truthy(value: object, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
-    return bool(value)
 
 
 def _empty_stats(dry_run: bool) -> dict:

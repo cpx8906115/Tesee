@@ -1,16 +1,15 @@
-"""下载暂存上云（CD2 替代三期）：监视本地暂存目录，秒传到 115。
+"""下载暂存上云：监视本地暂存目录，秒传到 115。
 
 链路：下载整理工具 整理目标改为 NAS 本地暂存目录（settings
 ``staging_dir``，默认 /data/staging）→ 本模块周期扫描暂存 →
 文件稳定后逐个秒传（rapid upload）到 115 ``staging_target_dir``
-（默认 Tesee）→ 列表核实落盘（同名+大小一致）→ 删除本地暂存
-文件 → 现有归档链路（API 列举 Tesee→识别→移动）照常处理。
-CD2 挂载不再参与下载整理链路。
+（默认 sylink）→ 列表核实落盘（同名+大小一致）→ 删除本地暂存
+文件 → 现有归档链路（API 列举 sylink→识别→移动）照常处理。
 
 - 稳定门：mtime 距今超过 ``staging_stable_sec``（默认 120s），
   或大小+mtime 连续两轮扫描不变，才处理（避免 MP 整理未完成
   就上传）。隐藏文件与临时后缀（.part/.tmp/.!qB 等）跳过。
-- 同名冲突：Tesee 已有同名同大小（sha1 可比时再比 sha1）
+- 同名冲突：sylink 已有同名同大小（sha1 可比时再比 sha1）
   视为已上传，删本地；同名不同大小改名加时间戳后缀上传，
   不覆盖云端。
 - 失败重试：记 staging_uploads 表，指数退避（60s 起、翻倍、
@@ -40,6 +39,8 @@ from pathlib import Path
 from typing import Any
 
 from .db import now_iso
+from .settings_util import (sget as _sget, sget_bool, sget_float as _sget_float, sget_int,
+                           sset as _sset_util)
 
 logger = logging.getLogger("mymedia.staging")
 
@@ -61,56 +62,17 @@ _DONE_KEEP_SEC = 7 * 24 * 3600
 # 设置读取
 # ---------------------------------------------------------------------------
 
-def _sget(settings: Any, key: str, default: str = "") -> str:
-    if settings is None:
-        return default
-    try:
-        from .settings_center import sget
-
-        return sget(settings, key, default)
-    except Exception:
-        try:
-            value = settings.get(key, default)
-        except Exception:
-            return default
-        return default if value is None else str(value)
-
 
 def _sset(settings: Any, key: str, value: Any) -> None:
-    if settings is None:
-        return
-    try:
-        from .settings_center import sset
-
-        sset(settings, key, value)
-    except Exception:
-        try:
-            settings.set(key, value)
-        except Exception:
-            pass
+    _sset_util(settings, key, value, on_error="log", dict_mode="none")
 
 
 def _sget_bool(settings: Any, key: str, default: bool) -> bool:
-    raw = _sget(settings, key, "").strip().lower()
-    if raw in ("1", "true", "yes", "on", "y"):
-        return True
-    if raw in ("0", "false", "no", "off", "n"):
-        return False
-    return default
-
-
-def _sget_float(settings: Any, key: str, default: float) -> float:
-    try:
-        return float(_sget(settings, key, "") or default)
-    except (TypeError, ValueError):
-        return default
+    return sget_bool(settings, key, default, mode="both", use_get_bool=False)
 
 
 def _sget_int(settings: Any, key: str, default: int) -> int:
-    try:
-        return int(float(_sget(settings, key, "") or default))
-    except (TypeError, ValueError):
-        return default
+    return sget_int(settings, key, default, use_get_int=False)
 
 
 def staging_enabled(settings: Any) -> bool:
@@ -390,7 +352,7 @@ async def run_staging_once(
     ensure_table(db)
     root = Path(_sget(settings, "staging_dir", "/data/staging")
                 or "/data/staging")
-    target_dir = _sget(settings, "staging_target_dir", "Tesee") or "Tesee"
+    target_dir = _sget(settings, "staging_target_dir", "sylink") or "sylink"
     stable_sec = max(0.0, _sget_float(settings, "staging_stable_sec", 120.0))
     min_free_gb = max(0.0, _sget_float(settings, "staging_min_free_gb", 5.0))
     max_attempts = max(1, _sget_int(settings, "staging_max_attempts", 5))
@@ -652,7 +614,7 @@ def staging_status(db: Any, settings: Any) -> dict[str, Any]:
         "enabled": staging_enabled(settings),
         "dir": str(root),
         "dir_exists": root.is_dir(),
-        "target_dir": _sget(settings, "staging_target_dir", "Tesee"),
+        "target_dir": _sget(settings, "staging_target_dir", "sylink"),
         "interval_sec": staging_interval_sec(settings),
         "stable_sec": _sget_float(settings, "staging_stable_sec", 120.0),
         "min_free_gb": _sget_float(settings, "staging_min_free_gb", 5.0),

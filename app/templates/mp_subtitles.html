@@ -5,7 +5,6 @@
 <div class="page-head">
   <h1 class="page-title">字幕补全</h1>
 </div>
-{% include "mp_nav.html" %}
 
 <div class="card">
   <div class="btn-row" style="margin-top:0">
@@ -17,8 +16,6 @@
     <dt>OpenSubtitles Key</dt><dd>{% if opensubtitles_set %}<span class="badge badge-ok">已设置</span>{% else %}<span class="badge badge-muted">未设置</span>{% endif %}</dd>
     <dt>每日自动补全</dt><dd>{{ "开" if auto_enabled else "关" }}，单日上限 {{ daily_max }}，今日已补 {{ filled_today }}</dd>
   </dl>
-  <p class="hint">字幕源与 API Key 等配置在设置媒体分组修改，本页只读展示状态。
-    缺字幕判定：Emby 字幕轨语言 + 媒体目录旁挂字幕，简中优先。</p>
   <div class="btn-row">
     <a class="btn btn-sm" href="/settings#media">去设置修改字幕配置</a>
   </div>

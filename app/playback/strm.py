@@ -58,7 +58,7 @@ def parse_mappings(raw: str | list | None) -> list[MappingRule]:
 
 
 def default_mappings() -> list[dict]:
-    """默认路径映射：CD2 挂载形态与媒体库 /media 形态都覆盖。
+    """默认路径映射：逻辑挂载形态与媒体库 /media 形态都覆盖。
 
     - ``/CloudNAS/115open/`` -> 115 根；``/media/115open/`` 同。
     - ``/CloudNAS/光鸭云盘/`` -> 光鸭 API 根（media/来自：分享…）；

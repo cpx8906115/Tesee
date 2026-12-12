@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from .tmdb_meta import to_webp_bytes, webp_supported
+from ..settings_util import format_size, setting_bool, sget_int
 
 logger = logging.getLogger("mymedia.mediaserver.image_maint")
 
@@ -66,12 +67,7 @@ _IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
 def human_bytes(n: int) -> str:
-    size = float(max(0, int(n or 0)))
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.2f} {unit}"
-        size /= 1024
-    return f"{size:.2f} TB"
+    return format_size(n, style="plain2")
 
 
 def _now_iso(now: float | None = None) -> str:
@@ -496,46 +492,11 @@ def load_image_stats_cache(settings: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _settings_int(settings: Any, key: str, default: int) -> int:
-    if settings is None:
-        return default
-    getter = getattr(settings, "get_int", None)
-    if callable(getter):
-        try:
-            return int(getter(key, default))
-        except Exception:
-            return default
-    getter = getattr(settings, "get", None)
-    if callable(getter):
-        try:
-            raw = getter(key, "")
-            return int(float(raw)) if str(raw).strip() else default
-        except Exception:
-            return default
-    if isinstance(settings, dict):
-        try:
-            return int(float(settings.get(key, default)))
-        except Exception:
-            return default
-    return default
+    return sget_int(settings, key, default, get_int_error="default")
 
 
 def _settings_bool(settings: Any, key: str, default: bool = True) -> bool:
-    if settings is None:
-        return default
-    getter = getattr(settings, "get", None)
-    raw: Any = None
-    if callable(getter):
-        try:
-            raw = getter(key, None)
-        except Exception:
-            raw = None
-    elif isinstance(settings, dict):
-        raw = settings.get(key)
-    if raw is None or raw == "":
-        return default
-    if isinstance(raw, bool):
-        return raw
-    return str(raw).strip().lower() in ("1", "true", "yes", "on", "y", "是", "开")
+    return setting_bool(settings, key, default, methods=("get",))
 
 
 def variant_cap_bytes(settings: Any) -> int:

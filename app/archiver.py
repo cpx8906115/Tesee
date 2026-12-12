@@ -11,9 +11,11 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 from .recognize import Recognition
 from .tmdb import TMDBMatch
+from .settings_util import truthy as _truthy
 
 VIDEO_EXTS = {
     ".mkv", ".mp4", ".avi", ".ts", ".mov", ".wmv", ".flv",
@@ -122,18 +124,6 @@ def build_target_relpath(
         year_file = f"({match.year})" if match.year else ""
         parts.append(f"{title}{year_file}{ext_norm}")
     return "/".join(parts)
-
-
-def _truthy(value: object, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
-    return bool(value)
 
 
 def _delete_empty_dirs_up_to(start_dir: Path, root: Path) -> None:
@@ -375,8 +365,7 @@ def plan_archive_target(
 ) -> dict:
     """纯计划计算：识别结果 -> 目标媒体路径与 STRM 路径（不碰文件系统）。
 
-    挂载模式与光鸭 API 模式共用同一计划，保证双跑对照的目标路径
-    一致。返回 ``{"status", "target_path", "strm_path", "relpath",
+    挂载模式与光鸭 API 模式共用同一计划，保证目标路径一致。返回 ``{"status", "target_path", "strm_path", "relpath",
     "error"}``；status=planned 表示计划可用，unmatched/failed 时
     error 说明原因。路径为逻辑路径（target_root/strm_root 原样拼接，
     不做 resolve——挂载模式在执行时再 resolve 越界校验）。
@@ -473,3 +462,42 @@ def archive_file(
         result["status"] = "failed"
         result["error"] = str(exc)
         return result
+
+
+async def scan_candidates_api_core(
+    task: dict, db: Any, client: Any, prefix: str,
+    list_watch_files: Any, settings: Any = None,
+) -> tuple[list[dict], dict[str, str]]:
+    """API 版候选扫描共享核心：稳定性两遍语义（file_states）。
+
+    光鸭/115 两份实现除 list_watch_files（各自的 watch 列表）外逐字相同，
+    合并至此；两模块保留同名薄包装注入各自的 list_watch_files。
+    """
+    from .db import get_file_state, upsert_file_state
+
+    files, dir_index = await list_watch_files(
+        client, task, prefix, settings=settings)
+    candidates: list[dict] = []
+    for info in files:
+        if Path(info["path"]).suffix.lower() not in VIDEO_EXTS:
+            continue
+        key = info["path"]
+        size, mtime = int(info["size"]), float(info["mtime"])
+        row = get_file_state(db, key)
+        if row is None:
+            upsert_file_state(db, key, size, mtime, stable_count=0,
+                              processed=0)
+            continue
+        same = (int(row.get("size") or 0) == size
+                and float(row.get("mtime") or 0.0) == mtime)
+        if same:
+            stable = int(row.get("stable_count") or 0) + 1
+            processed = int(row.get("processed") or 0)
+        else:
+            stable = 0
+            processed = 0
+        upsert_file_state(db, key, size, mtime, stable_count=stable,
+                          processed=processed)
+        if stable >= 1 and not processed:
+            candidates.append(info)
+    return candidates, dir_index
