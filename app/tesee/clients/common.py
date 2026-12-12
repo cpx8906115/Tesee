@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -144,8 +145,8 @@ class PrioritySerialGate:
       ``ceil(window / batch_interval) + burst``，播放插队只改变顺序、
       不突破批处理口径的总请求率（仅允许小额突发额度）。
 
-    事件循环感知：同一实例被不同事件循环共用时自动重建同步状态
-    （与 RateLimiter / 光鸭客户端锁的既有处理一致）。
+    跨事件循环安全：状态由 threading.Lock 保护、等待靠轮询，
+    同一实例可被主应用循环与 Tesee 线程循环并发共用。
     """
 
     def __init__(
@@ -164,8 +165,12 @@ class PrioritySerialGate:
         self.batch_max_burst = max(1, int(batch_max_burst))
         self.window = max(0.0, float(window))
         self.burst = max(0, int(burst))
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._cond: asyncio.Condition | None = None
+        # 跨事件循环安全：状态只由 threading.Lock 保护，等待靠轮询
+        # asyncio.sleep，不使用任何绑定 loop 的 asyncio 同步原语。
+        # 同一实例被主应用循环与 Tesee 线程循环并发共用时，旧实现
+        # 按 loop 重建 Condition 会竞态（返回他 loop 的 cond / release
+        # 通知错 cond），抛 "Lock bound to a different event loop"。
+        self._mutex = threading.Lock()
         self._busy = False
         self._seq = 0
         # 等待票据：(priority, seq, enqueued_at, playback_grants_at_enqueue)
@@ -175,14 +180,6 @@ class PrioritySerialGate:
         self._starts: list[float] = []
 
     # -- 内部 -------------------------------------------------------------
-    def _ensure_loop(self) -> asyncio.Condition:
-        loop = asyncio.get_running_loop()
-        if self._cond is None or self._loop is not loop:
-            self._loop = loop
-            self._cond = asyncio.Condition()
-            self._busy = False
-            self._waiters = []
-        return self._cond
 
     def _window_cap(self) -> int:
         if self.window <= 0 or self.batch_interval <= 0:
@@ -227,52 +224,42 @@ class PrioritySerialGate:
 
     async def acquire(self, priority: int = PRIORITY_BATCH) -> None:
         """等待放行并占用执行槽（含间隔等待）；须与 release 配对。"""
-        cond = self._ensure_loop()
         priority = (PRIORITY_PLAYBACK if int(priority) == PRIORITY_PLAYBACK
                     else PRIORITY_BATCH)
-        async with cond:
+        with self._mutex:
             self._seq += 1
             ticket = (priority, self._seq, time.monotonic(),
                       self._playback_grants)
             self._waiters.append(ticket)
-            try:
-                while True:
+        try:
+            while True:
+                with self._mutex:
                     now = time.monotonic()
                     if not self._busy and self._chosen(now) is ticket:
                         wait = self._spacing_wait(priority, now)
                         if wait <= 1e-6:
-                            break
-                        # 间隔未到：释放条件锁睡一小段再复查（期间
-                        # 更高优先票据可改选，但间隔按本票据通道计，
-                        # 复查时重新选票保证播放仍可插队）。
-                        try:
-                            await asyncio.wait_for(
-                                cond.wait(), timeout=min(wait, 0.05))
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
-                    try:
-                        await asyncio.wait_for(cond.wait(), timeout=0.05)
-                    except asyncio.TimeoutError:
-                        pass
-            except BaseException:
+                            self._waiters.remove(ticket)
+                            self._busy = True
+                            if priority == PRIORITY_PLAYBACK:
+                                self._playback_grants += 1
+                            self._last_start = now
+                            self._starts.append(now)
+                            return
+                        sleep_for = min(wait, 0.05)
+                    else:
+                        sleep_for = 0.02
+                # 轮询等待：间隔未到或未轮到本票据时短睡复查，
+                # 期间更高优先票据可改选（播放插队语义不变）。
+                await asyncio.sleep(sleep_for)
+        except BaseException:
+            with self._mutex:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
-                cond.notify_all()
-                raise
-            self._waiters.remove(ticket)
-            self._busy = True
-            if priority == PRIORITY_PLAYBACK:
-                self._playback_grants += 1
-            now = time.monotonic()
-            self._last_start = now
-            self._starts.append(now)
+            raise
 
     async def release(self) -> None:
-        cond = self._ensure_loop()
-        async with cond:
+        with self._mutex:
             self._busy = False
-            cond.notify_all()
 
     async def run(self, coro_factory, priority: int = PRIORITY_BATCH):
         """占用执行槽运行 ``coro_factory()`` 并返回其结果。"""
@@ -298,27 +285,23 @@ class RateLimiter:
     def __init__(self, min_interval: float = 3.0) -> None:
         self.min_interval = max(0.0, float(min_interval))
         self._last: float = 0.0
-        self._lock: asyncio.Lock | None = None
-        self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self._mutex = threading.Lock()
 
-    def _get_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        return self._lock
+    def _reserve(self) -> float:
+        """预留下一个放行时刻，返回需等待秒数（跨 loop 安全）。"""
+        with self._mutex:
+            now = time.monotonic()
+            slot = max(now, self._last + self.min_interval)
+            self._last = slot
+            return slot - now
 
     async def acquire(self) -> None:
         """等待到允许发起下一次请求的时刻，并占用该时刻。"""
         if self.min_interval <= 0:
             return
-        async with self._get_lock():
-            now = time.monotonic()
-            wait = self._last + self.min_interval - now
-            if wait > 0:
-                await asyncio.sleep(wait)
-                now = time.monotonic()
-            self._last = now
+        wait = self._reserve()
+        if wait > 0:
+            await asyncio.sleep(wait)
 
     async def __aenter__(self) -> "RateLimiter":
         await self.acquire()
@@ -331,12 +314,9 @@ class RateLimiter:
         """同步版等待（非 async 客户端用）。"""
         if self.min_interval <= 0:
             return
-        now = time.monotonic()
-        wait = self._last + self.min_interval - now
+        wait = self._reserve()
         if wait > 0:
             time.sleep(wait)
-            now = time.monotonic()
-        self._last = now
 
 
 # ----------------------------------------------------------------------

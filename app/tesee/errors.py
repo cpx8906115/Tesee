@@ -192,3 +192,33 @@ def not_configured(what: str, provider: str = "") -> ClientError:
 def not_implemented(what: str, provider: str = "") -> ClientError:
     """快捷构造“尚未实现”错误（接口桩用）。"""
     return ClientError(f"{what} 尚未实现", kind="not_implemented", retryable=False, provider=provider)
+
+
+def make_error(kind: str, message: str) -> ClientError:
+    """构造 ClientError（核心签名：ClientError(message, kind=...)）。"""
+    try:
+        return ClientError(message, kind=kind)
+    except TypeError:  # pragma: no cover - 签名不兼容时的兜底
+        err = ClientError(message)
+        try:
+            err.kind = kind
+        except Exception:
+            pass
+        return err
+
+
+def client_error(kind: str, message: str, provider: str = "",
+                 **kw: object) -> ClientError:
+    """带 provider 的 ClientError 构造（各客户端 _err 的统一实现）。"""
+    try:
+        return ClientError(message, kind=kind, provider=provider, **kw)  # type: ignore[arg-type]
+    except TypeError:
+        return ClientError(message, kind=kind)
+
+
+def error_kind(err: BaseException) -> str:
+    for attr in ("kind", "category", "code", "error_type"):
+        val = getattr(err, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return "network"

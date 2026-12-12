@@ -6,12 +6,7 @@
   <a class="btn" href="/rapid">返回秒传任务</a>
 </div>
 
-<div class="btn-row" style="margin-bottom:16px">
-  <a class="btn btn-sm" href="/rapid">秒传任务</a>
-  <a class="btn btn-sm" href="/rapid/codes">秒传码</a>
-  <a class="btn btn-sm" href="/clean">清理任务</a>
-  <a class="btn btn-sm btn-primary" href="/p115">115 账号</a>
-</div>
+{% include "rapid_tabs.html" %}
 
 {% if not p115_ready %}
 <div class="flash flash-warn">115 客户端模块未就绪，扫码登录暂不可用。</div>
@@ -22,7 +17,7 @@
   <dl class="kv">
     <dt>115 状态</dt><dd><span class="badge badge-{{ state.badge }}">{{ state.label }}</span></dd>
     <dt>用户 ID</dt><dd>{{ state.userid or "—" }}</dd>
-    <dt>登录时间</dt><dd>{{ state.login_at or "—" }}</dd>
+    <dt>登录时间</dt><dd>{{ state.login_at|ts }}</dd>
     {% if state.msg %}
     <dt>检测信息</dt><dd>{{ state.msg }}</dd>
     {% endif %}

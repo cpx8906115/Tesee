@@ -170,7 +170,7 @@ async def test_poll_unprocessed_states_trigger(at_db, at_settings, tmp_path):
 
 
 async def test_poll_api_signature_115(at_db, at_settings, tmp_path, monkeypatch):
-    """CD2 撤除后 115 任务轮询签名走 API 列举 Tesee（挂载目录不存在）。"""
+    """115 任务轮询签名走 API 列举 sylink（挂载目录不存在）。"""
     from app.tesee.clients import p115 as p115_mod
     from app.tesee.clients.common import FileEntry
 
@@ -181,7 +181,7 @@ async def test_poll_api_signature_115(at_db, at_settings, tmp_path, monkeypatch)
             pass
 
         async def get_dir_id(self, name):
-            assert name == "Tesee"
+            assert name == "sylink"
             return "42"
 
         async def list_dir(self, cid):
@@ -191,10 +191,10 @@ async def test_poll_api_signature_115(at_db, at_settings, tmp_path, monkeypatch)
     monkeypatch.setattr(p115_mod, "P115Client", FakeP115)
     task_id = make_task(
         at_db, name="115open",
-        watch_dir="/CloudNAS/115open/Tesee", interval=5)
+        watch_dir="/CloudNAS/115open/sylink", interval=5)
     runner = FakeRunner()
     coord = ArchiveTriggerCoordinator(at_db, at_settings, runner=runner)
-    # Tesee 为空：只记基线
+    # sylink 为空：只记基线
     assert await coord.poll_tick() == []
     # API 列举出现新文件：触发
     entries.append(FileEntry(

@@ -44,83 +44,12 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+from ...settings_util import first_value, format_size, sget as _sget, sset, to_int
 
-try:
-    from ..errors import ClientError
-except Exception:  # pragma: no cover
-    from app.errors import ClientError  # type: ignore
+from ..errors import ClientError
 
-try:
-    from .common import (AccountStatus, RateLimiter, ResourceCandidate,
+from .common import (AccountStatus, RateLimiter, ResourceCandidate,
                          UnlockResult, parse_size_to_bytes, resolution_rank)
-except Exception:  # pragma: no cover
-    from dataclasses import dataclass, field
-
-    @dataclass
-    class ResourceCandidate:  # type: ignore[no-redef]
-        source: str
-        slug: str
-        title: str
-        media_type: str = ""
-        tmdb_id: str = ""
-        year: str = ""
-        episode_range: str = ""
-        res: str = ""
-        size_bytes: int = 0
-        size_text: str = ""
-        uploader: str = ""
-        pan_type: str = ""
-        points: int = 0
-        link: str = ""
-        access_code: str = ""
-        resource_id: str = ""
-        ticket: str = ""
-        needs_unlock: bool = False
-        raw: dict = field(default_factory=dict)
-
-    @dataclass
-    class UnlockResult:  # type: ignore[no-redef]
-        link: str
-        pan_type: str
-        points_before: int | None = None
-        points_after: int | None = None
-        status: str = "ok"
-
-    @dataclass
-    class AccountStatus:  # type: ignore[no-redef]
-        ok: bool
-        configured: bool
-        message: str = ""
-        needs_login: bool = False
-        needs_manual: bool = False
-
-    class RateLimiter:  # type: ignore[no-redef]
-        def __init__(self, min_interval: float = 0.0) -> None:
-            self.min_interval = min_interval
-            self._last = 0.0
-            self._lock = asyncio.Lock()
-
-        async def acquire(self) -> None:
-            async with self._lock:
-                wait = self.min_interval - (time.monotonic() - self._last)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                self._last = time.monotonic()
-
-    def parse_size_to_bytes(text: Any) -> int:  # type: ignore[no-redef]
-        m = re.search(r"(\d+(?:\.\d+)?)\s*(TB|GB|G|MB|M|KB|K)?", str(text or ""), re.I)
-        if not m:
-            return 0
-        mult = {"TB": 1024 ** 4, "GB": 1024 ** 3, "G": 1024 ** 3,
-                "MB": 1024 ** 2, "M": 1024 ** 2, "KB": 1024, "K": 1024}
-        return int(float(m.group(1)) * mult.get((m.group(2) or "").upper(), 1))
-
-    def resolution_rank(text: Any) -> int:  # type: ignore[no-redef]
-        t = str(text or "").lower()
-        for rank, pat in ((5, "2160"), (4, "1080"), (3, "720"), (2, "480")):
-            if pat in t:
-                return rank
-        return 5 if "4k" in t else 0
 
 
 PROVIDER = "hdhaven"
@@ -166,54 +95,16 @@ _PAN_ALIASES = {
 }
 
 
-def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        val = settings.get(key, default)
-        return default if val is None else str(val)
-    fn = getattr(settings, "get_secret", None) if secret else getattr(settings, "get", None)
-    if fn is None:
-        fn = getattr(settings, "get", None)
-    if fn is None:
-        return default
-    try:
-        val = fn(key, default)
-    except TypeError:
-        val = fn(key)
-    return default if val is None else str(val)
-
-
 def _sset(settings: Any, key: str, value: str, secret: bool = False) -> None:
-    if settings is None:
-        return
-    if isinstance(settings, dict):
-        settings[key] = value
-        return
-    fn = getattr(settings, "set_secret", None) if secret else getattr(settings, "set", None)
-    if fn is None:
-        fn = getattr(settings, "set", None)
-    if fn is None:
-        return
-    try:
-        fn(key, value)
-    except TypeError:
-        fn(key, value, sensitive=secret)  # type: ignore[call-arg]
+    sset(settings, key, value, secret=secret, sensitive_retry=True)
 
 
 def _first(d: dict, *keys: str, default: Any = "") -> Any:
-    for k in keys:
-        v = d.get(k)
-        if v is not None and v != "":
-            return v
-    return default
+    return first_value(d, *keys, default=default, skip_empty=True)
 
 
 def _to_int(v: Any, default: int = 0) -> int:
-    try:
-        return int(float(str(v).strip()))
-    except Exception:
-        return default
+    return to_int(v, default, via_str=True)
 
 
 def normalize_pan(value: Any, link: str = "") -> str:
@@ -245,12 +136,7 @@ def fold_access_code(url: str, code: str, pan: str) -> str:
 
 
 def _format_size(n: int) -> str:
-    if n <= 0:
-        return ""
-    for unit, div in (("TB", 1024 ** 4), ("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
-        if n >= div:
-            return f"{n / div:.2f}{unit}"
-    return f"{n}B"
+    return format_size(n, style="nospace2")
 
 
 class HDHavenClient:
@@ -495,12 +381,6 @@ class HDHavenClient:
     async def notifications(self, page: int = 1, page_size: int = 50) -> dict:
         data = await self._request("GET", "/notifications", params={"page": page, "page_size": page_size})
         return data if isinstance(data, dict) else {}
-
-    async def mark_notification_read(self, notif_id: Any) -> dict:
-        data = await self._request("POST", f"/notifications/{notif_id}/read", json_body={})
-        return data if isinstance(data, dict) else {}
-
-    # 兼容旧接口名
 
 
     # -- 资源 ---------------------------------------------------------------------

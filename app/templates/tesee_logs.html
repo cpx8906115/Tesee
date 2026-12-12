@@ -15,8 +15,13 @@
         </select>
       </label>
     </div>
-    <div class="btn-row"><button class="btn" type="submit">筛选</button><span class="muted">显示最近 200 条</span></div>
+    <div class="btn-row"><button class="btn" type="submit">筛选</button><span class="muted">显示最近 200 条，共 {{ total }} 条</span></div>
   </form>
+  {% if total %}
+  <form method="post" action="/tesee/logs/clear" data-confirm="确定清空全部 {{ total }} 条追更日志？只删本页日志记录，删除后无法恢复。">
+    <div class="btn-row"><button class="btn btn-danger" type="submit">一键清理</button></div>
+  </form>
+  {% endif %}
   {% if logs %}
   <div class="log-list">
     {% for l in logs %}

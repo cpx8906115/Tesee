@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from datetime import datetime, timedelta
 from typing import Any
+from ..settings_util import await_maybe as _await_maybe, setting_bool as _setting_bool
+from ..settings_util import setting_int as _setting_int, setting_int_any as _setting_int_any
+from ..settings_util import setting_raw as _setting_raw
 
 log = logging.getLogger(__name__)
 
@@ -28,74 +30,6 @@ except Exception:  # 独立加载兜底：_checkin_time/_pt_checkin_time 内联�
 
 # 签到调度感知设置变更的轮询间隔（秒），与媒体自动扫描同为 30 秒
 CHECKIN_SENSE_INTERVAL_SEC = 30
-
-
-def _setting(settings: Any, key: str, default: Any = None) -> Any:
-    if settings is None:
-        return default
-    for method in ("get", "get_str", "get_value"):
-        fn = getattr(settings, method, None)
-        if not callable(fn):
-            continue
-        try:
-            val = fn(key, default)
-        except TypeError:
-            try:
-                val = fn(key)
-            except Exception:
-                continue
-        except Exception:
-            continue
-        return default if val is None else val
-    if isinstance(settings, dict):
-        return settings.get(key, default)
-    return getattr(settings, key, default)
-
-
-def _setting_raw(settings: Any, key: str) -> Any:
-    """读取设置原值；未配置返回 None（SettingsStore 的核心默认值会被读到）。"""
-    val = _setting(settings, key, "")
-    return None if val in (None, "") else val
-
-
-def _setting_int(settings: Any, key: str, default: int) -> int:
-    raw = _setting_raw(settings, key)
-    if raw is None:
-        return default
-    try:
-        return int(float(raw))
-    except (TypeError, ValueError):
-        return default
-
-
-def _setting_int_any(settings: Any, keys: tuple[str, ...], default: int) -> int:
-    for key in keys:
-        raw = _setting_raw(settings, key)
-        if raw is not None:
-            try:
-                return int(float(raw))
-            except (TypeError, ValueError):
-                continue
-    return default
-
-
-def _setting_bool(settings: Any, key: str, default: bool = True) -> bool:
-    val = _setting_raw(settings, key)
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on", "y", "是", "开")
-    return bool(val)
-
-
-async def _await_maybe(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 def _load_models():

@@ -24,6 +24,9 @@ from ...clients.p115 import P115Client as _SyncP115Client
 from ...clients.p115 import P115Error, qr_login, qr_status, qr_token
 from ..errors import ClientError
 from .common import AccountStatus, FileEntry, QRSession, TransferResult
+from functools import partial
+from ...settings_util import get_field, sget, sset_secret
+from ..errors import client_error
 
 try:  # 分享链接解析（与转存引擎共用）
     from ..engine.links import parse_share_links
@@ -31,8 +34,7 @@ except Exception:  # pragma: no cover - 链接模块缺失时走正则兜底
     parse_share_links = None  # type: ignore[assignment]
 
 
-def _err(kind: str, message: str, **kw: Any) -> ClientError:
-    return ClientError(message, kind=kind, **kw)
+_err = partial(client_error)
 
 
 def _kind_of_errno(errno: Any) -> str:
@@ -65,38 +67,17 @@ def _wrap_error(exc: P115Error) -> ClientError:
 
 
 def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    try:
-        if secret and hasattr(settings, "get_secret"):
-            value = settings.get_secret(key)
-        else:
-            value = settings.get(key, default)
-    except Exception:
-        return default
-    return str(value or default)
+    return sget(settings, key, default, secret=secret, empty_default=True,
+                retry_key_only=False)
 
 
 def _sset_secret(settings: Any, key: str, value: str) -> None:
-    if settings is None:
-        return
-    try:
-        if hasattr(settings, "set_secret"):
-            settings.set_secret(key, value)
-        elif hasattr(settings, "set"):
-            settings.set(key, value, sensitive=True)
-    except TypeError:
-        settings.set(key, value)
+    sset_secret(settings, key, value, on_error="ignore", dict_mode="none",
+                secret_fallback=True, sensitive_fallback=True)
 
 
 def _first_obj(obj: Any, *names: str) -> Any:
-    for name in names:
-        value = getattr(obj, name, None)
-        if value:
-            return value
-        if isinstance(obj, dict) and obj.get(name):
-            return obj.get(name)
-    return None
+    return get_field(obj, *names, truthy_only=True)
 
 
 def parse_115_link(link: Any) -> tuple[str, str]:
@@ -454,5 +435,3 @@ class P115Client:
             message=str(info.get("message") or ""),
             needs_login=bool(info.get("needs_login")),
         )
-
-

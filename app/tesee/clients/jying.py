@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
@@ -23,29 +22,15 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
+from functools import partial
+from ...settings_util import first_value as _first, get_field as _cand_get, sget as _sget
+from ...settings_util import sget_float as _sget_float, sset as _sset, to_int
+from ..errors import client_error
 
-try:  # 核心层契约（优先）
-    from ..errors import ClientError
-except Exception:  # pragma: no cover - 核心层未就绪时的兜底
-    try:
-        from app.errors import ClientError  # type: ignore
-    except Exception:
-
-        class ClientError(Exception):  # type: ignore[no-redef]
-            def __init__(self, message: str, kind: str = "unknown", retryable: bool | None = None,
-                         status_code: int | None = None, provider_code: Any = None,
-                         provider: str = "") -> None:
-                self.kind = kind
-                self.message = message or kind
-                self.retryable = (kind in ("network", "throttle")) if retryable is None else bool(retryable)
-                self.status_code = status_code
-                self.provider_code = provider_code
-                self.provider = provider
-                super().__init__(self.message)
+from ..errors import ClientError
 
 
-try:
-    from .common import (  # type: ignore
+from .common import (  # type: ignore
         AccountStatus,
         RateLimiter,
         ResourceCandidate,
@@ -53,90 +38,6 @@ try:
         parse_size_to_bytes,
         resolution_rank,
     )
-except Exception:  # pragma: no cover - 核心层未就绪时的兜底（字段与契约一致）
-    from dataclasses import dataclass, field
-
-    @dataclass
-    class ResourceCandidate:  # type: ignore[no-redef]
-        source: str
-        slug: str
-        title: str
-        media_type: str = ""
-        tmdb_id: str = ""
-        year: str = ""
-        episode_range: str = ""
-        res: str = ""
-        size_bytes: int = 0
-        size_text: str = ""
-        uploader: str = ""
-        pan_type: str = ""
-        points: int = 0
-        link: str = ""
-        access_code: str = ""
-        resource_id: str = ""
-        ticket: str = ""
-        needs_unlock: bool = False
-        raw: dict = field(default_factory=dict)
-
-    @dataclass
-    class UnlockResult:  # type: ignore[no-redef]
-        link: str
-        pan_type: str
-        points_before: int | None = None
-        points_after: int | None = None
-        status: str = "ok"
-
-    @dataclass
-    class AccountStatus:  # type: ignore[no-redef]
-        ok: bool
-        configured: bool
-        message: str = ""
-        needs_login: bool = False
-        needs_manual: bool = False
-
-    class RateLimiter:  # type: ignore[no-redef]
-        def __init__(self, min_interval: float = 3.0) -> None:
-            self.min_interval = max(0.0, float(min_interval))
-            self._last = 0.0
-            self._lock: asyncio.Lock | None = None
-
-        async def acquire(self) -> None:
-            if self.min_interval <= 0:
-                return
-            if self._lock is None:
-                self._lock = asyncio.Lock()
-            async with self._lock:
-                now = time.monotonic()
-                wait = self._last + self.min_interval - now
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                self._last = time.monotonic()
-
-    def parse_size_to_bytes(text: Any) -> int:  # type: ignore[no-redef]
-        if text is None:
-            return 0
-        if isinstance(text, (int, float)):
-            return int(text)
-        match = re.search(r"(\d+(?:\.\d+)?)\s*([KMGTPE]?I?B?|字节)?", str(text).replace(",", ""), re.I)
-        if not match:
-            return 0
-        units = {"": 1, "B": 1, "字节": 1, "K": 1024, "KB": 1024, "KIB": 1024,
-                 "M": 1024**2, "MB": 1024**2, "MIB": 1024**2, "G": 1024**3, "GB": 1024**3,
-                 "GIB": 1024**3, "T": 1024**4, "TB": 1024**4, "TIB": 1024**4}
-        return int(float(match.group(1)) * units.get((match.group(2) or "").upper(), 1))
-
-    def resolution_rank(text: Any) -> int:  # type: ignore[no-redef]
-        if not text:
-            return 0
-        lowered = str(text).lower()
-        match = re.search(r"(\d{3,4})\s*[pi]\b", lowered)
-        if match:
-            return int(match.group(1))
-        for token, rank in (("8k", 4320), ("4k", 2160), ("uhd", 2160), ("2160", 2160),
-                            ("1440", 1440), ("1080", 1080), ("蓝光", 1080), ("720", 720), ("480", 480)):
-            if token in lowered:
-                return rank
-        return 0
 
 
 PROVIDER = "jying"
@@ -150,63 +51,11 @@ _DESKTOP_UA = (
 )
 
 
-def _err(kind: str, message: str, **kw: Any) -> ClientError:
-    return ClientError(message, kind=kind, provider=PROVIDER, **kw)
-
-
-def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        val = settings.get(key, default)
-        return default if val is None else str(val)
-    fn = getattr(settings, "get_secret", None) if secret else getattr(settings, "get", None)
-    if fn is None:
-        fn = getattr(settings, "get", None)
-    if fn is None:
-        return default
-    try:
-        val = fn(key, default)
-    except TypeError:
-        val = fn(key)
-    return default if val is None else str(val)
-
-
-def _sset(settings: Any, key: str, value: Any, secret: bool = False) -> None:
-    if settings is None:
-        return
-    if isinstance(settings, dict):
-        settings[key] = value
-        return
-    fn = getattr(settings, "set_secret", None) if secret else getattr(settings, "set", None)
-    if fn is None:
-        fn = getattr(settings, "set", None)
-    if fn is not None:
-        fn(key, value)
-
-
-def _sget_float(settings: Any, key: str, default: float) -> float:
-    raw = _sget(settings, key, "")
-    try:
-        return float(raw) if raw != "" else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _first(d: Any, *keys: str, default: Any = None) -> Any:
-    if not isinstance(d, dict):
-        return default
-    for key in keys:
-        if key in d and d[key] is not None:
-            return d[key]
-    return default
+_err = partial(client_error, provider=PROVIDER)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+    return to_int(value, default)
 
 
 def guess_pan_type(target: str, resource_type: str = "") -> str:
@@ -647,18 +496,3 @@ class JyingClient:
         if points is not None:
             message += f"，积分 {points}"
         return AccountStatus(ok=True, configured=True, message=message)
-
-
-def _cand_get(candidate: Any, *names: str) -> Any:
-    if isinstance(candidate, dict):
-        for name in names:
-            if candidate.get(name) not in (None, ""):
-                return candidate.get(name)
-        return None
-    for name in names:
-        val = getattr(candidate, name, None)
-        if val not in (None, ""):
-            return val
-    return None
-
-

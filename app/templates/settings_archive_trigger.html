@@ -1,53 +1,16 @@
 <section class="card settings-section" id="archive-trigger" data-search="归档触发 轮询 interval 手动触发">
   <h2>归档触发（轮询）</h2>
-  <p class="muted">归档任务的触发入口：每任务定时轮询（到期先经网盘 API 列监控目录做签名检查，有变化才跑完整归档）与任务页手动运行，两者共用互斥与补跑合并。归档产生新 STRM 后会自动触发媒体服务端扫描入库。</p>
 
   <form method="post" action="/settings/archive-trigger/save" class="form">
     <input type="hidden" name="archive_api_guangya_present" value="1">
     <label class="check" data-search="archive_api_guangya 光鸭 API 归档"><input type="checkbox" name="archive_api_guangya" value="1" {% if archive_api_guangya %}checked{% endif %}> 光鸭归档走光鸭 API（列表/移动/重命名经 API，关=回退挂载文件操作；STRM 仍经挂载写入）</label>
     <input type="hidden" name="archive_api_115_present" value="1">
-    <label class="check" data-search="archive_api_115 115 API 归档"><input type="checkbox" name="archive_api_115" value="1" {% if archive_api_115 %}checked{% endif %}> 115 归档走 115 API（Tesee 列表/移动/重命名经 API，关=回退挂载文件操作；STRM 写本地 /media/115open 树）</label>
+    <label class="check" data-search="archive_api_115 115 API 归档"><input type="checkbox" name="archive_api_115" value="1" {% if archive_api_115 %}checked{% endif %}> 115 归档走 115 API（sylink 列表/移动/重命名经 API，关=回退挂载文件操作；STRM 写本地 /media/115open 树）</label>
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存归档触发设置</button>
     </div>
   </form>
 
-  <details class="settings-advanced">
-    <summary>高级：归档计划对照校验（API vs 挂载）</summary>
-  <h3 data-search="GY 对照 计划一致 API 挂载">光鸭归档对照（计划一致性）</h3>
-  <p class="muted small">对光鸭归档任务的同一批待归档文件，分别按挂载列表与 API 列表出归档计划，断言目标路径一致（只算计划，不执行移动）。</p>
-  <form method="post" action="/settings/archive-trigger/gy-compare" class="form">
-    <div class="btn-row">
-      <button class="btn btn-sm" type="submit" {% if gy_compare_running %}disabled{% endif %}>{% if gy_compare_running %}对照运行中…{% else %}开始 GY 对照{% endif %}</button>
-    </div>
-  </form>
-  {% if gy_compare_last_at %}<p class="muted small">上次对照（{{ gy_compare_last_at }}）：{{ gy_compare_last_result }}</p>{% endif %}
-  {% if gy_compare_report %}
-  {% for rep in gy_compare_report %}
-  <p class="small"><strong>{{ rep.task_name }}</strong>
-  {% if not rep.ok %}：<span class="flash-err">{{ rep.error }}</span>
-  {% else %}：挂载 {{ rep.mount_count }} / API {{ rep.api_count }}，仅挂载 {{ rep.only_mount_count }}、仅API {{ rep.only_api_count }}、计划不一致 {{ rep.plan_mismatch_count }}{% if rep.consistent %}，<strong>一致</strong>{% endif %}{% endif %}</p>
-  {% if rep.plan_mismatch %}<p class="muted small">计划不一致（样本）：{% for m in rep.plan_mismatch %}{{ m.path }}（挂载→{{ m.mount_target }} / API→{{ m.api_target }}）{% if not loop.last %}；{% endif %}{% endfor %}</p>{% endif %}
-  {% endfor %}
-  {% endif %}
-
-  <h3 data-search="115 对照 计划一致 API 挂载">115 归档对照（计划一致性）</h3>
-  <p class="muted small">对 115 归档任务的同一批待归档文件，分别按挂载列表与 API 列表出归档计划，断言目标路径一致（只算计划，不执行移动）。</p>
-  <form method="post" action="/settings/archive-trigger/p115-compare" class="form">
-    <div class="btn-row">
-      <button class="btn btn-sm" type="submit" {% if p115_compare_running %}disabled{% endif %}>{% if p115_compare_running %}对照运行中…{% else %}开始 115 对照{% endif %}</button>
-    </div>
-  </form>
-  {% if p115_compare_last_at %}<p class="muted small">上次对照（{{ p115_compare_last_at }}）：{{ p115_compare_last_result }}</p>{% endif %}
-  {% if p115_compare_report %}
-  {% for rep in p115_compare_report %}
-  <p class="small"><strong>{{ rep.task_name }}</strong>
-  {% if not rep.ok %}：<span class="flash-err">{{ rep.error }}</span>
-  {% else %}：挂载 {{ rep.mount_count }} / API {{ rep.api_count }}，仅挂载 {{ rep.only_mount_count }}、仅API {{ rep.only_api_count }}、计划不一致 {{ rep.plan_mismatch_count }}{% if rep.consistent %}，<strong>一致</strong>{% endif %}{% endif %}</p>
-  {% if rep.plan_mismatch %}<p class="muted small">计划不一致（样本）：{% for m in rep.plan_mismatch %}{{ m.path }}（挂载→{{ m.mount_target }} / API→{{ m.api_target }}）{% if not loop.last %}；{% endif %}{% endfor %}</p>{% endif %}
-  {% endfor %}
-  {% endif %}
-  </details>
 
   <h3 data-search="归档任务轮询间隔 上次触发">归档任务触发状态</h3>
   {% if archive_tasks %}
@@ -65,7 +28,7 @@
               <button class="btn btn-sm" type="submit">保存</button>
             </form>
           </td>
-          <td data-label="上次触发">{% if task.last_trigger_at %}{{ task.last_trigger_at }} · {{ task.last_trigger_label }}{% else %}尚未触发{% endif %}</td>
+          <td data-label="上次触发">{% if task.last_trigger_at %}{{ task.last_trigger_at|ts }} · {{ task.last_trigger_label }}{% else %}尚未触发{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

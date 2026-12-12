@@ -33,6 +33,8 @@ from typing import Any, Callable
 import httpx
 
 from .parser import ParsedMedia
+from .settings_util import normalize_title as _normalize_title
+from .settings_util import normalize_title as normalize_cache_title
 
 TMDB_CACHE_TTL_SEC = 7 * 24 * 3600.0
 TMDB_NEGATIVE_CACHE_TTL_SEC = 3600.0
@@ -106,11 +108,6 @@ def _match_from_detail(item: dict, media_type: str) -> TMDBMatch:
 # ---------------------------------------------------------------------------
 # 搜索结果缓存
 # ---------------------------------------------------------------------------
-
-def normalize_cache_title(text: str) -> str:
-    """缓存键标题规范化：小写、去空格与标点，只留字母数字与 CJK。"""
-    lowered = (text or "").lower()
-    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", lowered)
 
 
 def tmdb_cache_key(media_type: str, title: str, year: int | None) -> str:
@@ -226,10 +223,6 @@ def set_default_tmdb_cache(db_or_cache: Any) -> None:
 
 def clear_default_tmdb_cache() -> None:
     set_default_tmdb_cache(None)
-
-
-def get_default_tmdb_cache() -> TMDBSearchCache | None:
-    return _default_cache
 
 
 _CACHE_UNSET = object()
@@ -367,9 +360,6 @@ class TMDBClient:
 # ---------------------------------------------------------------------------
 # 打分
 # ---------------------------------------------------------------------------
-def _normalize_title(text: str) -> str:
-    """归一化标题：小写、去空格与标点，只留字母数字与 CJK（与缓存键同口径）。"""
-    return normalize_cache_title(text)
 
 
 def _title_similarity(parsed_title: str, match: TMDBMatch) -> float:

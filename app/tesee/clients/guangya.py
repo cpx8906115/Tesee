@@ -28,25 +28,13 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
+from functools import partial
+from ...settings_util import (TRUTHY_NO_ON, first_value as _first, get_field as _first_obj,
+                             sget as _sget, sget_float as _sget_float, sset as _sset,
+                             to_int, truthy)
+from ..errors import client_error
 
-try:
-    from ..errors import ClientError
-except Exception:  # pragma: no cover
-    try:
-        from app.errors import ClientError  # type: ignore
-    except Exception:
-
-        class ClientError(Exception):  # type: ignore[no-redef]
-            def __init__(self, message: str, kind: str = "unknown", retryable: bool | None = None,
-                         status_code: int | None = None, provider_code: Any = None,
-                         provider: str = "") -> None:
-                self.kind = kind
-                self.message = message or kind
-                self.retryable = (kind in ("network", "throttle")) if retryable is None else bool(retryable)
-                self.status_code = status_code
-                self.provider_code = provider_code
-                self.provider = provider
-                super().__init__(self.message)
+from ..errors import ClientError
 
 
 try:
@@ -173,74 +161,17 @@ _CHROME_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 )
-_CLOUD_STATUS_TEXT = {0: "等待中", 1: "下载中", 2: "已完成", 3: "失败", 4: "暂停", 5: "已删除"}
 
 
-def _err(kind: str, message: str, **kw: Any) -> ClientError:
-    return ClientError(message, kind=kind, provider=PROVIDER, **kw)
-
-
-def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        val = settings.get(key, default)
-        return default if val is None else str(val)
-    fn = getattr(settings, "get_secret", None) if secret else getattr(settings, "get", None)
-    if fn is None:
-        fn = getattr(settings, "get", None)
-    if fn is None:
-        return default
-    try:
-        val = fn(key, default)
-    except TypeError:
-        val = fn(key)
-    return default if val is None else str(val)
-
-
-def _sset(settings: Any, key: str, value: Any, secret: bool = False) -> None:
-    if settings is None:
-        return
-    if isinstance(settings, dict):
-        settings[key] = value
-        return
-    fn = getattr(settings, "set_secret", None) if secret else getattr(settings, "set", None)
-    if fn is None:
-        fn = getattr(settings, "set", None)
-    if fn is not None:
-        fn(key, value)
-
-
-def _sget_float(settings: Any, key: str, default: float) -> float:
-    raw = _sget(settings, key, "")
-    try:
-        return float(raw) if raw != "" else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _first(d: Any, *keys: str, default: Any = None) -> Any:
-    if not isinstance(d, dict):
-        return default
-    for key in keys:
-        if key in d and d[key] is not None:
-            return d[key]
-    return default
+_err = partial(client_error, provider=PROVIDER)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+    return to_int(value, default)
 
 
 def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    return str(value or "").strip().lower() in ("1", "true", "yes", "y")
+    return truthy(value, true_values=TRUTHY_NO_ON, other_as_str=True)
 
 
 def _biz_message(body: Any) -> str:
@@ -372,19 +303,6 @@ def parse_guangya_link(link: Any) -> tuple[str, str]:
         else:
             raise _err("invalid", "无法解析光鸭分享链接")
     return share_id, code
-
-
-def _first_obj(obj: Any, *names: str) -> Any:
-    if isinstance(obj, dict):
-        for name in names:
-            if obj.get(name) not in (None, ""):
-                return obj.get(name)
-        return None
-    for name in names:
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return None
 
 
 class GuangyaClient:
@@ -530,8 +448,7 @@ class GuangyaClient:
                 or _sget(self.settings, "guangya_token", "", secret=True))
 
     def _refresh_token_value(self) -> str:
-        return (_sget(self.settings, "guangya_refresh_token", "", secret=True)
-                or _sget(self.settings, "guanyga_refresh_token", "", secret=True))
+        return _sget(self.settings, "guangya_refresh_token", "", secret=True)
 
     def _persist_tokens(self, access_token: str, refresh_token: str = "", expires_in: Any = None) -> None:
         if access_token:
@@ -1012,7 +929,7 @@ class GuangyaClient:
         """移动文件/目录到目标目录（``/file/move_file``，异步任务轮询）。
 
         接口族与 AList GuangYaPan 驱动一致（create_dir/delete_file/
-        rename 同族）；部署后须经对照校验实测。业务错误由 _api_post
+        rename 同族）。业务错误由 _api_post
         分类抛出（auth/throttle/invalid/network），调用方应再列表核实
         落点，避免「接口报成功但未落盘」。
         """
@@ -1195,5 +1112,3 @@ class GuangyaClient:
                 return AccountStatus(ok=False, configured=True, message=f"光鸭状态异常：{exc2.message}",
                                      needs_login=exc2.kind == "auth",
                                      needs_manual=exc2.kind == "manual")
-
-

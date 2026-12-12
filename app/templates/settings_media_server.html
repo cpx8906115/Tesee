@@ -1,6 +1,5 @@
 <section class="card settings-section" id="media-server" data-search="媒体服务端 自建 Emby 协议 8140 媒体库 媒体用户 扫描 迁移 导入 media-server mediaserver">
   <h2>媒体服务端（自建）</h2>
-  <p class="muted">Tesee 自带媒体服务端（Emby 协议兼容），现有播放器可直接连接；媒体库复用 STRM 库与网盘直链播放，无转码。网页端入口在侧边栏「媒体库」；日常运维（扫描进度、播放活动、图片维护）见<a href="/media-server">媒体服务端面板</a>。</p>
   {% if not ms_runtime_ready %}
   <div class="flash flash-warn">媒体服务端运行时未就绪：设置可先保存，启用并重启 Tesee 后生效。</div>
   {% endif %}
@@ -16,13 +15,12 @@
       </label>
       <label data-search="media_server_name 服务器名称（播放器中显示）">服务器名称
         <input name="media_server_name" value="{{ ms_name }}" placeholder="Tesee">
-        <span class="hint">播放器连接时显示的服务器名。</span>
       </label>
       <label data-search="media_auto_scan_hours 自动扫描 定时扫描 间隔">自动扫描间隔
         <select name="media_auto_scan_hours">
           {% for h in ms_auto_scan_choices %}<option value="{{ h }}" {% if ms_auto_scan_hours == h %}selected{% endif %}>{% if h == 0 %}关闭{% else %}每 {{ h }} 小时{% endif %}</option>{% endfor %}
         </select>
-        <span class="hint">定时增量扫描全部媒体库（系统负载过高时自动跳过本轮）。上次自动扫描：{{ ms_auto_scan_last }}{% if ms_auto_scan_next_at %}；下次：{{ ms_auto_scan_next_at }}{% endif %}。外部系统（下载整理工具/既有归档工具）也可通过<a href="/media-server#users">面板 API Key</a>调用刷新通知即时触发扫描。</span>
+        <span class="hint">定时增量扫描全部媒体库（系统负载过高时自动跳过本轮）。上次自动扫描：{{ ms_auto_scan_last }}{% if ms_auto_scan_next_at %}；下次：{{ ms_auto_scan_next_at|ts }}{% endif %}。</span>
       </label>
       <label data-search="media_image_size_mode 图片尺寸 缩图 海报 剧照 原图 省空间">图片尺寸模式
         <select name="media_image_size_mode">
@@ -48,9 +46,9 @@
       </label>
     </div>
     <input type="hidden" name="media_scan_api_guangya_present" value="1">
-    <label class="check" data-search="media_scan_api_guangya 光鸭 API 扫描 CD2 替代"><input type="checkbox" name="media_scan_api_guangya" value="1" {% if ms_scan_api_guangya %}checked{% endif %}> 光鸭库扫描走光鸭 API（关=回退挂载遍历；API 失败自动中止本轮不删条目）</label>
+    <label class="check" data-search="media_scan_api_guangya 光鸭 API 扫描"><input type="checkbox" name="media_scan_api_guangya" value="1" {% if ms_scan_api_guangya %}checked{% endif %}> 光鸭库扫描走光鸭 API（关=回退挂载遍历；API 失败自动中止本轮不删条目）</label>
     <input type="hidden" name="media_scan_api_115_present" value="1">
-    <label class="check" data-search="media_scan_api_115 115 API 扫描 CD2 替代"><input type="checkbox" name="media_scan_api_115" value="1" {% if ms_scan_api_115 %}checked{% endif %}> 115 库扫描走 115 API（目录快照增量；关=回退挂载遍历；API 失败自动中止本轮不删条目，删除须两轮缺失）</label>
+    <label class="check" data-search="media_scan_api_115 115 API 扫描"><input type="checkbox" name="media_scan_api_115" value="1" {% if ms_scan_api_115 %}checked{% endif %}> 115 库扫描走 115 API（目录快照增量；关=回退挂载遍历；API 失败自动中止本轮不删条目，删除须两轮缺失）</label>
     </details>
     {% if ms_runtime_ready %}
     <p class="muted small">运行时状态：已就绪{% if ms_runtime_port %}，监听端口 {{ ms_runtime_port }}{% endif %}{% if ms_server_id %}，服务器 ID <code>{{ ms_server_id }}</code>{% endif %}。{% if ms_scan_status_all %}扫描状态：{{ ms_scan_status_all }}{% endif %}</p>
@@ -61,5 +59,4 @@
       <a class="btn btn-sm" href="/media-server">打开媒体服务端面板</a>
     </div>
   </form>
-  <p class="hint">媒体库（根目录/新建/删除）、媒体用户、API Key、演职员回填、图片维护、Emby 数据迁移与对照校验统一在<a href="/media-server">媒体服务端面板</a>管理，本节只保留服务配置。</p>
 </section>

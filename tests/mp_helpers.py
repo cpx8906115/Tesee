@@ -121,6 +121,11 @@ class FakeQB:
         self.actions.append(("delete", torrent_hash, delete_files))
         self.torrents = [t for t in self.torrents if t["hash"] != torrent_hash]
 
+    async def delete_many(self, hashes, delete_files=False):
+        self.actions.append(("delete_many", list(hashes), delete_files))
+        drop = set(hashes)
+        self.torrents = [t for t in self.torrents if t["hash"] not in drop]
+
     async def version(self):
         return "v5.0.0-fake"
 
@@ -141,11 +146,11 @@ class FakeSubtitleProvider:
         return self._content
 
 
-def make_torrent(hash="abc", name="任务", category="tesee", progress=1.0, content_path=""):
+def make_torrent(hash="abc", name="任务", category="tesee", progress=1.0, content_path="", state=None):
     return {
         "hash": hash, "name": name, "progress": progress,
         "progress_pct": round(progress * 100, 1), "dlspeed": 0, "upspeed": 0,
-        "state": "uploading" if progress >= 1 else "downloading",
+        "state": state or ("uploading" if progress >= 1 else "downloading"),
         "state_label": "做种中" if progress >= 1 else "下载中",
         "category": category, "save_path": "/downloads",
         "content_path": content_path, "size": 100, "eta": 0,

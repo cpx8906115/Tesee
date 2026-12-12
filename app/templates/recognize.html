@@ -2,7 +2,6 @@
 {% block title %}识别测试 · Tesee{% endblock %}
 {% block content %}
 <h1 class="page-title">识别测试</h1>
-<p class="muted page-sub">输入文件名，依次查看规则解析、AI 解析与 TMDB 匹配结果，并预览最终目标路径。本页只识别、不落文件。</p>
 
 {% if not tmdb_configured %}
 <div class="flash flash-warn">尚未配置 TMDB API Key，只能看到规则解析结果。前往<a href="/settings">设置页</a>填写后可进行完整匹配。</div>
@@ -86,7 +85,6 @@
     <dt>相对路径</dt><dd class="mono break">{{ preview }}</dd>
     <dt>规则来源</dt><dd>{% if preview_task %}任务「{{ preview_task }}」的分类规则{% else %}默认分类规则（暂无任务）{% endif %}</dd>
   </dl>
-  <p class="hint">预览为目标根目录下的相对路径，实际归档以任务执行结果为准。</p>
   {% else %}
   <p class="muted">无可预览的目标路径（识别信息不足）。</p>
   {% endif %}

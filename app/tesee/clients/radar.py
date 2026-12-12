@@ -14,42 +14,11 @@ import urllib.request
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
+from ...settings_util import setting_value as _setting
+from ..errors import make_error
 
 log = logging.getLogger(__name__)
 
-try:  # 核心层统一异常（app.errors，common 再导出）
-    from ..errors import ClientError  # type: ignore
-except Exception:  # pragma: no cover - 兜底路径
-    try:
-        from .common import ClientError  # type: ignore
-    except Exception:
-        class ClientError(Exception):  # type: ignore
-            def __init__(self, message: str = "", kind: str = "unknown", **_kw: Any):
-                super().__init__(message or kind)
-                self.kind = kind
-                self.category = kind
-                self.message = message or kind
-
-
-def make_error(kind: str, message: str) -> Exception:
-    """构造 ClientError（核心签名：ClientError(message, kind=...)）。"""
-    try:
-        return ClientError(message, kind=kind)  # type: ignore[operator]
-    except TypeError:
-        err = ClientError(message)  # type: ignore[operator]
-        try:
-            err.kind = kind  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        return err
-
-
-def error_kind(err: BaseException) -> str:
-    for attr in ("kind", "category", "code", "error_type"):
-        val = getattr(err, attr, None)
-        if isinstance(val, str) and val:
-            return val
-    return "network"
 
 
 # ---------------------------------------------------------------------------
@@ -315,27 +284,6 @@ _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-
-
-def _setting(settings: Any, key: str, default: Any = None) -> Any:
-    if settings is None:
-        return default
-    for method in ("get", "get_str", "get_value"):
-        fn = getattr(settings, method, None)
-        if callable(fn):
-            try:
-                val = fn(key, default)
-            except TypeError:
-                try:
-                    val = fn(key)
-                except Exception:
-                    continue
-            except Exception:
-                continue
-            return default if val is None else val
-    if isinstance(settings, dict):
-        return settings.get(key, default)
-    return getattr(settings, key, default)
 
 
 class RadarClient:

@@ -20,7 +20,6 @@ import re
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -28,6 +27,10 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from ..config import (effective_checkin_hhmm, effective_pt_checkin_hhmm,
                       format_checkin_hhmm, format_pt_checkin_hhmm, parse_hhmm)
 from . import models
+from ..settings_util import (TRUTHY_OK_Y, is_set as _is_set, sget as _sget, sget_bool as _sget_bool,
+                             sget_int as _sget_int, sget_secret as _sget_secret, sset as _sset_util)
+from ..settings_util import sset_secret as _sset_secret_util, to_int as _to_int, truthy
+from ..web_util import redirect_to, render_page as _render
 
 logger = logging.getLogger("mymedia.tesee.web")
 
@@ -65,6 +68,7 @@ CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
 # 通用辅助（与主应用同风格，不反向依赖 app.main）
 # ---------------------------------------------------------------------------
 
+
 def _settings(request: Request) -> Any:
     return request.app.state.settings
 
@@ -73,127 +77,26 @@ def _db(request: Request) -> Any:
     return request.app.state.db
 
 
-def _sget(settings: Any, key: str, default: str = "") -> str:
-    try:
-        v = settings.get(key, default)
-    except TypeError:
-        try:
-            v = settings.get(key)
-        except Exception:
-            return default
-    except Exception:
-        return default
-    return default if v is None else str(v)
-
-
-def _sget_secret(settings: Any, key: str) -> str:
-    try:
-        v = settings.get_secret(key)
-    except Exception:
-        v = _sget(settings, key, "")
-    return "" if v is None else str(v)
-
-
 def _sset(settings: Any, key: str, value: Any) -> None:
-    try:
-        settings.set(key, value)
-    except Exception:
-        logger.exception("settings.set 失败 key=%s", key)
+    _sset_util(settings, key, value, on_error="log", dict_mode="none")
 
 
 def _sset_secret(settings: Any, key: str, value: str) -> None:
-    try:
-        settings.set_secret(key, value)
-    except Exception:
-        _sset(settings, key, value)
-
-
-def _sget_int(settings: Any, key: str, default: int = 0) -> int:
-    try:
-        return int(settings.get_int(key, default))
-    except Exception:
-        pass
-    try:
-        raw = _sget(settings, key, "")
-        return int(float(raw)) if raw != "" else default
-    except Exception:
-        return default
-
-
-def _sget_bool(settings: Any, key: str, default: bool = False) -> bool:
-    try:
-        return bool(settings.get_bool(key, default))
-    except Exception:
-        pass
-    raw = _sget(settings, key, "").strip().lower()
-    if raw == "":
-        return default
-    return raw in ("1", "true", "yes", "on", "y")
-
-
-def _is_set(settings: Any, key: str) -> bool:
-    fn = getattr(settings, "is_set", None)
-    if callable(fn):
-        try:
-            return bool(fn(key))
-        except Exception:
-            pass
-    return bool(_sget_secret(settings, key))
+    _sset_secret_util(settings, key, value, on_error="log", dict_mode="none", secret_fallback=True)
 
 
 def _truthy(v: Any) -> bool:
-    if isinstance(v, bool):
-        return v
-    if v is None:
-        return False
-    if isinstance(v, (int, float)):
-        return v != 0
-    return str(v).strip().lower() in ("1", "true", "yes", "on", "ok", "y")
-
-
-def _to_int(v: Any, default: int | None = None) -> int | None:
-    try:
-        if v is None or (isinstance(v, str) and v.strip() == ""):
-            return default
-        return int(float(v))
-    except Exception:
-        return default
+    return truthy(v, true_values=TRUTHY_OK_Y, other_as_str=True)
 
 
 def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
-    qs: dict[str, str] = {}
-    if msg:
-        qs["msg"] = msg
-    if err:
-        qs["err"] = err
-    url = path + (("?" + urlencode(qs)) if qs else "")
-    return RedirectResponse(url, status_code=303)
+    return redirect_to(path, msg, err)
 
 
 def _redirect_settings_anchor(request: Request, anchor: str) -> RedirectResponse:
     """旧设置/账号页跳转到设置中心对应分组（保留 msg/err）。"""
-    qs: dict[str, str] = {}
-    for key in ("msg", "err"):
-        value = request.query_params.get(key, "")
-        if value:
-            qs[key] = value
-    url = "/settings" + (("?" + urlencode(qs)) if qs else "") + f"#{anchor}"
-    return RedirectResponse(url, status_code=303)
-
-
-def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    from ..status import ui_status_context
-
-    base: dict[str, Any] = {
-        "username": _sget(_settings(request), "web_username", "admin") or "admin",
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "ui_status": ui_status_context(request),
-    }
-    base.update(ctx)
-    return templates.TemplateResponse(request, name, base, status_code=status_code)
+    return redirect_to("/settings", request.query_params.get("msg") or None,
+                       request.query_params.get("err") or None, anchor=anchor)
 
 
 async def _payload(request: Request) -> dict[str, Any]:
@@ -1727,13 +1630,22 @@ async def job_run(request: Request, name: str):
 @router.get("/logs")
 async def logs_page(request: Request):
     level = (request.query_params.get("level") or "").upper()
+    db = _db(request)
     rows = []
-    for log in models.list_logs(_db(request), limit=200, level=level or None):
+    for log in models.list_logs(db, limit=200, level=level or None):
         d = log.to_dict()
         d["badge"] = {"ERROR": "err", "WARNING": "warn", "INFO": "muted", "DEBUG": "muted"}.get(
             str(d.get("level") or "").upper(), "muted")
         rows.append(d)
-    return _render(request, "tesee_logs.html", logs=rows, level=level)
+    return _render(request, "tesee_logs.html", logs=rows, level=level,
+                   total=models.count_logs(db))
+
+
+@router.post("/logs/clear")
+async def logs_clear(request: Request):
+    """一键清理：清空日志页展示的全部应用日志（tesee_app_logs）。"""
+    deleted = models.clear_logs(_db(request))
+    return _redirect("/tesee/logs", msg=f"已清理 {deleted} 条日志")
 
 
 # ---------------------------------------------------------------------------

@@ -3,15 +3,13 @@
   {% if not playback_ready %}
   <div class="flash flash-warn">播放模块未就绪，设置保存后将在模块恢复时生效。</div>
   {% endif %}
-  <p class="muted">网盘登录已并入<a href="#pan-accounts">网盘账号</a>分组；此处只保留播放参数。</p>
   <form method="post" action="/settings/playback" class="form">
     <div class="form-grid">
-      <label data-search="ua_strategy UA 策略 client（用播放客户端 UA 取链，推荐） fixed（用固定 UA 取链） 115 直链绑定取链 UA，client 策略下 302 后播放不会 403。">UA 策略
+      <label data-search="ua_strategy UA 策略 client（用播放客户端 UA 取链，推荐） fixed（用固定 UA 取链）">UA 策略
         <select name="ua_strategy">
           <option value="client" {% if ua_strategy != "fixed" %}selected{% endif %}>client（用播放客户端 UA 取链，推荐）</option>
           <option value="fixed" {% if ua_strategy == "fixed" %}selected{% endif %}>fixed（用固定 UA 取链）</option>
         </select>
-        <span class="hint">115 直链绑定取链 UA，client 策略下 302 后播放不会 403。</span>
       </label>
     </div>
     <details class="settings-advanced">

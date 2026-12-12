@@ -13,51 +13,20 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+from functools import partial
+from ...settings_util import sget as _sget, to_int
+from ..errors import client_error
 
-try:
-    from ..errors import ClientError
-except Exception:  # pragma: no cover
-    class ClientError(Exception):  # type: ignore[no-redef]
-        def __init__(self, message: str, kind: str = "unknown", **_kw: Any) -> None:
-            self.kind = kind
-            self.message = message or kind
-            super().__init__(self.message)
 
 
 PROVIDER = "emby"
 
 
-def _err(kind: str, message: str, **kw: Any) -> ClientError:
-    try:
-        return ClientError(message, kind=kind, provider=PROVIDER, **kw)
-    except TypeError:
-        err = ClientError(message, kind=kind)
-        return err
-
-
-def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        val = settings.get(key, default)
-        return default if val is None else str(val)
-    fn = getattr(settings, "get_secret", None) if secret else getattr(settings, "get", None)
-    if fn is None:
-        fn = getattr(settings, "get", None)
-    if fn is None:
-        return default
-    try:
-        val = fn(key, default)
-    except TypeError:
-        val = fn(key)
-    return default if val is None else str(val)
+_err = partial(client_error, provider=PROVIDER)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+    return to_int(value, default)
 
 
 # ----------------------------------------------------------------------
@@ -198,7 +167,3 @@ class EmbyClient:
             "Fields": "ParentIndexNumber,IndexNumber",
         })
         return parse_episode_items(body)
-
-
-
-

@@ -28,25 +28,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from functools import partial
+from ...settings_util import first_value as _first, get_field as _first_obj, sget as _sget
+from ...settings_util import sget_float as _sget_float, sset as _sset, to_int
+from ..errors import client_error
 
-try:
-    from ..errors import ClientError
-except Exception:  # pragma: no cover
-    try:
-        from app.errors import ClientError  # type: ignore
-    except Exception:
-
-        class ClientError(Exception):  # type: ignore[no-redef]
-            def __init__(self, message: str, kind: str = "unknown", retryable: bool | None = None,
-                         status_code: int | None = None, provider_code: Any = None,
-                         provider: str = "") -> None:
-                self.kind = kind
-                self.message = message or kind
-                self.retryable = (kind in ("network", "throttle")) if retryable is None else bool(retryable)
-                self.status_code = status_code
-                self.provider_code = provider_code
-                self.provider = provider
-                super().__init__(self.message)
+from ..errors import ClientError
 
 
 try:
@@ -154,76 +141,11 @@ def sign_query(path: str, params: dict | None = None, *, timestamp: int | None =
     return out
 
 
-def _err(kind: str, message: str, **kw: Any) -> ClientError:
-    return ClientError(message, kind=kind, provider=PROVIDER, **kw)
-
-
-def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        val = settings.get(key, default)
-        return default if val is None else str(val)
-    fn = getattr(settings, "get_secret", None) if secret else getattr(settings, "get", None)
-    if fn is None:
-        fn = getattr(settings, "get", None)
-    if fn is None:
-        return default
-    try:
-        val = fn(key, default)
-    except TypeError:
-        val = fn(key)
-    return default if val is None else str(val)
-
-
-def _sset(settings: Any, key: str, value: Any, secret: bool = False) -> None:
-    if settings is None:
-        return
-    if isinstance(settings, dict):
-        settings[key] = value
-        return
-    fn = getattr(settings, "set_secret", None) if secret else getattr(settings, "set", None)
-    if fn is None:
-        fn = getattr(settings, "set", None)
-    if fn is not None:
-        fn(key, value)
-
-
-def _sget_float(settings: Any, key: str, default: float) -> float:
-    raw = _sget(settings, key, "")
-    try:
-        return float(raw) if raw != "" else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _first(d: Any, *keys: str, default: Any = None) -> Any:
-    if not isinstance(d, dict):
-        return default
-    for key in keys:
-        if key in d and d[key] is not None:
-            return d[key]
-    return default
-
-
-def _first_obj(obj: Any, *names: str) -> Any:
-    if isinstance(obj, dict):
-        for name in names:
-            if obj.get(name) not in (None, ""):
-                return obj.get(name)
-        return None
-    for name in names:
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return None
+_err = partial(client_error, provider=PROVIDER)
 
 
 def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+    return to_int(value, default)
 
 
 def parse_123_link(link: Any) -> tuple[str, str]:
@@ -848,5 +770,3 @@ class P123Client:
         except ClientError as exc:
             return AccountStatus(ok=False, configured=True, message=f"123 状态异常：{exc.message}",
                                  needs_login=exc.kind == "auth", needs_manual=exc.kind == "manual")
-
-

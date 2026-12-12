@@ -104,8 +104,6 @@ TG_EVENT_SWITCHES = (
     "tg_notify_unlock",
     "tg_notify_transfer",
     "tg_notify_checkin",
-    "tg_notify_fail_302",
-    "tg_notify_proxy_start",
 )
 
 

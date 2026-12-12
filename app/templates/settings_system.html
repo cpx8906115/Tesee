@@ -67,7 +67,7 @@
   </details>
 
   <h3 data-search="整站备份 恢复 backup restore tesee-backup">整站备份与恢复</h3>
-  <p class="hint">备份包（.tesee-backup）含数据库快照与设置导出；每日 03:30 自动备份到服务器并保留 7 份。最近备份：{{ last_backup_at or "尚无" }}。{% if not backup_password_set %}未设备份口令时备份为明文，含全部数据，请妥善保管。{% endif %}</p>
+  <p class="hint">备份包（.tesee-backup）含数据库快照与设置导出；每日 03:30 自动备份到服务器并保留 7 份。最近备份：{% if last_backup_at %}{{ last_backup_at|ts }}{% else %}尚无{% endif %}。{% if not backup_password_set %}未设备份口令时备份为明文，含全部数据，请妥善保管。{% endif %}</p>
   <form method="post" action="/settings/system/backup/export" class="form">
     <div class="form-grid">
       <label data-search="备份 导出 口令 password">导出备份口令（留空用已保存口令，未保存则明文）<input name="password" type="password" autocomplete="new-password"></label>
@@ -84,7 +84,7 @@
   {% if backups %}
   <ul class="audit-list">
     {% for b in backups %}
-    <li><code>{{ b.name }}</code> <span class="muted small">{{ b.modified_at }} · {{ b.size }} 字节{% if b.encrypted %} · 已加密{% else %} · 明文{% endif %}</span></li>
+    <li><code>{{ b.name }}</code> <span class="muted small">{{ b.modified_at|ts }} · {{ b.size }} 字节{% if b.encrypted %} · 已加密{% else %} · 明文{% endif %}</span></li>
     {% endfor %}
   </ul>
   {% endif %}
@@ -135,11 +135,10 @@
   </div>
 
   <h3 data-search="审计 变更 记录 audit 历史">最近变更审计</h3>
-  <p class="hint">记录设置键的变更时间与来源；敏感键只记「已设置/未设置」，不记值。</p>
   {% if settings_audit %}
   <ul class="audit-list">
     {% for row in settings_audit %}
-    <li><span class="muted small">{{ row.ts }}</span> <code>{{ row.key }}</code>
+    <li><span class="muted small">{{ row.ts|ts }}</span> <code>{{ row.key }}</code>
       <span class="muted small">{{ row.source }}</span>
       {% if row.sensitive %}<span class="badge badge-muted">敏感</span> {{ row.old_summary }} → {{ row.new_summary }}
       {% else %}<span class="muted small">{{ row.old_summary }} → {{ row.new_summary }}</span>{% endif %}</li>

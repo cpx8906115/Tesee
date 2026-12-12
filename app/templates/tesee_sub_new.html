@@ -6,7 +6,6 @@
   {% if not emby_set %}
   <p class="muted">尚未配置 Emby（主设置页填写 Emby 地址与 API Key 后可用）。配置后可列出媒体库已有剧集一键建订阅，并自动带已入库集数。</p>
   {% elif not emby_loaded %}
-  <p class="muted">列出 Emby 媒体库中的剧集，选定即建订阅并自动带已入库集数。</p>
   <div class="btn-row"><a class="btn btn-primary" href="/tesee/subs/new?emby=1">加载 Emby 剧集</a></div>
   {% endif %}
   {% if emby_error %}<div class="flash flash-err">Emby 查询失败：{{ emby_error }}</div>{% endif %}

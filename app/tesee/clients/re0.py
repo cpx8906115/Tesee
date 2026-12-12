@@ -53,6 +53,8 @@ from app.tesee.clients.common import (
 )
 from app.tesee.clients.hdhaven import fold_access_code, normalize_pan
 from app.tesee.errors import ClientError
+from ...settings_util import first_value, sget as _sget, sget_float as _setting_float
+from ...settings_util import sset, to_bool as _to_bool, to_int
 
 PROVIDER = "re0"
 DEFAULT_BASE = "https://re0.me"
@@ -122,46 +124,12 @@ _SBOX = bytes.fromhex(
 )
 
 
-def _sget(settings: Any, key: str, default: str = "", *, secret: bool = False) -> str:
-    if settings is None:
-        return default
-    try:
-        if secret and hasattr(settings, "get_secret"):
-            val = settings.get_secret(key, default)
-        elif hasattr(settings, "get"):
-            val = settings.get(key, default)
-        else:
-            val = default
-    except Exception:
-        return default
-    return default if val is None else str(val)
-
-
 def _sset(settings: Any, key: str, value: str, *, secret: bool = False) -> None:
-    if settings is None:
-        return
-    try:
-        if secret and hasattr(settings, "set_secret"):
-            settings.set_secret(key, value)
-        elif hasattr(settings, "set"):
-            settings.set(key, value)
-    except Exception:
-        pass
-
-
-def _setting_float(settings: Any, key: str, default: float) -> float:
-    try:
-        return float(_sget(settings, key, str(default)) or default)
-    except (TypeError, ValueError):
-        return default
+    sset(settings, key, value, secret=secret, on_error="ignore", dict_mode="none")
 
 
 def _first(obj: Any, *keys: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
-        for key in keys:
-            if key in obj and obj[key] not in (None, ""):
-                return obj[key]
-    return default
+    return first_value(obj, *keys, default=default, skip_empty=True)
 
 
 def _find_value(obj: Any, keys: tuple[str, ...]) -> Any:
@@ -182,27 +150,7 @@ def _find_value(obj: Any, keys: tuple[str, ...]) -> Any:
 
 
 def _to_int(value: Any, default: int = 0) -> int:
-    try:
-        if isinstance(value, bool):
-            return int(value)
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
-
-
-def _to_bool(value: Any, default: bool = False) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    if isinstance(value, (int, float)):
-        return value != 0
-    text = str(value).strip().lower()
-    if text in ("1", "true", "yes", "y", "on"):
-        return True
-    if text in ("0", "false", "no", "n", "off", ""):
-        return False
-    return default
+    return to_int(value, default)
 
 
 def _b64decode_loose(value: str) -> bytes:

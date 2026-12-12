@@ -1,6 +1,7 @@
 """签到编排：聚影签到 + HDHaven 签到 + 影巢签到 + 115 签到（枫叶，可关）。
 
-结果写 checkin_log 并 TG 通知汇总。当日幂等（2026-12-11 定版）：
+结果写 checkin_log 并 TG 通知汇总。当日幂等（2026-12-11 定版，
+「当日」按本地日期，2026-12-12 修正 UTC 日界漏签）：
 - 任一站点当日已有成功（含「已签到」）记录后，当日不再发请求，
   定时/手动（force）触发一律返回「今日已签到」；
 - 真失败当日重试上限 3 次、间隔 ≥30 分钟，次日重置；
@@ -8,52 +9,14 @@
 """
 from __future__ import annotations
 
-import inspect
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from ...settings_util import await_maybe as _await_maybe, get_field as _g, setting_value as _setting
 
 log = logging.getLogger(__name__)
 
 from .transfer import classify_error, normalize_pan  # noqa: E402
-
-
-def _setting(settings: Any, key: str, default: Any = None) -> Any:
-    if settings is None:
-        return default
-    for method in ("get", "get_str", "get_value"):
-        fn = getattr(settings, method, None)
-        if not callable(fn):
-            continue
-        try:
-            val = fn(key, default)
-        except TypeError:
-            try:
-                val = fn(key)
-            except Exception:
-                continue
-        except Exception:
-            continue
-        return default if val is None else val
-    if isinstance(settings, dict):
-        return settings.get(key, default)
-    return getattr(settings, key, default)
-
-
-def _g(obj: Any, *names: str, default: Any = None) -> Any:
-    for name in names:
-        if isinstance(obj, dict) and obj.get(name) not in (None, ""):
-            return obj[name]
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return default
-
-
-async def _await_maybe(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
 
 
 def _load_models():
@@ -69,11 +32,13 @@ def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _today() -> str:
-    # 与 db.today_str() 对齐：UTC 日期（签到去重口径）
-    from datetime import timezone
+def _today(now: datetime | None = None) -> str:
+    # 签到「当日」按本地日期：与调度本地时刻、签到页 date.today()、
+    # PT 签到口径一致。曾用 UTC 日期，06:30 本地运行时 UTC 仍是昨日，
+    # 昨日成功会误挡当日签到（2026-12-12 实测漏签）。
+    from ...db import local_today_str
 
-    return datetime.now(timezone.utc).date().isoformat()
+    return local_today_str(now)
 
 
 SITE_LABELS = {"jying": "聚影", "hdhaven": "HDHaven", "re0": "影巢", "p115": "115"}
@@ -195,9 +160,6 @@ class CheckinEngine:
             return []
         return [dict(r) if not isinstance(r, dict) else r for r in (rows or [])]
 
-    def _today_row(self, site: str) -> dict | None:
-        rows = self._today_rows(site)
-        return rows[-1] if rows else None
 
     def _record(self, site: str, ok: bool, points: Any, message: str, total: Any = None) -> Any:
         try:
@@ -236,7 +198,6 @@ class CheckinEngine:
         # 成功即停、失败重试上限/间隔不因 force 放宽。
         label = SITE_LABELS.get(site, site)
         rows = self._today_rows(site)
-        existing = rows[-1] if rows else None
         ok_row = next((r for r in rows if int(r.get("ok") or 0)), None)
         if ok_row is not None:
             return {"site": site, "ok": True, "skipped": True, "already": True,

@@ -421,7 +421,6 @@ def test_landing_page_root_and_web(emby):
         assert runtime.server_name() in resp.text
         assert "媒体服务端运行中" in resp.text
         assert "SenPlayer" in resp.text and "Infuse" in resp.text
-        assert 'href=""' in resp.text  # 公开版落地页默认 URL 为空
     # API 路由不受落地页影响
     assert client.get("/System/Info/Public").status_code == 200
     assert client.get("/emby/System/Info/Public").status_code == 200
@@ -433,7 +432,6 @@ def test_landing_page_web_url_override_and_license_lock(ms_runtime):
     resp = client.get("/")
     assert resp.status_code == 200
     assert "https://example.com/media" in resp.text
-    assert 'href=""' not in resp.text
 
     class DeniedLicense:
         def feature_allowed(self, feature):

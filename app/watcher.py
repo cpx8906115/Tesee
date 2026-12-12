@@ -27,53 +27,14 @@ from .tmdb import TMDBClient
 # ---------------------------------------------------------------------------
 # 设置读取小工具（兼容 SettingsStore 与 dict 式 mock）
 # ---------------------------------------------------------------------------
+from .settings_util import format_duration, format_size, sget, sget_int, truthy as _truthy
+
 def _setting(settings: object, key: str, default: str = "", secret: bool = False) -> str:
-    if settings is None:
-        return default
-    if isinstance(settings, dict):
-        value = settings.get(key, default)
-        return default if value is None else str(value)
-    methods = ("get_secret", "get") if secret else ("get", "get_secret")
-    for name in methods:
-        fn = getattr(settings, name, None)
-        if callable(fn):
-            try:
-                value = fn(key, default)
-            except TypeError:
-                try:
-                    value = fn(key)
-                except Exception:
-                    continue
-            except Exception:
-                continue
-            return default if value is None else str(value)
-    return default
+    return sget(settings, key, default, secret=secret, secret_fallback=not secret)
 
 
 def _setting_int(settings: object, key: str, default: int) -> int:
-    fn = getattr(settings, "get_int", None)
-    if callable(fn):
-        try:
-            return int(fn(key, default))
-        except Exception:
-            pass
-    raw = _setting(settings, key, "")
-    try:
-        return int(float(raw)) if raw != "" else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _truthy(value: object, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on", "y"}
-    return bool(value)
+    return sget_int(settings, key, default, secret_fallback=True)
 
 
 async def _resolve_factory(factory: object, builder) -> object:
@@ -146,37 +107,15 @@ def _recognition_payload(recognition: Recognition) -> dict:
     }
 
 
-def _tg_text(recognition: Recognition) -> str:
-    match = recognition.match
-    title = match.title if match else recognition.parsed.title
-    now = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    if match is not None and match.media_type == "tv":
-        season = recognition.season if recognition.season is not None else 1
-        episode = recognition.episode if recognition.episode is not None else 1
-        return f"🎬 {title} S{int(season):02d}E{int(episode):02d} 已归档\n{now}"
-    year_part = f" ({match.year})" if match is not None and match.year else ""
-    return f"🎬 {title}{year_part} 已归档\n{now}"
-
-
 # ---------------------------------------------------------------------------
 # 归档完成通知（富文本分组版式）
 # ---------------------------------------------------------------------------
 def _human_size(total_bytes: int) -> str:
-    size = float(max(0, int(total_bytes or 0)))
-    if size >= 1024 ** 3:
-        return f"{size / 1024 ** 3:.2f}G"
-    if size >= 1024 ** 2:
-        return f"{size / 1024 ** 2:.1f}M"
-    if size >= 1024:
-        return f"{size / 1024:.1f}K"
-    return f"{int(size)}B"
+    return format_size(total_bytes, style="compact")
 
 
 def _human_elapsed(seconds: float) -> str:
-    total = int(round(max(0.0, float(seconds or 0))))
-    if total < 60:
-        return f"{total}秒"
-    return f"{total // 60}分{total % 60}秒"
+    return format_duration(seconds, style="elapsed")
 
 
 def _quality_label(file_names: list[str]) -> str:

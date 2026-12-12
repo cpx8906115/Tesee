@@ -24,25 +24,17 @@ import re
 from typing import Any, Iterable
 
 from .episodes import extract_episodes, parse_episode_range, parse_season
+from ...settings_util import get_field as _g
 
 EpisodePair = tuple[int, int]
 
 _SXXEXX_RE = re.compile(r"^S(\d{1,2})E(\d{1,4})$", re.IGNORECASE)
 
 
-def _g(obj: Any, *names: str, default: Any = None) -> Any:
-    for name in names:
-        if isinstance(obj, dict) and obj.get(name) not in (None, ""):
-            return obj[name]
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return default
-
-
 # ----------------------------------------------------------------------
 # SxxExx 表示
 # ----------------------------------------------------------------------
+
 def format_sxxexx(season: int, episode: int) -> str:
     return f"S{int(season):02d}E{int(episode):02d}"
 

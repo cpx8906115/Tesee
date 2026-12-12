@@ -10,7 +10,7 @@ import hashlib
 from dataclasses import asdict, dataclass
 from typing import Any, Sequence
 
-from ..db import Database, now_iso, today_str
+from ..db import Database, local_today_str, now_iso, today_str
 
 
 def _bool(value: Any) -> bool:
@@ -919,19 +919,6 @@ def list_candidates(
     return [Candidate.from_row(r) for r in rows]
 
 
-def list_candidates_by_status(
-    db: Database, statuses: tuple[str, ...], limit: int = 500
-) -> list[Candidate]:
-    if not statuses:
-        return []
-    marks = ", ".join("?" for _ in statuses)
-    rows = db.query_all(
-        f"SELECT * FROM tesee_candidates WHERE status IN ({marks}) ORDER BY id DESC LIMIT ?",
-        (*statuses, int(limit)),
-    )
-    return [Candidate.from_row(r) for r in rows]
-
-
 # ----------------------------------------------------------------------
 # 解锁 / 转存 / 签到日志
 # ----------------------------------------------------------------------
@@ -1146,7 +1133,7 @@ def add_checkin(
         "tesee_checkin_log",
         {
             "site": site,
-            "day": day or today_str(),
+            "day": day or local_today_str(),
             "ts": now_iso(),
             "ok": 1 if ok else 0,
             "points": int(points),
@@ -1159,7 +1146,7 @@ def add_checkin(
 def has_checkin(db: Database, site: str, day: str | None = None) -> bool:
     row = db.query_one(
         "SELECT id FROM tesee_checkin_log WHERE site=? AND day=? AND ok=1",
-        (site, day or today_str()),
+        (site, day or local_today_str()),
     )
     return row is not None
 
@@ -1288,13 +1275,19 @@ def list_logs(
     return [AppLog.from_row(r) for r in db.query_all(sql, params)]
 
 
-def prune_logs(db: Database, keep: int = 5000) -> int:
-    """只保留最近 ``keep`` 条日志，返回删除条数。"""
-    return db.execute(
-        "DELETE FROM tesee_app_logs WHERE id NOT IN "
-        "(SELECT id FROM tesee_app_logs ORDER BY id DESC LIMIT ?)",
-        (int(keep),),
-    )
+def count_logs(db: Database) -> int:
+    """应用日志总条数（日志页一键清理确认文案用）。"""
+    row = db.query_one("SELECT COUNT(*) AS c FROM tesee_app_logs")
+    return _int(row["c"]) if row else 0
+
+
+def clear_logs(db: Database) -> int:
+    """清空全部应用日志（日志页一键清理），返回删除条数。
+
+    只删日志页展示的 tesee_app_logs；慢请求表 slow_requests 不在此页
+    展示，不在清理范围。90 天自动保留清理逻辑不受影响。
+    """
+    return db.execute("DELETE FROM tesee_app_logs")
 
 
 # ----------------------------------------------------------------------
@@ -1330,7 +1323,8 @@ def dashboard_stats(db: Database) -> dict:
             db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE substr(ts,1,10)=?", (today,)
         ),
         "checkins_today": _count(
-            db, "SELECT COUNT(*) AS c FROM tesee_checkin_log WHERE day=? AND ok=1", (today,)
+            db, "SELECT COUNT(*) AS c FROM tesee_checkin_log WHERE day=? AND ok=1",
+            (local_today_str(),),
         ),
         "recent_transfers": [t.to_dict() for t in list_transfers(db, limit=10)],
         "recent_unlocks": [u.to_dict() for u in list_unlock_logs(db, limit=10)],

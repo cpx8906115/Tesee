@@ -4,7 +4,9 @@
 - RE0 checkin 对「你已经签到过了，明天再来吧」判成功（异常路径与 dict 路径）；
 - 引擎：已签到响应判成功、当日成功后（含手动 force）不再发请求；
 - 引擎：真失败当日上限 3 次、间隔 ≥30 分钟；
-- TG 简报文案：已签到站点显示「今日已签到」而非 ❌。
+- TG 简报文案：已签到站点显示「今日已签到」而非 ❌；
+- 日界：签到「当日」按本地日期，昨日成功不挡今日（2026-12-12
+  06:30 本地运行曾被昨日 UTC 成功误挡导致漏签）。
 """
 from __future__ import annotations
 
@@ -232,5 +234,66 @@ def test_engine_success_stops_manual_force():
             assert again["message"] == "今日已签到"
             assert fake.calls == 1
             assert len([r for r in models.list_checkins(db) if r.site == "jying"]) == 1
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 日界：本地日期（2026-12-12 漏签回归）
+# ---------------------------------------------------------------------------
+
+def test_checkin_today_uses_local_date():
+    """本地 06:30（UTC 前一日 22:30）时，签到当日应为本地日期。"""
+    import time
+
+    from app.db import local_today_str
+    from app.tesee.engine.checkin import _today
+
+    instant_utc = datetime(2026, 12, 11, 22, 30, tzinfo=timezone.utc)
+    old_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "Asia/Shanghai"
+    time.tzset()
+    try:
+        assert local_today_str(instant_utc) == "2026-12-12"
+        assert _today(instant_utc) == "2026-12-12"
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        time.tzset()
+
+
+def test_engine_yesterday_success_does_not_block_today():
+    """昨日（本地）成功记录不挡今日签到；今日成功才停。"""
+    from app.db import local_today_str
+    from app.tesee import models
+    from app.tesee.engine.checkin import CheckinEngine
+
+    class FakeOk:
+        def __init__(self):
+            self.calls = 0
+
+        async def checkin(self):
+            self.calls += 1
+            return {"ok": True, "points": 5, "total": 105, "message": "签到成功"}
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _make_db(tmp)
+            today = local_today_str()
+            yesterday = (datetime.fromisoformat(today) - timedelta(days=1)).date().isoformat()
+            models.add_checkin(db, site="jying", day=yesterday, ok=True,
+                               points=5, message="签到成功", total=100)
+            fake = FakeOk()
+            engine = CheckinEngine(db, _Settings(), {"jying": fake}, notify=lambda t: None)
+            outcome = await engine.checkin_site("jying")
+            assert outcome["ok"] is True and outcome["skipped"] is False
+            assert fake.calls == 1
+            rows = [r for r in models.list_checkins(db) if r.site == "jying"]
+            assert sorted(r.day for r in rows) == [yesterday, today]
+            # 今日已成功：再次触发不发请求
+            again = await engine.checkin_site("jying", force=True)
+            assert again["skipped"] is True and fake.calls == 1
 
     asyncio.run(_run())

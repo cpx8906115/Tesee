@@ -1,0 +1,6 @@
+<div class="btn-row" style="margin-bottom:16px">
+  <a class="btn btn-sm{% if current_path.startswith('/rapid') and not current_path.startswith('/rapid/codes') %} btn-primary{% endif %}" href="/rapid">秒传任务</a>
+  <a class="btn btn-sm{% if current_path.startswith('/rapid/codes') %} btn-primary{% endif %}" href="/rapid/codes">秒传码</a>
+  <a class="btn btn-sm{% if current_path.startswith('/clean') %} btn-primary{% endif %}" href="/clean">清理任务</a>
+  <a class="btn btn-sm{% if current_path.startswith('/p115') %} btn-primary{% endif %}" href="/p115">115 账号</a>
+</div>

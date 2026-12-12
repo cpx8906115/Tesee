@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import html as _html
-import inspect
 import json
 import logging
 import re
@@ -18,42 +17,11 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
+from ...settings_util import SETTING_METHODS_SECRET_FIRST, await_maybe as _await_maybe, setting_value
+from ..errors import error_kind, make_error
 
 log = logging.getLogger(__name__)
 
-try:
-    from ..errors import ClientError  # type: ignore
-except Exception:  # pragma: no cover
-    try:
-        from .common import ClientError  # type: ignore
-    except Exception:
-        class ClientError(Exception):  # type: ignore
-            def __init__(self, message: str = "", kind: str = "unknown", **_kw: Any):
-                super().__init__(message or kind)
-                self.kind = kind
-                self.category = kind
-                self.message = message or kind
-
-
-def make_error(kind: str, message: str) -> Exception:
-    """构造 ClientError（核心签名：ClientError(message, kind=...)）。"""
-    try:
-        return ClientError(message, kind=kind)  # type: ignore[operator]
-    except TypeError:
-        err = ClientError(message)  # type: ignore[operator]
-        try:
-            err.kind = kind  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        return err
-
-
-def error_kind(err: BaseException) -> str:
-    for attr in ("kind", "category", "code", "error_type"):
-        val = getattr(err, attr, None)
-        if isinstance(val, str) and val:
-            return val
-    return "network"
 
 
 try:
@@ -65,37 +33,14 @@ except Exception:  # pragma: no cover
 # ---------------------------------------------------------------------------
 # 通用小工具
 # ---------------------------------------------------------------------------
+
 def escape_html(text: Any) -> str:
     """HTML parse_mode 转义：& < >（动态文本进消息前必须过一遍）。"""
     return _html.escape(str(text if text is not None else ""), quote=False)
 
 
 def _setting(settings: Any, key: str, default: Any = None) -> Any:
-    if settings is None:
-        return default
-    for method in ("get_secret", "get", "get_str", "get_value"):
-        fn = getattr(settings, method, None)
-        if not callable(fn):
-            continue
-        try:
-            val = fn(key, default)
-        except TypeError:
-            try:
-                val = fn(key)
-            except Exception:
-                continue
-        except Exception:
-            continue
-        return default if val is None else val
-    if isinstance(settings, dict):
-        return settings.get(key, default)
-    return getattr(settings, key, default)
-
-
-async def _await_maybe(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+    return setting_value(settings, key, default, methods=SETTING_METHODS_SECRET_FIRST)
 
 
 async def _call_maybe_async(fn: Any, *args: Any, **kwargs: Any) -> Any:

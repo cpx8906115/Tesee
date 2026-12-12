@@ -7,14 +7,13 @@
   <form method="post" action="/tesee/radar/run" class="js-scan"><button class="btn btn-primary" type="submit">立即扫描</button></form>
 </div>
 {% include "subs_tabs.html" %}
-<p class="muted">雷达按<a href="/tesee/subs/settings">追更设置</a>的间隔抓取 Telegram 公开频道预览页（t.me/s/&lt;频道&gt;）的新帖，解析分享链接并与订阅匹配。无预览页的频道会明确报错，不会反复重试。</p>
 
 <div class="card">
   <h2>添加频道</h2>
   <form method="post" action="/tesee/radar/channels" class="form">
     <div class="form-grid">
       <label>频道名<input name="name" placeholder="如 hdhavenpd（或粘贴 t.me 链接）" required></label>
-      <label>备注名<input name="label" placeholder="如 积分资源站"></label>
+      <label>备注名<input name="label" placeholder="如 HDHaven"></label>
     </div>
     <div class="btn-row"><button class="btn btn-primary" type="submit">添加</button></div>
   </form>
@@ -49,7 +48,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无频道", "在上方添加频道（如 积分资源站 频道 hdhavenpd），雷达会扫描新资源。", icon="bolt", small=true) }}
+  {{ empty_state("暂无频道", "在上方添加频道（如 HDHaven 频道 hdhavenpd），雷达会扫描新资源。", icon="bolt", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

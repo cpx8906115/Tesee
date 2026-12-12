@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import json
 import logging
 import re
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
+from ...settings_util import (SETTING_METHODS_SECRET_LAST, await_maybe as _await_maybe,
+                             get_field as _g, setting_bool, setting_int, setting_int_any)
+from ...settings_util import setting_raw, setting_value
+from ...settings_util import TRUTHY_CN_NO_Y, truthy
+from ..errors import make_error as make_client_error
 
 log = logging.getLogger(__name__)
 
@@ -22,41 +26,11 @@ log = logging.getLogger(__name__)
 #: （needs_login 不在此列：用户重新登录后凭 unlocked 候选可恢复重试）
 TERMINAL_TRANSFER_STATUSES = ("invalid_link", "needs_manual")
 
-try:
-    from ..errors import ClientError  # type: ignore
-except Exception:  # pragma: no cover
-    class ClientError(Exception):  # type: ignore
-        def __init__(self, message: str = "", kind: str = "unknown", **_kw: Any):
-            super().__init__(message or kind)
-            self.kind = kind
-            self.category = kind
-            self.message = message or kind
 
 try:
     from ..clients.common import ResourceCandidate  # type: ignore
 except Exception:  # pragma: no cover
     ResourceCandidate = None  # type: ignore
-
-
-def error_kind(err: BaseException) -> str:
-    for attr in ("kind", "category", "code", "error_type"):
-        val = getattr(err, attr, None)
-        if isinstance(val, str) and val:
-            return val
-    return "network"
-
-
-def make_client_error(kind: str, message: str) -> Exception:
-    """构造 ClientError（核心签名：ClientError(message, kind=...)）。"""
-    try:
-        return ClientError(message, kind=kind)  # type: ignore[operator]
-    except TypeError:
-        err = ClientError(message)  # type: ignore[operator]
-        try:
-            err.kind = kind  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        return err
 
 
 # --- 集数工具：优先 engine.episodes，缺失时本地兜底 ---
@@ -141,94 +115,29 @@ SOURCE_LABELS = {"hdhaven": "积分资源站", "re0": "影巢", "jying": "聚影
 # ---------------------------------------------------------------------------
 # 通用小工具
 # ---------------------------------------------------------------------------
+
 def _setting(settings: Any, key: str, default: Any = None) -> Any:
-    if settings is None:
-        return default
-    for method in ("get", "get_str", "get_value", "get_secret"):
-        fn = getattr(settings, method, None)
-        if not callable(fn):
-            continue
-        try:
-            val = fn(key, default)
-        except TypeError:
-            try:
-                val = fn(key)
-            except Exception:
-                continue
-        except Exception:
-            continue
-        return default if val is None else val
-    if isinstance(settings, dict):
-        return settings.get(key, default)
-    return getattr(settings, key, default)
+    return setting_value(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_raw(settings: Any, key: str) -> Any:
-    """读取设置原值；未配置返回 None（SettingsStore 的核心默认值会被读到）。"""
-    val = _setting(settings, key, "")
-    return None if val in (None, "") else val
+    return setting_raw(settings, key, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_int(settings: Any, key: str, default: int) -> int:
-    raw = _setting_raw(settings, key)
-    if raw is None:
-        return default
-    try:
-        return int(float(raw))
-    except (TypeError, ValueError):
-        return default
+    return setting_int(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_int_any(settings: Any, keys: tuple[str, ...], default: int) -> int:
-    for key in keys:
-        raw = _setting_raw(settings, key)
-        if raw is not None:
-            try:
-                return int(float(raw))
-            except (TypeError, ValueError):
-                continue
-    return default
+    return setting_int_any(settings, keys, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_bool(settings: Any, key: str, default: bool = True) -> bool:
-    val = _setting_raw(settings, key)
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on", "y", "是", "开")
-    return bool(val)
-
-
-def _g(obj: Any, *names: str, default: Any = None) -> Any:
-    for name in names:
-        if isinstance(obj, dict) and obj.get(name) not in (None, ""):
-            return obj[name]
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return default
+    return setting_bool(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _truthy(val: Any, default: bool = False) -> bool:
-    if val is None or val == "":
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return bool(val)
-    if isinstance(val, str):
-        return val.strip().lower() in ("1", "true", "yes", "on", "是", "开")
-    return bool(val)
-
-
-async def _await_maybe(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+    return truthy(val, default, true_values=TRUTHY_CN_NO_Y, empty_default=True)
 
 
 def _load_models():
@@ -404,10 +313,6 @@ def _parse_links(text: str, hrefs: list[str] | None = None) -> list:
             return []
     except Exception:
         return []
-
-
-
-
 
 
 # ---------------------------------------------------------------------------

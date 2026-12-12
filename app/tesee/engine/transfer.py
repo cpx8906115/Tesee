@@ -15,24 +15,18 @@
 """
 from __future__ import annotations
 
-import inspect
 import logging
-import re
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
+from ...settings_util import (SETTING_METHODS_SECRET_LAST, await_maybe as _await_maybe,
+                             get_field as _g, setting_bool, setting_int, setting_int_any)
+from ...settings_util import setting_raw, setting_value
+from ..errors import error_kind, make_error
 
 log = logging.getLogger(__name__)
 
-try:
-    from ..errors import ClientError  # type: ignore
-except Exception:  # pragma: no cover
-    class ClientError(Exception):  # type: ignore
-        def __init__(self, message: str = "", kind: str = "unknown", **_kw: Any):
-            super().__init__(message or kind)
-            self.kind = kind
-            self.category = kind
-            self.message = message or kind
+from ..errors import ClientError
 
 try:
     from ..clients.common import TransferResult  # type: ignore
@@ -46,27 +40,6 @@ except Exception:  # pragma: no cover
         detail: str = ""
         error: str = ""
         target_dir: str = ""
-
-
-def make_error(kind: str, message: str) -> Exception:
-    """构造 ClientError（核心签名：ClientError(message, kind=...)）。"""
-    try:
-        return ClientError(message, kind=kind)  # type: ignore[operator]
-    except TypeError:
-        err = ClientError(message)  # type: ignore[operator]
-        try:
-            err.kind = kind  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        return err
-
-
-def error_kind(err: BaseException) -> str:
-    for attr in ("kind", "category", "code", "error_type"):
-        val = getattr(err, attr, None)
-        if isinstance(val, str) and val:
-            return val
-    return "network"
 
 
 try:
@@ -153,79 +126,23 @@ def classify_error(err: BaseException) -> str:
 # 通用小工具
 # ---------------------------------------------------------------------------
 def _setting(settings: Any, key: str, default: Any = None) -> Any:
-    if settings is None:
-        return default
-    for method in ("get", "get_str", "get_value", "get_secret"):
-        fn = getattr(settings, method, None)
-        if not callable(fn):
-            continue
-        try:
-            val = fn(key, default)
-        except TypeError:
-            try:
-                val = fn(key)
-            except Exception:
-                continue
-        except Exception:
-            continue
-        return default if val is None else val
-    if isinstance(settings, dict):
-        return settings.get(key, default)
-    return getattr(settings, key, default)
+    return setting_value(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_raw(settings: Any, key: str) -> Any:
-    """读取设置原值；未配置返回 None（SettingsStore 的核心默认值会被读到）。"""
-    val = _setting(settings, key, "")
-    return None if val in (None, "") else val
+    return setting_raw(settings, key, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_int(settings: Any, key: str, default: int) -> int:
-    raw = _setting_raw(settings, key)
-    if raw is None:
-        return default
-    try:
-        return int(float(raw))
-    except (TypeError, ValueError):
-        return default
+    return setting_int(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_int_any(settings: Any, keys: tuple[str, ...], default: int) -> int:
-    for key in keys:
-        raw = _setting_raw(settings, key)
-        if raw is not None:
-            try:
-                return int(float(raw))
-            except (TypeError, ValueError):
-                continue
-    return default
+    return setting_int_any(settings, keys, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _setting_bool(settings: Any, key: str, default: bool = True) -> bool:
-    raw = _setting_raw(settings, key)
-    if raw is None:
-        return default
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    return str(raw).strip().lower() in ("1", "true", "yes", "on", "y", "是", "开")
-
-
-def _g(obj: Any, *names: str, default: Any = None) -> Any:
-    for name in names:
-        if isinstance(obj, dict) and obj.get(name) not in (None, ""):
-            return obj[name]
-        val = getattr(obj, name, None)
-        if val not in (None, ""):
-            return val
-    return default
-
-
-async def _await_maybe(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+    return setting_bool(settings, key, default, methods=SETTING_METHODS_SECRET_LAST)
 
 
 def _load_models():
@@ -442,15 +359,15 @@ class TransferEngine:
             val = _setting(self.settings, key, "")
             if val:
                 val = str(val)
-                # 115 遗留默认值 MyHaven：115 根下无此目录（CD2 的
+                # 115 遗留默认值 MyHaven：115 根下无此目录（逻辑路径
                 # /CloudNAS/115open 即 115 根），归档 watch 的 API 路径是
-                # 根级 Tesee。存量设置仍为遗留值时映射到 Tesee，
+                # 根级 sylink。存量设置仍为遗留值时映射到 sylink，
                 # 避免在 115 根下新建 MyHaven/115open 文件夹。
                 if pan in ("115", "p115") and val in ("MyHaven", "MyHaven/离线"):
-                    return "Tesee"
+                    return "sylink"
                 return val
         if pan in ("115", "p115"):
-            return "Tesee"
+            return "sylink"
         return ""
 
     def _query_transfers(self) -> list[dict]:
@@ -920,4 +837,3 @@ class TransferEngine:
             else:
                 summary["failed"] += 1
         return summary
-

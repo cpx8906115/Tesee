@@ -394,7 +394,7 @@ def test_web_hdhaven_confirm_flow(app, client):
               "pan": "guangya", "target_dir": ""},
         follow_redirects=False)
     assert resp.status_code == 200
-    assert "积分资源站 解锁确认" in resp.text
+    assert "HDHaven 解锁确认" in resp.text
     assert "需 30 积分" in resp.text
     assert "当前余额 322" in resp.text
     assert hd.unlock_calls == []

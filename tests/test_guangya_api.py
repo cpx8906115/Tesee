@@ -1,6 +1,6 @@
-"""CD2 替代一期（光鸭 API 原生化）测试：API 列表递归/分页、增量 diff
+"""光鸭 API 原生化测试：API 列表递归/分页、增量 diff
 与挂载模式一致、API 失败不误删、两轮缺失删除、GY 归档 API
-move/rename/dry-run 计划一致、对照报告、播放 file_id 优先。"""
+move/rename/dry-run 计划一致、播放 file_id 优先。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from app.crypto import CredentialCipher
 from app.db import Database
 from app.guangya_archive import (
     archive_file_api,
-    compare_archive_plans,
     list_watch_files,
     scan_candidates_api,
 )
@@ -24,8 +23,6 @@ from app.main import create_app
 from app.mediaserver.guangya_scan import (
     GuangyaScanError,
     _resolve_dir_id,
-    compare_guangya_library,
-    compare_listings,
     detect_guangya_prefix,
     guangya_api_base,
     guangya_api_bases,
@@ -303,25 +300,6 @@ async def test_resolve_missing_base_raises(gy_settings):
             client, library, "/media/光鸭云盘", settings=gy_settings)
     assert "基底" in str(excinfo2.value)
 
-
-async def test_compare_guangya_library_media_base(tmp_path, gy_settings):
-    prefix_path = tmp_path / "media" / "光鸭云盘"
-    lib_path = prefix_path / "电影"
-    lib_path.mkdir(parents=True)
-    (lib_path / "片A {tmdb-101}.strm").write_text("x" * 30, encoding="utf-8")
-    (lib_path / "片B {tmdb-102}.strm").write_text("x" * 30, encoding="utf-8")
-    gy_settings.set("media_guangya_api_bases", json.dumps(
-        {str(prefix_path): "media"}))
-    library = {"id": 7, "name": "光鸭电影", "path": str(lib_path)}
-    client = FakeGuangyaClient({"media": {"电影": {
-        "片A {tmdb-101}.strm": ("f-a", 30, "/src/a.mkv"),
-        "片B {tmdb-102}.strm": ("f-b", 30, "/src/b.mkv"),
-    }}})
-    report = await compare_guangya_library(
-        client, library, str(prefix_path), settings=gy_settings)
-    assert report["api_base"] == "media"
-    assert report["consistent"] is True
-    assert report["api_count"] == report["mount_count"] == 2
 
 
 def _fake_tree_paths(client) -> dict[str, str]:
@@ -687,70 +665,10 @@ async def test_scan_candidates_api_stability(gy_db, tmp_path):
     assert [c["file_id"] for c in candidates] == ["f-new"]
 
 
-async def test_compare_archive_plans_consistent(tmp_path, gy_settings):
-    watch = tmp_path / "CloudNAS" / "光鸭云盘" / "来自：分享"
-    watch.mkdir(parents=True)
-    (watch / "新片.2024.mkv").write_bytes(b"x")
-    (watch / "另一部.2023.mkv").write_bytes(b"y")
-    task = gy_task(tmp_path)
-    task["watch_dir"] = str(watch)
-    gy_settings.set("media_guangya_mount_prefix",
-                    str(tmp_path / "CloudNAS" / "光鸭云盘"))
-    client = FakeGuangyaClient({"来自：分享": {
-        "新片.2024.mkv": ("f1", 1, ""),
-        "另一部.2023.mkv": ("f2", 1, ""),
-    }})
-
-    async def recognizer(name, path):
-        return movie_recognition()
-
-    report = await compare_archive_plans(task, gy_settings, client,
-                                         recognizer)
-    assert report["ok"] is True
-    assert report["consistent"] is True
-    assert report["mount_count"] == report["api_count"] == 2
-    # API 侧多一个文件 -> 不一致
-    share_id = client.dirs[""][0].id
-    client.dirs[share_id].append(FileEntry(
-        id="f3", name="多出来的.2022.mkv", size=1, parent_id=share_id))
-    report = await compare_archive_plans(task, gy_settings, client,
-                                         recognizer)
-    assert report["consistent"] is False
-    assert report["only_api_count"] == 1
-
 
 # ---------------------------------------------------------------------------
-# 对照报告（媒体库）
 # ---------------------------------------------------------------------------
 
-def test_compare_listings_pure():
-    api = {"/a.mkv": {"size": 10}, "/b.mkv": {"size": 20},
-           "/c.mkv": {"size": 30}}
-    mount = {"/a.mkv": {"size": 10}, "/b.mkv": {"size": 21},
-             "/d.mkv": {"size": 40}}
-    report = compare_listings(api, mount)
-    assert report["only_api"] == ["/c.mkv"]
-    assert report["only_mount"] == ["/d.mkv"]
-    assert report["size_mismatch_count"] == 1
-    assert report["consistent"] is False
-    assert compare_listings(api, api)["consistent"] is True
-
-
-async def test_compare_guangya_library(tmp_path):
-    prefix_path = tmp_path / "media" / "光鸭云盘"
-    lib_path = prefix_path / "电影"
-    lib_path.mkdir(parents=True)
-    (lib_path / "片A {tmdb-101}.strm").write_text("x" * 30, encoding="utf-8")
-    (lib_path / "片B {tmdb-102}.strm").write_text("x" * 31, encoding="utf-8")
-    library = {"id": 7, "name": "光鸭电影", "path": str(lib_path)}
-    client = FakeGuangyaClient(movie_spec())
-    report = await compare_guangya_library(
-        client, library, str(prefix_path))
-    assert report["api_count"] == 3  # 含字幕
-    assert report["mount_count"] == 2
-    assert report["only_api_count"] == 1  # 字幕仅 API 侧有（挂载未建）
-    assert report["size_mismatch_count"] == 1  # 片B 31 vs 30
-    assert report["library_id"] == 7
 
 
 # ---------------------------------------------------------------------------
@@ -805,7 +723,7 @@ async def test_playback_file_id_failure_falls_back_to_mapping(gy_db):
 
 
 # ---------------------------------------------------------------------------
-# 设置中心开关与对照入口
+# 设置中心开关
 # ---------------------------------------------------------------------------
 
 @pytest.fixture()
@@ -829,9 +747,9 @@ def test_settings_guangya_toggles(app, client):
     html = client.get("/settings").text
     assert 'name="media_scan_api_guangya"' in html
     panel = client.get("/media-server").text
-    assert 'action="/settings/media-server/guangya-compare"' in panel
+    assert 'action="/settings/media-server/guangya-compare"' not in panel
     assert 'name="archive_api_guangya"' in html
-    assert 'action="/settings/archive-trigger/gy-compare"' in html
+    assert 'action="/settings/archive-trigger/gy-compare"' not in html
     # 关闭 API 扫描并改前缀
     resp = client.post(
         "/settings/media-server/save",
@@ -859,28 +777,12 @@ def test_settings_guangya_toggles(app, client):
     resp = client.post(
         "/settings/archive-trigger/save",
         data={
-            "cd2_webhook_forward_url": "",
-            "cd2_path_prefix_map": '{"/115open": "/CloudNAS/115open"}',
             "archive_api_guangya_present": "1",
             "archive_api_guangya": "1",
         }, follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.settings.get("archive_api_guangya") == "1"
 
-
-def test_settings_compare_endpoints(app, client):
-    resp = client.post(
-        "/settings/media-server/guangya-compare", follow_redirects=False)
-    assert resp.status_code == 303
-    status = client.get(
-        "/settings/media-server/guangya-compare/status").json()
-    assert "running" in status
-    resp = client.post(
-        "/settings/archive-trigger/gy-compare", follow_redirects=False)
-    assert resp.status_code == 303
-    status = client.get(
-        "/settings/archive-trigger/gy-compare/status").json()
-    assert "running" in status
 
 
 def test_guangya_entry_is_dir_uses_restype_only():

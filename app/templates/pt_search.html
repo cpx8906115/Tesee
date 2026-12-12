@@ -69,7 +69,6 @@
   {% elif keyword and not errors %}
   {{ empty_state("没有搜到结果", "换个关键词或检查站点 Cookie 是否有效。", icon="inbox", small=true) }}
   {% elif not keyword %}
-  <p class="muted">输入关键词后在已启用站点中搜索，免费种子排在前面。</p>
   {% endif %}
 </div>
 {% endblock %}

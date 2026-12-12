@@ -16,8 +16,8 @@
   - p115_cookie 与光鸭令牌组（guangya_access_token/refresh_token/
     token_expires_at/device_id/smid/phone）：旧值非空且新库为空时迁入
     （与秒传/追更共用同一会话，新库已有登录态不覆盖）；
-  - ua_strategy/ua_fixed/url_cache_expire/drive_min_interval_sec/
-    tg_notify_fail_302/tg_notify_proxy_start：旧值非空时覆盖；
+  - ua_strategy/ua_fixed/url_cache_expire/drive_min_interval_sec：
+    旧值非空时覆盖；
   - tg_bot_token/tg_chat_id 以新库（Tesee）为准，不迁移；
   - web_username/web_password_hash/session_secret 不迁移（沿用 Tesee 登录）。
 - 凭据值永不打印；输出只有每张表的行数与迁移的设置键名。
@@ -64,8 +64,6 @@ OVERWRITE_IF_SET = {
     "ua_fixed",
     "url_cache_expire",
     "drive_min_interval_sec",
-    "tg_notify_fail_302",
-    "tg_notify_proxy_start",
 }
 
 
