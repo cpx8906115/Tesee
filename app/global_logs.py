@@ -40,7 +40,7 @@ _SEGMENTS: list[tuple[str, str]] = [
                '解锁·' || COALESCE(NULLIF(source,''),'—'),
                TRIM(COALESCE(NULLIF(title,''),'解锁') || ' ' || status ||
                     CASE WHEN error<>'' THEN '：' || error ELSE '' END)
-        FROM tesee_unlock_log"""),
+        FROM tesee_unlock_log WHERE hidden=0"""),
     ("subs", """
         SELECT ts AS ts, 'subs' AS category, CASE WHEN status IN ('failed','error','needs_login')
                OR error<>'' THEN 'ERROR'
@@ -48,7 +48,7 @@ _SEGMENTS: list[tuple[str, str]] = [
                '转存·' || COALESCE(NULLIF(pan,''),'—'),
                TRIM(status || CASE WHEN detail<>'' THEN ' ' || detail ELSE '' END ||
                     CASE WHEN error<>'' THEN '：' || error ELSE '' END)
-        FROM tesee_transfers"""),
+        FROM tesee_transfers WHERE hidden=0"""),
     ("archive", """
         SELECT created AS ts, 'archive' AS category,
                CASE WHEN status LIKE '%fail%' OR status LIKE '%error%' OR COALESCE(error,'')<>''

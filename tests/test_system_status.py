@@ -111,3 +111,40 @@ def test_known_stopped_overrides_stale_unhealthy():
     assert view["level"] == "ok"
     view2 = _container_view(summary, inspect, 6, set())
     assert view2["level"] == "error"
+
+
+def test_storage_auto_discovers_multiple_volumes_and_dedups(tmp_path):
+    from app.system_status import build_storage_status
+    root = tmp_path / "root"
+    (root / "hostvol1").mkdir(parents=True)
+    (root / "hostvol2").mkdir()
+    hostroot = tmp_path / "hostroot"
+    (hostroot / "vol1").mkdir(parents=True)  # 与 hostvol1 同卷，去重
+    (hostroot / "vol3").mkdir()
+    status = build_storage_status(
+        root / "hostvol1", system_path=hostroot, discovery_root=root)
+    labels = [v["label"] for v in status["volumes"]]
+    assert labels == ["/vol1", "/vol2", "/vol3"]
+    assert all(v["available"] for v in status["volumes"])
+    assert status["available"] is True
+    assert status["vol1"]["label"] == "/vol1"
+
+
+def test_storage_fallback_without_host_mounts(tmp_path):
+    from app.system_status import build_storage_status
+    root = tmp_path / "root"
+    (root / "vol2").mkdir(parents=True)
+    status = build_storage_status(
+        root / "hostvol1", system_path=tmp_path / "nohostroot",
+        discovery_root=root)
+    assert [v["label"] for v in status["volumes"]] == ["/vol2"]
+    assert status["volumes"][0]["available"] is True
+    # 连 /vol* 都没有时回退根文件系统，不显示不可用
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    status2 = build_storage_status(
+        empty / "hostvol1", system_path=tmp_path / "nohostroot",
+        discovery_root=empty)
+    assert [v["label"] for v in status2["volumes"]] == ["根文件系统"]
+    assert status2["volumes"][0]["available"] is True
+    assert status2["system"]["available"] is False

@@ -281,22 +281,117 @@ def _storage_one(path: str | Path, *, statvfs_func: Any = os.statvfs) -> dict[st
         }
 
 
+def _volume_label(path: Path) -> str:
+    name = path.name
+    if name.startswith("hostvol"):
+        return "/vol" + name[len("hostvol"):]
+    return "/" + name
+
+
+def _discover_volume_paths(
+    hostvol1: str | Path,
+    system_path: str | Path,
+    discovery_root: str | Path,
+) -> list[tuple[Path, str]]:
+    """自动发现存储卷：/hostvol* 挂载 + /hostroot/vol*，按卷名/挂载设备去重。
+
+    无任何宿主机挂载时回退容器内可见的 /vol*，再没有则回退根文件系统，
+    尽量不显示「不可用」（如只挂 ./data 的 fnOS 部署）。
+    """
+    root = Path(discovery_root)
+    hostroot = Path(system_path)
+    candidates: list[Path] = []
+    explicit = Path(hostvol1)
+    if explicit.exists():
+        candidates.append(explicit)
+    for pattern, base in (("hostvol*", root), ("vol*", hostroot)):
+        try:
+            # base 本身是挂载点时，子目录须是真实挂载才算卷
+            # （如 /hostroot/vol00 只是系统盘上的普通目录）；
+            # base 非挂载（测试/回退场景）时按目录存在计。
+            base_is_mount = os.path.ismount(base)
+            candidates.extend(sorted(
+                p for p in base.glob(pattern)
+                if p.is_dir() and (os.path.ismount(p) or not base_is_mount)))
+        except OSError:
+            continue
+    if not candidates:
+        try:
+            root_is_mount = os.path.ismount(root)
+            candidates.extend(sorted(
+                p for p in root.glob("vol*")
+                if p.is_dir() and (os.path.ismount(p) or not root_is_mount)))
+        except OSError:
+            pass
+    seen_labels: set[str] = set()
+    seen_devices: set[int] = set()
+    volumes: list[tuple[Path, str]] = []
+    for path in candidates:
+        label = _volume_label(path)
+        if label in seen_labels:
+            continue
+        try:
+            device = path.stat().st_dev if os.path.ismount(path) else None
+        except OSError:
+            device = None
+        if device is not None and device in seen_devices:
+            continue
+        seen_labels.add(label)
+        if device is not None:
+            seen_devices.add(device)
+        volumes.append((path, label))
+    if not volumes:
+        volumes.append((root, "根文件系统"))
+    return volumes
+
+
 def build_storage_status(
     hostvol1: str | Path = DEFAULT_HOSTVOL1,
     *,
     system_path: str | Path = "/hostroot",
     statvfs_func: Any = os.statvfs,
+    discovery_root: str | Path = "/",
 ) -> dict[str, Any]:
-    vol1 = _storage_one(hostvol1, statvfs_func=statvfs_func)
-    # 宿主机系统盘须经 /hostroot 只读挂载读取；未挂载时标记不可用，
-    # 避免把容器 overlay（实为 /vol1）误报为系统盘。
-    if Path(system_path).exists() or statvfs_func is not os.statvfs:
-        system = _storage_one(system_path, statvfs_func=statvfs_func)
-    else:
-        system = {"available": False, "path": str(system_path), "level": "warn"}
+    volumes = []
+    for path, label in _discover_volume_paths(hostvol1, system_path, discovery_root):
+        entry = _storage_one(path, statvfs_func=statvfs_func)
+        entry["label"] = label
+        entry["name"] = label
+        volumes.append(entry)
+    # 宿主机系统盘须经 /hostroot 只读挂载读取；未挂载时不单列，
+    # 避免把容器 overlay 误报为系统盘（根文件系统回退已覆盖无挂载场景）。
+    system: dict[str, Any] = {
+        "available": False, "path": str(system_path), "level": "warn",
+        "label": "系统盘",
+    }
+    if Path(system_path).exists():
+        candidate = _storage_one(system_path, statvfs_func=statvfs_func)
+        candidate["label"] = "系统盘"
+        # 系统盘与某卷同设备（挂载点）时不重复显示
+        try:
+            sys_dev = Path(system_path).stat().st_dev if os.path.ismount(system_path) else None
+        except OSError:
+            sys_dev = None
+        duplicate = False
+        if sys_dev is not None:
+            for path, _label in _discover_volume_paths(hostvol1, system_path, discovery_root):
+                try:
+                    if os.path.ismount(path) and path.stat().st_dev == sys_dev:
+                        duplicate = True
+                        break
+                except OSError:
+                    continue
+        if not duplicate:
+            system = candidate
+    available_entries = [v for v in volumes if v["available"]]
+    if system["available"]:
+        available_entries.append(system)
+    vol1 = next((v for v in volumes if v["label"] == "/vol1"),
+                volumes[0] if volumes else {"available": False, "level": "warn"})
     return {
-        "available": bool(vol1["available"] or system["available"]),
-        "level": _worst_level([vol1["level"], system["level"]]),
+        "available": bool(available_entries),
+        "level": _worst_level([v["level"] for v in available_entries]) if available_entries else "warn",
+        "volumes": volumes,
         "vol1": vol1,
         "system": system,
     }

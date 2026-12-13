@@ -1043,6 +1043,7 @@ async def transfers_page(request: Request):
     return _render(request, "tesee_transfers.html", transfers=rows, pan=pan,
                    status=status, pans=PANS, pan_labels=PAN_LABELS,
                    retry_queue=queue, retry_max=retry_max,
+                   transfers_total=models.count_visible_transfers(_db(request)),
                    hdhaven_confirm=None)
 
 
@@ -1246,6 +1247,32 @@ async def transfer_retry(request: Request, transfer_id: int):
     except Exception as exc:
         ok, msg = False, f"重试失败：{str(exc)[:200]}"
     return _redirect("/tesee/transfers", msg=msg) if ok else _redirect("/tesee/transfers", err=msg)
+
+
+@router.post("/transfers/{transfer_id:int}/delete")
+async def transfer_delete(request: Request, transfer_id: int):
+    n = models.hide_transfer(_db(request), transfer_id)
+    return _redirect("/tesee/transfers",
+                     msg="转存记录已删除" if n else "转存记录不存在")
+
+
+@router.post("/transfers/clear")
+async def transfers_clear(request: Request):
+    n = models.clear_transfers(_db(request))
+    return _redirect("/tesee/transfers", msg=f"已清理 {n} 条转存记录")
+
+
+@router.post("/unlocks/{unlock_id:int}/delete")
+async def unlock_delete(request: Request, unlock_id: int):
+    n = models.hide_unlock_log(_db(request), unlock_id)
+    return _redirect("/tesee/unlocks",
+                     msg="解锁记录已删除" if n else "解锁记录不存在")
+
+
+@router.post("/unlocks/clear")
+async def unlocks_clear(request: Request):
+    n = models.clear_unlock_logs(_db(request))
+    return _redirect("/tesee/unlocks", msg=f"已清理 {n} 条解锁记录")
 
 
 @router.get("/checkins")

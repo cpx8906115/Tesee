@@ -182,7 +182,7 @@ def test_refresh_with_api_key_header_and_query(emby_auto):
 
 def test_media_updated_maps_paths_to_libraries(emby_auto, tmp_path):
     client, runtime, scanner, movie_lib, tv_lib, _admin = emby_auto
-    _key_id, raw_key = runtime.db.ms_create_api_key("既有归档工具")
+    _key_id, raw_key = runtime.db.ms_create_api_key("external")
     headers = {"X-Emby-Token": raw_key}
     resp = client.post("/Library/Media/Updated", headers=headers, json={
         "Updates": [{
@@ -208,7 +208,7 @@ def test_media_updated_maps_paths_to_libraries(emby_auto, tmp_path):
 def test_media_updated_debounce_coalesces(emby_auto, tmp_path):
     client, runtime, scanner, movie_lib, _tv, _admin = emby_auto
     runtime.media_updated_debounce_sec = 0.25
-    _key_id, raw_key = runtime.db.ms_create_api_key("既有归档工具")
+    _key_id, raw_key = runtime.db.ms_create_api_key("external")
     headers = {"X-Emby-Token": raw_key}
     for i in range(3):
         resp = client.post("/Library/Media/Updated", headers=headers, json={

@@ -348,7 +348,8 @@ CREATE TABLE IF NOT EXISTS tesee_unlock_log (
     size_text     TEXT NOT NULL DEFAULT '',
     res           TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT '',
-    error         TEXT NOT NULL DEFAULT ''
+    error         TEXT NOT NULL DEFAULT '',
+    hidden        INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tesee_transfers (
@@ -362,7 +363,8 @@ CREATE TABLE IF NOT EXISTS tesee_transfers (
     error      TEXT NOT NULL DEFAULT '',
     detail     TEXT NOT NULL DEFAULT '',
     retry_count INTEGER NOT NULL DEFAULT 0,
-    next_retry_at TEXT NOT NULL DEFAULT ''
+    next_retry_at TEXT NOT NULL DEFAULT '',
+    hidden      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tesee_candidates (
@@ -1578,6 +1580,10 @@ class Database:
             "tesee_transfers": {
                 "retry_count": "INTEGER NOT NULL DEFAULT 0",
                 "next_retry_at": "TEXT NOT NULL DEFAULT ''",
+                "hidden": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "tesee_unlock_log": {
+                "hidden": "INTEGER NOT NULL DEFAULT 0",
             },
             "play_records": {
                 "prefetch_hit": "INTEGER DEFAULT 0",
@@ -1980,12 +1986,12 @@ class Database:
         limit = max(1, min(int(limit or 50), 1000))
         offset = max(0, int(offset or 0))
         return self.query_all(
-            "SELECT * FROM tesee_unlock_log ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM tesee_unlock_log WHERE hidden=0 ORDER BY id DESC LIMIT ? OFFSET ?",
             (limit, offset))
 
     def count_tesee_unlock_logs(self) -> int:
         """解锁台账总数（分页总页数计算用）。"""
-        row = self.query_one("SELECT COUNT(*) AS c FROM tesee_unlock_log")
+        row = self.query_one("SELECT COUNT(*) AS c FROM tesee_unlock_log WHERE hidden=0")
         return int((row or {}).get("c") or 0)
 
     def play_counts(self, since_iso: str) -> dict[str, int]:
@@ -2562,7 +2568,7 @@ class Database:
         return row
 
 
-    # -- ms_api_keys（供 下载整理工具/既有归档工具 等外部系统调用刷新接口） ------
+    # -- ms_api_keys（供外部系统调用刷新接口） ------
     def ms_create_api_key(self, name: str) -> tuple[int, str]:
         """生成 API Key：返回 (id, 明文)；库中只存 sha256 哈希，明文仅此一次。"""
         import secrets

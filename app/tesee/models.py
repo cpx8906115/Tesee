@@ -966,12 +966,12 @@ def list_unlock_logs(
     """解锁记录（id 降序）；sub_id 给定时只取该订阅的记录（SQL 过滤）。"""
     if sub_id is not None:
         rows = db.query_all(
-            "SELECT * FROM tesee_unlock_log WHERE sub_id=? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM tesee_unlock_log WHERE hidden=0 AND sub_id=? ORDER BY id DESC LIMIT ?",
             (int(sub_id), int(limit)),
         )
     else:
         rows = db.query_all(
-            "SELECT * FROM tesee_unlock_log ORDER BY id DESC LIMIT ?", (int(limit),)
+            "SELECT * FROM tesee_unlock_log WHERE hidden=0 ORDER BY id DESC LIMIT ?", (int(limit),)
         )
     return [UnlockLog.from_row(r) for r in rows]
 
@@ -1066,7 +1066,7 @@ def get_transfer(db: Database, transfer_id: int) -> TransferRecord | None:
 def list_retry_queue(db: Database, max_retries: int, limit: int = 100) -> list[TransferRecord]:
     """重试队列：失败且未达重试上限、已排定下次重试时间的转存记录。"""
     rows = db.query_all(
-        "SELECT * FROM tesee_transfers WHERE status='failed' AND retry_count < ? "
+        "SELECT * FROM tesee_transfers WHERE hidden=0 AND status='failed' AND retry_count < ? "
         "AND next_retry_at <> '' ORDER BY next_retry_at, id LIMIT ?",
         (int(max_retries), int(limit)),
     )
@@ -1078,7 +1078,7 @@ def list_due_retries(
 ) -> list[TransferRecord]:
     """到期可自动重试的记录（next_retry_at <= now，时间文本同格式可比）。"""
     rows = db.query_all(
-        "SELECT * FROM tesee_transfers WHERE status='failed' AND retry_count < ? "
+        "SELECT * FROM tesee_transfers WHERE hidden=0 AND status='failed' AND retry_count < ? "
         "AND next_retry_at <> '' AND next_retry_at <= ? ORDER BY next_retry_at, id LIMIT ?",
         (int(max_retries), now_text, int(limit)),
     )
@@ -1096,7 +1096,7 @@ def list_transfers(
 
     unlock_ids 为空序列时直接返回 []（无解锁记录即无转存）。
     """
-    where: list[str] = []
+    where: list[str] = ["hidden=0"]
     params: list[Any] = []
     if status:
         where.append("status=?")
@@ -1117,6 +1117,32 @@ def list_transfers(
     params.append(int(limit))
     rows = db.query_all(sql, params)
     return [TransferRecord.from_row(r) for r in rows]
+
+
+# 记录删除 = 软删（hidden=1）：列表/统计/全局日志不再显示，待重试转存不再重试；
+# 台账行保留，find_ok_unlock / 转存去重 / 已入库推算仍凭它防重复扣分与重复转存。
+def hide_unlock_log(db: Database, unlock_id: int) -> int:
+    return db.execute(
+        "UPDATE tesee_unlock_log SET hidden=1 WHERE id=? AND hidden=0",
+        (int(unlock_id),))
+
+
+def clear_unlock_logs(db: Database) -> int:
+    return db.execute("UPDATE tesee_unlock_log SET hidden=1 WHERE hidden=0")
+
+
+def hide_transfer(db: Database, transfer_id: int) -> int:
+    return db.execute(
+        "UPDATE tesee_transfers SET hidden=1 WHERE id=? AND hidden=0",
+        (int(transfer_id),))
+
+
+def clear_transfers(db: Database) -> int:
+    return db.execute("UPDATE tesee_transfers SET hidden=1 WHERE hidden=0")
+
+
+def count_visible_transfers(db: Database) -> int:
+    return _count(db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE hidden=0")
 
 
 def add_checkin(
@@ -1309,18 +1335,18 @@ def dashboard_stats(db: Database) -> dict:
         ),
         "subs_done": _count(db, "SELECT COUNT(*) AS c FROM tesee_subs WHERE state='done'"),
         "rules_total": _count(db, "SELECT COUNT(*) AS c FROM tesee_sub_rules"),
-        "unlocks_total": _count(db, "SELECT COUNT(*) AS c FROM tesee_unlock_log"),
+        "unlocks_total": _count(db, "SELECT COUNT(*) AS c FROM tesee_unlock_log WHERE hidden=0"),
         "unlocks_today": _count(
-            db, "SELECT COUNT(*) AS c FROM tesee_unlock_log WHERE substr(ts,1,10)=?", (today,)
+            db, "SELECT COUNT(*) AS c FROM tesee_unlock_log WHERE hidden=0 AND substr(ts,1,10)=?", (today,)
         ),
-        "transfers_total": _count(db, "SELECT COUNT(*) AS c FROM tesee_transfers"),
-        "transfers_ok": _count(db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE status='ok'"),
+        "transfers_total": _count(db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE hidden=0"),
+        "transfers_ok": _count(db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE hidden=0 AND status='ok'"),
         "transfers_failed": _count(
             db,
-            "SELECT COUNT(*) AS c FROM tesee_transfers WHERE status NOT IN ('ok','pending','exists')",
+            "SELECT COUNT(*) AS c FROM tesee_transfers WHERE hidden=0 AND status NOT IN ('ok','pending','exists')",
         ),
         "transfers_today": _count(
-            db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE substr(ts,1,10)=?", (today,)
+            db, "SELECT COUNT(*) AS c FROM tesee_transfers WHERE hidden=0 AND substr(ts,1,10)=?", (today,)
         ),
         "checkins_today": _count(
             db, "SELECT COUNT(*) AS c FROM tesee_checkin_log WHERE day=? AND ok=1",

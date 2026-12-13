@@ -22,7 +22,7 @@
 {% set load = host.get("load") or {} %}
 {% set memory = host.get("memory") or {} %}
 {% set storage = sys.get("storage") or {} %}
-{% set vol1 = storage.get("vol1") or {} %}
+{% set volumes = storage.get("volumes") or ([storage.get("vol1")] if storage.get("vol1") else []) %}
 {% set sysdisk = storage.get("system") or {} %}
 {% set containers = sys.get("containers") or {} %}
 {% set appst = sys.get("app") or {} %}
@@ -57,17 +57,16 @@
 
     <section class="sys-section level-{{ storage.get('level', 'warn') }}" data-system-section="storage" data-system-card-level="storage.level">
       <h3><span class="sys-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg></span>存储</h3>
-      {% if vol1.get("available") %}
-      <div class="sys-row sys-row-main"><span class="sys-label">/vol1</span><span class="sys-value" data-system-bind="storage.vol1.pct_display">{{ vol1.get("pct_display") or "—" }}</span></div>
-      <div class="meter"><div class="meter-fill level-{{ vol1.get('level', 'ok') }}" data-system-width="storage.vol1.pct" data-system-meter-level="storage.vol1.level" style="width: {{ vol1.get('pct') or 0 }}%"></div></div>
-      <div class="sys-row"><span class="sys-label">已用 / 总量</span><span class="sys-value"><span data-system-bind="storage.vol1.used_display">{{ vol1.get("used_display") or "—" }}</span> / <span data-system-bind="storage.vol1.total_display">{{ vol1.get("total_display") or "—" }}</span></span></div>
-      <div class="sys-row"><span class="sys-label">可用</span><span class="sys-value" data-system-bind="storage.vol1.free_display">{{ vol1.get("free_display") or "—" }}</span></div>
-      {% else %}<p class="system-unavailable">/vol1 不可用</p>{% endif %}
+      {% for vol in volumes %}
+      {% if vol.get("available") %}
+      <div class="sys-row{% if loop.first %} sys-row-main{% endif %}"><span class="sys-label">{{ vol.get("label") or vol.get("path") }}</span><span class="sys-value"><span data-system-bind="storage.volumes.{{ loop.index0 }}.used_display">{{ vol.get("used_display") or "—" }}</span> / <span data-system-bind="storage.volumes.{{ loop.index0 }}.total_display">{{ vol.get("total_display") or "—" }}</span> · <span data-system-bind="storage.volumes.{{ loop.index0 }}.pct_display">{{ vol.get("pct_display") or "—" }}</span></span></div>
+      <div class="meter"><div class="meter-fill level-{{ vol.get('level', 'ok') }}" data-system-width="storage.volumes.{{ loop.index0 }}.pct" data-system-meter-level="storage.volumes.{{ loop.index0 }}.level" style="width: {{ vol.get('pct') or 0 }}%"></div></div>
+      <div class="sys-row"><span class="sys-label">可用</span><span class="sys-value" data-system-bind="storage.volumes.{{ loop.index0 }}.free_display">{{ vol.get("free_display") or "—" }}</span></div>
+      {% endif %}
+      {% else %}<p class="system-unavailable">不可用</p>{% endfor %}
       {% if sysdisk.get("available") %}
       <div class="sys-row"><span class="sys-label">系统盘</span><span class="sys-value"><span data-system-bind="storage.system.used_display">{{ sysdisk.get("used_display") or "—" }}</span> / <span data-system-bind="storage.system.total_display">{{ sysdisk.get("total_display") or "—" }}</span> · <span data-system-bind="storage.system.pct_display">{{ sysdisk.get("pct_display") or "—" }}</span></span></div>
       <div class="meter"><div class="meter-fill level-{{ sysdisk.get('level', 'ok') }}" data-system-width="storage.system.pct" data-system-meter-level="storage.system.level" style="width: {{ sysdisk.get('pct') or 0 }}%"></div></div>
-      {% else %}
-      <div class="sys-row"><span class="sys-label">系统盘</span><span class="sys-value">不可用</span></div>
       {% endif %}
     </section>
 

@@ -417,3 +417,84 @@ def test_settings_hdhaven_direct_field(app, client):
         follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.settings.get("hdhaven_direct_max_points") == "50"
+
+
+# ---------------------------------------------------------------------------
+# slug 形式核实：解析失败不误报失效（2026-12-12《五行刺客》回归）
+# ---------------------------------------------------------------------------
+
+COMPACT_SLUG = GY_SLUG.replace("-", "")
+
+
+def test_parse_compact_slug_canonicalized():
+    for text in (f"https://hdhaven.com/resources/{COMPACT_SLUG}",
+                 f"https://hdhaven.com/resources/{GY_SLUG}",
+                 COMPACT_SLUG):
+        targets = parse_hdhaven_targets(text)
+        assert len(targets) == 1
+        assert targets[0].slug == GY_SLUG
+    # 同一消息两种形式只产出一个目标
+    targets = parse_hdhaven_targets(
+        f"https://hdhaven.com/resources/{COMPACT_SLUG} {GY_SLUG}")
+    assert len(targets) == 1
+
+
+class FlakySlugHDHaven(FakeHDHaven):
+    """紧凑形式查不到、规范形式可查（复现上游行为）。"""
+
+    async def resource_detail(self, slug):
+        self.detail_calls.append(slug)
+        if slug == COMPACT_SLUG:
+            from app.tesee.errors import ClientError
+            raise ClientError("资源不存在或已下架", kind="invalid",
+                              provider_code="RESOURCE_NOT_FOUND")
+        return {"slug": GY_SLUG, "title": "五行刺客 (2019)",
+                "pan_type": "guangya", "unlock_points": 0}
+
+
+async def test_compact_slug_recovers_no_false_invalid(svc_db, svc_settings):
+    hd = FlakySlugHDHaven()
+    service = make_service(svc_db, svc_settings, hd)
+    result = await service.execute(HDHavenTarget(slug=COMPACT_SLUG))
+    assert result.status == "ok"
+    assert result.slug == GY_SLUG
+    assert len(hd.unlock_calls) == 1
+    # 再次执行复用已解锁记录，不重复解锁/扣分
+    again = await service.execute(HDHavenTarget(slug=COMPACT_SLUG))
+    assert again.status == "ok"
+    assert len(hd.unlock_calls) == 1
+
+
+async def test_truly_gone_link_reported_invalid(svc_db, svc_settings):
+    class GoneHDHaven(FakeHDHaven):
+        async def resource_detail(self, slug):
+            self.detail_calls.append(slug)
+            from app.tesee.errors import ClientError
+            raise ClientError("资源不存在或已下架", kind="invalid",
+                              provider_code="RESOURCE_NOT_FOUND")
+
+    hd = GoneHDHaven()
+    service = make_service(svc_db, svc_settings, hd)
+    result = await service.execute(HDHavenTarget(slug=COMPACT_SLUG))
+    assert result.status == "invalid_link"
+    assert "已失效" in result.message and "已核实" in result.message
+    assert hd.unlock_calls == []
+    assert len(hd.detail_calls) <= 3  # 有界核实
+
+
+async def test_parse_failure_not_reported_as_invalid(svc_db, svc_settings):
+    class DownHDHaven(FakeHDHaven):
+        async def resource_detail(self, slug):
+            self.detail_calls.append(slug)
+            from app.tesee.errors import ClientError
+            raise ClientError("积分资源站网络错误：ConnectTimeout", kind="network")
+
+    hd = DownHDHaven()
+    service = make_service(svc_db, svc_settings, hd)
+    result = await service.execute(HDHavenTarget(slug=GY_SLUG))
+    assert result.status == "failed"
+    assert "解析失败" in result.message and "未确认失效" in result.message
+    assert hd.unlock_calls == []
+    from app.tg_link_bot import humanize_failure
+    assert "已失效或提取码错误" not in humanize_failure(
+        result.status, result.message)

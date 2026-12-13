@@ -2,7 +2,7 @@
 
 > English version: [README.md](README.md)；设计文档：[DESIGN.md](DESIGN.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
 
-Tesee 是自托管的个人媒体自动化工具，单容器承载完整链路：发现榜单 → 订阅追更 / PT 下载 → 云盘转存 → 归档改名 + 生成 STRM → 内置媒体服务端（Emby 协议）直链播放。当前版本 **v1.8.3**。
+Tesee 是自托管的个人媒体自动化工具，单容器承载完整链路：发现榜单 → 订阅追更 / PT 下载 → 云盘转存 → 归档改名 + 生成 STRM → 内置媒体服务端（Emby 协议）直链播放。当前版本 **v1.8.4**。
 
 **授权**：内置社区授权——离线 Ed25519 签名令牌随程序分发，永久、全功能、不绑机器，安装即用，无需激活、不联系任何授权服务器。设置页「授权」分组只显示内置授权状态。
 
@@ -81,7 +81,7 @@ volumes:
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # 或拉取指定版本
-docker pull ghcr.io/cpx8906115/tesee:v1.8.3
+docker pull ghcr.io/cpx8906115/tesee:v1.8.4
 ```
 
 用 compose 时把 `build: .` 换成镜像引用即可（其余端口、卷、环境变量不变）：

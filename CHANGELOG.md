@@ -8,6 +8,43 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.4] - 2026-12-13
+
+### Added / 新增
+
+- **Record deletion.** Transfer records and unlock records can be
+  deleted individually or cleared in one click (with count and
+  confirmation). Deletion is soft: the anti-duplicate ledger is
+  retained, so a deleted unlock never causes a second points charge
+  and a deleted transfer is not re-transferred.
+- **记录删除。** 转存记录与解锁记录可单条删除或一键清理
+  （带计数与确认）。删除为软删，防重复台账保留：删过的解锁
+  不会重复扣分，删过的转存不会重复转存。
+- **Storage auto-discovery.** The dashboard discovers all storage
+  volumes (vol1, vol2, ...) from host mounts and lists each one,
+  instead of assuming a single /vol1; with no host mount it falls
+  back to the container filesystem instead of showing unavailable.
+- **存储自动识别。** 仪表盘自动发现全部存储卷（vol1、vol2
+  等）逐卷显示，不再写死 /vol1；无宿主机挂载时回退容器
+  文件系统，不再显示不可用。
+
+### Fixed / 修复
+
+- **HDHaven link parsing.** Hyphenless UUID slugs are normalized
+  and equivalent slug forms are re-checked before a link is
+  reported invalid; parse failures are reported separately from
+  confirmed-invalid links, so unlockable links are no longer
+  misreported as expired.
+- **HDHaven 链接解析。** 无连字符 UUID slug 自动规范化，
+  报告失效前先以等价形式核实；解析失败与确认失效分开
+  报告，可解锁链接不再被误报失效。
+
+### Changed / 优化
+
+- Removed stale third-party brand mentions from comments and
+  test names.
+- 清理注释与测试名中的旧第三方品牌提及。
+
 ## [1.8.3] - 2026-12-12
 
 ### Fixed / 修复

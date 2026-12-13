@@ -6,6 +6,12 @@
   <h1 class="page-title">解锁记录</h1>
   <span class="muted">{% if total is not none %}共 {{ total }} 条 · {% endif %}第 {{ page }} / {{ total_pages }} 页</span>
   <form method="post" action="/tesee/jobs/subs/run" class="js-scan"><button class="btn btn-primary" type="submit">立即轮询订阅</button></form>
+  {% if total %}
+  <form method="post" action="/tesee/unlocks/clear"
+        onsubmit="return confirm('确定清理全部 {{ total }} 条解锁记录？只删记录展示；防重复扣分的台账保留，同链接再次发送不会重复解锁扣分。')">
+    <button class="btn btn-danger" type="submit">一键清理（{{ total }} 条）</button>
+  </form>
+  {% endif %}
 </div>
 {% include "records_tabs.html" %}
 
@@ -30,6 +36,12 @@
         <span class="meta-item">积分 {{ u.points_text }}</span>
       </div>
       {% if u.error %}<div class="record-sub">{{ u.error }}</div>{% endif %}
+      <div class="record-actions">
+        <form method="post" action="/tesee/unlocks/{{ u.id }}/delete"
+              onsubmit="return confirm('删除这条解锁记录？只删记录展示；防重复扣分的台账保留，同链接不会重复解锁扣分。')">
+          <button class="btn btn-sm btn-danger" type="submit">删除</button>
+        </form>
+      </div>
     </article>
     {% endfor %}
   </div>

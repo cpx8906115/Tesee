@@ -59,6 +59,10 @@
       </div>
       <div class="record-actions">
         <form method="post" action="/tesee/transfers/{{ t.id }}/retry" class="js-scan"><button class="btn btn-sm btn-primary" type="submit">立即重试</button></form>
+        <form method="post" action="/tesee/transfers/{{ t.id }}/delete"
+              onsubmit="return confirm('删除这条转存记录？待重试会一并取消。')">
+          <button class="btn btn-sm btn-danger" type="submit">删除</button>
+        </form>
       </div>
     </article>
     {% endfor %}
@@ -91,6 +95,14 @@
     <div class="btn-row"><button class="btn" type="submit">筛选</button></div>
   </form>
 
+  {% if transfers_total %}
+  <div class="btn-row">
+    <form method="post" action="/tesee/transfers/clear"
+          onsubmit="return confirm('确定清理全部 {{ transfers_total }} 条转存记录？只删记录，不动已转存文件；待重试的转存会一并取消。防重复转存的台账保留，同链接不会重复转存。')">
+      <button class="btn btn-sm btn-danger" type="submit">一键清理（{{ transfers_total }} 条）</button>
+    </form>
+  </div>
+  {% endif %}
   {% if transfers %}
   <div class="record-list">
     {% for t in transfers %}
@@ -107,11 +119,15 @@
       {% if t.share_url %}<div class="task-path" title="{{ t.share_url }}">{{ t.share_url }}</div>{% endif %}
       {% if t.error %}<div class="record-sub">{{ t.error }}</div>{% endif %}
       {% if t.detail %}<div class="record-sub">{{ t.detail }}</div>{% endif %}
-      {% if t.badge != "ok" %}
       <div class="record-actions">
+        {% if t.badge != "ok" %}
         <form method="post" action="/tesee/transfers/{{ t.id }}/retry" class="js-scan"><button class="btn btn-sm" type="submit">重试</button></form>
+        {% endif %}
+        <form method="post" action="/tesee/transfers/{{ t.id }}/delete"
+              onsubmit="return confirm('删除这条转存记录？只删记录，不动已转存文件{% if t.in_retry_queue %}；待重试会一并取消{% endif %}。')">
+          <button class="btn btn-sm btn-danger" type="submit">删除</button>
+        </form>
       </div>
-      {% endif %}
     </article>
     {% endfor %}
   </div>

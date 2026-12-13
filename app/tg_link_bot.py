@@ -85,6 +85,9 @@ def humanize_failure(status: str, message: str) -> str:
     if status in _STATUS_REPLIES:
         return _STATUS_REPLIES[status]
     msg = str(message or "")
+    if "解析失败" in msg:
+        # 解析/查询失败不等于链接失效，原样报告，避免误报失效
+        return msg
     lowered = msg.lower()
     if any(h in lowered for h in ("429", "限流", "频繁", "配额", "quota")):
         return "网盘限流，请稍后再发一次。"

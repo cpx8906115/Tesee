@@ -20,7 +20,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tesee.engine.links import HDHavenTarget
+from .tesee.engine.links import HDHavenTarget, canonical_hdhaven_slug
 from .settings_util import get_field as _g, sget_int, to_int
 
 logger = logging.getLogger("mymedia.hdhaven_direct")
@@ -171,6 +171,35 @@ def select_candidate(
     return max(usable, key=lambda c: score_candidate(c, target))
 
 
+def slug_variants(slug: str) -> list[str]:
+    """同一 slug 的等价形式（规范形优先），最多 3 个，有界核实。
+
+    首次解析可能拿到 32 位无连字符形式，上游按此查询返回「资源
+    不存在」；核实真实状态时依次试规范带连字符形与紧凑形，只有
+    全部确认不存在才判定链接失效。
+    """
+    value = str(slug or "").strip()
+    variants: list[str] = []
+    for cand in (canonical_hdhaven_slug(value), value,
+                 value.replace("-", "") if "-" in value else ""):
+        if cand and cand not in variants:
+            variants.append(cand)
+    return variants[:3]
+
+
+def _is_not_found(exc: Exception) -> bool:
+    code = str(getattr(exc, "provider_code", "") or "")
+    if code == "RESOURCE_NOT_FOUND":
+        return True
+    msg = str(getattr(exc, "message", "") or exc)
+    return getattr(exc, "kind", "") == "invalid" and (
+        "资源不存在" in msg or "已下架" in msg)
+
+
+class HDHavenLinkGone(Exception):
+    """全部 slug 形式经核实均不存在：链接确认失效（区别于解析失败）。"""
+
+
 class HDHavenDirectService:
     """HDHaven 直达解锁转存服务（TG 机器人与网页转存页共用）。"""
 
@@ -274,13 +303,27 @@ class HDHavenDirectService:
         if client is None:
             return None
         if target.slug:
-            detail = await client.resource_detail(target.slug)
-            data = detail.get("data") if isinstance(detail, dict) else None
-            item = data if isinstance(data, dict) and data else detail
-            cand = candidate_from_item(item)
-            if cand is not None and not cand.slug:
-                cand.slug = target.slug
-            return cand
+            last_exc: Exception | None = None
+            for variant in slug_variants(target.slug):
+                try:
+                    detail = await client.resource_detail(variant)
+                except Exception as exc:  # noqa: BLE001
+                    if _is_not_found(exc):
+                        last_exc = exc
+                        continue
+                    raise
+                data = detail.get("data") if isinstance(detail, dict) else None
+                item = data if isinstance(data, dict) and data else detail
+                cand = candidate_from_item(item)
+                if cand is not None:
+                    # 以实际查通的形式为准，保证台账/复用键一致
+                    cand.slug = canonical_hdhaven_slug(cand.slug or variant)
+                    return cand
+                last_exc = None
+            if last_exc is not None:
+                raise HDHavenLinkGone(
+                    "HDHaven 资源不存在或已下架（已核实）") from last_exc
+            return None
         if target.tmdb_id:
             candidates = await self._search_candidates(target)
             return select_candidate(candidates, target)
@@ -335,8 +378,13 @@ class HDHavenDirectService:
             return DirectResult("failed", msg, title=title_hint, slug=target.slug)
         try:
             cand = await self.resolve(target)
+        except HDHavenLinkGone:
+            msg = "HDHaven 链接已失效：资源不存在或已下架（已核实）"
+            self._record_transfer(target.pan_pref or "hdhaven", target.raw[:300],
+                                  "failed", msg, f"hdhaven slug={target.slug} tmdb={target.tmdb_id}")
+            return DirectResult("invalid_link", msg, title=title_hint, slug=target.slug)
         except Exception as exc:  # noqa: BLE001
-            msg = f"HDHaven 资源查询失败：{str(getattr(exc, 'message', '') or exc)[:200]}"
+            msg = f"HDHaven 链接解析失败（未确认失效，可稍后重发）：{str(getattr(exc, 'message', '') or exc)[:200]}"
             self._record_transfer(target.pan_pref or "hdhaven", target.raw[:300],
                                   "failed", msg, f"hdhaven slug={target.slug} tmdb={target.tmdb_id}")
             return DirectResult("failed", msg, title=title_hint, slug=target.slug)

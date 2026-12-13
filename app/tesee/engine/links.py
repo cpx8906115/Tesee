@@ -364,9 +364,23 @@ def parse_share_links(text: str | None, hrefs: list[str] | None = None) -> list[
 _SLUG_UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _SLUG_IMP_RE = re.compile(r"imp-[0-9a-fA-F]{16,64}")
+_SLUG_HEX32_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
 _SLUG_TOKEN_RE = re.compile(
     r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    r"|imp-[0-9a-fA-F]{16,64})$")
+    r"|[0-9a-fA-F]{32}|imp-[0-9a-fA-F]{16,64})$")
+
+
+def canonical_hdhaven_slug(slug: str) -> str:
+    """32 位无连字符 hex 是 UUID slug 的紧凑形式，规范化为带连字符。
+
+    HDHaven 资源页 URL 里两种形式都出现过；紧凑形式直接查询会被
+    上游判「资源不存在」，曾因此误报链接失效（2026-12-12）。
+    """
+    value = str(slug or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        v = value.lower()
+        return f"{v[:8]}-{v[8:12]}-{v[12:16]}-{v[16:20]}-{v[20:]}"
+    return value
 _TMDB_ID_RE = re.compile(r"TMDB\s*(?:ID)?\s*[:：#]?\s*(\d{3,})", re.IGNORECASE)
 _TITLE_BOOK_RE = re.compile(r"《([^》]{1,60})》")
 _QUALITY_TOKEN_RE = re.compile(
@@ -396,8 +410,9 @@ class HDHavenTarget:
 
 
 def _slug_from_text(fragment: str) -> str:
-    match = _SLUG_IMP_RE.search(fragment) or _SLUG_UUID_RE.search(fragment)
-    return match.group(0) if match else ""
+    match = (_SLUG_IMP_RE.search(fragment) or _SLUG_UUID_RE.search(fragment)
+             or _SLUG_HEX32_RE.search(fragment))
+    return canonical_hdhaven_slug(match.group(0)) if match else ""
 
 
 def _slug_from_hdhaven_url(url: str) -> str:
@@ -411,13 +426,13 @@ def _slug_from_hdhaven_url(url: str) -> str:
         return slug
     for name, value in parse_qsl(parts.query, keep_blank_values=True):
         if name.lower() in ("slug", "id", "resource", "resource_id") and value:
-            return value.strip()
+            return canonical_hdhaven_slug(value.strip())
     segments = [s for s in parts.path.split("/") if s]
     if segments:
         last = segments[-1]
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,}", last) and last.lower() not in (
                 "resources", "resource", "posts", "post", "detail", "index"):
-            return last
+            return canonical_hdhaven_slug(last)
     return ""
 
 
@@ -514,7 +529,7 @@ def parse_hdhaven_targets(
         token = token.strip(_TRAILING_JUNK)
         if token and _SLUG_TOKEN_RE.match(token):
             _add(HDHavenTarget(
-                slug=token, pan_pref=pan_pref, title_hint=title_hint,
+                slug=canonical_hdhaven_slug(token), pan_pref=pan_pref, title_hint=title_hint,
                 media_type_hint=media_hint, quality_hints=quality, raw=token))
 
     # b. 帖子文本：TMDB id + 网盘/标题提示
