@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
-STATIC_VERSION = "20261214-3"
+STATIC_VERSION = "20261214-4"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 

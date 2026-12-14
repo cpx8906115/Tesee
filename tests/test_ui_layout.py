@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261214-3"
+STATIC_VERSION = "20261214-4"
 
 
 def _iso(hours_ago: float = 0) -> str:

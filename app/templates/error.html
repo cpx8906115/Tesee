@@ -8,12 +8,12 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tesee">
-<link rel="manifest" href="/static/manifest.webmanifest?v=20261214-3">
-<link rel="apple-touch-icon" href="/static/icon-180.png?v=20261214-3">
-<link rel="icon" type="image/png" href="/static/icon-180.png?v=20261214-3">
+<link rel="manifest" href="/static/manifest.webmanifest?v=20261214-4">
+<link rel="apple-touch-icon" href="/static/icon-180.png?v=20261214-4">
+<link rel="icon" type="image/png" href="/static/icon-180.png?v=20261214-4">
 <title>{{ status_code or 500 }} · Tesee</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261214-3">
+<link rel="stylesheet" href="/static/app.css?v=20261214-4">
 <style>
   .error-code { text-align: center; font-size: 72px; line-height: 1.05; font-weight: 800; letter-spacing: 2px; margin: 6px 0 2px; background: linear-gradient(90deg, var(--accent-2), var(--accent-strong)); -webkit-background-clip: text; background-clip: text; color: transparent; }
   .error-title { text-align: center; font-size: 19px; font-weight: 700; margin: 8px 0 8px; color: var(--text); }
@@ -31,7 +31,7 @@
 </head>
 <body class="auth-body">
 <div class="auth-card">
-  <div class="auth-badge"><img src="/static/icon-180.png?v=20261214-3" alt=""><span class="auth-word">Te<span class="grad">see</span></span></div>
+  <div class="auth-badge"><img src="/static/icon-180.png?v=20261214-4" alt=""><span class="auth-word">Te<span class="grad">see</span></span></div>
   <div class="error-code" aria-hidden="true">{{ status_code or 500 }}</div>
   {% if status_code == 404 %}
   <h1 class="error-title">页面不存在</h1>

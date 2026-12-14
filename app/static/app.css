@@ -1053,7 +1053,9 @@ html[data-theme="light"] .theme-toggle .icon-moon { display: inline-flex; }
 @media (min-width: 1600px) { .media-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); } }
 /* 海报墙：双排横向滑动，列宽由 grid-auto-columns 定；grid-template-columns 必须为 none，
    否则与 .media-grid 的 repeat(9,1fr) 显式列冲突，前 18 张卡被压成 0-5px */
-.poster-wall-grid { display: grid; grid-template-columns: none; grid-template-rows: repeat(2, auto); grid-auto-flow: column; grid-auto-columns: 104px; gap: 8px; align-items: stretch; margin-top: var(--space-3); overflow-x: auto; scroll-snap-type: x proximity; padding-bottom: var(--space-2); scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
+.poster-wall-grid { display: grid; grid-template-columns: none; grid-template-rows: repeat(2, auto); grid-auto-flow: column; grid-auto-columns: 104px; gap: 8px; align-items: stretch; margin-top: var(--space-3); overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scroll-padding-inline: 2px; padding-inline: 2px; padding-bottom: var(--space-2); scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
+.poster-wall-status { display: flex; align-items: center; gap: 10px; justify-content: center; color: var(--muted); font-size: 12px; min-height: 18px; }
+.poster-wall-status:empty { min-height: 0; }
 .media-grid.poster-wall-grid { grid-template-columns: none; }
 .poster-wall-grid .media-card { scroll-snap-align: start; }
 .media-load-sentinel { height: 1px; }

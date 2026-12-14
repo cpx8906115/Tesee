@@ -132,9 +132,9 @@ def test_english_internal_words_localized(app, client):
 
 def test_static_version_bumped():
     for rel in ("app/templates/base.html", "app/static/app.js", "app/static/sw.js"):
-        assert "20261214-3" in (ROOT / rel).read_text(encoding="utf-8"), rel
+        assert "20261214-4" in (ROOT / rel).read_text(encoding="utf-8"), rel
     for rel in ("tests/test_ui_layout.py", "tests/test_mediaserver_ui.py",
                 "tests/test_frontend_round3.py", "tests/test_ui_round2.py",
                 "tests/test_perf.py"):
-        assert "20261214-3" in (ROOT / rel).read_text(encoding="utf-8"), rel
+        assert "20261214-4" in (ROOT / rel).read_text(encoding="utf-8"), rel
         assert "20261212-3" not in (ROOT / rel).read_text(encoding="utf-8"), rel

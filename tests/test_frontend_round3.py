@@ -17,7 +17,7 @@ from app.main import create_app
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 TEMPLATES = ROOT / "app" / "templates"
-STATIC_VERSION = "20261214-3"
+STATIC_VERSION = "20261214-4"
 
 
 def _client(tmp_path):

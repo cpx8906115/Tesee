@@ -149,7 +149,7 @@ def test_html_no_cache_and_static_immutable(tmp_path):
         assert page.status_code == 200
         assert page.headers.get("cache-control") == "no-cache"
         # 带版本号的静态引用才 immutable 长缓存
-        static = client.get("/static/app.css?v=20261214-3")
+        static = client.get("/static/app.css?v=20261214-4")
         assert static.status_code == 200
         assert "immutable" in static.headers.get("cache-control", "")
         assert "31536000" in static.headers.get("cache-control", "")

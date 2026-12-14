@@ -166,14 +166,133 @@
     <a class="btn btn-sm" href="/media-server">媒体服务端面板</a>
   </div>
   {% if poster_wall %}
-  <div class="poster-wall-grid">
+  <div class="poster-wall-grid" id="dashboard-poster-wall" data-poster-wall aria-label="最近入库海报，左滑加载更多">
     {% for item in poster_wall %}
     {{ media_card(item) }}
     {% endfor %}
   </div>
+  <div class="poster-wall-status" data-poster-wall-status aria-live="polite"></div>
   {% else %}
   {{ empty_state("媒体库暂无海报", "扫描媒体库后，最近入库的电影与剧集海报会展示在这里。", action_href="/media-server", action_label="去扫描", icon="clock", small=true) }}
   {% endif %}
   </div>
 </details>
+
+<script>
+(function () {
+  var wall = document.querySelector("[data-poster-wall]");
+  if (!wall) return;
+  var status = document.querySelector("[data-poster-wall-status]");
+  wall.scrollLeft = 0;
+  var seen = {};
+  wall.querySelectorAll("[data-media-card] a").forEach(function (a) {
+    var m = /\/media\/items\/(\d+)/.exec(a.getAttribute("href") || "");
+    if (m) seen[m[1]] = true;
+  });
+  var start = 0, limit = 36, total = Infinity, loading = false, done = false;
+  function setStatus(text, retry) {
+    if (!status) return;
+    status.textContent = "";
+    if (text) { var sp = document.createElement("span"); sp.textContent = text; status.appendChild(sp); }
+    if (retry) {
+      var btn = document.createElement("button");
+      btn.type = "button"; btn.className = "btn btn-sm"; btn.textContent = "重试";
+      btn.addEventListener("click", loadMore);
+      status.appendChild(btn);
+    }
+  }
+  function buildCard(item) {
+    var article = document.createElement("article");
+    article.className = "media-card"; article.setAttribute("data-media-card", "");
+    var link = document.createElement("a");
+    link.className = "media-card-link"; link.href = "/media/items/" + item.id;
+    link.setAttribute("aria-label", item.name || "");
+    var wrap = document.createElement("span"); wrap.className = "media-poster-wrap";
+    var fallback = document.createElement("span");
+    fallback.className = "media-poster-fallback"; fallback.setAttribute("aria-hidden", "true");
+    fallback.textContent = (item.name || "?").slice(0, 1); wrap.appendChild(fallback);
+    var img = document.createElement("img");
+    img.className = "media-poster"; img.src = item.poster_url + "?w=342";
+    img.srcset = item.poster_url + "?w=185 185w, " + item.poster_url + "?w=342 342w, " + item.poster_url + " 500w";
+    img.sizes = "(max-width: 860px) 25vw, 180px";
+    img.alt = (item.name || "") + " 海报"; img.loading = "lazy"; img.decoding = "async";
+    img.width = 342; img.height = 513;
+    img.addEventListener("error", function () { img.classList.add("is-broken"); });
+    wrap.appendChild(img);
+    var ps = item.playstate || {};
+    if (ps.played) {
+      var badge = document.createElement("span");
+      badge.className = "badge badge-ok media-played-badge"; badge.textContent = "已播";
+      wrap.appendChild(badge);
+    }
+    var pct = Number(ps.played_percentage) || 0;
+    if (pct > 0) {
+      var bar = document.createElement("span"); bar.className = "media-progress";
+      bar.setAttribute("aria-hidden", "true");
+      var fill = document.createElement("span"); fill.className = "media-progress-fill";
+      fill.style.width = Math.min(100, pct) + "%"; bar.appendChild(fill); wrap.appendChild(bar);
+    }
+    link.appendChild(wrap);
+    var body = document.createElement("span"); body.className = "media-card-body";
+    var title = document.createElement("span"); title.className = "media-card-title";
+    title.textContent = item.name || ""; body.appendChild(title);
+    var meta = document.createElement("span"); meta.className = "media-card-meta";
+    var metaText = item.recent_label ? item.recent_label + (item.year ? " · " + item.year : "")
+                                     : (item.year ? String(item.year) : "");
+    if (item.community_rating != null) {
+      metaText += (metaText ? " · " : "") + "★ " + Number(item.community_rating).toFixed(1);
+    }
+    meta.textContent = metaText; body.appendChild(meta);
+    link.appendChild(body); article.appendChild(link);
+    return article;
+  }
+  function nearEnd() {
+    return wall.scrollLeft + wall.clientWidth >= wall.scrollWidth - 600;
+  }
+  function loadMore() {
+    if (loading || done) return;
+    loading = true; setStatus("正在加载…");
+    var appended = 0, pages = 0;
+    function nextPage() {
+      if (appended >= 18 || pages >= 5 || start >= total) return Promise.resolve();
+      pages += 1;
+      return fetch("/media/api/recent?start=" + start + "&limit=" + limit,
+                   { headers: { "Accept": "application/json" }, credentials: "same-origin" })
+        .then(function (resp) { if (!resp.ok) throw new Error("http " + resp.status); return resp.json(); })
+        .then(function (data) {
+          var items = data.items || [];
+          total = Number(data.total) || 0;
+          start += items.length;
+          if (!items.length) { done = true; return; }
+          var frag = document.createDocumentFragment();
+          items.forEach(function (item) {
+            if (seen[item.id] || !item.poster_url) return;
+            seen[item.id] = true; appended += 1; frag.appendChild(buildCard(item));
+          });
+          wall.appendChild(frag);
+          if (start >= total) done = true;
+          return nextPage();
+        });
+    }
+    nextPage().then(function () {
+      loading = false;
+      setStatus(done ? "已加载全部" : "");
+      if (!done && nearEnd()) loadMore();
+    }).catch(function () {
+      loading = false; setStatus("加载失败", true);
+    });
+  }
+  var ticking = false;
+  wall.addEventListener("scroll", function () {
+    if (ticking) return; ticking = true;
+    requestAnimationFrame(function () { ticking = false; if (nearEnd()) loadMore(); });
+  }, { passive: true });
+  wall.addEventListener("wheel", function (e) {
+    if (e.ctrlKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    if (wall.scrollWidth <= wall.clientWidth) return;
+    e.preventDefault();
+    wall.scrollLeft += e.deltaY;
+  }, { passive: false });
+})();
+</script>
 {% endblock %}
