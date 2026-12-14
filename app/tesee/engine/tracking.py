@@ -444,6 +444,7 @@ def parse_weights(settings: Any) -> dict[str, float]:
             return settings.get(key)
         fn = getattr(settings, "get", None)
         if callable(fn):
+            # 设置只读无副作用，TypeError 回退保留。
             try:
                 return fn(key, "")
             except TypeError:

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .tesee.engine.links import HDHavenTarget, canonical_hdhaven_slug
-from .settings_util import get_field as _g, sget_int, to_int
+from .settings_util import get_field as _g, pick_call_args, sget_int, to_int
 
 logger = logging.getLogger("mymedia.hdhaven_direct")
 
@@ -336,15 +336,17 @@ class HDHavenDirectService:
         search = getattr(client, "search", None)
         if callable(search):
             for media_type in media_types:
-                try:
-                    items = await search(
-                        {"tmdb_id": target.tmdb_id, "title": target.title_hint,
-                         "media_type": media_type},
-                        media_type=media_type, include_unlocked=True)
-                except TypeError:
-                    items = await search(
-                        {"tmdb_id": target.tmdb_id, "title": target.title_hint,
-                         "media_type": media_type}, media_type=media_type)
+                # 预检选签名后只搜一次，内部 TypeError 不换签名重发请求。
+                query = {"tmdb_id": target.tmdb_id, "title": target.title_hint,
+                         "media_type": media_type}
+                picked = pick_call_args(search, [
+                    ((query,), {"media_type": media_type,
+                                "include_unlocked": True}),
+                    ((query,), {"media_type": media_type}),
+                ])
+                if picked is None:
+                    raise TypeError("HDHaven search 签名不兼容")
+                items = await search(*picked[0], **picked[1])
                 for item in items or []:
                     cand = candidate_from_item(item)
                     if cand is not None:

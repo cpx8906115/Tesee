@@ -75,7 +75,7 @@ except Exception:  # pragma: no cover - 兜底路径
 
 
 def _parse_links(text: str, hrefs: list[str]) -> list:
-    """兼容 parse_share_links 的多种签名。"""
+    """兼容 parse_share_links 的多种签名（纯解析无副作用，回退保留）。"""
     try:
         links = parse_share_links(text, hrefs)  # type: ignore[arg-type]
         if links:
@@ -352,8 +352,12 @@ class RadarClient:
             raise make_error("throttle", f"频道 {channel} 抓取被限流（429）")
         if status >= 500:
             raise make_error("network", f"频道 {channel} 抓取失败（HTTP {status}）")
+        if status == 404:
+            raise make_error("invalid", f"频道 {channel} 不存在（HTTP 404）")
         if status >= 400:
-            raise make_error("invalid", f"频道 {channel} 抓取失败（HTTP {status}）")
+            # 403 等暂时性失败不判频道永久不可用（当日死频道标记
+            # 只应由无公开预览/404 触发）。
+            raise make_error("network", f"频道 {channel} 抓取失败（HTTP {status}）")
         # 302 到 t.me/<channel>（无 /s/）= 无公开预览
         if f"/s/{channel}" not in final_url:
             raise make_error("invalid", f"频道 {channel} 无公开预览")

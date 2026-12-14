@@ -21,8 +21,8 @@ from types import SimpleNamespace
 from typing import Any
 from ...settings_util import (SETTING_METHODS_SECRET_LAST, await_maybe as _await_maybe,
                              get_field as _g, setting_bool, setting_int, setting_int_any)
-from ...settings_util import setting_raw, setting_value
-from ..errors import error_kind, make_error
+from ...settings_util import pick_call_args, setting_raw, setting_value
+from ..errors import make_error
 from .common import link_url as _link_url, load_models as _load_models
 from .common import parse_links as _parse_links  # noqa: F401  (保留名字兼容)
 from .common import today_start_epoch as _today_start_epoch
@@ -100,31 +100,65 @@ def normalize_pan(pan: Any) -> str:
 
 
 def classify_error(err: BaseException) -> str:
-    """把客户端异常归类为核心错误 kind（app.errors.ERROR_KINDS 词表）。"""
-    kind = error_kind(err).lower()
-    msg = str(err).lower()
+    """把客户端异常归类为核心错误 kind（app.tesee.errors 词表）。
+
+    口径：信任客户端显式 kind / HTTP 状态码，不靠消息子串把暂时性
+    失败升级为终态——403/5xx/非 JSON/未知业务码一律 network/unknown
+    （转存 failed 进退避重试队列，非终态）；只有 401/明确登录失效
+    才 auth，只有明确失效 kind/文案才 invalid（终态 invalid_link）。
+    消息启发仅用于无显式 kind 的遗留异常。
+    """
+    kind = ""
+    for attr in ("kind", "category", "code", "error_type"):
+        val = getattr(err, attr, None)
+        if isinstance(val, str) and val:
+            kind = val.lower()
+            break
+    msg = str(getattr(err, "message", "") or err).lower()
+    status = getattr(err, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
     if kind in ("not_implemented", "notimplemented"):
         return "not_implemented"
     if kind in ("not_configured", "notconfigured"):
         return "not_configured"
-    if kind in ("manual", "captcha") or any(
-        s in msg for s in ("验证码", "captcha", "滑块", "人机验证", "安全验证", "风控", "扫码")
-    ):
+    if kind in ("manual", "captcha"):
         return "manual"
-    if kind in ("auth", "unauthorized", "login") or any(
-        s in msg for s in ("登录", "重登", "未登录", "token", "cookie", "401", "403")
-    ):
+    if kind in ("auth", "unauthorized", "login"):
         return "auth"
-    if kind in ("throttle", "rate_limit", "ratelimit", "quota") or any(
-        s in msg for s in ("429", "限流", "频繁", "配额", "quota", "稍后再试")
-    ):
+    if kind in ("throttle", "rate_limit", "ratelimit", "quota") or status == 429:
         return "throttle"
-    if kind in ("invalid", "not_found") or any(s in msg for s in ("失效", "不存在", "已删除", "invalid")):
-        return "invalid"
-    if kind in ("network", "timeout"):
+    if status == 401:
+        return "auth"
+    if status == 403 or (status is not None and status >= 500):
+        # 403 多为 WAF/风控/权限不明，5xx 为服务端暂时故障：
+        # 即使上游误标 invalid，也只作可重试失败，不置终态。
         return "network"
-    return kind if kind in ("auth", "throttle", "invalid", "network", "manual") else "unknown"
-
+    if kind in ("invalid", "not_found"):
+        return "invalid"
+    if kind in ("network", "timeout", "unknown", ""):
+        if any(h in msg for h in ("验证码", "captcha", "滑块", "人机验证",
+                                  "安全验证", "风控", "扫码")):
+            return "manual"
+        if any(h in msg for h in ("429", "限流", "请求过于频繁", "操作过于频繁")):
+            return "throttle"
+        if kind in ("network", "timeout"):
+            return "network"
+        # 无显式 kind / unknown：仅明确文案才升级 auth/invalid，
+        # 裸「登录/token/403/失效」不算（非 JSON、403 响应常带这些词）。
+        if any(h in msg for h in ("未登录", "请先登录", "登录已失效", "登录失效",
+                                  "登录过期", "请重新登录", "重登",
+                                  "token expired", "invalid token",
+                                  "unauthorized", "401")):
+            return "auth"
+        if any(h in msg for h in ("链接已失效", "链接失效", "分享已失效",
+                                  "分享不存在", "文件不存在", "资源不存在",
+                                  "已删除", "invalid link", "not found")):
+            return "invalid"
+        return "unknown"
+    return "unknown"
 
 # ---------------------------------------------------------------------------
 # 通用小工具
@@ -189,6 +223,7 @@ def _make_result(
             return TransferResult(**{k: v for k, v in kwargs.items() if k in fields})  # type: ignore[operator]
         except Exception:
             pass
+    # 纯构造无副作用，TypeError 回退不会重复执行外部操作，保留。
     try:
         return TransferResult(**kwargs)  # type: ignore[operator]
     except TypeError:
@@ -421,22 +456,25 @@ class TransferEngine:
         if models is not None:
             fn = getattr(models, "add_transfer", None)
             if callable(fn):
-                try:
-                    return fn(
-                        self.db, unlock_id=unlock_id, pan=pan, share_url=share_url,
-                        target_dir=target_dir, status=status, error=error, detail=detail,
-                        retry_count=int(retry_count or 0), next_retry_at=next_retry_at,
-                    )
-                except TypeError:
+                # 签名预检后只插入一次：已落库后抛 TypeError 时再退
+                # SQL 会重复写台账，故执行后异常只记日志不回退。
+                picked = pick_call_args(fn, [
+                    ((self.db,), {"unlock_id": unlock_id, "pan": pan,
+                                  "share_url": share_url, "target_dir": target_dir,
+                                  "status": status, "error": error, "detail": detail,
+                                  "retry_count": int(retry_count or 0),
+                                  "next_retry_at": next_retry_at}),
+                    ((self.db,), {"unlock_id": unlock_id, "pan": pan,
+                                  "share_url": share_url, "target_dir": target_dir,
+                                  "status": status, "error": error, "detail": detail}),
+                ])
+                if picked is not None:
                     try:
-                        return fn(
-                            self.db, unlock_id=unlock_id, pan=pan, share_url=share_url,
-                            target_dir=target_dir, status=status, error=error, detail=detail,
-                        )
+                        return fn(*picked[0], **picked[1])
                     except Exception:
-                        log.exception("models.add_transfer 失败，退回 SQL")
-                except Exception:
-                    log.exception("models.add_transfer 失败，退回 SQL")
+                        log.exception("models.add_transfer 失败（不回退 SQL 防重复台账）")
+                        return None
+                log.warning("models.add_transfer 签名不兼容，退回 SQL")
         if self.db is not None:
             try:
                 return self.db.insert(
@@ -486,7 +524,7 @@ class TransferEngine:
             return None
         return dict(row) if row is not None and not isinstance(row, dict) else row
 
-    # -- 客户端调用（签名容错） --
+    # -- 客户端调用（签名预检容错，只调用一次） --
     async def _call_transfer_share(self, client: Any, link: Any, target_dir: str) -> Any:
         url, code = _link_url(link), _link_code(link)
         fn = getattr(client, "transfer_share", None)
@@ -500,14 +538,12 @@ class TransferEngine:
             ((link, target_dir), {}),
             ((url,), {}),
         ]
-        last_type_err: Exception | None = None
-        for args, kwargs in attempts:
-            try:
-                return await _await_maybe(fn(*args, **kwargs))
-            except TypeError as exc:
-                last_type_err = exc
-                continue
-        raise make_error("unknown", f"transfer_share 签名不兼容：{last_type_err}")
+        # 预检选签名后只调用一次：转存已执行后抛 TypeError 不得换
+        # 签名重试（会重复转存），内部异常原样上抛由上层分类。
+        picked = pick_call_args(fn, attempts)
+        if picked is None:
+            raise make_error("unknown", "transfer_share 签名不兼容")
+        return await _await_maybe(fn(*picked[0], **picked[1]))
 
     async def _call_offline(self, client: Any, pan: str, url: str, target_dir: str) -> Any:
         fn = None
@@ -522,14 +558,11 @@ class TransferEngine:
             ((url, target_dir), {}),
             ((url,), {}),
         ]
-        last_type_err: Exception | None = None
-        for args, kwargs in attempts:
-            try:
-                return await _await_maybe(fn(*args, **kwargs))
-            except TypeError as exc:
-                last_type_err = exc
-                continue
-        raise make_error("unknown", f"离线下载签名不兼容：{last_type_err}")
+        # 同 _call_transfer_share：预检后只调用一次，防重复离线添加。
+        picked = pick_call_args(fn, attempts)
+        if picked is None:
+            raise make_error("unknown", "离线下载签名不兼容")
+        return await _await_maybe(fn(*picked[0], **picked[1]))
 
     # -- 主入口 --
     async def transfer_link(

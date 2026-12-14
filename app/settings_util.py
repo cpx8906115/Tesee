@@ -92,6 +92,45 @@ async def await_maybe(value: Any) -> Any:
     return value
 
 
+def pick_call_args(fn: Any, attempts: list) -> tuple | None:
+    """调用前用 ``inspect.signature`` 预检，选第一个可绑定的签名形态。
+
+    ``attempts`` 为 ``[(args, kwargs), ...]``（按优先序）。有副作用的
+    调用（解锁/转存/离线/TG 推送/调度/写库）禁止「先调用、捕获
+    TypeError 再换签名重试」：内部已执行（扣分/转存/推送）后抛出的
+    TypeError 与签名不匹配无法区分，重试会重复执行。预检后只调用
+    一次，内部 TypeError 原样上抛。
+
+    返回选中的 ``(args, kwargs)``；无一可绑定返回 None（调用方应
+    报签名不兼容，绝不试调用）。签名不可内省（部分内置/动态对象）
+    时退回第一个形态且只调用一次——同样不靠 TypeError 回退。
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return attempts[0] if attempts else None
+    for args, kwargs in attempts:
+        try:
+            sig.bind(*args, **kwargs)
+        except TypeError:
+            continue
+        return args, kwargs
+    return None
+
+
+def accepts_call(fn: Any, *args: Any, **kwargs: Any) -> bool:
+    """``fn(*args, **kwargs)`` 签名是否可绑定（不可内省时视为可）。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True  # 不可内省：无法预检，按可调用处理（只调用一次）
+    try:
+        sig.bind(*args, **kwargs)
+    except TypeError:
+        return False
+    return True
+
+
 def first_value(d: Any, *keys: str, default: Any = None,
                 skip_empty: bool = False) -> Any:
     """dict 中按 keys 顺序取第一个非 None 值（skip_empty 时空串也跳过）。"""
@@ -200,9 +239,11 @@ def sset(settings: Any, key: str, value: Any, *, secret: bool = False,
 
     secret=True 时优先 set_secret、缺失退 set；secret_fallback=True 时
     set_secret 抛异常也退 set（原 main/settings_center/tesee web）；
-    sensitive_fallback=True 时无 set_secret 则 set(..., sensitive=True)、
-    TypeError 再退普通 set（原 p115 客户端）；sensitive_retry=True 时
-    首选方法 TypeError 后带 sensitive=secret 重试（原 hdhaven 客户端）。
+    sensitive_fallback=True 时无 set_secret 则 set(..., sensitive=True)
+    （签名预检不支持 sensitive 时退普通 set，原 p115 客户端）；
+    sensitive_retry=True 时普通 set 签名不符才带 sensitive=secret
+    （原 hdhaven 客户端）。签名一律调用前预检，写后抛 TypeError
+    不重写。
     """
     if settings is None:
         return
@@ -229,18 +270,19 @@ def sset(settings: Any, key: str, value: Any, *, secret: bool = False,
     fn = getattr(settings, "set", None)
     if not callable(fn):
         return
+    attempts = []
+    if sensitive_fallback and secret:
+        attempts.append(((key, value), {"sensitive": True}))
+    attempts.append(((key, value), {}))
+    if sensitive_retry:
+        attempts.append(((key, value), {"sensitive": secret}))
+    picked = pick_call_args(fn, attempts)
     try:
-        if sensitive_fallback and secret:
-            try:
-                fn(key, value, sensitive=True)
-            except TypeError:
-                fn(key, value)
-        else:
-            fn(key, value)
+        if picked is None:
+            raise TypeError("settings.set 签名不兼容")
+        fn(*picked[0], **picked[1])
     except TypeError:
-        if sensitive_retry:
-            fn(key, value, sensitive=secret)
-        elif on_error == "raise":
+        if on_error == "raise":
             raise
         elif on_error == "log":
             logger.exception("settings.set 失败 key=%s", key)
@@ -351,6 +393,7 @@ SETTING_METHODS_SECRET_FIRST = ("get_secret", "get", "get_str", "get_value")
 
 def setting_value(settings: Any, key: str, default: Any = None, *,
                   methods: tuple = SETTING_METHODS) -> Any:
+    """读设置原值（只读无副作用，TypeError 签名回退保留）。"""
     if settings is None:
         return default
     for name in methods:

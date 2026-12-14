@@ -17,7 +17,8 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
-from ...settings_util import SETTING_METHODS_SECRET_FIRST, await_maybe as _await_maybe, setting_value
+from ...settings_util import SETTING_METHODS_SECRET_FIRST, await_maybe as _await_maybe
+from ...settings_util import pick_call_args, setting_value
 from ..engine.common import load_models as _load_models
 from ..errors import error_kind, make_error
 
@@ -83,6 +84,7 @@ def _link_code(link: Any) -> str:
 
 
 def _parse_links(text: str, hrefs: list[str]) -> list:
+    # parse_share_links 为纯解析无副作用，TypeError 回退保留。
     try:
         links = parse_share_links(text, hrefs)  # type: ignore[arg-type]
         if links:
@@ -117,14 +119,14 @@ def tg_state_get(db: Any, key: str, default: Any = None) -> Any:
         for name in ("tg_state_get", "get_tg_state", "tg_get"):
             fn = getattr(models, name, None)
             if callable(fn):
-                for args in ((db, key), (key,)):
-                    try:
-                        val = fn(*args)
-                    except TypeError:
-                        continue
-                    except Exception:
-                        break
-                    return default if val is None else val
+                picked = pick_call_args(fn, [((db, key), {}), ((key,), {})])
+                if picked is None:
+                    continue
+                try:
+                    val = fn(*picked[0], **picked[1])
+                except Exception:
+                    break
+                return default if val is None else val
     if db is not None:
         try:
             row = db.query_one("SELECT value FROM tesee_tg_state WHERE key = ?", (key,))
@@ -142,18 +144,16 @@ def tg_state_set(db: Any, key: str, value: Any) -> None:
         for name in ("tg_state_set", "set_tg_state", "tg_set"):
             fn = getattr(models, name, None)
             if callable(fn):
-                done = False
-                for args in ((db, key, value), (key, value)):
-                    try:
-                        fn(*args)
-                        done = True
-                        break
-                    except TypeError:
-                        continue
-                    except Exception:
-                        break
-                if done:
+                # 预检后只写一次；执行后异常退 SQL 同值 upsert（幂等）。
+                picked = pick_call_args(
+                    fn, [((db, key, value), {}), ((key, value), {})])
+                if picked is None:
+                    continue
+                try:
+                    fn(*picked[0], **picked[1])
                     return
+                except Exception:
+                    break
     if db is not None:
         try:
             db.execute(
@@ -213,6 +213,7 @@ def pending_to_sharelink(entry: dict) -> Any:
     url = str(entry.get("url") or "")
     pan = str(entry.get("pan") or "")
     code = str(entry.get("code") or "")
+    # ShareLink 纯构造无副作用，TypeError 回退保留。
     for kwargs in (
         {"pan": pan, "url": url, "code": code},
         {"pan_type": pan, "url": url, "code": code},
@@ -403,8 +404,12 @@ class TelegramClient:
             return await self._call(method, payload, timeout=timeout, _retried=True)
         if code == 429:
             raise make_error("throttle", f"TG 限流：{desc}")
-        if code in (401, 403):
+        if code == 401:
             raise make_error("auth", f"TG 鉴权失败：{desc}")
+        if code == 403:
+            # 403 多为 bot 被拉黑/踢出群/权限不足，需人工处理，
+            # 不等同 token 失效（401）。
+            raise make_error("manual", f"TG 权限不足：{desc}")
         if code >= 500:
             raise make_error("network", f"TG 服务端错误：{desc}")
         raise make_error("invalid", f"TG 请求无效：{desc}")
@@ -800,15 +805,14 @@ class BotRunner:
         fn = getattr(ctx, name, None) if ctx is not None else None
         if not callable(fn):
             return None
+        # 预检决定是否带 target_pan 等可选参，只调用一次：回调
+        # 可能转存/签到，已执行后抛 TypeError 不得位置参重调。
+        picked = pick_call_args(fn, [(args, kwargs), (args, {})])
+        if picked is None:
+            log.warning("ctx.%s 签名不兼容，跳过调用", name)
+            return None
         try:
-            return await _call_maybe_async(fn, *args, **kwargs)
-        except TypeError:
-            # 回调签名不带 target_pan 等可选参时退回位置参
-            try:
-                return await _call_maybe_async(fn, *args)
-            except Exception:
-                log.exception("ctx.%s 调用失败", name)
-                return None
+            return await _call_maybe_async(fn, *picked[0], **picked[1])
         except Exception:
             log.exception("ctx.%s 调用失败", name)
             return None

@@ -181,10 +181,11 @@ class TMDBClient:
         try:
             body = response.json()
         except ValueError:
-            raise _err("invalid", "TMDB 返回了非 JSON 响应", status_code=response.status_code)
+            raise _err("network", "TMDB 返回了非 JSON 响应（暂时无法确认）", status_code=response.status_code)
         if response.status_code >= 400:
+            # 403 等无明确失效码：非终态可重试（404 已在上方判 invalid）。
             message = str(_first(body, "status_message", "message", default="") or "")
-            raise _err("invalid", f"TMDB 接口错误：{message or response.status_code}",
+            raise _err("network", f"TMDB 接口错误（暂时无法确认）：{message or response.status_code}",
                        status_code=response.status_code)
         out = body if isinstance(body, dict) else {"data": body}
         self._cache_put(cache_key, out)

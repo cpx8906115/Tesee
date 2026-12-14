@@ -44,7 +44,8 @@ PROVIDER = "jying"
 MAX_UNLOCKS_PER_SEARCH = 12
 LOGIN_COOLDOWN_SEC = 600
 UNLOCK_CACHE_TTL_SEC = 600
-_AUTH_HINTS = ("未登录", "登录已失效", "请先登录", "重新登录", "登录失效", "登录已过期")
+_AUTH_HINTS = ("未登录", "登录已失效", "请先登录", "重新登录", "登录失效",
+               "登录已过期", "用户名或密码错误", "账号或密码错误")
 _DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -239,7 +240,16 @@ class JyingClient:
         try:
             body = response.json()
         except ValueError:
-            raise _err("invalid", "聚影返回了非 JSON 响应", status_code=response.status_code)
+            # 非 JSON 多为 WAF/网关页：可重试，不判登录/链接失效；
+            # 401 状态本身明确鉴权失败，才走重登。
+            if response.status_code == 401 and retry_auth and path != "/api/app/login/":
+                await self.login()
+                return await self._request(method, path, params=params,
+                                           json_body=json_body, retry_auth=False)
+            if response.status_code == 401:
+                raise _err("auth", "聚影登录已失效，请重新登录", status_code=401)
+            raise _err("network", "聚影返回了非 JSON 响应（暂时无法确认）",
+                       status_code=response.status_code)
         if not isinstance(body, dict):
             body = {"data": body}
         status = str(body.get("status") or "")
@@ -248,13 +258,19 @@ class JyingClient:
             if "频繁" in message:
                 raise _err("throttle", "聚影资源访问过于频繁，请稍后再试",
                            status_code=response.status_code)
-            if any(hint in message for hint in _AUTH_HINTS) or response.status_code in (401, 403):
+            # 只有 401 / 明确登录失效文案才重登；403 不重登不判失效。
+            if any(hint in message for hint in _AUTH_HINTS) or response.status_code == 401:
                 if retry_auth and path != "/api/app/login/":
                     await self.login()
                     return await self._request(method, path, params=params, json_body=json_body,
                                                retry_auth=False)
                 raise _err("auth", "聚影登录已失效，请重新登录", status_code=response.status_code)
-            raise _err("invalid", f"聚影接口错误：{message or response.status_code}",
+            if any(h in message for h in ("资源不存在", "资源已下架", "已删除",
+                                          "链接已失效", "积分不足")):
+                raise _err("invalid", f"聚影接口错误：{message or response.status_code}",
+                           status_code=response.status_code)
+            # 未知错误 / 403：非终态可重试，不默认判链接失效。
+            raise _err("network", f"聚影接口错误（暂时无法确认）：{message or response.status_code}",
                        status_code=response.status_code)
         return body
 
@@ -402,7 +418,7 @@ class JyingClient:
         code = str(_first(body, "access_code", "code", "password", default="") or
                    _first(data, "access_code", "code", "password", default="") or "")
         if not target:
-            raise _err("invalid", "聚影解锁未返回链接")
+            raise _err("network", "聚影解锁未返回链接（暂时无法确认）")
         resource_type = str(_cand_get(candidate, "resource_type") or "")
         pan_type = guess_pan_type(target, resource_type)
         link = _fold_code(target, code, pan_type)

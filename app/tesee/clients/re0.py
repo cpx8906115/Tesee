@@ -595,6 +595,7 @@ class _Response:
     body: bytes
     headers: Any
     pathname: str
+    json_ok: bool = True
 
     @property
     def code(self) -> str:
@@ -967,15 +968,17 @@ class Re0Client:
         elif is_sensitive_path(pathname) and resp.status_code != 401:
             raise ClientError("影巢敏感响应缺少签名，已丢弃", kind="manual",
                               provider=PROVIDER, provider_code="missing_response_signature")
+        json_ok = True
         if raw_body:
             try:
                 payload = json.loads(raw_body.decode("utf-8", "replace"))
             except Exception:
+                json_ok = False
                 payload = {"message": raw_body.decode("utf-8", "replace")[:500]}
         else:
             payload = {}
         return _Response(status=resp.status_code, payload=payload, body=raw_body,
-                         headers=resp.headers, pathname=pathname)
+                         headers=resp.headers, pathname=pathname, json_ok=json_ok)
 
     async def _refresh_auth(self) -> bool:
         try:
@@ -1064,8 +1067,23 @@ class Re0Client:
 
 
     def _raise_for_response(self, resp: _Response) -> None:
-        if resp.ok:
+        if resp.ok and resp.json_ok:
             return
+        if not resp.json_ok:
+            # 非 JSON 多为 WAF/网关页：可重试，不判登录/链接失效；
+            # 401/429 状态本身明确，分别走重登/限流口径。
+            if resp.status == 429:
+                raise ClientError("影巢请求过于频繁", kind="throttle",
+                                  retryable=True, status_code=429,
+                                  provider_code="rate_limited", provider=PROVIDER)
+            if resp.status == 401:
+                raise ClientError("影巢登录已失效，请重新绑定影巢", kind="auth",
+                                  status_code=401, provider_code="auth_expired",
+                                  provider=PROVIDER)
+            raise ClientError("影巢返回了非 JSON 响应（暂时无法确认）",
+                              kind="network", retryable=True,
+                              status_code=resp.status,
+                              provider_code="non_json", provider=PROVIDER)
         code = resp.code
         message = resp.message or f"影巢请求失败（HTTP {resp.status}）"
         if code in _MANUAL_CODES:
@@ -1095,14 +1113,10 @@ class Re0Client:
             raise ClientError(message or "影巢资源不存在", kind="invalid",
                               status_code=resp.status, provider_code=code or "not_found",
                               provider=PROVIDER)
-        if resp.status in (400, 409, 422):
-            raise ClientError(message, kind="invalid", status_code=resp.status,
-                              provider_code=code or "bad_request", provider=PROVIDER)
-        if resp.status >= 500:
-            raise ClientError(message, kind="network", retryable=True,
-                              status_code=resp.status, provider_code=code or "server_error",
-                              provider=PROVIDER)
-        raise ClientError(message, kind="invalid", status_code=resp.status,
+        # 400/403/409/422/5xx 与未知业务码：无明确失效码时一律
+        # 非终态可重试（退避/上限由上层控制），不默认判链接失效。
+        raise ClientError(message, kind="network", retryable=True,
+                          status_code=resp.status,
                           provider_code=code or "request_failed", provider=PROVIDER)
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -1534,7 +1548,9 @@ class Re0Client:
             try:
                 items = await self._playlist_candidates(tmdb_id, media_type)
             except ClientError as exc:
-                if exc.kind not in ("invalid", "not_implemented"):
+                # playlist 未知/暂时错误降级走 resources 回退；
+                # auth/manual/throttle 仍上抛（防风控不连打）。
+                if exc.kind not in ("invalid", "not_implemented", "network"):
                     raise
             if not items:
                 try:
@@ -1756,7 +1772,9 @@ class Re0Client:
         else:
             link = ""
         if not link:
-            raise ClientError(resp.message or "影巢解锁未返回分享链接", kind="manual",
+            # 响应形态未知（可能已扣分）：非终态，下轮凭 already_owned 复核。
+            raise ClientError(resp.message or "影巢解锁未返回分享链接（暂时无法确认）",
+                              kind="network", retryable=True,
                               status_code=resp.status, provider_code=resp.code or "no_link",
                               provider=PROVIDER)
         return UnlockResult(

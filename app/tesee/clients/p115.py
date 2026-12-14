@@ -54,16 +54,29 @@ def _kind_of_errno(errno: Any) -> str:
 def _wrap_error(exc: P115Error) -> ClientError:
     message = str(exc)
     kind = _kind_of_errno(exc.errno)
-    if kind == "unknown":
+    status = getattr(exc, "http_status", None)
+    if status == 429:
+        kind = "throttle"
+    elif status == 401:
+        kind = "auth"
+    elif status == 403 or (isinstance(status, int) and status >= 500):
+        # 403/5xx 不判登录/链接失效：非终态可重试。
+        kind = "network"
+    elif kind == "unknown":
         if "未登录" in message or "登录已失效" in message:
             kind = "auth"
         elif "安全验证" in message or "验证码" in message:
             kind = "manual"
-        elif "网络" in message:
+        elif "网络" in message or getattr(exc, "transient", False):
             kind = "network"
-        elif any(h in message for h in ("分享", "目录", "链接", "文件")):
+        elif any(h in message for h in ("分享已失效", "分享不存在", "链接已失效",
+                                        "文件不存在", "已删除", "访问码错误",
+                                        "提取码错误")):
             kind = "invalid"
-    return ClientError(message, kind=kind, provider_code=exc.errno)
+        # 其余未知 errno 保持 unknown（非终态），不因含
+        # 「分享/目录/链接/文件」就默认判链接失效永久放弃。
+    return ClientError(message, kind=kind, provider_code=exc.errno,
+                       status_code=status if isinstance(status, int) else None)
 
 
 def _sget(settings: Any, key: str, default: str = "", secret: bool = False) -> str:

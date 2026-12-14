@@ -305,7 +305,18 @@ class P123Client:
         try:
             body = response.json()
         except ValueError:
-            raise _err("invalid", "123 返回了非 JSON 响应", status_code=response.status_code)
+            # 非 JSON 多为 WAF/网关页：可重试，不判登录/链接失效；
+            # 401 状态本身明确鉴权失败，才走重登。
+            if response.status_code == 401:
+                if auth and retry_auth:
+                    await self._relogin_once()
+                    return await self._request(
+                        method, path, params=params, json_body=json_body,
+                        auth=auth, sign=sign, retry_auth=False)
+                raise _err("auth", "123 登录已失效，请重新扫码或粘贴 token",
+                           status_code=401)
+            raise _err("network", "123 返回了非 JSON 响应（暂时无法确认）",
+                       status_code=response.status_code)
         if not isinstance(body, dict):
             body = {"data": body}
         code = _as_int(body.get("code"), -999) if body.get("code") is not None else 0
@@ -328,7 +339,14 @@ class P123Client:
             raise _err("auth", "123 需要登录后操作", provider_code=code)
         if code == 5113:
             raise _err("manual", "123 流量或配额已超限", provider_code=code)
-        raise _err("invalid", f"123 接口错误：{message or code}",
+        if any(h in message for h in ("分享不存在", "分享已失效", "链接已失效",
+                                      "链接失效", "文件不存在", "已删除",
+                                      "提取码错误", "访问码错误", "分享码错误")):
+            raise _err("invalid", f"123 接口错误：{message or code}",
+                       provider_code=code, status_code=response.status_code)
+        # 未知业务码 / 403 等：非终态可重试（退避/上限由上层控制），
+        # 不默认判链接失效永久放弃。
+        raise _err("network", f"123 接口错误（暂时无法确认）：{message or code}",
                    provider_code=code, status_code=response.status_code)
 
     async def _login_request(self, method: str, path: str, *, params: dict | None = None,
@@ -347,7 +365,7 @@ class P123Client:
         try:
             body = response.json()
         except ValueError:
-            raise _err("invalid", "123 登录返回了非 JSON 响应", status_code=response.status_code)
+            raise _err("network", "123 登录返回了非 JSON 响应（暂时无法确认）", status_code=response.status_code)
         if not isinstance(body, dict):
             body = {"data": body}
         message = str(_first(body, "message", "msg", default="") or "")
@@ -594,7 +612,7 @@ class P123Client:
                     found = entry
                     break
             if found is None:
-                raise _err("invalid", f"123 目录「{segment}」创建后未能确认")
+                raise _err("network", f"123 目录「{segment}」创建后未能确认（可重试）")
             current_entry = found
             current = _as_int(found.id, current)
         return current_entry
@@ -725,8 +743,10 @@ class P123Client:
                 try:
                     await self._request("POST", "/file/copy/async", json_body=payload)
                 except ClientError as exc:
-                    if exc.kind in ("auth", "throttle", "manual", "network"):
+                    if exc.kind in ("auth", "throttle", "manual"):
                         raise
+                    # invalid/network（含未知码）：先逐文件秒传兜底，
+                    # 落盘核实仍失败时下方抛 network 进重试队列。
                     failed.extend((entry, folder_id) for entry in chunk)
         # copy 失败的逐文件秒传兜底
         for entry, folder_id in failed:
@@ -751,7 +771,7 @@ class P123Client:
                                   detail=f"部分文件已落盘（{len(landed)}/{len(expected)}）",
                                   error="转存未完全落盘", target_dir=target_text,
                                   landed_names=landed)
-        raise _err("invalid", "123 转存后未在目标目录确认到文件")
+        raise _err("network", "123 转存后未在目标目录确认到文件（可重试）")
 
     # -- 状态 -------------------------------------------------------------
     async def status(self) -> AccountStatus:

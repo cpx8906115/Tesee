@@ -54,6 +54,7 @@ def link_url(link: Any) -> str:
 
 
 def parse_links(text: str, hrefs: list[str] | None = None) -> list:
+    # 纯解析无副作用，TypeError 回退保留。
     try:
         return list(parse_share_links(text, hrefs or []) or [])
     except TypeError:
