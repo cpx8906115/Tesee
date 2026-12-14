@@ -22,7 +22,6 @@
     <dt>检测信息</dt><dd>{{ state.msg }}</dd>
     {% endif %}
   </dl>
-  <p class="hint">本页打开时会实时检测 115 登录状态；仪表盘只显示此处记录的状态，不发网络请求。登录态（Cookie）加密保存在本机设置中，不会回显。</p>
   {% if state.state == "logged_in" %}
   <div class="btn-row">
     <a class="btn btn-primary" href="/rapid">去秒传任务</a>
@@ -34,7 +33,6 @@
 {% if state.state != "logged_in" %}
 <div class="card">
   <h2>扫码登录 115</h2>
-  <p class="muted">点击「扫码登录」生成二维码，用 115 客户端（115 网盘 App / 微信扫一扫）扫码并确认即可。二维码 5 分钟内有效。</p>
   <div class="btn-row">
     <button class="btn btn-primary" type="button" id="qr-start">扫码登录</button>
   </div>

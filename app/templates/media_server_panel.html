@@ -1,5 +1,23 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}媒体服务端 · Tesee{% endblock %}
+{% macro image_policy_fields(policy) %}
+      <input type="hidden" name="image_policy_present" value="1">
+      <details class="settings-advanced">
+        <summary>图像策略（海报/背景/Logo/缩略图）</summary>
+        <div class="form-grid">
+        {% for kind, label in ms_image_policy_types %}
+          {% set entry = (policy or {}).get(kind, {}) %}
+          <label>{{ label }}
+            <span><input type="checkbox" name="image_policy_{{ kind }}_enabled" value="1" {% if entry.get("enabled", true) %}checked{% endif %}> 启用</span>
+            <select name="image_policy_{{ kind }}_source">
+              {% for value, text in ms_image_policy_sources %}<option value="{{ value }}" {% if entry.get("source", "both") == value %}selected{% endif %}>{{ text }}</option>{% endfor %}
+            </select>
+          </label>
+        {% endfor %}
+        </div>
+      </details>
+{% endmacro %}
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">媒体服务端</h1>
@@ -40,10 +58,12 @@
     <p class="small"><strong>{{ lib.name }}</strong>（{{ lib.lib_type_label }}）· 条目 <span data-ms-lib-count>{{ lib.item_count }}</span>
       · 扫描状态：<span data-ms-lib-scan>{{ lib.scan_status_label }}{% if lib.scan_pending %}（已排队补跑）{% endif %}</span>
       {% if lib.scan_finished_at %}· 上次完成 {{ lib.scan_finished_at|ts }}{% endif %}
+      {% if lib.scan_schedule %}· 计划 {{ lib.scan_schedule }}{% if lib.scan_next_at %}（下次 {{ lib.scan_next_at|ts }}）{% endif %}{% endif %}
+      {% if lib.watch_enabled %}· <span data-ms-lib-watch>{{ "本地监听中" if lib.watching else "监听已开（无本地根）" }}</span>{% endif %}
       {% if lib.uncovered %}· <span class="flash-err">{{ lib.uncovered }} 条不在根目录之下</span>{% endif %}
     </p>
     <p class="muted small" data-ms-lib-progress>
-      {% if lib.scan_status == "running" and lib.progress %}
+      {% if lib.scan_status in ("running", "paused") and lib.progress %}
       正在扫描：{{ lib.progress.get("root") or "" }} {{ lib.progress.get("phase_label") or "" }}
       · 目录 {{ lib.progress.get("dirs_done") or 0 }}
       · 根 {{ lib.progress.get("roots_done") or 0 }}/{{ lib.progress.get("roots_total") or 0 }}
@@ -61,16 +81,49 @@
       <label>根目录（每行一个，可多根）
         <textarea name="root_paths" rows="2" class="mono" spellcheck="false" required>{{ lib.roots_text }}</textarea>
       </label>
+      {{ image_policy_fields(lib.image_policy) }}
       <div class="btn-row"><button class="btn btn-sm" type="submit">保存</button></div>
     </form>
     <div class="btn-row">
       <form method="post" action="/media-server/libraries/{{ lib.id }}/scan"><button class="btn btn-sm btn-primary" type="submit">立即扫描</button></form>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan/pause" data-scan-btn="pause" {% if lib.scan_status != "running" %}hidden{% endif %}><button class="btn btn-sm" type="submit">暂停</button></form>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan/resume" data-scan-btn="resume" {% if lib.scan_status != "paused" %}hidden{% endif %}><button class="btn btn-sm" type="submit">恢复</button></form>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan/retry" data-scan-btn="retry" {% if lib.scan_status not in ("error", "cancelled") %}hidden{% endif %}><button class="btn btn-sm" type="submit">重试上次</button></form>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan/cancel" data-scan-btn="cancel" {% if lib.scan_status not in ("running", "paused") %}hidden{% endif %}><button class="btn btn-sm btn-danger" type="submit">取消扫描</button></form>
       <form method="post" action="/settings/media-server/libraries/{{ lib.id }}/delete" data-confirm="删除媒体库「{{ lib.name }}」？库内条目索引将一并移除，媒体文件本身不受影响。"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>
       <a class="btn btn-sm" href="/media/libraries/{{ lib.id }}">浏览海报墙</a>
     </div>
+    <details class="settings-advanced">
+      <summary>扫描计划 · 本地监听 · 局部扫描</summary>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan-schedule" class="form">
+        <label>扫描计划（留空=跟随全局，off=关闭，6h/24h=间隔，03:30=每日）
+          <input name="schedule" value="{{ lib.scan_schedule }}" placeholder="如：6h" spellcheck="false">
+        </label>
+        <div class="btn-row"><button class="btn btn-sm" type="submit">保存计划</button></div>
+      </form>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/watch" class="inline-form">
+        <input type="hidden" name="enabled" value="{{ 0 if lib.watch_enabled else 1 }}">
+        <button class="btn btn-sm" type="submit">{{ "关闭本地监听" if lib.watch_enabled else "开启本地监听" }}</button>
+        <span class="muted small">仅本地根，文件变化自动局部扫描</span>
+      </form>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/scan/subtree" class="form">
+        <label>局部扫描子树路径（库根之下）
+          <input name="path" placeholder="如：{{ lib.roots[0] if lib.roots else '' }}/剧名" spellcheck="false">
+        </label>
+        <div class="btn-row"><button class="btn btn-sm" type="submit">局部扫描</button></div>
+      </form>
+    </details>
+    <div class="btn-row">
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/cover" enctype="multipart/form-data">
+        <input type="file" name="cover" accept="image/jpeg,image/png,image/webp,image/gif" required aria-label="为 {{ lib.name }} 上传自定义封面">
+        <button class="btn btn-sm" type="submit">上传封面</button>
+      </form>
+      {% if lib.custom_cover %}<span class="badge badge-info">自定义封面</span>
+      <form method="post" action="/media-server/libraries/{{ lib.id }}/cover/delete" data-confirm="删除「{{ lib.name }}」的自定义封面，恢复自动拼贴？"><button class="btn btn-sm btn-danger" type="submit">删除封面</button></form>{% endif %}
+    </div>
   </div>
   {% else %}
-  <p class="muted">尚无媒体库，在下方添加。</p>
+  {{ empty_state("尚无媒体库", "在下方添加。", icon="film", small=true) }}
   {% endfor %}
   <details class="settings-advanced" {% if not libraries %}open{% endif %}>
     <summary>添加媒体库</summary>
@@ -84,13 +137,62 @@
         </label>
       </div>
       <label>根路径（每行一个，可多根）<textarea name="root_paths" rows="2" class="mono" spellcheck="false" placeholder="如：/media/115open/电影&#10;/media/光鸭云盘/电影" required></textarea></label>
+      {{ image_policy_fields(none) }}
       <div class="btn-row"><button class="btn btn-primary" type="submit">添加媒体库</button></div>
     </form>
   </details>
 </section>
 
+<section class="card" id="pending" aria-label="待确认与元数据">
+  <h2>待确认（{{ pending_items|length }}）</h2>
+  {% if pending_items %}
+  <form method="post" action="/media-server/items/confirm">
+    <div class="rec-list">
+    {% for item in pending_items %}
+      <div class="rec-item">
+        <label><input type="checkbox" name="item_ids" value="{{ item.id }}">
+        {{ item.name }}{% if item.year %} ({{ item.year }}){% endif %}</label>
+        <div class="muted small">{{ item.pending_reason }} · {{ item.path }}</div>
+        <details>
+          <summary>编辑 / 锁定 / 重新匹配 / NFO</summary>
+          <div class="form">
+            <label>名称<input name="name" form="edit-{{ item.id }}" value="{{ item.name }}"></label>
+            <label>年份<input name="year" form="edit-{{ item.id }}" value="{{ item.year or '' }}" inputmode="numeric"></label>
+            <label>TMDB ID<input name="tmdb_id" form="edit-{{ item.id }}" value="{{ item.tmdb_id or '' }}" inputmode="numeric"></label>
+            <label>简介<textarea name="overview" form="edit-{{ item.id }}" rows="2">{{ item.overview }}</textarea></label>
+            <label>自定义标签（逗号分隔）<input name="custom_tags" form="edit-{{ item.id }}" value="{{ item.custom_tags_text or '' }}"></label>
+            <label>锁定字段（逗号分隔：name,year,overview,poster_path,backdrop_path,genres,tmdb_id）
+              <input name="locked_fields_text" form="edit-{{ item.id }}" value=""></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" type="submit" form="edit-{{ item.id }}">保存编辑</button>
+            <button class="btn btn-sm" type="submit" form="rematch-{{ item.id }}">重新匹配</button>
+            <button class="btn btn-sm" type="submit" form="nfo-{{ item.id }}">写回 NFO</button>
+            <button class="btn btn-sm" type="submit" form="primary-{{ item.id }}">指定主版本</button>
+          </div>
+        </details>
+      </div>
+    {% endfor %}
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" type="submit">批量确认所选</button>
+      <button class="btn" type="submit" formaction="/media-server/items/merge">合并所选为多版本</button>
+      <button class="btn" type="submit" formaction="/media-server/items/split">拆分所选</button>
+    </div>
+  </form>
+  {% for item in pending_items %}
+  <form id="edit-{{ item.id }}" method="post" action="/media-server/items/{{ item.id }}/edit"></form>
+  <form id="rematch-{{ item.id }}" method="post" action="/media-server/items/{{ item.id }}/rematch"></form>
+  <form id="nfo-{{ item.id }}" method="post" action="/media-server/items/{{ item.id }}/nfo"></form>
+  <form id="primary-{{ item.id }}" method="post" action="/media-server/items/{{ item.id }}/primary"></form>
+  {% endfor %}
+  {% else %}
+  {{ empty_state("没有待确认条目", icon="check", small=true) }}
+  {% endif %}
+</section>
+
 <section class="card" id="people" aria-label="演职员回填">
-  <h2>演职员回填</h2>
+  <h2>元数据回填</h2>
   {% set p = status.people %}
   <p class="muted small">
     作品 <span data-ms-people="works">{{ p.get("works") or 0 }}</span> 部 ·
@@ -98,12 +200,14 @@
     待拉取 <span data-ms-people="pending">{{ p.get("pending") or 0 }}</span> ·
     人物 <span data-ms-people="people">{{ p.get("people") or 0 }}</span> ·
     链接 <span data-ms-people="links">{{ p.get("links") or 0 }}</span>
-    · 状态：<span data-ms-people="running">{{ "运行中" if p.get("running") else "空闲" }}</span>
+    · 状态：<span data-ms-people="running">{{ "运行中" if p.get("running") else "空闲" }}</span><br>
+    {% set m = status.metadata or {} %}
+    合集/关键词/评分回填：已完成 {{ m.get("done") or 0 }} · 待回填 {{ m.get("pending") or 0 }} · 合集 {{ m.get("collections") or 0 }} 个 · 人物资料待补 {{ m.get("people_pending") or 0 }}
     {% if p.get("last_run_at") %}· 上轮 {{ p.get("last_run_at")|ts }}{% endif %}
   </p>
   <div class="media-progress" aria-hidden="true"><span class="media-progress-fill" data-ms-people-bar style="width: {{ (100 * (p.get("fetched") or 0) / (p.get("works") or 1)) | round(1) }}%"></span></div>
   <form method="post" action="/media-server/people-backfill" class="inline-form">
-    <button class="btn btn-sm" type="submit">启动演职员回填</button>
+    <button class="btn btn-sm" type="submit">启动回填</button>
   </form>
 </section>
 
@@ -128,7 +232,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">暂无播放记录。</p>
+  {{ empty_state("暂无播放记录", icon="play", small=true) }}
   {% endif %}
 </section>
 
@@ -150,7 +254,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">尚无媒体用户。</p>
+  {{ empty_state("尚无媒体用户", icon="list", small=true) }}
   {% endif %}
   <form method="post" action="/media-server/users" class="form">
     <div class="form-grid">
@@ -175,7 +279,7 @@
     </tbody>
   </table></div>
   {% else %}
-  <p class="muted">暂无 API Key。</p>
+  {{ empty_state("暂无 API Key", icon="list", small=true) }}
   {% endif %}
   <form method="post" action="/media-server/api-keys" class="form">
     <div class="form-grid"><label>新 Key 名称<input name="name" placeholder="如：moviepilot" required></label></div>
@@ -211,7 +315,7 @@
   </div>
   {% endif %}
   {% else %}
-  <p class="muted small">尚无孤儿统计，点「扫描孤儿图片」生成。</p>
+  {{ empty_state("尚无孤儿统计", "点「扫描孤儿图片」生成。", icon="inbox", small=true) }}
   {% endif %}
   <p class="hint">删除为直接删除、不可恢复；删除前自动把清单落盘为 data/media-images-orphan-manifest-*.json 备查。</p>
   <div class="btn-row">
@@ -236,7 +340,7 @@
   {% if not runtime_ready %}
   <div class="flash flash-warn">媒体服务端运行时未就绪，迁移工具不可用（启用并重启 Tesee 后可用）。</div>
   {% endif %}
-  <p class="muted small">从现有 Emby 迁移媒体库与播放状态：先把 Emby 的 <code>config/data/library.db</code> 拷贝到下方路径（或填只读挂载路径），如需迁移海报等图片再一并拷贝 Emby 的 <code>metadata</code> 目录。先「预检」看报告，确认无误再「正式导入」。导入的用户没有密码，导入后请在上方「媒体用户」为其设密码；图片缺失的条目可跑一次媒体库扫描补 TMDB 图。</p>
+  <details class="fold-note"><summary>迁移说明</summary><p class="muted small">从现有 Emby 迁移媒体库与播放状态：先把 Emby 的 <code>config/data/library.db</code> 拷贝到下方路径（或填只读挂载路径），如需迁移海报等图片再一并拷贝 Emby 的 <code>metadata</code> 目录。先「预检」看报告，确认无误再「正式导入」。导入的用户没有密码，导入后请在上方「媒体用户」为其设密码；图片缺失的条目可跑一次媒体库扫描补 TMDB 图。</p></details>
   <form method="post" action="/settings/media-server/import/dry-run" class="form" id="ms-import-form">
     <div class="form-grid">
       <label>Emby library.db 路径
@@ -355,9 +459,17 @@
           if (c) c.textContent = lib.item_count;
           var s = card.querySelector("[data-ms-lib-scan]");
           if (s) s.textContent = (lib.scan_status_label || lib.scan_status) + (lib.scan_pending ? "（已排队补跑）" : "");
+          card.querySelectorAll("[data-scan-btn]").forEach(function (btn) {
+            var action = btn.getAttribute("data-scan-btn");
+            btn.hidden = !(
+              (action === "pause" && lib.scan_status === "running") ||
+              (action === "resume" && lib.scan_status === "paused") ||
+              (action === "retry" && (lib.scan_status === "error" || lib.scan_status === "cancelled")) ||
+              (action === "cancel" && (lib.scan_status === "running" || lib.scan_status === "paused")));
+          });
           var p = card.querySelector("[data-ms-lib-progress]");
           if (p) {
-            if (lib.scan_status === "running" && lib.progress) {
+            if ((lib.scan_status === "running" || lib.scan_status === "paused") && lib.progress) {
               p.textContent = "正在扫描：" + (lib.progress.root || "") + " " + (lib.progress.phase_label || "") +
                 " · 目录 " + (lib.progress.dirs_done || 0) +
                 " · 根 " + (lib.progress.roots_done || 0) + "/" + (lib.progress.roots_total || 0);

@@ -7,14 +7,26 @@
   <h1 class="page-title">{{ library.name }}</h1>
   <a class="btn btn-sm" href="/media">全部媒体库</a>
 </div>
-<p class="muted page-sub"><span class="badge badge-muted">{{ library.lib_type_label }}</span> 共 {{ total }} 个条目{% if library.path %} · <code>{{ library.path }}</code>{% endif %}</p>
+<p class="muted page-sub"><span class="badge badge-muted">{{ library.lib_type_label }}</span> <span id="media-total-text">共 {{ total }} 个条目</span>{% if library.path %} · <code>{{ library.path }}</code>{% endif %}</p>
 
 <form class="media-search" method="get" action="/media/libraries/{{ library.id }}" role="search">
   <label class="sr-only" for="media-search-input">搜索本库条目</label>
   <input id="media-search-input" name="q" type="search" value="{{ q }}" placeholder="搜索本库条目…" autocomplete="off">
+  <input id="media-genre-input" name="genre" type="hidden" value="">
   <button class="btn btn-primary" type="submit">搜索</button>
   {% if q %}<a class="btn" href="/media/libraries/{{ library.id }}">清除</a>{% endif %}
 </form>
+
+<style>
+.media-genre-bar{display:flex;gap:6px;overflow-x:auto;flex-wrap:nowrap;padding:2px 0 10px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.media-genre-bar::-webkit-scrollbar{display:none}
+.media-genre-chip{flex:0 0 auto;border:1px solid var(--border);background:var(--card-2);color:var(--text);border-radius:999px;padding:5px 11px;font-size:13px;line-height:1.35;cursor:pointer;white-space:nowrap}
+.media-genre-chip .media-genre-count{color:var(--muted);font-size:11px;margin-left:4px;font-variant-numeric:tabular-nums}
+.media-genre-chip.is-active{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.media-genre-chip.is-active .media-genre-count{color:var(--on-accent);opacity:.85}
+@media (max-width:860px){.media-genre-chip{padding:4px 10px;font-size:12.5px}}
+</style>
+<div class="media-genre-bar" id="media-genre-bar" role="group" aria-label="按流派筛选" data-library-id="{{ library.id }}" hidden></div>
 
 <div class="card media-section">
   {% if items %}
@@ -40,17 +52,118 @@
   var sentinel = document.getElementById("media-load-sentinel");
   var grid = document.getElementById("media-library-grid");
   var status = document.getElementById("media-load-status");
-  if (!sentinel || !grid || !status || !("IntersectionObserver" in window)) return;
-  document.documentElement.classList.add("js-infinite-scroll");
-  var libraryId = sentinel.dataset.libraryId;
-  var start = parseInt(sentinel.dataset.start, 10) || 0;
-  var limit = parseInt(sentinel.dataset.limit, 10) || 60;
-  var total = parseInt(sentinel.dataset.total, 10) || 0;
-  var q = sentinel.dataset.q || "";
+  var genreBar = document.getElementById("media-genre-bar");
+  var genreInput = document.getElementById("media-genre-input");
+  var totalText = document.getElementById("media-total-text");
+  if (!genreBar) return;
+  if (sentinel && grid && status && ("IntersectionObserver" in window)) {
+    document.documentElement.classList.add("js-infinite-scroll");
+  }
+  var libraryId = (sentinel && sentinel.dataset.libraryId) ||
+    genreBar.dataset.libraryId;
+  var start = sentinel ? (parseInt(sentinel.dataset.start, 10) || 0) : 0;
+  var limit = sentinel ? (parseInt(sentinel.dataset.limit, 10) || 60) : 60;
+  var total = sentinel ? (parseInt(sentinel.dataset.total, 10) || 0) : 0;
+  var searchInput = document.getElementById("media-search-input");
+  var q = sentinel ? (sentinel.dataset.q || "") :
+    (searchInput ? searchInput.value : "");
+  var genre = "";
+  try {
+    genre = new URLSearchParams(window.location.search).get("genre") || "";
+  } catch (e) { genre = ""; }
+  if (genreInput) genreInput.value = genre;
   var loading = false;
-  var done = start >= total;
+  var done = sentinel ? start >= total : true;
+  var resetPending = false;
+  var observer = null;
+
+  function ensureGrid() {
+    if (grid && status && sentinel) return true;
+    var section = document.querySelector(".card.media-section");
+    if (!section) return false;
+    var empty = section.querySelector(".empty-state");
+    if (empty) empty.style.display = "none";
+    grid = document.createElement("div");
+    grid.className = "media-grid";
+    grid.id = "media-library-grid";
+    status = document.createElement("div");
+    status.className = "media-load-status";
+    status.id = "media-load-status";
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    sentinel = document.createElement("div");
+    sentinel.className = "media-load-sentinel";
+    sentinel.id = "media-load-sentinel";
+    section.appendChild(grid);
+    section.appendChild(status);
+    section.appendChild(sentinel);
+    if ("IntersectionObserver" in window) {
+      document.documentElement.classList.add("js-infinite-scroll");
+    }
+    return true;
+  }
+  function markActiveChip() {
+    var chips = genreBar.querySelectorAll(".media-genre-chip");
+    chips.forEach(function (chip) {
+      var active = (chip.dataset.genre || "") === genre;
+      chip.classList.toggle("is-active", active);
+      chip.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+  function applyGenre(name, push) {
+    genre = name || "";
+    if (genreInput) genreInput.value = genre;
+    markActiveChip();
+    if (push && window.history && window.history.replaceState) {
+      var params = new URLSearchParams(window.location.search);
+      if (genre) params.set("genre", genre); else params.delete("genre");
+      params.delete("page");
+      var qs = params.toString();
+      window.history.replaceState(null, "",
+        window.location.pathname + (qs ? "?" + qs : ""));
+    }
+    if (!ensureGrid()) return;
+    var pager = document.querySelector("[data-pager]");
+    if (pager) pager.style.display = "none";
+    if (loading) { resetPending = true; return; }
+    start = 0;
+    total = 0;
+    done = false;
+    grid.innerHTML = "";
+    if (observer && sentinel) observer.observe(sentinel);
+    load();
+  }
+  function renderGenreChips(genres) {
+    if (!genres || !genres.length) return;
+    genreBar.textContent = "";
+    [{ name: "", label: "全部", count: null }].concat(
+      genres.map(function (g) {
+        return { name: g.name, label: g.name, count: g.count };
+      })).forEach(function (entry) {
+      var chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "media-genre-chip";
+      chip.dataset.genre = entry.name;
+      chip.textContent = entry.label;
+      if (entry.count != null) {
+        var count = document.createElement("span");
+        count.className = "media-genre-count";
+        count.textContent = entry.count;
+        chip.appendChild(count);
+      }
+      chip.addEventListener("click", function () {
+        if ((chip.dataset.genre || "") !== genre) {
+          applyGenre(chip.dataset.genre || "", true);
+        }
+      });
+      genreBar.appendChild(chip);
+    });
+    genreBar.hidden = false;
+    markActiveChip();
+  }
 
   function setStatus(text, retry) {
+    if (!status) return;
     status.textContent = "";
     if (text) {
       var span = document.createElement("span");
@@ -136,6 +249,9 @@
     if (item.community_rating != null) {
       metaText += (metaText ? " · " : "") + "★ " + Number(item.community_rating).toFixed(1);
     }
+    if (item.genres && item.genres.length) {
+      metaText += (metaText ? " · " : "") + item.genres[0];
+    }
     meta.textContent = metaText;
     body.appendChild(meta);
     link.appendChild(body);
@@ -143,12 +259,13 @@
     return article;
   }
   function load() {
-    if (loading || done) return;
+    if (loading || done || !ensureGrid()) return;
     loading = true;
     setStatus("正在加载…");
     var url = "/media/api/libraries/" + encodeURIComponent(libraryId) +
       "?start=" + start + "&limit=" + limit + "&sort=sort_name" +
-      (q ? "&search=" + encodeURIComponent(q) : "");
+      (q ? "&search=" + encodeURIComponent(q) : "") +
+      (genre ? "&genre=" + encodeURIComponent(genre) : "");
     fetch(url, { headers: { "Accept": "application/json" }, credentials: "same-origin" })
       .then(function (resp) {
         if (!resp.ok) throw new Error("http " + resp.status);
@@ -156,15 +273,20 @@
       })
       .then(function (data) {
         var items = data.items || [];
-        total = Number(data.total) || total;
+        total = Number(data.total) || 0;
+        if (totalText) {
+          totalText.textContent = "共 " + total + " 个条目" +
+            (genre ? " · 流派：" + genre : "");
+        }
         var frag = document.createDocumentFragment();
         items.forEach(function (item) { frag.appendChild(buildCard(item)); });
         grid.appendChild(frag);
         start += items.length;
         if (!items.length || start >= total) {
           done = true;
-          observer.disconnect();
-          setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
+          if (observer) observer.disconnect();
+          setStatus(total > 0 ? "已加载全部 " + total + " 个条目" :
+            (genre ? "没有「" + genre + "」流派的条目" : ""));
         } else {
           setStatus(progressText());
           // 追加后哨兵仍在预取距离内时链式续载（IO 未必再触发）
@@ -179,17 +301,38 @@
       .catch(function () {
         setStatus("加载失败", true);
       })
-      .finally(function () { loading = false; });
+      .finally(function () {
+        loading = false;
+        if (resetPending) {
+          resetPending = false;
+          applyGenre(genre, false);
+        }
+      });
   }
-  var observer = new IntersectionObserver(function (entries) {
-    if (entries.some(function (e) { return e.isIntersecting; })) load();
-  }, { rootMargin: "1200px 0px" });
-  if (done) {
-    setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
-  } else {
-    setStatus(progressText());
-    observer.observe(sentinel);
+  if ("IntersectionObserver" in window) {
+    observer = new IntersectionObserver(function (entries) {
+      if (entries.some(function (e) { return e.isIntersecting; })) load();
+    }, { rootMargin: "1200px 0px" });
   }
+  if (genre) {
+    // URL 带流派：服务端首屏未过滤，立即按流派重载第一页
+    applyGenre(genre, false);
+  } else if (sentinel && grid && status) {
+    if (done) {
+      setStatus(total > 0 ? "已加载全部 " + total + " 个条目" : "");
+    } else {
+      setStatus(progressText());
+      if (observer) observer.observe(sentinel);
+    }
+  }
+  fetch("/media/api/libraries/" + encodeURIComponent(libraryId) + "/genres",
+    { headers: { "Accept": "application/json" }, credentials: "same-origin" })
+    .then(function (resp) {
+      if (!resp.ok) throw new Error("http " + resp.status);
+      return resp.json();
+    })
+    .then(function (data) { renderGenreChips(data.genres || []); })
+    .catch(function () { /* 流派条加载失败不影响列表本身 */ });
 })();
 </script>
 {% endblock %}

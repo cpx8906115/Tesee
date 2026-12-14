@@ -15,6 +15,9 @@
         <p class="media-detail-meta">
           <span class="badge badge-info">人物</span>
           <span>参演作品 {{ items|length }} 部</span>
+          {% if person.person_department %}<span>{{ person.person_department }}</span>{% endif %}
+          {% if person.person_birthday %}<span>{{ person.person_birthday }}{% if person.person_deathday %} – {{ person.person_deathday }}{% endif %}</span>{% endif %}
+          {% if person.person_place_of_birth %}<span>{{ person.person_place_of_birth }}</span>{% endif %}
         </p>
         {% if person.overview %}<p class="media-overview">{{ person.overview }}</p>{% endif %}
         <div class="btn-row">
@@ -31,7 +34,7 @@
       {% for item in items %}{{ media_card(item) }}{% endfor %}
     </div>
     {% else %}
-    {{ empty_state("暂无参演作品", "演职员回填完成后，参演作品会显示在这里。", icon="list", small=true) }}
+    {{ empty_state("暂无参演作品", icon="list", small=true) }}
     {% endif %}
   </section>
 </div>

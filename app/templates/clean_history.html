@@ -49,10 +49,9 @@
     </table>
   </div>
   {% else %}
-  {{ empty_state("暂无运行记录", "点击「预演」或「执行」后，每次清理结果都会记录在这里。", icon="clock", small=true) }}
+  {{ empty_state("暂无运行记录", icon="clock", small=true) }}
   {% endif %}
   <div class="btn-row">
-    <a class="btn" href="/clean">返回清理任务</a>
     <a class="btn" href="/clean/{{ task.id }}/edit">编辑任务</a>
   </div>
 </div>

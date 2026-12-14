@@ -27,7 +27,7 @@
     <div class="btn-row">
       <button class="btn" type="submit">筛选</button>
       <label class="check"><input type="checkbox" name="slow" value="1" {% if slow or category == "system" %}checked{% endif %}> 显示慢请求（{{ slow_total }} 条）</label>
-      <span class="muted">共 {{ total }} 条{% if not slow and category != "system" and slow_total %}（慢请求已隐藏）{% endif %}</span>
+      {% if not slow and category != "system" and slow_total %}<span class="muted">（慢请求已隐藏）</span>{% endif %}
     </div>
   </form>
   {% if app_total %}
@@ -52,7 +52,7 @@
   {% set pager_base = "/logs" %}
   {% include "_pager.html" %}
   {% else %}
-  {{ empty_state("暂无日志", "各子系统的日志与记录会聚合显示在这里。", icon="list", small=true) }}
+  {{ empty_state("暂无日志", icon="list", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

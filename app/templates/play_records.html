@@ -4,7 +4,6 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">播放记录</h1>
-  <span class="muted">{% if total is not none %}共 {{ total }} 条 · {% endif %}第 {{ page }} / {{ total_pages }} 页</span>
   {% if records %}
   <form method="post" action="/playback/records/clear" onsubmit="return confirm('确定清空{% if result %}当前筛选的{% endif %}全部播放记录吗？只删记录，不影响播放进度。')">
     {% if result %}<input type="hidden" name="result" value="{{ result }}">{% endif %}
@@ -51,7 +50,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无播放记录", "播放 STRM 后，这里会显示每次播放的直链结果。", icon="play") }}
+  {{ empty_state("暂无播放记录", icon="play") }}
   {% endif %}
   {% set pager_base = "/playback/records" %}{% set pager_query = ("result=" ~ result) if result else "" %}
   {% include "_pager.html" %}

@@ -43,7 +43,7 @@
     </table>
   </div>
   {% else %}
-  {{ empty_state("缺字幕清单为空", "先点「扫描缺字幕」从 Emby 生成清单。", icon="list", small=true) }}
+  {{ empty_state("缺字幕清单为空", icon="list", small=true) }}
   {% endif %}
 </div>
 
@@ -69,7 +69,7 @@
     </table>
   </div>
   {% else %}
-  {{ empty_state("暂无补全记录", "字幕补全执行后，结果会记录在这里。", icon="clock", small=true) }}
+  {{ empty_state("暂无补全记录", icon="clock", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

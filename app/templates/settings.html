@@ -11,7 +11,6 @@
 .settings-section{scroll-margin-top:76px}
 .settings-section>h2{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .settings-group{scroll-margin-top:76px;margin:0 0 8px}
-.settings-group-title{font-size:15px;margin:22px 2px 10px;padding:0 2px;color:var(--muted);letter-spacing:.04em}
 .settings-advanced{margin:14px 0;border:1px dashed var(--border);border-radius:10px;padding:10px 14px}
 .settings-advanced>summary{cursor:pointer;font-weight:600;color:var(--muted);padding:2px 0}
 .settings-advanced[open]>summary{margin-bottom:8px}
@@ -27,7 +26,8 @@
     <button class="btn btn-sm" type="button" id="settings-search-next" hidden>定位下一项</button>
     <span class="muted small" id="settings-search-count" role="status"></span>
   </div>
-  <p class="muted" id="settings-search-empty" hidden>没有匹配的设置项，换个关键词试试。</p>
+  <p class="empty-state empty-state-sm" id="settings-search-empty" hidden><span class="empty-state-title">没有匹配的设置项</span><span class="empty-state-text">换个关键词试试。</span></p>
+  {% if completeness.pending %}
   <div class="completeness">
     <div class="completeness-head">
       <strong>配置完成度 {{ completeness.done_count }}/{{ completeness.total }}（{{ completeness.percent }}%）</strong>
@@ -45,10 +45,9 @@
         <span class="muted small">{{ item.hint }}</span></li>
       {% endfor %}
     </ul>
-    {% else %}
-    <p class="muted small">所有配置项均已完成，系统就绪。</p>
     {% endif %}
   </div>
+  {% endif %}
 </div>
 
 <nav class="settings-anchor-bar" aria-label="设置分组导航">
@@ -60,37 +59,32 @@
 </nav>
 
 <div class="settings-group" id="group-common">
-  <h2 class="settings-group-title">常用</h2>
   {% include "settings_pan.html" %}
   {% include "settings_media_server.html" %}
 </div>
 
 <div class="settings-group" id="group-notify">
-  <h2 class="settings-group-title">通知</h2>
   {% include "settings_notify.html" %}
 </div>
 
 <div class="settings-group" id="group-media">
-  <h2 class="settings-group-title">媒体服务端</h2>
   {% include "settings_media.html" %}
   {% include "settings_playback.html" %}
 </div>
 
 <div class="settings-group" id="group-transfer">
-  <h2 class="settings-group-title">网盘与转存</h2>
   {% include "settings_archive_trigger.html" %}
   {% include "settings_staging.html" %}
   {% include "settings_downloader.html" %}
 </div>
 
 <div class="settings-group" id="group-system">
-  <h2 class="settings-group-title">系统与维护</h2>
   {% include "settings_security.html" %}
   {% include "settings_license.html" %}
   {% include "settings_system.html" %}
 </div>
 
-<script src="/static/settings.js?v=20261212-4"></script>
+<script src="/static/settings.js?v=20261214-3"></script>
 <script>
 (function () {
   "use strict";

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
 {% block title %}缺集扫描 · Tesee{% endblock %}
 {% block content %}
 <div class="page-head">
@@ -55,7 +56,7 @@
     </table>
   </div>
   {% else %}
-  <p class="muted">没有缺集的剧集。</p>
+  {{ empty_state("没有缺集的剧集", icon="check", small=true) }}
   {% endif %}
   {% else %}
   <p class="muted">尚未扫描。点「重新扫描」扫一遍 Emby 剧集库（预期集数优先取 TMDB，无 TMDB 数据时按已入库最大集号算缺口）。</p>

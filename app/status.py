@@ -43,6 +43,8 @@ STATUS_CACHE_TTL = 10.0
 
 _status_clock: Callable[[], float] = time.monotonic
 _status_store: dict[Any, tuple[float, dict[str, Any]]] = {}
+_status_stale_store: dict[Any, dict[str, Any]] = {}
+_status_refreshing: set[Any] = set()
 _status_store_lock = threading.Lock()
 # 按事件循环分开存放防击穿锁：同一进程多轮 TestClient/测试会换 loop，
 # 跨 loop 复用已绑定 loop 的 Lock 会报错。
@@ -58,6 +60,7 @@ def set_status_clock(clock: Callable[[], float] | None) -> None:
 def clear_status_cache() -> None:
     with _status_store_lock:
         _status_store.clear()
+        _status_stale_store.clear()
 
 
 def _status_cache_get(key: Any) -> dict[str, Any] | None:
@@ -82,6 +85,7 @@ def _status_cache_put(key: Any, payload: dict[str, Any]) -> None:
             if len(_status_store) >= 128:
                 _status_store.clear()
         _status_store[key] = (_status_clock() + STATUS_CACHE_TTL, copy.deepcopy(payload))
+        _status_stale_store[key] = copy.deepcopy(payload)
 
 
 def _get_status_async_lock() -> asyncio.Lock:
@@ -276,32 +280,6 @@ def _archive_status(db: Any, watcher_enabled: bool) -> dict[str, Any]:
     }
 
 
-def _sync_status(db: Any) -> dict[str, Any]:
-    running = _count(
-        db, "SELECT COUNT(*) AS c FROM sync_runs WHERE status='running'")
-    last = None
-    try:
-        last = db.query_one("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1")
-    except Exception:
-        last = None
-    last_status = str((last or {}).get("status") or "")
-    if running > 0:
-        level = "running"
-    elif last_status in ("failed", "error"):
-        level = "warn"
-    else:
-        level = "ok"
-    return {
-        "level": level,
-        "tasks_total": _count(db, "SELECT COUNT(*) AS c FROM sync_tasks"),
-        "tasks_enabled": _count(
-            db, "SELECT COUNT(*) AS c FROM sync_tasks WHERE enabled=1"),
-        "running": running,
-        "last_status": last_status,
-        "last_finished_at": str((last or {}).get("finished_at") or ""),
-    }
-
-
 def _rapid_status(db: Any, accounts: dict[str, dict[str, Any]]) -> dict[str, Any]:
     running = _count(
         db, "SELECT COUNT(*) AS c FROM rapid_runs WHERE status='running'")
@@ -431,7 +409,6 @@ def build_status(db: Any, settings: Any, *, watcher_enabled: bool = False,
     """聚合全局状态（纯本地查询，无外部请求）。"""
     accounts = drive_account_statuses(settings)
     archive = _archive_status(db, watcher_enabled)
-    sync = _sync_status(db)
     rapid = _rapid_status(db, accounts)
     tesee = _tesee_status(db, settings, tesee_runtime,
                           background_started=background_started)
@@ -446,7 +423,7 @@ def build_status(db: Any, settings: Any, *, watcher_enabled: bool = False,
     pending["total"] = sum(int(v) for v in pending.values())
     pending["level"] = "warn" if pending["total"] > 0 else "ok"
     overall = _worst_level([
-        archive["level"], sync["level"], rapid["level"],
+        archive["level"], rapid["level"],
         tesee["level"], playback["level"], drives["level"], pending["level"],
     ])
     return {
@@ -454,7 +431,6 @@ def build_status(db: Any, settings: Any, *, watcher_enabled: bool = False,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "level": overall,
         "archive": archive,
-        "sync": sync,
         "rapid": rapid,
         "tesee": tesee,
         "playback": playback,
@@ -499,6 +475,8 @@ def warm_status_cache(state: Any,
     """
     try:
         _build_status_for_state(state, 10)
+        # 不填 fresh/stale：只暖底层查询缓存，首屏 ui_status 冷建
+        # 当前值，之后过期走 SWR，避免启动后状态变化被旧值遮住。
         return True
     except Exception:
         logger.exception("状态缓存预热失败（不影响服务）")
@@ -516,10 +494,44 @@ def ui_status_context(request: Request) -> dict[str, Any] | None:
         state = request.app.state
         key = _status_cache_key(state, 10)
         payload = _status_cache_get(key)
-        if payload is None:
-            payload = _build_status_for_state(state, 10)
-            _status_cache_put(key, payload)
-        return payload
+        if payload is not None:
+            return payload
+        # SWR：有旧值先回旧值、后台单飞重建；冷启动无旧值时
+        # 同步建一次（避免首屏状态点/徽标空白），之后走 SWR。
+        with _status_store_lock:
+            stale = copy.deepcopy(_status_stale_store.get(key))
+            refreshing = key in _status_refreshing
+            if stale is None and not refreshing:
+                _status_refreshing.add(key)
+                refreshing = True
+                cold = True
+            else:
+                cold = False
+                if not refreshing:
+                    _status_refreshing.add(key)
+        if cold:
+            try:
+                payload = _build_status_for_state(state, 10)
+                _status_cache_put(key, payload)
+                return payload
+            finally:
+                with _status_store_lock:
+                    _status_refreshing.discard(key)
+        if not refreshing:
+            def _refresh() -> None:
+                try:
+                    _status_cache_put(
+                        key, _build_status_for_state(state, 10))
+                except Exception:
+                    logger.exception("ui_status 后台刷新失败")
+                finally:
+                    with _status_store_lock:
+                        _status_refreshing.discard(key)
+
+            threading.Thread(
+                target=_refresh, name="ui-status-refresh",
+                daemon=True).start()
+        return stale
     except Exception:
         logger.exception("首屏状态聚合失败（页面回落占位，轮询补齐）")
         return None

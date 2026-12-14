@@ -37,7 +37,7 @@
 
 <div class="card">
   <h2 class="card-title">修正识别信息</h2>
-  <p class="muted">按任务现有命名规则重算目标路径。执行时媒体文件与 STRM 会一起移动，STRM 内容同步改为新目标路径；目标已存在时不会覆盖。</p>
+  <details class="fold-note"><summary>重命名说明</summary><p class="muted">按任务现有命名规则重算目标路径。执行时媒体文件与 STRM 会一起移动，STRM 内容同步改为新目标路径；目标已存在时不会覆盖。</p></details>
   <form method="post" action="/history/{{ hist.id }}/rename" class="form">
     <div class="form-grid">
       <label for="rename-title">标题<input id="rename-title" name="title" value="{{ form.title }}" required></label>

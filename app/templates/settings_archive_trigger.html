@@ -1,3 +1,4 @@
+{% from "_empty_state.html" import empty_state %}
 <section class="card settings-section" id="archive-trigger" data-search="归档触发 轮询 interval 手动触发">
   <h2>归档触发（轮询）</h2>
 
@@ -36,6 +37,6 @@
   </div>
   <p class="muted small">间隔 0=关闭轮询（仍可手动触发）。任务的其他设置（监控目录、演练开关等）在「归档任务」页编辑。</p>
   {% else %}
-  <p class="muted">尚无归档任务。先在「归档任务」页创建任务。</p>
+  {{ empty_state("尚无归档任务", "先在「归档任务」页创建任务。", icon="list", small=true) }}
   {% endif %}
 </section>

@@ -1,6 +1,6 @@
+{% from "_empty_state.html" import empty_state %}
 <section class="card settings-section" id="pt-sites" data-search="PT 站点 NexusPHP 种子 搜索 订阅 pt cookie">
   <h2>PT 站点</h2>
-  <p class="muted">站点 Cookie 加密存储，页面不回显明文；从浏览器复制站点 Cookie 粘贴即可（需含登录字段）。</p>
 
   <form method="post" action="/settings/pt/save" class="form">
     <div class="form-grid">
@@ -12,13 +12,10 @@
       <label data-search="pt_savepath_tv 剧集保存路径">剧集保存路径（qB 侧）<input name="pt_savepath_tv" value="{{ pt_savepath_tv }}" placeholder="/downloads/tv"></label>
       <label data-search="pt_savepath_movie 电影保存路径">电影保存路径（qB 侧）<input name="pt_savepath_movie" value="{{ pt_savepath_movie }}" placeholder="/downloads/movies"></label>
       <label class="check" data-search="pt_checkin_enabled PT 每日签到"><input type="checkbox" name="pt_checkin_enabled" value="1" {% if pt_checkin_enabled %}checked{% endif %}> 每日自动签到</label>
-      <label data-search="pt_checkin_time PT 签到时间">PT 签到时间<input value="{{ pt_checkin_time }}" readonly></label>
     </div>
-    <p class="hint">PT 签到时间在<a href="/tesee/checkins#pt-checkin-time">签到页</a>修改（此处只读回显）。</p>
     <div class="btn-row">
       <button class="btn btn-primary" type="submit">保存 PT 设置</button>
-      <a class="btn btn-sm" href="/pt/search">站点搜索</a>
-      <a class="btn btn-sm" href="/pt/subs">PT 订阅</a>
+      <a class="btn btn-sm" href="/tesee/checkins#pt-checkin-time">PT 签到时间</a>
     </div>
   </form>
   <form method="post" action="/settings/pt/checkin/run">
@@ -92,7 +89,7 @@
     {% endfor %}
   </div>
   {% else %}
-  <p class="muted">尚无 PT 站点，在下方添加。</p>
+  {{ empty_state("尚无 PT 站点", "在下方添加。", icon="list", small=true) }}
   {% endif %}
 
   <details class="settings-advanced" {% if not pt_sites %}open{% endif %}>
@@ -113,5 +110,4 @@
       </div>
     </form>
   </details>
-  <p class="hint">品类 id 为站点 torrents.php 的 cat 参数（不同站点不同，留空=全部品类，靠标题匹配过滤）。下载完成归档需开启<a href="/settings#downloader">设置下载器分组</a>的「下载完成自动归档」。</p>
 </section>

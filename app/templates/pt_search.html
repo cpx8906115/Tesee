@@ -1,6 +1,110 @@
 {% extends "base.html" %}
 {% from "_empty_state.html" import empty_state %}
-{% block title %}PT 搜索 · Tesee{% endblock %}
+{% block title %}PT 搜索 · Tesee
+{% if streaming %}
+<script>
+(function () {
+  "use strict";
+  var statusEl = document.getElementById("pt-stream-status");
+  var listEl = document.getElementById("pt-stream-results");
+  var errEl = document.getElementById("pt-stream-errors");
+  var countEl = document.getElementById("pt-result-count");
+  var emptyEl = document.getElementById("pt-stream-empty");
+  var all = [], doneSites = 0, totalSites = {{ stream_sites | length }};
+  var keyword = {{ keyword | tojson }}, mediaType = {{ media_type | tojson }};
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function render() {
+    // 免费优先、其次做种数：每站到达后整体重排，与服务端排序口径一致
+    all.sort(function (a, b) {
+      return (b.free ? 1 : 0) - (a.free ? 1 : 0) || (b.seeders || 0) - (a.seeders || 0);
+    });
+    countEl.textContent = all.length ? "（" + all.length + "）" : "";
+    listEl.textContent = "";
+    all.forEach(function (t) {
+      var item = el("article", "dl-item"), main = el("div", "dl-item-main");
+      var name = el("div", "dl-item-name", t.title || "");
+      if (t.free) name.appendChild(el("span", "badge badge-ok", " 免费"));
+      else if (t.promo) name.appendChild(el("span", "badge badge-warn", " " + t.promo));
+      if (t.downloaded) name.appendChild(el("span", "badge badge-muted", " 已下载"));
+      main.appendChild(name);
+      if (t.subtitle) main.appendChild(el("div", "dl-item-path muted small", t.subtitle));
+      var meta = el("div", "dl-meta");
+      meta.appendChild(el("span", "", t.site_name || ""));
+      meta.appendChild(el("span", "", t.size_text || "—"));
+      meta.appendChild(el("span", "", "做种 " + (t.seeders || 0) + " · 下载 " +
+        (t.leechers || 0) + " · 完成 " + (t.completed || 0)));
+      if (t.added_at) meta.appendChild(el("span", "", String(t.added_at)));
+      if (t.detail_url && /^https?:\/\//.test(t.detail_url)) {
+        var a = el("a", "", "详情");
+        a.href = t.detail_url; a.target = "_blank"; a.rel = "noopener";
+        meta.appendChild(a);
+      }
+      main.appendChild(meta);
+      item.appendChild(main);
+      var actions = el("div", "dl-actions"), form = el("form");
+      form.method = "post"; form.action = "/pt/search/download";
+      [["site_id", t.site_id], ["torrent_id", t.id], ["title", t.title || ""],
+       ["media_type", mediaType], ["q", keyword]].forEach(function (pair) {
+        var input = el("input"); input.type = "hidden";
+        input.name = pair[0]; input.value = pair[1] == null ? "" : pair[1];
+        form.appendChild(input);
+      });
+      var btn = el("button", "btn btn-sm btn-primary", "下载");
+      btn.type = "submit"; form.appendChild(btn);
+      actions.appendChild(form); item.appendChild(actions);
+      listEl.appendChild(item);
+    });
+  }
+  function onEvent(ev) {
+    if (ev.type === "site") {
+      doneSites += 1;
+      if (ev.error) errEl.appendChild(el("p", "hint", "⚠️ " + ev.error));
+      (ev.results || []).forEach(function (t) { all.push(t); });
+      render();
+      statusEl.textContent = doneSites < totalSites
+        ? "已返回 " + doneSites + "/" + totalSites + " 站，其余站点搜索中…"
+        : "";
+    } else if (ev.type === "done") {
+      statusEl.textContent = "";
+      if (!all.length) {
+        emptyEl.hidden = false;
+        emptyEl.querySelector(".empty-state-title").textContent =
+          errEl.children.length ? "搜索未返回结果" : "没有搜到结果";
+      }
+    }
+  }
+  var url = "/pt/search/stream?q=" + encodeURIComponent(keyword) +
+    "&media_type=" + encodeURIComponent(mediaType) + "&site_id={{ site_id }}";
+  fetch(url).then(function (resp) {
+    if (!resp.ok || !resp.body) throw new Error("stream unavailable");
+    var reader = resp.body.getReader(), decoder = new TextDecoder(), buf = "";
+    function pump() {
+      return reader.read().then(function (chunk) {
+        if (chunk.done) {
+          if (buf.trim()) onEvent(JSON.parse(buf));
+          return;
+        }
+        buf += decoder.decode(chunk.value, { stream: true });
+        var lines = buf.split("\n"); buf = lines.pop();
+        lines.forEach(function (line) { if (line.trim()) onEvent(JSON.parse(line)); });
+        return pump();
+      });
+    }
+    return pump();
+  }).catch(function () {
+    // 流式不可用（老浏览器/代理缓冲）：回退整页同步搜索
+    window.location.replace("/pt/search?q=" + encodeURIComponent(keyword) +
+      "&media_type=" + encodeURIComponent(mediaType) + "&site_id={{ site_id }}&sync=1");
+  });
+})();
+</script>
+{% endif %}
+{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">PT 搜索</h1>
@@ -36,7 +140,14 @@
 </div>
 
 <div class="card">
-  <h2>结果{% if results %}（{{ results | length }}）{% endif %}</h2>
+  <h2>结果<span id="pt-result-count">{% if results %}（{{ results | length }}）{% endif %}</span></h2>
+  {% if streaming %}
+  <p class="hint" id="pt-stream-status" role="status">正在搜索 {{ stream_sites | join("、") }}，先返回的站点结果先显示…</p>
+  <div id="pt-stream-errors"></div>
+  <div class="dl-list" id="pt-stream-results"></div>
+  <div id="pt-stream-empty" hidden>{{ empty_state("没有搜到结果", icon="inbox", small=true) }}</div>
+  <noscript><p class="hint"><a href="/pt/search?q={{ keyword | urlencode }}&media_type={{ media_type }}&site_id={{ site_id }}&sync=1">无脚本模式：整页搜索</a></p></noscript>
+  {% endif %}
   {% if results %}
   <div class="dl-list">
     {% for t in results %}
@@ -65,14 +176,119 @@
     </article>
     {% endfor %}
   </div>
+  {% elif streaming %}
   {% elif keyword and errors %}
-  {{ empty_state("搜索未返回结果", "上方站点报错时不会有结果：检查站点 Cookie 是否有效，或稍后重试；也可点「订阅此标题」等自动轮询。", icon="inbox", small=true) }}
+  {{ empty_state("搜索未返回结果", icon="inbox", small=true) }}
   {% elif keyword %}
-  {{ empty_state("没有搜到结果", "换个关键词（英文名/别名）再试，或点「订阅此标题」等自动轮询命中。", icon="inbox", small=true) }}
+  {{ empty_state("没有搜到结果", icon="inbox", small=true) }}
   {% elif not sites %}
-  {{ empty_state("尚无可用 PT 站点", "先到上方「站点设置」添加并启用站点，再回来搜索。", icon="inbox", small=true) }}
+  {{ empty_state("尚无可用 PT 站点", icon="inbox", small=true) }}
   {% else %}
-  {{ empty_state("输入关键词开始搜索", "在上方填写片名后点「搜索」，结果会按免费优先、做种数排序显示在这里。", icon="inbox", small=true) }}
+  {{ empty_state("输入关键词开始搜索", icon="inbox", small=true) }}
   {% endif %}
 </div>
+
+{% if streaming %}
+<script>
+(function () {
+  "use strict";
+  var statusEl = document.getElementById("pt-stream-status");
+  var listEl = document.getElementById("pt-stream-results");
+  var errEl = document.getElementById("pt-stream-errors");
+  var countEl = document.getElementById("pt-result-count");
+  var emptyEl = document.getElementById("pt-stream-empty");
+  var all = [], doneSites = 0, totalSites = {{ stream_sites | length }};
+  var keyword = {{ keyword | tojson }}, mediaType = {{ media_type | tojson }};
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function render() {
+    // 免费优先、其次做种数：每站到达后整体重排，与服务端排序口径一致
+    all.sort(function (a, b) {
+      return (b.free ? 1 : 0) - (a.free ? 1 : 0) || (b.seeders || 0) - (a.seeders || 0);
+    });
+    countEl.textContent = all.length ? "（" + all.length + "）" : "";
+    listEl.textContent = "";
+    all.forEach(function (t) {
+      var item = el("article", "dl-item"), main = el("div", "dl-item-main");
+      var name = el("div", "dl-item-name", t.title || "");
+      if (t.free) name.appendChild(el("span", "badge badge-ok", " 免费"));
+      else if (t.promo) name.appendChild(el("span", "badge badge-warn", " " + t.promo));
+      if (t.downloaded) name.appendChild(el("span", "badge badge-muted", " 已下载"));
+      main.appendChild(name);
+      if (t.subtitle) main.appendChild(el("div", "dl-item-path muted small", t.subtitle));
+      var meta = el("div", "dl-meta");
+      meta.appendChild(el("span", "", t.site_name || ""));
+      meta.appendChild(el("span", "", t.size_text || "—"));
+      meta.appendChild(el("span", "", "做种 " + (t.seeders || 0) + " · 下载 " +
+        (t.leechers || 0) + " · 完成 " + (t.completed || 0)));
+      if (t.added_at) meta.appendChild(el("span", "", String(t.added_at)));
+      if (t.detail_url && /^https?:\/\//.test(t.detail_url)) {
+        var a = el("a", "", "详情");
+        a.href = t.detail_url; a.target = "_blank"; a.rel = "noopener";
+        meta.appendChild(a);
+      }
+      main.appendChild(meta);
+      item.appendChild(main);
+      var actions = el("div", "dl-actions"), form = el("form");
+      form.method = "post"; form.action = "/pt/search/download";
+      [["site_id", t.site_id], ["torrent_id", t.id], ["title", t.title || ""],
+       ["media_type", mediaType], ["q", keyword]].forEach(function (pair) {
+        var input = el("input"); input.type = "hidden";
+        input.name = pair[0]; input.value = pair[1] == null ? "" : pair[1];
+        form.appendChild(input);
+      });
+      var btn = el("button", "btn btn-sm btn-primary", "下载");
+      btn.type = "submit"; form.appendChild(btn);
+      actions.appendChild(form); item.appendChild(actions);
+      listEl.appendChild(item);
+    });
+  }
+  function onEvent(ev) {
+    if (ev.type === "site") {
+      doneSites += 1;
+      if (ev.error) errEl.appendChild(el("p", "hint", "⚠️ " + ev.error));
+      (ev.results || []).forEach(function (t) { all.push(t); });
+      render();
+      statusEl.textContent = doneSites < totalSites
+        ? "已返回 " + doneSites + "/" + totalSites + " 站，其余站点搜索中…"
+        : "";
+    } else if (ev.type === "done") {
+      statusEl.textContent = "";
+      if (!all.length) {
+        emptyEl.hidden = false;
+        emptyEl.querySelector(".empty-state-title").textContent =
+          errEl.children.length ? "搜索未返回结果" : "没有搜到结果";
+      }
+    }
+  }
+  var url = "/pt/search/stream?q=" + encodeURIComponent(keyword) +
+    "&media_type=" + encodeURIComponent(mediaType) + "&site_id={{ site_id }}";
+  fetch(url).then(function (resp) {
+    if (!resp.ok || !resp.body) throw new Error("stream unavailable");
+    var reader = resp.body.getReader(), decoder = new TextDecoder(), buf = "";
+    function pump() {
+      return reader.read().then(function (chunk) {
+        if (chunk.done) {
+          if (buf.trim()) onEvent(JSON.parse(buf));
+          return;
+        }
+        buf += decoder.decode(chunk.value, { stream: true });
+        var lines = buf.split("\n"); buf = lines.pop();
+        lines.forEach(function (line) { if (line.trim()) onEvent(JSON.parse(line)); });
+        return pump();
+      });
+    }
+    return pump();
+  }).catch(function () {
+    // 流式不可用（老浏览器/代理缓冲）：回退整页同步搜索
+    window.location.replace("/pt/search?q=" + encodeURIComponent(keyword) +
+      "&media_type=" + encodeURIComponent(mediaType) + "&site_id={{ site_id }}&sync=1");
+  });
+})();
+</script>
+{% endif %}
 {% endblock %}

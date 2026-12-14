@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "_empty_state.html" import empty_state %}
+{% block title %}合集 · Tesee{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1 class="page-title">合集</h1>
+  <a class="btn btn-sm" href="/media">媒体库首页</a>
+</div>
+{% if collections %}
+<div class="media-grid">
+  {% for item in collections %}
+  <article class="media-card" data-media-card>
+    <a class="media-card-link" href="/media/collections/{{ item.id }}" aria-label="{{ item.title }}">
+      <span class="media-poster-wrap">
+        <span class="media-poster-fallback" aria-hidden="true">{{ item.title[:1] }}</span>
+        <img class="media-poster" src="{{ item.poster_url }}?w=342" alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
+      </span>
+      <span class="media-card-body">
+        <span class="media-card-title">{{ item.title }}</span>
+        <span class="media-card-meta">{% if item.member_count %}{{ item.member_count }} 部{% endif %}</span>
+      </span>
+    </a>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card">
+  {{ empty_state("暂无合集", icon="film") }}
+</div>
+{% endif %}
+{% endblock %}

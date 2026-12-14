@@ -8,12 +8,12 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tesee">
-<link rel="manifest" href="/static/manifest.webmanifest">
-<link rel="apple-touch-icon" href="/static/icon-180.png">
-<link rel="icon" type="image/png" href="/static/icon-180.png">
+<link rel="manifest" href="/static/manifest.webmanifest?v=20261214-3">
+<link rel="apple-touch-icon" href="/static/icon-180.png?v=20261214-3">
+<link rel="icon" type="image/png" href="/static/icon-180.png?v=20261214-3">
 <title>{% block title %}Tesee{% endblock %}</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}document.documentElement.classList.add("js","skeleton-pending");if(window.localStorage&&localStorage.getItem("tesee-sidebar-collapsed")==="1"){document.documentElement.classList.add("sidebar-collapsed");}}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261212-4">
+<link rel="stylesheet" href="/static/app.css?v=20261214-3">
 </head>
 <body>
 {% set st = ui_status if ui_status is defined and ui_status else {} %}
@@ -39,7 +39,6 @@
   ("/recognize", "归档", "识别测试"),
   ("/mp/subtitles", "归档", "字幕补全"),
   ("/mp/downloads", "归档", "下载"),
-  ("/sync", "工具", "STRM 同步"),
   ("/mp/library-scan", "订阅", "缺集扫描"),
   ("/tesee/subs/settings", "订阅", "追更设置"),
   ("/tesee/subs", "追更", "订阅"),
@@ -52,15 +51,10 @@
   ("/tesee/unlocks", "记录", "解锁记录"),
   ("/logs", "工具", "全局日志"),
   ("/tesee/checkins", "追更", "签到"),
-  ("/tesee/accounts", "设置", "网盘账号"),
-  ("/tesee/settings", "订阅", "追更设置"),
   ("/playback/records", "播放", "播放记录"),
   ("/playback/cache", "播放", "直链缓存"),
-  ("/playback/settings", "设置", "播放"),
   ("/mp/discover", "概览", "发现"),
   ("/mp/assistant", "工具", "助手"),
-  ("/mp/settings", "设置", "媒体服务"),
-  ("/accounts", "设置", "网盘账号"),
   ("/media/libraries", "概览", "媒体库"),
   ("/media-server", "播放", "媒体服务端"),
   ("/media/items", "概览", "条目详情"),
@@ -77,13 +71,12 @@
 <div class="layout">
   <aside class="sidebar" id="sidebar" aria-label="主导航">
     <div class="sidebar-head">
-      <a class="brand" href="/" aria-label="Tesee 仪表盘"><img src="/static/icon-180.png" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">see</span></span></a>
+      <a class="brand" href="/" aria-label="Tesee 仪表盘"><img src="/static/icon-180.png?v=20261214-3" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">see</span></span></a>
       <button class="icon-btn collapse-btn" id="sidebar-collapse" type="button" aria-pressed="false" title="折叠/展开侧边栏" aria-label="折叠或展开侧边栏">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
       </button>
     </div>
     <div class="drawer-status" aria-label="状态概览">
-      <div class="drawer-status-row"><span>积分资源站积分</span><strong data-status-bind="tesee.points.value" data-status-fallback="—">{{ (st.get("tesee") or {}).get("points", {}).get("value") if st and (st.get("tesee") or {}).get("points", {}).get("value") is not none else "—" }}</strong></div>
       <div class="drawer-status-row"><span>今日播放</span><strong><span data-status-bind="playback.today_total">{{ (st.get("playback") or {}).get("today_total", 0) }}</span> · 命中率 <span data-status-bind="playback.hit_rate_display">{{ (st.get("playback") or {}).get("hit_rate_display") or "—" }}</span></strong></div>
       <div class="drawer-status-row"><span>待处理</span><strong data-status-bind="pending.total">{{ (st.get("pending") or {}).get("total", 0) }}</strong></div>
       <div class="drawer-status-drives">
@@ -128,7 +121,6 @@
       <div class="nav-group-block" data-nav-group="tools">
       <button type="button" class="nav-group nav-group-toggle" data-nav-toggle="tools" aria-expanded="true" aria-controls="nav-items-tools"><span class="nav-group-label">工具</span>{{ dot("rapid", "115 秒传") }}<span class="nav-chevron" aria-hidden="true"></span></button>
       <div class="nav-group-items" id="nav-items-tools">
-      <a href="/sync" title="STRM 同步" class="{% if current_path.startswith('/sync') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.7M4 12a8 8 0 0 1 13.7-5.7"/><path d="M18 3v4h-4M6 21v-4h4"/></svg></span><span class="nav-label">STRM 同步</span></a>
       <a href="/rapid" title="115 秒传" class="{% if current_path.startswith('/rapid') or current_path.startswith('/p115') or current_path.startswith('/clean') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6z"/></svg></span><span class="nav-label">115 秒传</span></a>
       <a href="/mp/assistant" title="助手" class="{% if current_path.startswith('/mp/assistant') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"/></svg></span><span class="nav-label">助手</span></a>
       <a href="/logs" title="全局日志" class="{% if current_path.startswith('/logs') %}active{% endif %}"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h6M9 16h6"/></svg></span><span class="nav-label">全局日志</span></a>
@@ -148,7 +140,7 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
       <div class="topbar-title">
-        <nav class="breadcrumb" aria-label="面包屑">{% if crumb.group and crumb.group != crumb.label %}<span class="crumb-group">{{ crumb.group }}</span><span class="crumb-sep" aria-hidden="true">/</span>{% endif %}<span class="crumb-current">{{ crumb.label }}</span></nav>
+        <nav class="breadcrumb" aria-label="面包屑">{% if crumb.group and crumb.group != crumb.label %}<span class="crumb-group">{{ crumb.group }}</span>{% endif %}</nav>
       </div>
       <div class="global-search" id="global-search">
         <button class="icon-btn search-toggle-btn" id="search-toggle" type="button" aria-expanded="false" aria-controls="global-search-box" aria-label="打开搜索">
@@ -212,6 +204,6 @@
   </div>
 </div>
 <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
-<script src="/static/app.js?v=20261212-4"></script>
+<script src="/static/app.js?v=20261214-3"></script>
 </body>
 </html>

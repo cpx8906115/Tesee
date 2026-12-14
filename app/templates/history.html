@@ -4,7 +4,6 @@
 {% block content %}
 <div class="page-head">
   <h1 class="page-title">归档历史</h1>
-  <span class="muted">{% if total is not none %}共 {{ total }} 条 · {% endif %}第 {{ page }} / {{ total_pages }} 页</span>
   {% if rows %}
   <form method="post" action="/history/clear" onsubmit="return confirm('确定清空全部 {{ total }} 条归档历史？只删记录，不动已归档文件。')">
     <button class="btn btn-sm btn-danger" type="submit">一键清空</button>

@@ -51,15 +51,18 @@ _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 # ---------------------------------------------------------------------------
 # 进程内 TTL 缓存（性能：系统状态聚合含 /proc 读取、statvfs、Docker
 # inspect（逐容器请求）与指标抓取，仪表盘首屏与 30 秒轮询都会触发）。
-# - 整体结果缓存 15 秒（system_status_from_request 层）；
-# - Docker inspect 结果单独缓存 30 秒（fetch_containers_status 内），
-#   容器 CPU 限额等低频变化数据无需每次重查。
+# - 整体结果缓存 30 秒（system_status_from_request 层，与仪表盘
+#   30 秒轮询对齐，过期走 stale-while-revalidate 不阻塞轮询）；
+# - Docker inspect 结果单独缓存 60 秒（fetch_containers_status 内），
+#   容器 CPU 限额等低频变化数据无需每次重查；
+# - 容器 stats（逐容器请求、最贵）单独缓存 60 秒且单飞防击穿，
+#   仪表盘 CPU/内存数值至多滞后一分钟，换取轮询期零 Docker 请求。
 # 并发请求经 asyncio.Lock 防击穿。测试可注入时钟或清缓存。
 # ---------------------------------------------------------------------------
 
-SYSTEM_STATUS_CACHE_TTL = 15.0
-DOCKER_CACHE_TTL = 30.0
-STATS_CACHE_TTL = 15.0
+SYSTEM_STATUS_CACHE_TTL = 30.0
+DOCKER_CACHE_TTL = 60.0
+STATS_CACHE_TTL = 60.0
 
 _system_clock: Callable[[], float] = time.monotonic
 _system_store: dict[Any, tuple[float, dict[str, Any]]] = {}
@@ -71,21 +74,13 @@ _store_lock = threading.Lock()
 # 按事件循环分开存放防击穿锁，避免跨 loop 复用已绑定的 Lock。
 _system_async_locks: dict[int, asyncio.Lock] = {}
 _docker_async_locks: dict[int, asyncio.Lock] = {}
+_stats_async_locks: dict[int, asyncio.Lock] = {}
 
 
 def set_system_status_clock(clock: Callable[[], float] | None) -> None:
     """注入缓存时钟（测试用）；传 None 恢复 time.monotonic。"""
     global _system_clock
     _system_clock = clock or time.monotonic
-
-
-def clear_system_status_cache() -> None:
-    with _store_lock:
-        _system_store.clear()
-        _system_stale_store.clear()
-        _docker_store.clear()
-        _stats_store.clear()
-    _system_refreshing.clear()
 
 
 def _cache_get(store: dict[Any, tuple[float, dict[str, Any]]],
@@ -129,6 +124,10 @@ def _get_system_async_lock() -> asyncio.Lock:
 
 def _get_docker_async_lock() -> asyncio.Lock:
     return _loop_lock(_docker_async_locks)
+
+
+def _get_stats_async_lock() -> asyncio.Lock:
+    return _loop_lock(_stats_async_locks)
 
 
 def _pct_level(pct: float | None, *, warn: float = 80.0, error: float = 95.0) -> str:
@@ -462,7 +461,7 @@ async def fetch_containers_status(
     timeout: float = 10.0,
     known_stopped: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Docker 容器状态（30 秒 TTL 缓存：inspect 逐容器请求较贵）。
+    """Docker 容器状态（60 秒 TTL 缓存：inspect 逐容器请求较贵）。
 
     缓存键含 client 对象本身（强引用防 id 复用）：生产路径
     client=None（自建连接）键稳定；测试注入不同 client 时互不串扰。
@@ -641,7 +640,11 @@ async def fetch_container_stats(
     client: httpx.AsyncClient | None = None,
     timeout: float = 10.0,
 ) -> dict[str, dict[str, Any]]:
-    """逐容器取 stats（15 秒缓存）。无 docker.sock/请求失败时返回 {}（降级隐藏）。"""
+    """逐容器取 stats（60 秒缓存 + 单飞）。无 docker.sock/请求失败时返回 {}（降级隐藏）。
+
+    并发未命中只发一轮逐容器请求（其余等锁后命中缓存），
+    避免仪表盘多标签页轮询在缓存过期瞬间扎堆打 Docker socket。
+    """
     ids = [str(cid) for cid in container_ids if cid]
     if not ids:
         return {}
@@ -649,6 +652,25 @@ async def fetch_container_stats(
     cached = _cache_get(_stats_store, key)
     if cached is not None:
         return cached
+    async with _get_stats_async_lock():
+        cached = _cache_get(_stats_store, key)
+        if cached is not None:
+            return cached
+        stats_map = await _fetch_container_stats_uncached(
+            ids, socket_path=socket_path, client=client, timeout=timeout)
+        # 空结果也缓存：stats 全失败时不在每轮构建里重试逐容器
+        # 请求（降频优先，恢复至多滞后一个 TTL）
+        _cache_put(_stats_store, key, stats_map, STATS_CACHE_TTL)
+        return stats_map
+
+
+async def _fetch_container_stats_uncached(
+    ids: list[str],
+    *,
+    socket_path: str | Path = DEFAULT_DOCKER_SOCKET,
+    client: httpx.AsyncClient | None = None,
+    timeout: float = 10.0,
+) -> dict[str, dict[str, Any]]:
     try:
         if client is None:
             client = _docker_client_for(socket_path, timeout)
@@ -665,11 +687,9 @@ async def fetch_container_stats(
 
         results = await asyncio.wait_for(
             asyncio.gather(*(stats_one(cid) for cid in ids)), timeout=timeout + 2)
-        stats_map = {cid: stats for cid, stats in results if stats is not None}
+        return {cid: stats for cid, stats in results if stats is not None}
     except Exception:
         return {}
-    _cache_put(_stats_store, key, stats_map, STATS_CACHE_TTL)
-    return stats_map
 
 
 def _merge_container_stats(containers: dict[str, Any],
@@ -800,7 +820,7 @@ async def build_system_status(
         socket_path=docker_socket, client=docker_client, cores=host["cores"],
         known_stopped=_known_stopped_from_settings(settings)
     )
-    # 容器实时资源：stats 单独 15 秒缓存合并（无 docker.sock 时降级隐藏）
+    # 容器实时资源：stats 单独 60 秒缓存合并（无 docker.sock 时降级隐藏）
     if containers.get("available"):
         running_ids = [
             str(item.get("id") or "") for item in containers.get("items") or []
@@ -855,7 +875,7 @@ async def system_status_from_request(request: Request) -> dict[str, Any]:
     hostvol1 = getattr(state, "system_status_hostvol1", DEFAULT_HOSTVOL1)
     docker_socket = getattr(state, "system_status_docker_socket", DEFAULT_DOCKER_SOCKET)
     docker_client = getattr(state, "system_status_docker_client", None)
-    # 15 秒 TTL 缓存：仪表盘首屏与 /api/system-status 轮询共用同一结果，
+    # 30 秒 TTL 缓存：仪表盘首屏与 /api/system-status 轮询共用同一结果，
     # 并发未命中经锁防击穿。键含数据源标识，避免多 app（测试）串数据。
     # 用对象本身作键（而非 id()），避免对象回收后 id 复用误命中旧缓存
     key = (

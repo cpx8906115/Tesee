@@ -36,7 +36,7 @@
   <div class="drawer-body">
   <div class="skeleton-block" data-skeleton="dashboard-system" aria-hidden="true">
     <span class="sr-only">系统数据加载中…</span>
-    <div class="skeleton-cards"><div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div></div>
+    <div class="skeleton-row"></div>
     <div class="skeleton-row"></div>
     <div class="skeleton-row"></div>
   </div>
@@ -133,11 +133,6 @@
       <span class="biz-num"><span data-status-bind="archive.tasks_enabled">{{ tasks_enabled }}</span><span class="stat-sub"> / {{ tasks_total }}</span></span>
       <span class="biz-sub">启用任务 · 今日归档成功 {{ today_success }} · 24h 失败 <span data-status-bind="archive.recent_failed_24h">{{ (st.get("archive") or {}).get("recent_failed_24h", 0) }}</span></span>
     </a>
-    <a class="biz-item" href="/sync">
-      <span class="biz-item-head">{{ gdot("sync", "同步") }}<span class="biz-name">同步</span></span>
-      <span class="biz-num">{{ sync_total }}</span>
-      <span class="biz-sub">同步任务 · 启用 <span data-status-bind="sync.tasks_enabled">{{ sync_enabled }}</span> · 运行中 <span data-status-bind="sync.running">{{ sync_running }}</span></span>
-    </a>
     <a class="biz-item" href="/rapid">
       <span class="biz-item-head">{{ gdot("rapid", "115 秒传") }}<span class="biz-name">115 秒传</span></span>
       <span class="biz-num">{{ rapid_total }}</span>
@@ -171,7 +166,7 @@
     <a class="btn btn-sm" href="/media-server">媒体服务端面板</a>
   </div>
   {% if poster_wall %}
-  <div class="media-grid poster-wall-grid">
+  <div class="poster-wall-grid">
     {% for item in poster_wall %}
     {{ media_card(item) }}
     {% endfor %}

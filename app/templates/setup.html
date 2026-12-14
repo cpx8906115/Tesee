@@ -8,16 +8,16 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tesee">
-<link rel="manifest" href="/static/manifest.webmanifest">
-<link rel="apple-touch-icon" href="/static/icon-180.png">
-<link rel="icon" type="image/png" href="/static/icon-180.png">
+<link rel="manifest" href="/static/manifest.webmanifest?v=20261214-3">
+<link rel="apple-touch-icon" href="/static/icon-180.png?v=20261214-3">
+<link rel="icon" type="image/png" href="/static/icon-180.png?v=20261214-3">
 <title>首次设置 · Tesee</title>
 <script>try{var _t=null;try{_t=localStorage.getItem("tesee-theme");}catch(e){}if(_t!=="light"&&_t!=="dark"){var _m=document.cookie.match(/(?:^|;\s*)tesee-theme=(light|dark)(?:;|$)/);_t=_m?_m[1]:"dark";}document.documentElement.dataset.theme=_t;var _meta=document.querySelector('meta[name="theme-color"]');if(_meta){_meta.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}document.documentElement.classList.add("js");}catch(e){document.documentElement.dataset.theme="dark";}</script>
-<link rel="stylesheet" href="/static/app.css?v=20261212-4">
+<link rel="stylesheet" href="/static/app.css?v=20261214-3">
 </head>
 <body class="auth-body">
 <div class="auth-card">
-  <div class="auth-badge"><img src="/static/icon-180.png" alt=""><span class="auth-word">Te<span class="grad">see</span></span></div>
+  <div class="auth-badge"><img src="/static/icon-180.png?v=20261214-3" alt=""><span class="auth-word">Te<span class="grad">see</span></span></div>
   <p class="auth-sub">首次设置 · 创建管理员账号</p>
   {% if error %}<div class="flash flash-err" data-flash data-flash-type="error" data-flash-message="{{ error }}" role="alert">{{ error }}</div>{% endif %}
   <form method="post" action="/setup" class="form">
@@ -29,6 +29,6 @@
   <p class="auth-version" data-app-version="{{ app_version }}">Tesee v{{ app_version }}</p>
 </div>
 <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
-<script src="/static/app.js?v=20261212-4"></script>
+<script src="/static/app.js?v=20261214-3"></script>
 </body>
 </html>

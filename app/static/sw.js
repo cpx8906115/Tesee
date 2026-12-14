@@ -1,13 +1,13 @@
 // Tesee service worker：应用壳缓存（静态 cache-first、页面 network-first 失败回离线页）
 // SW_VERSION 与静态资源版本号（模板 ?v=）同源：协调者 bump 静态版本时同步修改此处与 app.js 的 SW_VERSION。
-const SW_VERSION = "20261212-4";
+const SW_VERSION = "20261214-3";
 const STATIC_CACHE = "tesee-static-" + SW_VERSION;
 const APP_SHELL = [
   "/static/app.css?v=" + SW_VERSION,
   "/static/app.js?v=" + SW_VERSION,
-  "/static/manifest.webmanifest",
-  "/static/icon-180.png",
-  "/static/icon-512.png",
+  "/static/manifest.webmanifest?v=" + SW_VERSION,
+  "/static/icon-180.png?v=" + SW_VERSION,
+  "/static/icon-512.png?v=" + SW_VERSION,
   "/static/offline.html",
 ];
 

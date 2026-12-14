@@ -2,7 +2,13 @@
 {% from "_empty_state.html" import empty_state %}
 {% block title %}{{ item.title }} · Tesee{% endblock %}
 {% block content %}
-<div class="media-detail">
+<style>
+.media-detail-playability{border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 11px;margin:10px 0 0;font-size:13px;line-height:1.55}
+.media-detail-playability.is-warn,.media-detail-playability.is-unknown{background:var(--warn-bg);border-color:var(--warn-border)}
+.media-detail-playability.is-blocked{background:var(--err-bg);border-color:var(--err-border)}
+.media-similar-reason{color:var(--muted);font-size:11px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>
+<div class="media-detail" data-item-id="{{ item.id }}">
   <div class="media-backdrop" aria-hidden="true">
     <img src="{{ item.backdrop_url }}" alt="" loading="lazy" decoding="async" onerror="this.classList.add('is-broken')">
   </div>
@@ -29,6 +35,19 @@
           {% for genre in item.genres %}<span class="badge badge-muted">{{ genre }}</span>{% endfor %}
         </p>
         {% endif %}
+        {% if item.custom_tags %}
+        <p class="media-genres" aria-label="自定义标签">
+          {% for tag in item.custom_tags %}<span class="badge badge-info">{{ tag }}</span>{% endfor %}
+        </p>
+        {% endif %}
+        {% if item.keywords %}
+        <p class="media-genres" aria-label="关键词">
+          {% for keyword in item.keywords[:12] %}<span class="badge badge-muted">{{ keyword }}</span>{% endfor %}
+        </p>
+        {% endif %}
+        {% if collection %}
+        <p class="muted small">所属合集：<a href="/media/collections/{{ collection.id }}">{{ collection.title }}</a></p>
+        {% endif %}
         {% if item.progress_pct %}
         <div class="media-detail-progress" aria-label="播放进度 {{ item.progress_pct }}%">
           <span class="media-progress"><span class="media-progress-fill" style="width:{{ item.progress_pct }}%"></span></span>
@@ -46,6 +65,8 @@
         {% if subtitles %}
         <p class="muted small">字幕：{% for sub in subtitles %}{{ sub.label }}{% if not loop.last %}、{% endif %}{% endfor %}（播放页可切换）</p>
         {% endif %}
+        <p class="muted small" id="media-detail-versions" hidden></p>
+        <p class="media-detail-playability" id="media-detail-playability" role="alert" hidden></p>
       </div>
     </div>
   </div>
@@ -89,9 +110,119 @@
       </ol>
       {% endfor %}
     {% else %}
-    {{ empty_state("暂无剧集数据", "扫描完成后，季集列表会显示在这里。", icon="list", small=true) }}
+    {{ empty_state("暂无剧集数据", icon="list", small=true) }}
     {% endif %}
   </section>
   {% endif %}
+
+  <section class="card media-section" id="media-similar" aria-label="相似推荐" hidden>
+    <h2>相似推荐</h2>
+    <div class="media-grid" id="media-similar-grid"></div>
+  </section>
 </div>
+<script>
+(function () {
+  "use strict";
+  var detail = document.querySelector(".media-detail[data-item-id]");
+  if (!detail) return;
+  var itemId = detail.getAttribute("data-item-id");
+  function buildCard(item) {
+    var article = document.createElement("article");
+    article.className = "media-card";
+    article.setAttribute("data-media-card", "");
+    var link = document.createElement("a");
+    link.className = "media-card-link";
+    link.href = "/media/items/" + item.id;
+    link.setAttribute("aria-label", item.name || "");
+    var wrap = document.createElement("span");
+    wrap.className = "media-poster-wrap";
+    var fallback = document.createElement("span");
+    fallback.className = "media-poster-fallback";
+    fallback.setAttribute("aria-hidden", "true");
+    fallback.textContent = (item.name || "?").slice(0, 1);
+    wrap.appendChild(fallback);
+    if (item.poster_url) {
+      var img = document.createElement("img");
+      img.className = "media-poster";
+      img.src = item.poster_url + "?w=342";
+      img.srcset = item.poster_url + "?w=185 185w, " +
+        item.poster_url + "?w=342 342w, " + item.poster_url + " 500w";
+      img.sizes = "(max-width: 860px) 25vw, 180px";
+      img.alt = (item.name || "") + " 海报";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.width = 342;
+      img.height = 513;
+      img.addEventListener("error", function () {
+        img.classList.add("is-broken");
+      });
+      wrap.appendChild(img);
+    }
+    link.appendChild(wrap);
+    var body = document.createElement("span");
+    body.className = "media-card-body";
+    var title = document.createElement("span");
+    title.className = "media-card-title";
+    title.textContent = item.name || "";
+    body.appendChild(title);
+    var meta = document.createElement("span");
+    meta.className = "media-card-meta";
+    var metaText = item.year ? String(item.year) : "";
+    if (item.community_rating != null) {
+      metaText += (metaText ? " · " : "") + "★ " +
+        Number(item.community_rating).toFixed(1);
+    }
+    if (item.genres && item.genres.length) {
+      metaText += (metaText ? " · " : "") + item.genres[0];
+    }
+    meta.textContent = metaText;
+    body.appendChild(meta);
+    if (item.similar_reasons && item.similar_reasons.length) {
+      var reason = document.createElement("span");
+      reason.className = "media-similar-reason";
+      reason.textContent = item.similar_reasons.join(" · ");
+      reason.title = reason.textContent;
+      body.appendChild(reason);
+    }
+    link.appendChild(body);
+    article.appendChild(link);
+    return article;
+  }
+  fetch("/media/api/items/" + encodeURIComponent(itemId), {
+    headers: { "Accept": "application/json" }, credentials: "same-origin"
+  }).then(function (resp) {
+    if (!resp.ok) throw new Error("http " + resp.status);
+    return resp.json();
+  }).then(function (data) {
+    var versions = data.versions || [];
+    var versionsEl = document.getElementById("media-detail-versions");
+    if (versionsEl && versions.length > 1) {
+      versionsEl.textContent = "共 " + versions.length +
+        " 个版本（" + versions.map(function (v) {
+          return v.label || v.name || "版本";
+        }).join("、") + "），播放页可选择版本。";
+      versionsEl.hidden = false;
+    }
+    var playback = data.playback;
+    var playEl = document.getElementById("media-detail-playability");
+    if (playEl && playback && playback.level &&
+        playback.level !== "ok") {
+      playEl.className = "media-detail-playability is-" + playback.level;
+      playEl.textContent = playback.message || "";
+      playEl.hidden = !playEl.textContent;
+    }
+    var similar = data.similar || [];
+    var section = document.getElementById("media-similar");
+    var grid = document.getElementById("media-similar-grid");
+    if (section && grid && similar.length) {
+      var frag = document.createDocumentFragment();
+      similar.forEach(function (item) {
+        frag.appendChild(buildCard(item));
+      });
+      grid.appendChild(frag);
+      section.hidden = false;
+    }
+  }).catch(function () { /* 推荐/预判加载失败不影响详情本身 */ });
+})();
+</script>
 {% endblock %}

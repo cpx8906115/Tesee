@@ -28,6 +28,72 @@
 </div>
 {% endif %}
 
+{% if carousel %}
+<section class="card media-section" aria-label="今日推荐">
+  <h2>今日推荐</h2>
+  <div class="media-carousel" id="media-carousel">
+    {% for item in carousel %}
+    <a class="media-carousel-slide{% if loop.first %} is-active{% endif %}" href="/media/items/{{ item.id }}">
+      <img src="{{ item.backdrop_url }}" alt="" loading="{% if loop.first %}eager{% else %}lazy{% endif %}" decoding="async" onerror="this.classList.add('is-broken')">
+      <span class="media-carousel-caption">
+        <span class="media-carousel-title">{{ item.title }}</span>
+        <span class="media-carousel-meta">{% if item.year %}{{ item.year }}{% endif %}{% if item.rating_display %} · ★ {{ item.rating_display }}{% endif %}{% if item.genres %} · {{ item.genres[0] }}{% endif %}</span>
+        {% if item.overview %}<span class="media-carousel-overview">{{ item.overview }}</span>{% endif %}
+      </span>
+    </a>
+    {% endfor %}
+  </div>
+  <div class="media-carousel-dots" role="tablist" aria-label="推荐切换">
+    {% for item in carousel %}<button type="button" class="media-carousel-dot{% if loop.first %} is-active{% endif %}" data-carousel-dot="{{ loop.index0 }}" aria-label="第 {{ loop.index }} 个推荐"></button>{% endfor %}
+  </div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var slides = document.querySelectorAll("#media-carousel .media-carousel-slide");
+  var dots = document.querySelectorAll("[data-carousel-dot]");
+  if (slides.length < 2) return;
+  var index = 0, timer = null;
+  function show(next) {
+    index = (next + slides.length) % slides.length;
+    slides.forEach(function (el, i) { el.classList.toggle("is-active", i === index); });
+    dots.forEach(function (el, i) { el.classList.toggle("is-active", i === index); });
+  }
+  function play() { timer = setInterval(function () { show(index + 1); }, 6000); }
+  dots.forEach(function (dot) {
+    dot.addEventListener("click", function () {
+      clearInterval(timer);
+      show(parseInt(dot.dataset.carouselDot, 10) || 0);
+      play();
+    });
+  });
+  play();
+})();
+</script>
+{% endif %}
+
+{% if collections %}
+<section class="card media-section" aria-label="合集">
+  <h2>合集 <a class="btn btn-sm" href="/media/collections">全部合集</a></h2>
+  <div class="media-row">
+    {% for item in collections %}
+    <article class="media-card" data-media-card>
+      <a class="media-card-link" href="/media/collections/{{ item.id }}" aria-label="{{ item.title }}">
+        <span class="media-poster-wrap">
+          <span class="media-poster-fallback" aria-hidden="true">{{ item.title[:1] }}</span>
+          <img class="media-poster" src="{{ item.poster_url }}?w=342" alt="{{ item.title }} 海报" loading="lazy" decoding="async" width="342" height="513" onerror="this.classList.add('is-broken')">
+        </span>
+        <span class="media-card-body">
+          <span class="media-card-title">{{ item.title }}</span>
+          <span class="media-card-meta">{% if item.member_count %}{{ item.member_count }} 部{% endif %}</span>
+        </span>
+      </a>
+    </article>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
 {% if resume %}
 <section class="card media-section" aria-label="继续观看">
   <h2>继续观看</h2>

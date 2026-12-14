@@ -10,18 +10,111 @@
   {% if item.progress_pct and not item.played %} · 将从 {{ item.progress_pct }}% 处续播{% endif %}
 </p>
 
+<style>
+.media-version-bar{display:flex;gap:6px;align-items:center;overflow-x:auto;flex-wrap:nowrap;padding:2px 0 10px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.media-version-bar::-webkit-scrollbar{display:none}
+.media-version-label{flex:0 0 auto;color:var(--muted);font-size:13px}
+.media-version-btn{flex:0 0 auto;border:1px solid var(--border);background:var(--card-2);color:var(--text);border-radius:999px;padding:5px 11px;font-size:13px;line-height:1.35;cursor:pointer;white-space:nowrap}
+.media-version-btn.is-active{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.media-version-btn .media-version-spec{opacity:.75;font-size:11.5px;margin-left:4px}
+.media-playability{border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 12px;margin:0 0 10px;font-size:13.5px;line-height:1.55}
+.media-playability.is-warn,.media-playability.is-unknown{background:var(--warn-bg);border-color:var(--warn-border);color:var(--text)}
+.media-playability.is-blocked{background:var(--err-bg);border-color:var(--err-border);color:var(--text)}
+.media-playability.is-ok{background:var(--ok-bg);border-color:var(--ok-border);color:var(--text)}
+.media-player-wrap{position:relative;min-width:0}
+.media-skip-btn{position:absolute;right:12px;bottom:58px;z-index:2;border:1px solid var(--border-2);background:var(--card-2);color:var(--text);border-radius:999px;padding:7px 16px;font-size:13.5px;line-height:1.35;cursor:pointer;box-shadow:var(--shadow-sm)}
+.media-skip-btn:hover{border-color:var(--accent);color:var(--accent)}
+.media-mse-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px;min-width:0}
+.media-mse-row .muted{min-width:0;overflow-wrap:anywhere}
+.media-play-controls{display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:13px;color:var(--muted);min-width:0}
+.media-ctl{display:inline-flex;gap:6px;align-items:center;min-width:0}
+.media-ctl-select{max-width:190px;min-width:0;padding:5px 8px;border:1px solid var(--border-2);border-radius:var(--radius-xs);background:var(--input-bg);color:var(--text);font-size:13px}
+.media-ctl-select:disabled{opacity:.55;cursor:not-allowed;background:var(--muted-bg)}
+.media-ctl-btn{border:1px solid var(--border-2);background:var(--btn-bg);color:var(--text);border-radius:var(--radius-xs);padding:5px 10px;font-size:13px;line-height:1.35;cursor:pointer;white-space:nowrap}
+.media-ctl-btn:hover{border-color:var(--accent);color:var(--accent)}
+.media-ctl-btn:disabled{opacity:.55;cursor:not-allowed}
+.media-ctl-note{color:var(--muted);font-size:12.5px;min-width:0;overflow-wrap:anywhere}
+.media-ctl-check{display:inline-flex;gap:5px;align-items:center;cursor:pointer;white-space:nowrap}
+.media-ctl-check input{margin:0;accent-color:var(--accent)}
+.media-sub-offset-value{min-width:44px;text-align:center;color:var(--text);font-variant-numeric:tabular-nums}
+.media-next-countdown{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card-2);color:var(--text);font-size:13.5px;min-width:0}
+.media-next-countdown span{min-width:0;overflow-wrap:anywhere}
+.media-status-panel{margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card-2);min-width:0}
+.media-status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px 16px;margin:0}
+.media-status-grid dt{color:var(--muted);font-size:12px;font-weight:600}
+.media-status-grid dd{margin:2px 0 0;color:var(--text);font-size:13px;min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.media-player-wrap [hidden],.media-mse-row[hidden],.media-play-controls [hidden],.media-next-countdown[hidden],.media-status-panel[hidden],.media-skip-btn[hidden]{display:none !important}
+@media (max-width:860px){
+  .media-version-btn{padding:4px 10px;font-size:12.5px}
+  .media-playability{font-size:13px}
+  .media-ctl-select{max-width:132px;font-size:14px}
+  .media-play-controls{gap:8px 10px;font-size:12.5px}
+  .media-skip-btn{right:8px;bottom:52px;padding:6px 13px;font-size:13px}
+  .media-status-grid{grid-template-columns:1fr 1fr}
+}
+</style>
+<div class="media-version-bar" id="media-version-bar" role="group" aria-label="选择播放版本" hidden>
+  <span class="media-version-label">版本</span>
+  <span id="media-version-buttons" style="display:contents"></span>
+</div>
+
 <div class="card media-player-card">
-  <video id="media-player" class="media-player" controls playsinline preload="metadata"
-         src="/media/stream/{{ item.id }}" poster="{{ item.poster_url }}"
-         data-item-id="{{ item.id }}" data-resume-seconds="{{ item.progress_seconds }}">
-    {% for sub in subtitles %}
-    <track kind="subtitles" src="{{ sub.url }}" srclang="{{ sub.language }}" label="{{ sub.label }}"{% if loop.first %} default{% endif %}>
-    {% endfor %}
-    您的浏览器不支持 HTML5 视频播放。
-  </video>
+  <p class="media-playability" id="media-playability" role="alert" hidden></p>
+  <div class="media-mse-row" id="media-mse-row" hidden>
+    <button type="button" class="btn btn-sm" id="media-mse-btn">尝试降级播放</button>
+    <span class="muted small" id="media-mse-hint"></span>
+  </div>
+  <div class="media-player-wrap">
+    <video id="media-player" class="media-player" controls playsinline preload="metadata"
+           src="/media/stream/{{ item.id }}" poster="{{ item.poster_url }}"
+           data-item-id="{{ item.id }}" data-resume-seconds="{{ item.progress_seconds }}">
+      {% for sub in subtitles %}
+      <track kind="subtitles" src="{{ sub.url }}" srclang="{{ sub.language }}" label="{{ sub.label }}"{% if loop.first %} default{% endif %}>
+      {% endfor %}
+      您的浏览器不支持 HTML5 视频播放。
+    </video>
+    <button type="button" class="media-skip-btn" id="media-skip-btn" hidden>跳过片头</button>
+  </div>
+  <div class="media-play-controls" id="media-play-controls">
+    <span class="media-ctl" id="media-audio-wrap" hidden>
+      <label for="media-audio-select">音轨</label>
+      <select class="media-ctl-select" id="media-audio-select"></select>
+    </span>
+    <span class="media-ctl-note" id="media-audio-note" hidden></span>
+    <span class="media-ctl" id="media-subtitle-wrap" hidden>
+      <label for="media-subtitle-select">字幕</label>
+      <select class="media-ctl-select" id="media-subtitle-select"></select>
+    </span>
+    <span class="media-ctl" id="media-sub-offset-wrap" hidden>
+      <span>偏移</span>
+      <button type="button" class="media-ctl-btn" id="media-sub-offset-minus" aria-label="字幕提前 0.5 秒" title="字幕提前 0.5 秒">−0.5</button>
+      <span class="media-sub-offset-value" id="media-sub-offset-value" title="正值延后、负值提前">0s</span>
+      <button type="button" class="media-ctl-btn" id="media-sub-offset-plus" aria-label="字幕延后 0.5 秒" title="字幕延后 0.5 秒">+0.5</button>
+    </span>
+    <label class="media-ctl-check"><input type="checkbox" id="media-auto-skip"> 自动跳过片头片尾</label>
+    <label class="media-ctl-check" id="media-auto-next-wrap"{% if not next_episode %} hidden{% endif %}><input type="checkbox" id="media-auto-next" checked> 自动连播</label>
+    <button type="button" class="media-ctl-btn" id="media-status-toggle" aria-expanded="false" aria-controls="media-status-panel">播放状态</button>
+  </div>
+  <div class="media-next-countdown" id="media-next-countdown" role="status" hidden>
+    <span id="media-next-countdown-text"></span>
+    <button type="button" class="media-ctl-btn" id="media-next-now">立即播放</button>
+    <button type="button" class="media-ctl-btn" id="media-next-cancel">取消连播</button>
+  </div>
+  <div class="media-status-panel" id="media-status-panel" hidden>
+    <dl class="media-status-grid">
+      <div><dt>版本规格</dt><dd id="media-status-spec">—</dd></div>
+      <div><dt>分辨率</dt><dd id="media-status-resolution">—</dd></div>
+      <div><dt>码率</dt><dd id="media-status-bitrate">—</dd></div>
+      <div><dt>当前时间</dt><dd id="media-status-time">—</dd></div>
+      <div><dt>缓冲区间</dt><dd id="media-status-buffered">—</dd></div>
+      <div><dt>音轨</dt><dd id="media-status-audio">—</dd></div>
+      <div><dt>字幕</dt><dd id="media-status-subtitle">—</dd></div>
+      <div><dt>字幕偏移</dt><dd id="media-status-offset">—</dd></div>
+    </dl>
+  </div>
   <p class="muted small media-player-hint" id="media-player-hint"></p>
-  <div class="btn-row">
-    {% if next_episode %}<a class="btn btn-primary" href="/media/play/{{ next_episode.id }}">下一集：{{ next_episode.title }}</a>{% endif %}
+  <div class="btn-row" id="media-play-actions">
+    {% if next_episode %}<a class="btn btn-primary" id="media-next-episode-link" href="/media/play/{{ next_episode.id }}">下一集：{{ next_episode.title }}</a>{% endif %}
     <a class="btn" href="/media/items/{{ item.id }}">条目详情</a>
     <a class="btn" href="/media">媒体库首页</a>
   </div>
@@ -36,11 +129,917 @@
   var resume = parseFloat(video.getAttribute("data-resume-seconds") || "0") || 0;
   var hint = document.getElementById("media-player-hint");
   var TICKS = 10000000;
+  var currentPlayability = null;
+  var currentVersionId = null;
+  var currentVersion = null;      // 当前版本载荷（含音轨/字幕轨/规格）
+  var effectiveLevel = null;      // canPlayType 复核后的可播等级
+  var chapters = [];              // [{type,start_seconds,end_seconds,label}]
+  var nextEpisodeUrl = null;
+  var nextEpisodeTitle = "";
+  var audioTracksData = [];       // 当前版本 audio_tracks（按序对应 audioTracks API）
+  var desiredAudioPos = 0;
+  var subtitleEntries = [];       // 外挂 + 内嵌统一条目
+  var selectedSubtitleKey = "off";
+  var subtitleOffset = 0;         // 秒，正值延后、负值提前
+  var skippedChapters = {};       // 自动跳过每章只跳一次，用户拖回不强跳
+  var currentChapter = null;
+  var countdownTimer = null;
+  var countdownDeadline = 0;
+  var countdownCancelled = false;
+  var statusTimer = null;
+  var mseAttempting = false;
+  var mseAttemptToken = 0;
+  var mseTimeout = null;
+
+  function lsGet(key, fallback) {
+    try {
+      var raw = window.localStorage.getItem(key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch (e) { return fallback; }
+  }
+  function lsSet(key, value) {
+    try { window.localStorage.setItem(key, JSON.stringify(value)); }
+    catch (e) {}
+  }
+  function el(id) { return document.getElementById(id); }
+  function fmtTime(seconds) {
+    if (!isFinite(seconds) || seconds === null || seconds === undefined) {
+      return "—";
+    }
+    seconds = Math.max(0, Math.floor(seconds));
+    var h = Math.floor(seconds / 3600);
+    var m = Math.floor((seconds % 3600) / 60);
+    var s = seconds % 60;
+    var mm = (h && m < 10 ? "0" : "") + m;
+    var ss = (s < 10 ? "0" : "") + s;
+    return (h ? h + ":" : "") + mm + ":" + ss;
+  }
+  function fmtOffset(value) {
+    if (!value) return "0s";
+    return (value > 0 ? "+" : "") + value.toFixed(1) + "s";
+  }
+
+  // ---------- 偏好（localStorage） ----------
+  var autoSkipToggle = el("media-auto-skip");
+  var autoNextToggle = el("media-auto-next");
+  if (autoSkipToggle) {
+    autoSkipToggle.checked = lsGet("tesee-play-auto-skip", false) === true;
+    autoSkipToggle.addEventListener("change", function () {
+      lsSet("tesee-play-auto-skip", !!autoSkipToggle.checked);
+      updateSkipUI();
+    });
+  }
+  if (autoNextToggle) {
+    // 默认开；仅当用户明确关过才关
+    autoNextToggle.checked = lsGet("tesee-play-auto-next", true) !== false;
+    autoNextToggle.addEventListener("change", function () {
+      lsSet("tesee-play-auto-next", !!autoNextToggle.checked);
+      if (!autoNextToggle.checked) stopCountdown();
+    });
+  }
+  subtitleOffset = parseFloat(lsGet("tesee-play-subtitle-offset", 0)) || 0;
+  subtitleOffset = Math.max(-5, Math.min(5,
+    Math.round(subtitleOffset * 2) / 2));
+
+  // 下一集：先用模板链接，接口 next_episode 到达后再校准/补齐
+  (function initNextFromTemplate() {
+    var link = el("media-next-episode-link");
+    if (link) {
+      nextEpisodeUrl = link.getAttribute("href");
+      nextEpisodeTitle = (link.textContent || "")
+        .replace(/^\s*下一集：/, "").trim();
+    }
+  })();
+  function applyNextEpisode(next) {
+    if (!next || next.id === undefined || next.id === null) return;
+    nextEpisodeUrl = "/media/play/" + encodeURIComponent(next.id);
+    nextEpisodeTitle = next.name || next.title || nextEpisodeTitle || "";
+    var wrap = el("media-auto-next-wrap");
+    if (wrap) wrap.hidden = false;
+    var link = el("media-next-episode-link");
+    if (!link) {
+      var actions = el("media-play-actions");
+      if (actions) {
+        link = document.createElement("a");
+        link.className = "btn btn-primary";
+        link.id = "media-next-episode-link";
+        actions.insertBefore(link, actions.firstChild);
+      }
+    }
+    if (link) {
+      link.href = nextEpisodeUrl;
+      link.textContent = "下一集" +
+        (nextEpisodeTitle ? "：" + nextEpisodeTitle : "");
+    }
+  }
+
+  // ---------- 字幕：外挂 + 内嵌统一选择 + 时间偏移 ----------
+  var subtitleSelect = el("media-subtitle-select");
+  var subtitleWrap = el("media-subtitle-wrap");
+  var offsetWrap = el("media-sub-offset-wrap");
+  var offsetValue = el("media-sub-offset-value");
+
+  function subtitleEntryLabel(entry) {
+    var parts = [entry.source === "embedded" ? "内嵌" : "外挂"];
+    if (entry.label) parts.push(entry.label);
+    else if (entry.language) parts.push(entry.language);
+    if (entry.codec) parts.push(String(entry.codec).toUpperCase());
+    return parts.join(" · ");
+  }
+  function collectExternalSubtitles() {
+    var entries = [];
+    video.querySelectorAll("track").forEach(function (trackEl) {
+      if (trackEl.dataset.source === "embedded") return;
+      trackEl.dataset.source = "external";
+      var entry = {
+        key: "external:" + (trackEl.getAttribute("src") || entries.length),
+        source: "external",
+        label: trackEl.getAttribute("label") || "",
+        language: trackEl.getAttribute("srclang") || "",
+        codec: "",
+        isDefault: trackEl.hasAttribute("default"),
+        trackEl: trackEl
+      };
+      attachTrackLoad(entry);
+      entries.push(entry);
+    });
+    return entries;
+  }
+  function attachTrackLoad(entry) {
+    // 标记挂在 track 元素上：版本切换重建条目时不重复挂监听
+    if (entry.trackEl.__teseeLoadAttached) return;
+    entry.trackEl.__teseeLoadAttached = true;
+    entry.trackEl.addEventListener("load", function () {
+      applyOffsetToEntry(entry);
+    });
+  }
+  function applyOffsetToEntry(entry) {
+    var track = entry.trackEl && entry.trackEl.track;
+    if (!track || !track.cues) return;
+    for (var i = 0; i < track.cues.length; i++) {
+      var cue = track.cues[i];
+      // 保存原始时间，偏移永远相对原时间平移，不累积
+      if (cue.__teseeOrigStart === undefined) {
+        cue.__teseeOrigStart = cue.startTime;
+        cue.__teseeOrigEnd = cue.endTime;
+      }
+      try {
+        var start = Math.max(0, cue.__teseeOrigStart + subtitleOffset);
+        var end = Math.max(start + 0.1,
+          cue.__teseeOrigEnd + subtitleOffset);
+        cue.startTime = start;
+        cue.endTime = end;
+      } catch (e) { /* 个别浏览器 cue 只读时静默跳过 */ }
+    }
+  }
+  function applyOffsetToAll() {
+    subtitleEntries.forEach(applyOffsetToEntry);
+    if (offsetValue) offsetValue.textContent = fmtOffset(subtitleOffset);
+    var minus = el("media-sub-offset-minus");
+    var plus = el("media-sub-offset-plus");
+    if (minus) minus.disabled = subtitleOffset <= -5;
+    if (plus) plus.disabled = subtitleOffset >= 5;
+    updateStatusPanel();
+  }
+  function setSubtitleOffset(value) {
+    subtitleOffset = Math.max(-5, Math.min(5, Math.round(value * 2) / 2));
+    lsSet("tesee-play-subtitle-offset", subtitleOffset);
+    applyOffsetToAll();
+  }
+  if (el("media-sub-offset-minus")) {
+    el("media-sub-offset-minus").addEventListener("click", function () {
+      setSubtitleOffset(subtitleOffset - 0.5);
+    });
+  }
+  if (el("media-sub-offset-plus")) {
+    el("media-sub-offset-plus").addEventListener("click", function () {
+      setSubtitleOffset(subtitleOffset + 0.5);
+    });
+  }
+  function chooseSubtitleKey(entries) {
+    if (!entries.length) return "off";
+    var pref = lsGet("tesee-play-subtitle", null);
+    if (pref && pref.mode === "off") return "off";
+    if (pref && (pref.language || pref.label)) {
+      var matched = entries.filter(function (entry) {
+        return (!pref.language || entry.language === pref.language) &&
+          (!pref.source || entry.source === pref.source);
+      })[0] || entries.filter(function (entry) {
+        return pref.language && entry.language === pref.language;
+      })[0] || entries.filter(function (entry) {
+        return pref.label && entry.label === pref.label;
+      })[0];
+      if (matched) return matched.key;
+    }
+    var def = entries.filter(function (e) { return e.isDefault; })[0];
+    return (def || entries[0]).key;
+  }
+  function applySubtitleSelection(key) {
+    selectedSubtitleKey = key || "off";
+    subtitleEntries.forEach(function (entry) {
+      var track = entry.trackEl && entry.trackEl.track;
+      if (!track) return;
+      try {
+        track.mode = entry.key === selectedSubtitleKey ?
+          "showing" : "disabled";
+      } catch (e) {}
+    });
+    if (subtitleSelect) subtitleSelect.value = selectedSubtitleKey;
+    // 已加载 cues 立即平移；未加载的等 track load 事件
+    applyOffsetToAll();
+  }
+  function renderSubtitleSelector(embeddedTracks) {
+    // 撤下上一版本的内嵌 track，外挂保留
+    subtitleEntries.forEach(function (entry) {
+      if (entry.source === "embedded" && entry.trackEl.parentNode) {
+        entry.trackEl.parentNode.removeChild(entry.trackEl);
+      }
+    });
+    var entries = collectExternalSubtitles();
+    var unsupported = [];
+    (embeddedTracks || []).forEach(function (track) {
+      if (!track) return;
+      if (!track.url) { unsupported.push(track); return; }
+      var trackEl = document.createElement("track");
+      trackEl.kind = "subtitles";
+      trackEl.src = track.url;
+      if (track.language) trackEl.srclang = track.language;
+      trackEl.label = track.title || track.language ||
+        ("内嵌字幕 " + (track.index !== undefined ? track.index : ""));
+      trackEl.dataset.source = "embedded";
+      video.appendChild(trackEl);
+      var entry = {
+        key: "embedded:" + (track.index !== undefined ? track.index : "") +
+          ":" + track.url,
+        source: "embedded",
+        label: trackEl.label,
+        language: track.language || "",
+        codec: track.codec || "",
+        isDefault: !!track.is_default,
+        trackEl: trackEl
+      };
+      attachTrackLoad(entry);
+      entries.push(entry);
+    });
+    subtitleEntries = entries;
+    if (subtitleSelect) {
+      subtitleSelect.textContent = "";
+      var off = document.createElement("option");
+      off.value = "off";
+      off.textContent = "关闭";
+      subtitleSelect.appendChild(off);
+      entries.forEach(function (entry) {
+        var opt = document.createElement("option");
+        opt.value = entry.key;
+        opt.textContent = subtitleEntryLabel(entry);
+        subtitleSelect.appendChild(opt);
+      });
+      unsupported.forEach(function (track) {
+        var opt = document.createElement("option");
+        opt.disabled = true;
+        opt.textContent = "内嵌 · " +
+          (track.title || track.language || "字幕") +
+          (track.codec ? " · " + String(track.codec).toUpperCase() : "") +
+          "（网页不支持）";
+        subtitleSelect.appendChild(opt);
+      });
+    }
+    var hasAny = entries.length > 0 || unsupported.length > 0;
+    if (subtitleWrap) subtitleWrap.hidden = !hasAny;
+    if (offsetWrap) offsetWrap.hidden = !entries.length;
+    applySubtitleSelection(chooseSubtitleKey(entries));
+  }
+  if (subtitleSelect) {
+    subtitleSelect.addEventListener("change", function () {
+      var key = subtitleSelect.value;
+      var entry = subtitleEntries.filter(function (e) {
+        return e.key === key;
+      })[0];
+      if (key === "off" || !entry) {
+        lsSet("tesee-play-subtitle", { mode: "off" });
+      } else {
+        lsSet("tesee-play-subtitle", {
+          mode: "on", source: entry.source,
+          language: entry.language, label: entry.label
+        });
+      }
+      applySubtitleSelection(key);
+    });
+  }
+
+  // ---------- 音轨切换（video.audioTracks，按序对应） ----------
+  var audioSelect = el("media-audio-select");
+  var audioWrap = el("media-audio-wrap");
+  var audioNote = el("media-audio-note");
+  var AUDIO_UNSUPPORTED = "当前浏览器不支持网页音轨切换，请用播放器";
+
+  function audioTrackLabel(track, pos) {
+    if (track.display_title) return track.display_title;
+    var parts = [];
+    if (track.language) parts.push(track.language);
+    if (track.title) parts.push(track.title);
+    if (track.codec) parts.push(String(track.codec).toUpperCase());
+    if (track.channel_layout) parts.push(track.channel_layout);
+    else if (track.channels) parts.push(track.channels + " 声道");
+    return parts.length ? parts.join(" · ") : "音轨 " + (pos + 1);
+  }
+  function setAudioNote(text) {
+    if (!audioNote) return;
+    audioNote.textContent = text || "";
+    audioNote.hidden = !text;
+  }
+  function applyAudioSelection(pos) {
+    desiredAudioPos = pos;
+    var tracks = video.audioTracks;
+    if (!tracks || !tracks.length) return;  // 元数据未到，loadedmetadata 再试
+    if (pos >= tracks.length) {
+      // 浏览器只暴露部分音轨（如仅默认轨），切换实际不可用
+      if (audioSelect) audioSelect.disabled = true;
+      setAudioNote(AUDIO_UNSUPPORTED);
+      return;
+    }
+    for (var i = 0; i < tracks.length; i++) {
+      try { tracks[i].enabled = i === pos; } catch (e) {}
+    }
+    if (tracks[pos] && !tracks[pos].enabled) {
+      setAudioNote(AUDIO_UNSUPPORTED);
+    } else if (tracks.length >= audioTracksData.length) {
+      setAudioNote("");
+    }
+  }
+  function renderAudioSelector(version) {
+    audioTracksData = (version && version.audio_tracks) || [];
+    if (!audioSelect || !audioWrap) return;
+    if (audioTracksData.length <= 1) {
+      audioWrap.hidden = true;
+      setAudioNote("");
+      desiredAudioPos = 0;
+      audioTracksData.forEach(function (track, pos) {
+        if (track.is_default) desiredAudioPos = pos;
+      });
+      return;
+    }
+    audioSelect.textContent = "";
+    audioTracksData.forEach(function (track, pos) {
+      var opt = document.createElement("option");
+      opt.value = String(pos);
+      opt.textContent = audioTrackLabel(track, pos);
+      audioSelect.appendChild(opt);
+    });
+    var pref = lsGet("tesee-play-audio", null);
+    var chosen = -1;
+    if (pref && (pref.language || pref.codec)) {
+      audioTracksData.forEach(function (track, pos) {
+        if (chosen >= 0) return;
+        if ((!pref.language || track.language === pref.language) &&
+            (!pref.codec || track.codec === pref.codec)) chosen = pos;
+      });
+    }
+    if (chosen < 0) {
+      audioTracksData.forEach(function (track, pos) {
+        if (chosen < 0 && track.is_default) chosen = pos;
+      });
+    }
+    if (chosen < 0) chosen = 0;
+    audioSelect.value = String(chosen);
+    audioWrap.hidden = false;
+    if (!("audioTracks" in video) || !video.audioTracks) {
+      audioSelect.disabled = true;
+      setAudioNote(AUDIO_UNSUPPORTED);
+    } else {
+      audioSelect.disabled = false;
+      setAudioNote("");
+      applyAudioSelection(chosen);
+    }
+  }
+  if (audioSelect) {
+    audioSelect.addEventListener("change", function () {
+      var pos = parseInt(audioSelect.value, 10) || 0;
+      var track = audioTracksData[pos] || {};
+      lsSet("tesee-play-audio", {
+        language: track.language || "", codec: track.codec || "", index: pos
+      });
+      applyAudioSelection(pos);
+      updateStatusPanel();
+    });
+  }
+  // 元数据到达后定版：浏览器暴露音轨数不足则禁用并如实提示；
+  // 足够则恢复可用（版本切换后容器不同，暴露数可能变化）
+  function syncAudioAvailability() {
+    if (audioTracksData.length <= 1 || !audioSelect) return;
+    var tracks = video.audioTracks;
+    if (!tracks) return;
+    if (tracks.length && tracks.length < audioTracksData.length) {
+      audioSelect.disabled = true;
+      setAudioNote(AUDIO_UNSUPPORTED);
+      return;
+    }
+    if (tracks.length >= audioTracksData.length) {
+      audioSelect.disabled = false;
+      setAudioNote("");
+    }
+    if (!audioSelect.disabled) applyAudioSelection(desiredAudioPos);
+  }
+  if (video.audioTracks && video.audioTracks.addEventListener) {
+    video.audioTracks.addEventListener("addtrack", function () {
+      if (audioTracksData.length > 1 && audioSelect &&
+          video.audioTracks.length >= audioTracksData.length) {
+        audioSelect.disabled = false;
+        setAudioNote("");
+        applyAudioSelection(desiredAudioPos);
+      }
+    });
+  }
+
+  // ---------- 章节跳过（片头/片尾） ----------
+  var skipBtn = el("media-skip-btn");
+  function normalizeChapters(raw) {
+    return (raw || []).filter(function (chapter) {
+      return chapter &&
+        (chapter.type === "intro" || chapter.type === "credits") &&
+        isFinite(parseFloat(chapter.start_seconds)) &&
+        isFinite(parseFloat(chapter.end_seconds)) &&
+        parseFloat(chapter.end_seconds) > parseFloat(chapter.start_seconds);
+    }).map(function (chapter) {
+      return {
+        type: chapter.type,
+        start: parseFloat(chapter.start_seconds),
+        end: parseFloat(chapter.end_seconds),
+        label: chapter.label || ""
+      };
+    });
+  }
+  function chapterAt(time) {
+    for (var i = 0; i < chapters.length; i++) {
+      if (time >= chapters[i].start && time < chapters[i].end) {
+        return chapters[i];
+      }
+    }
+    return null;
+  }
+  function doSkipChapter(chapter) {
+    if (!chapter) return;
+    skippedChapters[chapter.type + ":" + chapter.start] = true;
+    if (skipBtn) skipBtn.hidden = true;
+    if (chapter.type === "credits" && nextEpisodeUrl) {
+      window.location.href = nextEpisodeUrl;
+      return;
+    }
+    var target = chapter.type === "credits" && isFinite(video.duration) ?
+      Math.max(0, video.duration - 1) : chapter.end;
+    try { video.currentTime = target; } catch (e) {}
+  }
+  function updateSkipUI() {
+    currentChapter = chapterAt(video.currentTime || 0);
+    if (!skipBtn) return;
+    if (!currentChapter || video.ended || !video.getAttribute("src")) {
+      skipBtn.hidden = true;
+      return;
+    }
+    var key = currentChapter.type + ":" + currentChapter.start;
+    if (autoSkipToggle && autoSkipToggle.checked && !video.paused &&
+        !skippedChapters[key]) {
+      doSkipChapter(currentChapter);
+      return;
+    }
+    skipBtn.textContent = currentChapter.label ||
+      (currentChapter.type === "intro" ? "跳过片头" : "跳过片尾");
+    skipBtn.hidden = false;
+  }
+  if (skipBtn) {
+    skipBtn.addEventListener("click", function () {
+      doSkipChapter(currentChapter || chapterAt(video.currentTime || 0));
+    });
+  }
+
+  // ---------- 自动连播（ended 后 5 秒倒计时，可取消） ----------
+  var countdownBox = el("media-next-countdown");
+  var countdownText = el("media-next-countdown-text");
+  function stopCountdown() {
+    if (countdownTimer) {
+      window.clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+    if (countdownBox) countdownBox.hidden = true;
+  }
+  function startCountdown() {
+    if (!nextEpisodeUrl || countdownCancelled) return;
+    if (autoNextToggle && !autoNextToggle.checked) return;
+    stopCountdown();
+    countdownDeadline = Date.now() + 5000;
+    if (countdownBox) countdownBox.hidden = false;
+    function tick() {
+      var remain = Math.ceil((countdownDeadline - Date.now()) / 1000);
+      if (remain <= 0) {
+        stopCountdown();
+        window.location.href = nextEpisodeUrl;
+        return;
+      }
+      if (countdownText) {
+        countdownText.textContent = remain + " 秒后自动播放下一集" +
+          (nextEpisodeTitle ? "：" + nextEpisodeTitle : "");
+      }
+    }
+    tick();
+    countdownTimer = window.setInterval(tick, 200);
+  }
+  if (el("media-next-cancel")) {
+    el("media-next-cancel").addEventListener("click", function () {
+      countdownCancelled = true;
+      stopCountdown();
+    });
+  }
+  if (el("media-next-now")) {
+    el("media-next-now").addEventListener("click", function () {
+      if (nextEpisodeUrl) window.location.href = nextEpisodeUrl;
+    });
+  }
+
+  // ---------- 播放状态面板（可折叠，播放中 1s 刷新） ----------
+  var statusPanel = el("media-status-panel");
+  var statusToggle = el("media-status-toggle");
+  function setStatus(id, text) {
+    var node = el(id);
+    if (node) node.textContent = text;
+  }
+  function updateStatusPanel() {
+    if (!statusPanel || statusPanel.hidden) return;
+    var version = currentVersion || {};
+    var playability = version.playability || currentPlayability || {};
+    var spec = playability.spec || [version.container, version.video_codec,
+      version.audio_codec].filter(Boolean).join(" / ");
+    var versionName = version.label || version.name || "";
+    setStatus("media-status-spec",
+      [versionName, spec].filter(Boolean).join(" · ") || "未知");
+    var resolution = "";
+    if (version.width && version.height) {
+      resolution = version.width + "×" + version.height;
+      if (version.resolution) resolution += "（" + version.resolution + "）";
+    } else if (video.videoWidth && video.videoHeight) {
+      resolution = video.videoWidth + "×" + video.videoHeight;
+    } else if (version.resolution) {
+      resolution = version.resolution;
+    }
+    setStatus("media-status-resolution", resolution || "未知");
+    var bitrate = parseFloat(version.bitrate) || 0;
+    setStatus("media-status-bitrate", !bitrate ? "未知" :
+      bitrate >= 1000000 ? (bitrate / 1000000).toFixed(1) + " Mbps" :
+      bitrate >= 1000 ? Math.round(bitrate / 1000) + " kbps" :
+      bitrate + " bps");
+    setStatus("media-status-time", fmtTime(video.currentTime) + " / " +
+      fmtTime(video.duration));
+    var ranges = [];
+    try {
+      for (var i = 0; i < video.buffered.length; i++) {
+        ranges.push(fmtTime(video.buffered.start(i)) + "–" +
+          fmtTime(video.buffered.end(i)));
+      }
+    } catch (e) {}
+    setStatus("media-status-buffered", ranges.join(", ") || "无");
+    var audioLabel = "";
+    if (audioTracksData.length) {
+      var pos = Math.min(desiredAudioPos, audioTracksData.length - 1);
+      audioLabel = audioTrackLabel(audioTracksData[pos], pos);
+      if (audioTracksData.length > 1) {
+        audioLabel += "（共 " + audioTracksData.length + " 条）";
+      }
+    } else if (video.audioTracks && video.audioTracks.length) {
+      for (var j = 0; j < video.audioTracks.length; j++) {
+        if (video.audioTracks[j].enabled) {
+          audioLabel = video.audioTracks[j].label ||
+            video.audioTracks[j].language || "默认音轨";
+          break;
+        }
+      }
+    }
+    setStatus("media-status-audio", audioLabel || "未知");
+    var subEntry = subtitleEntries.filter(function (entry) {
+      return entry.key === selectedSubtitleKey;
+    })[0];
+    setStatus("media-status-subtitle", subEntry ?
+      subtitleEntryLabel(subEntry) :
+      subtitleEntries.length ? "关闭" : "无字幕");
+    setStatus("media-status-offset", fmtOffset(subtitleOffset) +
+      (subtitleOffset > 0 ? "（延后）" :
+       subtitleOffset < 0 ? "（提前）" : ""));
+  }
+  function syncStatusTimer() {
+    var shouldRun = statusPanel && !statusPanel.hidden &&
+      !video.paused && !video.ended;
+    if (shouldRun && !statusTimer) {
+      statusTimer = window.setInterval(updateStatusPanel, 1000);
+    } else if (!shouldRun && statusTimer) {
+      window.clearInterval(statusTimer);
+      statusTimer = null;
+    }
+  }
+  if (statusToggle && statusPanel) {
+    statusToggle.addEventListener("click", function () {
+      statusPanel.hidden = !statusPanel.hidden;
+      statusToggle.setAttribute("aria-expanded",
+        statusPanel.hidden ? "false" : "true");
+      updateStatusPanel();
+      syncStatusTimer();
+    });
+  }
+
+  // ---------- MSE 降级尝试（直连直链，不转码不代理） ----------
+  var mseRow = el("media-mse-row");
+  var mseBtn = el("media-mse-btn");
+  var mseHint = el("media-mse-hint");
+  function updateMseRow(version, level) {
+    if (!mseRow) return;
+    var playability = (version && version.playability) || {};
+    var mse = playability.mse || {};
+    var show = (level === "blocked" || level === "warn") && !!mse.possible;
+    mseRow.hidden = !show;
+    if (show) {
+      if (mseBtn) { mseBtn.disabled = false; mseBtn.textContent = "尝试降级播放"; }
+      if (mseHint) mseHint.textContent = mse.hint || "";
+    }
+  }
+  function mseFinish(ok, message, token) {
+    if (token !== mseAttemptToken) return;
+    mseAttempting = false;
+    if (mseTimeout) { window.clearTimeout(mseTimeout); mseTimeout = null; }
+    if (mseHint) mseHint.textContent = message;
+    if (hint) hint.textContent = message;
+    if (mseBtn) {
+      mseBtn.disabled = ok;
+      mseBtn.textContent = ok ? "已降级播放" : "尝试降级播放";
+    }
+    if (ok) {
+      var banner = el("media-playability");
+      if (banner) {
+        banner.className = "media-playability is-ok";
+        banner.textContent = message;
+        banner.hidden = false;
+      }
+      applyAudioSelection(desiredAudioPos);
+      updateStatusPanel();
+    }
+    // 失败时保留原 playability 提示 banner 不动
+  }
+  if (mseBtn) {
+    mseBtn.addEventListener("click", function () {
+      var version = currentVersion || {};
+      var playability = version.playability || currentPlayability || {};
+      var mime = playability.mime_type || "";
+      var target = version.stream_url ||
+        ("/media/stream/" + encodeURIComponent(itemId));
+      var checks = [];
+      var hasMse = typeof window.MediaSource !== "undefined";
+      checks.push("MediaSource " + (hasMse ? "可用" : "不可用"));
+      if (mime && hasMse && window.MediaSource.isTypeSupported) {
+        checks.push("MSE 类型" +
+          (window.MediaSource.isTypeSupported(mime) ? "支持" : "不支持"));
+      }
+      if (mime && video.canPlayType) {
+        var can = video.canPlayType(mime);
+        checks.push("canPlayType " +
+          (can === "probably" ? "可播" : can === "maybe" ? "可能可播" :
+           "不支持"));
+      }
+      var token = ++mseAttemptToken;
+      mseAttempting = true;
+      mseBtn.disabled = true;
+      if (mseHint) {
+        mseHint.textContent = "检测：" + checks.join(" · ") +
+          "，正在直连尝试（不转码）…";
+      }
+      function onPlaying() {
+        video.removeEventListener("playing", onPlaying);
+        mseFinish(true, "降级播放成功：浏览器已可直接播放该版本（直链直连，未转码）。", token);
+      }
+      video.addEventListener("playing", onPlaying);
+      if (mseTimeout) window.clearTimeout(mseTimeout);
+      mseTimeout = window.setTimeout(function () {
+        if (token !== mseAttemptToken || !mseAttempting) return;
+        mseAttempting = false;
+        mseTimeout = null;
+        if (mseBtn) mseBtn.disabled = false;
+        var message = "降级播放 15 秒内未开始（可能仍在缓冲或编码不受支持），原提示仍适用；可稍后重试或改用播放器。";
+        if (mseHint) mseHint.textContent = message;
+        if (hint) hint.textContent = message;
+      }, 15000);
+      var current = video.getAttribute("src") || "";
+      if (current === target && !video.paused && video.readyState >= 2) {
+        onPlaying();  // warn 版本本就在播，不必重载等事件
+        return;
+      }
+      if (current !== target) {
+        if (isFinite(video.currentTime) && video.currentTime > 5) {
+          resume = video.currentTime;
+        }
+        video.src = target;
+        try { video.load(); } catch (e) {}
+      }
+      var promise = video.play();
+      if (promise && promise.catch) {
+        promise.catch(function (err) {
+          if (token !== mseAttemptToken || !mseAttempting) return;
+          if (err && err.name === "NotAllowedError") {
+            if (mseHint) {
+              mseHint.textContent = "已直连加载，但浏览器阻止自动播放，请点视频上的播放按钮。";
+            }
+          }
+          // 其余拒绝等 error/超时如实判定，不提前下结论
+        });
+      }
+    });
+  }
+
+  // 版本切换（含首选）后刷新音轨/字幕/状态/MSE 行
+  function onVersionChanged(version, level) {
+    currentVersion = version || null;
+    effectiveLevel = level || null;
+    mseAttemptToken++;
+    mseAttempting = false;
+    if (mseTimeout) { window.clearTimeout(mseTimeout); mseTimeout = null; }
+    stopCountdown();
+    countdownCancelled = false;
+    renderAudioSelector(version);
+    renderSubtitleSelector(version && version.subtitle_tracks);
+    updateMseRow(version, level);
+    updateSkipUI();
+    updateStatusPanel();
+  }
+
+  // 多版本选择 + 播放前编码预判：详情接口返回 versions/playability，
+  // blocked 时撤下 src 给明确提示，避免点播放后黑屏。
+  (function initVersions() {
+    var bar = document.getElementById("media-version-bar");
+    var buttons = document.getElementById("media-version-buttons");
+    var banner = document.getElementById("media-playability");
+    if (!itemId || !banner) return;
+    function showPlayability(playability, versionCount) {
+      currentPlayability = playability || null;
+      if (!playability) { banner.hidden = true; return; }
+      var level = playability.level || "unknown";
+      var message = playability.message || "";
+      // 浏览器自身 canPlayType 复核：服务端判可播但本机不支持时升级提示
+      if (level === "ok" && playability.mime_type &&
+          video.canPlayType && video.canPlayType(playability.mime_type) === "") {
+        level = "warn";
+        message = "当前浏览器报告不支持该容器（" +
+          (playability.spec || playability.mime_type) +
+          "），可能黑屏。如无法播放，请改用 SenPlayer、Infuse " +
+          "等播放器连接媒体服务端，或选择其他版本。";
+      }
+      if (level === "blocked" && versionCount > 1 &&
+          message.indexOf("选择其他版本") === -1) {
+        message += "也可选择上方其他版本试播。";
+      }
+      banner.className = "media-playability is-" + level;
+      banner.textContent = message;
+      banner.hidden = level === "ok";
+      if (level === "ok" && hint) {
+        hint.textContent = message;
+      }
+      return level;
+    }
+    function selectVersion(version, versions, autoplay) {
+      if (!version) return;
+      currentVersionId = version.id;
+      if (buttons) {
+        buttons.querySelectorAll(".media-version-btn").forEach(function (btn) {
+          var active = String(version.id) === btn.dataset.versionId;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+      }
+      var level = showPlayability(version.playability, versions.length);
+      onVersionChanged(version, level);
+      if (window.history && window.history.replaceState) {
+        var params = new URLSearchParams(window.location.search);
+        params.set("source", version.id);
+        window.history.replaceState(null, "",
+          window.location.pathname + "?" + params.toString());
+      }
+      if (level === "blocked") {
+        try { video.pause(); } catch (e) {}
+        video.removeAttribute("src");
+        try { video.load(); } catch (e) {}
+        if (hint) hint.textContent = "已停止加载该版本，避免黑屏；请选择其他版本或改用播放器连接媒体服务端。";
+        return;
+      }
+      var target = version.stream_url;
+      var current = video.getAttribute("src") || "";
+      if (target && current !== target) {
+        if (isFinite(video.currentTime) && video.currentTime > 5) {
+          resume = video.currentTime;
+        }
+        video.src = target;
+        try { video.load(); } catch (e) {}
+      }
+      if (autoplay) {
+        var promise = video.play();
+        if (promise && promise.catch) promise.catch(function () {});
+      }
+    }
+    fetch("/media/api/items/" + encodeURIComponent(itemId), {
+      headers: { "Accept": "application/json" }, credentials: "same-origin"
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error("http " + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      chapters = normalizeChapters(data.chapters ||
+        (data.item && data.item.chapters));
+      applyNextEpisode(data.next_episode ||
+        (data.item && data.item.next_episode));
+      updateSkipUI();
+      var versions = data.versions ||
+        (data.item && data.item.versions) || [];
+      if (!versions.length) {
+        if (data.playback) {
+          var level = showPlayability(data.playback, 1);
+          onVersionChanged({
+            playability: data.playback,
+            stream_url: "/media/stream/" + encodeURIComponent(itemId),
+            audio_tracks: data.audio_tracks || [],
+            subtitle_tracks: data.subtitle_tracks || []
+          }, level);
+        }
+        return;
+      }
+      var wanted = null;
+      try {
+        var params = new URLSearchParams(window.location.search);
+        wanted = params.get("source") || params.get("media_source_id");
+      } catch (e) { wanted = null; }
+      var initial = versions.filter(function (v) {
+        return wanted && String(v.id) === String(wanted);
+      })[0] || versions.filter(function (v) { return v.is_primary; })[0] ||
+        versions[0];
+      if (versions.length > 1 && bar && buttons) {
+        buttons.textContent = "";
+        versions.forEach(function (version) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "media-version-btn";
+          btn.dataset.versionId = version.id;
+          var level = version.playability && version.playability.level;
+          var tag = level === "blocked" ? "浏览器不可播" :
+            level === "warn" ? "可能不可播" :
+            level === "ok" ? "浏览器可播" : "可播性未知";
+          btn.textContent = (version.label || version.name || "版本") +
+            (version.is_primary ? "（主版本）" : "");
+          var spec = document.createElement("span");
+          spec.className = "media-version-spec";
+          spec.textContent = [
+            version.playability && version.playability.spec, tag]
+            .filter(Boolean).join(" · ");
+          btn.appendChild(spec);
+          btn.addEventListener("click", function () {
+            if (String(version.id) !== String(currentVersionId)) {
+              selectVersion(version, versions, true);
+            }
+          });
+          buttons.appendChild(btn);
+        });
+        bar.hidden = false;
+      }
+      selectVersion(initial, versions, false);
+    }).catch(function () { /* 预判失败不影响默认版本播放 */ });
+  })();
+
+  // 接口到达前先按外挂字幕建选择器，接口失败也能选/偏移
+  renderSubtitleSelector([]);
+  applyOffsetToAll();
 
   video.addEventListener("loadedmetadata", function () {
     if (resume > 5 && (!video.duration || resume < video.duration - 10)) {
       try { video.currentTime = resume; } catch (e) {}
     }
+    syncAudioAvailability();
+    updateSkipUI();
+    updateStatusPanel();
+  });
+  video.addEventListener("timeupdate", updateSkipUI);
+  video.addEventListener("seeked", function () {
+    if (countdownTimer && isFinite(video.duration) &&
+        video.currentTime < video.duration - 2) {
+      stopCountdown();
+    }
+    updateSkipUI();
+    updateStatusPanel();
+  });
+  video.addEventListener("play", function () {
+    countdownCancelled = false;
+    if (countdownTimer) stopCountdown();
+    updateSkipUI();
+    updateStatusPanel();
+    syncStatusTimer();
+  });
+  video.addEventListener("pause", function () {
+    updateStatusPanel();
+    syncStatusTimer();
+  });
+  video.addEventListener("ended", function () {
+    if (skipBtn) skipBtn.hidden = true;
+    updateStatusPanel();
+    syncStatusTimer();
+    startCountdown();
   });
 
   function report(eventName, keepalive) {
@@ -78,7 +1077,19 @@
     if (document.visibilityState === "hidden") report("stopped", true);
   });
   video.addEventListener("error", function () {
-    if (hint) hint.textContent = "播放失败：直链可能已失效或浏览器不支持该编码，可稍后重试，或改用支持直链的播放器连接媒体服务端。";
+    if (!video.getAttribute("src")) return;  // blocked 已撤 src 并提示
+    if (mseAttempting) {
+      mseFinish(false, "降级播放失败：浏览器仍无法解码该版本。" +
+        (currentPlayability && currentPlayability.message ?
+          "原提示：" + currentPlayability.message : ""), mseAttemptToken);
+      return;
+    }
+    if (hint) {
+      hint.textContent = currentPlayability &&
+        currentPlayability.level !== "ok" ?
+        "播放失败：" + currentPlayability.message :
+        "播放失败：直链可能已失效或浏览器不支持该编码，可稍后重试，或改用支持直链的播放器连接媒体服务端。";
+    }
   }, true);
 })();
 </script>

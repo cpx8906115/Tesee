@@ -80,7 +80,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无 PT 订阅", "在上方添加订阅后，轮询会自动在 PT 站点搜索缺集并推送下载。", icon="inbox", small=true) }}
+  {{ empty_state("暂无 PT 订阅", icon="inbox", small=true) }}
   {% endif %}
 </div>
 {% endblock %}
