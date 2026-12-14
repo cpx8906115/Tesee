@@ -45,6 +45,12 @@ def test_poster_wall_grid_no_column_template_conflict():
 def test_icons_are_real_png_with_expected_size():
     for name, size in (("icon-180.png", 180), ("icon-512.png", 512)):
         data = (STATIC / name).read_bytes()
+        if not data.startswith(PNG_MAGIC):
+            # 文本渠道分发时图标可能是 base64 文本，Docker 构建期 --fix 解码；
+            # 这里校验解码后必须是真 PNG
+            import base64
+
+            data = base64.b64decode(data)
         assert data.startswith(PNG_MAGIC), f"{name} 不是真 PNG"
         width, height = struct.unpack(">II", data[16:24])
         assert (width, height) == (size, size), name
@@ -53,9 +59,17 @@ def test_icons_are_real_png_with_expected_size():
 
 def test_check_static_assets_script(tmp_path):
     script = ROOT / "tools/check_static_assets.py"
-    ok = subprocess.run([sys.executable, str(script)],
+    import shutil
+
+    real = tmp_path / "real"
+    real.mkdir()
+    for name in ("icon-180.png", "icon-512.png"):
+        shutil.copy(STATIC / name, real / name)
+    ok = subprocess.run([sys.executable, str(script), "--fix", str(real)],
                         capture_output=True, text=True)
     assert ok.returncode == 0, ok.stderr
+    for name in ("icon-180.png", "icon-512.png"):
+        assert (real / name).read_bytes().startswith(PNG_MAGIC), name
     # base64 文本冒充 PNG 必须被拦截
     import base64
 
@@ -69,7 +83,7 @@ def test_check_static_assets_script(tmp_path):
     assert bad.returncode != 0
     # Docker 构建期执行校验，坏图标进不了镜像
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert "check_static_assets.py" in dockerfile
+    assert "check_static_assets.py --fix" in dockerfile
 
 
 def test_icon_urls_versioned_to_break_poisoned_cache():

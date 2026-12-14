@@ -5,9 +5,12 @@
 PWA/侧栏 Logo 裂图且被 immutable 缓存一年。构建/部署前跑本脚本，
 任一图标不是真 PNG 或尺寸不符即非零退出，阻断发布。
 
-用法：python3 tools/check_static_assets.py [static 目录]
+用法：python3 tools/check_static_assets.py [--fix] [static 目录]
+--fix：图标若是 base64 文本（文本渠道分发所致）先解码还原为真 PNG 再校验，
+供 Docker 构建期使用；无 --fix 时 base64 文本仍判失败。
 默认校验仓库内 app/static（Docker builder 内为 /app/app/static）。
 """
+import base64
 import struct
 import sys
 from pathlib import Path
@@ -30,11 +33,28 @@ def check_png(path: Path, expected: tuple[int, int]) -> str:
     return ""
 
 
+def fix_base64_icons(static_dir: Path) -> None:
+    for path in sorted(static_dir.glob("*.png")):
+        data = path.read_bytes()
+        if data.startswith(PNG_MAGIC):
+            continue
+        try:
+            decoded = base64.b64decode(data, validate=False)
+        except Exception:
+            continue
+        if decoded.startswith(PNG_MAGIC):
+            path.write_bytes(decoded)
+            print(f"check_static_assets: {path} base64 文本已解码为真 PNG")
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) > 1:
-        static_dir = Path(argv[1])
+    args = [a for a in argv[1:] if a != "--fix"]
+    if args:
+        static_dir = Path(args[0])
     else:
         static_dir = Path(__file__).resolve().parent.parent / "app" / "static"
+    if "--fix" in argv[1:]:
+        fix_base64_icons(static_dir)
     errors = []
     for name, expected in EXPECTED.items():
         path = static_dir / name

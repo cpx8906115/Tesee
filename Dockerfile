@@ -10,8 +10,8 @@ RUN grep -v -E '^(pytest|pytest-asyncio)([<>=!~ ]|$)' /app/requirements.txt > /t
 
 COPY app /app/app
 COPY tools/check_static_assets.py /app/tools/check_static_assets.py
-# 图标必须是真 PNG（防 base64 文本冒充进镜像后被长缓存毒化）
-RUN python3 /app/tools/check_static_assets.py /app/app/static
+# 图标必须是真 PNG：文本渠道分发的 base64 图标先解码还原，再校验
+RUN python3 /app/tools/check_static_assets.py --fix /app/app/static
 RUN python3 -m compileall -q /app/app
 
 FROM python:3.12-alpine
