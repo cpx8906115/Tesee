@@ -15,8 +15,6 @@ from typing import Any
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import RedirectResponse
 
-from ..notify import tg_send
-from .drives.base import DriveError
 from ..web_util import redirect_to, render_page
 
 logger = logging.getLogger("mymedia.playback.web")
@@ -30,12 +28,6 @@ RESULT_LABELS = {
     "error": "错误",
 }
 
-TG_EVENT_FIELDS = (
-    ("tg_notify_archive", "归档完成"),
-    ("tg_notify_unlock", "解锁"),
-    ("tg_notify_transfer", "转存"),
-    ("tg_notify_checkin", "签到"),
-)
 
 
 # ---------------------------------------------------------------------------
@@ -57,12 +49,6 @@ def _runtime(request: Request) -> Any:
 
 def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
     return redirect_to(path, msg, err)
-
-
-def _redirect_settings(anchor: str, msg: str | None = None, err: str | None = None,
-                       extra: dict[str, str] | None = None) -> RedirectResponse:
-    """跳回设置中心对应分组（播放设置已统一归置到 /settings）。"""
-    return redirect_to("/settings", msg, err, anchor=anchor, extra=extra)
 
 
 def _render(request: Request, name: str, status_code: int = 200, **ctx: Any):
@@ -175,136 +161,3 @@ async def cache_delete(request: Request, cache_key: str = Form("")):
     return _redirect("/playback/cache", msg="已删除该条缓存")
 
 
-# ---------------------------------------------------------------------------
-# 播放设置（已统一归置到设置中心 /settings#playback 与 #pan-accounts；
-# GET 旧页 303 跳转，POST 保存与短信/测试端点保留兼容，保存后跳回设置中心）
-# ---------------------------------------------------------------------------
-
-@router.get("/settings")
-async def settings_page(request: Request):
-    """旧播放设置页：已统一归置到设置中心播放分组，303 跳转（保留 msg/err/sms_session）。"""
-    extra: dict[str, str] = {}
-    sms_session = request.query_params.get("sms_session", "")
-    if sms_session:
-        extra["sms_session"] = sms_session
-    anchor = "pan-accounts" if sms_session else "playback"
-    return _redirect_settings(
-        anchor,
-        msg=request.query_params.get("msg") or None,
-        err=request.query_params.get("err") or None,
-        extra=extra,
-    )
-
-
-@router.post("/settings")
-async def settings_save(request: Request, url_cache_expire: str = Form("86400"),
-                        ua_strategy: str = Form("client"), ua_fixed: str = Form(""),
-                        drive_min_interval_sec: str = Form("0.35"),
-                        tg_notify_archive: str | None = Form(None),
-                        tg_notify_unlock: str | None = Form(None),
-                        tg_notify_transfer: str | None = Form(None),
-                        tg_notify_checkin: str | None = Form(None),
-):
-    settings = _settings(request)
-    try:
-        expire = max(0, int(float(url_cache_expire or 86400)))
-    except (TypeError, ValueError):
-        return _redirect_settings("playback", err="直链缓存秒数格式不正确")
-    try:
-        interval = float(drive_min_interval_sec or 0.35)
-    except (TypeError, ValueError):
-        return _redirect_settings("playback", err="网盘请求间隔格式不正确")
-    settings.set("url_cache_expire", str(expire))
-    settings.set("ua_strategy", "fixed" if ua_strategy == "fixed" else "client")
-    settings.set("ua_fixed", (ua_fixed or "").strip())
-    settings.set("drive_min_interval_sec", str(max(0.3, interval)))
-    form_values = {
-        "tg_notify_archive": tg_notify_archive,
-        "tg_notify_unlock": tg_notify_unlock,
-        "tg_notify_transfer": tg_notify_transfer,
-        "tg_notify_checkin": tg_notify_checkin,
-    }
-    for key, _label in TG_EVENT_FIELDS:
-        settings.set(key, "1" if form_values.get(key) else "0")
-    runtime = _runtime(request)
-    if runtime is not None:
-        runtime.url_cache.default_expire = float(expire)
-        try:
-            runtime.p115._throttle.min_interval = max(0.3, interval)
-        except Exception:
-            pass
-    return _redirect_settings("playback", msg="播放设置已保存")
-
-
-@router.post("/settings/tg-test")
-async def settings_tg_test(request: Request):
-    settings = _settings(request)
-    ok = await tg_send(settings.get_secret("tg_bot_token", ""),
-                       settings.get("tg_chat_id", ""), "Tesee 通知测试：通道正常。")
-    if ok:
-        return _redirect_settings("notify", msg="TG 测试消息已发送")
-    return _redirect_settings("notify", err="TG 测试失败，请检查 token 与 chat id")
-
-
-@router.post("/settings/p115/test")
-async def p115_test(request: Request):
-    runtime = _runtime(request)
-    if runtime is None:
-        return _redirect_settings("pan-accounts", err="播放模块未就绪")
-    result = await runtime.p115.check_login()
-    if not result.get("ok"):
-        return _redirect_settings("pan-accounts",
-                                  err=str(result.get("message") or "115 测试失败"))
-    try:
-        root = await runtime.p115.list_root()
-        return _redirect_settings("pan-accounts",
-                                  msg=f"{result.get('message')}，根目录 {len(root)} 项")
-    except DriveError as exc:
-        return _redirect_settings("pan-accounts",
-                                  err=f"115 登录正常但列根目录失败：{exc}")
-
-
-@router.post("/settings/guangya/sms/send")
-async def guangya_sms_send(request: Request, phone: str = Form("")):
-    runtime = _runtime(request)
-    if runtime is None:
-        return _redirect_settings("pan-accounts", err="播放模块未就绪")
-    try:
-        result = await runtime.guangya.send_sms_code(phone)
-    except DriveError as exc:
-        return _redirect_settings("pan-accounts", err=str(exc))
-    return _redirect_settings(
-        "pan-accounts", msg=str(result.get("message") or "验证码已发送"),
-        extra={"sms_session": str(result["session_id"])})
-
-
-@router.post("/settings/guangya/sms/login")
-async def guangya_sms_login(request: Request, session_id: str = Form(""),
-                            code: str = Form("")):
-    runtime = _runtime(request)
-    if runtime is None:
-        return _redirect_settings("pan-accounts", err="播放模块未就绪")
-    try:
-        result = await runtime.guangya.login_sms(session_id, code)
-    except DriveError as exc:
-        return _redirect_settings("pan-accounts", err=str(exc))
-    return _redirect_settings("pan-accounts",
-                              msg=str(result.get("message") or "光鸭登录成功"))
-
-
-@router.post("/settings/guangya/test")
-async def guangya_test(request: Request):
-    runtime = _runtime(request)
-    if runtime is None:
-        return _redirect_settings("pan-accounts", err="播放模块未就绪")
-    result = await runtime.guangya.check_login()
-    if not result.get("ok"):
-        return _redirect_settings("pan-accounts",
-                                  err=str(result.get("message") or "光鸭测试失败"))
-    try:
-        root = await runtime.guangya.list_root()
-        return _redirect_settings("pan-accounts",
-                                  msg=f"{result.get('message')}，根目录 {len(root)} 项")
-    except DriveError as exc:
-        return _redirect_settings("pan-accounts",
-                                  err=f"光鸭登录正常但列根目录失败：{exc}")

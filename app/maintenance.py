@@ -6,8 +6,12 @@
   截断（保留文件与正在写入的句柄兼容），每日任务对超过
   10MB 的日志做轮转（保留尾部 1MB）；
 - 归档历史 history、转存记录 tesee_transfers、暂存记录
-  staging_uploads（仅 done/failed 终态）：按 log_retention_days
-  （默认 90）删除保留期之前的行；保留天数 <=0 时不删历史类；
+  staging_uploads（仅 done/failed 终态）、STRM 同步运行记录
+  sync_runs（子系统已退役，留表清存量）、设置审计 settings_audit、
+  设置快照 settings_snapshots（保留最新一份供回滚）、追更任务状态
+  tesee_tasks（last_run/next_run 均过期才删）：按 log_retention_days
+  （默认 90）删除保留期之前的行；保留天数 <=0 时不删历史类
+  （settings_audit 中内部心跳键的存量行除外，属审计噪音可清）；
 - 发现页缓存 mp_discover_cache：删过期行（expires_at 已过）；
 - 直链缓存 url_cache：删过期行；
 - 孤儿删除清单 manifest：删超过保留期的
@@ -75,6 +79,50 @@ def _delete(db: Any, sql: str, params: tuple = ()) -> int:
     except Exception:
         logger.debug("清理删除失败：%s", sql, exc_info=True)
         return 0
+
+
+# 保留期表（key, 标签, 时间列, 额外 WHERE, 额外参数个数=1 表示再传 cutoff）：
+# sync_runs 子系统已退役只清存量；settings_snapshots 保留最新一份
+# （回滚入口）；tesee_tasks 是任务状态而非历史，last_run 与 next_run
+# 都早于保留期才删，避免误删仍在调度的任务状态。
+_RETENTION_TABLES = (
+    ("sync_runs", "STRM 同步运行记录", "started_at", "", False),
+    ("settings_audit", "设置变更审计", "ts", "", False),
+    ("settings_snapshots", "设置导入快照", "ts",
+     "AND id <> (SELECT COALESCE(MAX(id), -1) FROM settings_snapshots)",
+     False),
+    ("tesee_tasks", "追更任务状态", "last_run",
+     "AND (next_run='' OR substr(next_run,1,10)<?)", True),
+)
+
+
+def _heartbeat_audit_where() -> tuple[str, tuple]:
+    """settings_audit 心跳存量行条件（内部状态键本不应进审计）。"""
+    try:
+        from .config import AUDIT_EXEMPT_KEYS
+    except Exception:
+        return "", ()
+    keys = sorted(AUDIT_EXEMPT_KEYS)
+    if not keys:
+        return "", ()
+    marks = ",".join("?" for _ in keys)
+    return f"key IN ({marks})", tuple(keys)
+
+
+def _retention_where(table: str, column: str, extra: str,
+                     extra_cutoff: bool, cutoff: str) -> tuple[str, tuple]:
+    where = f"{column}<>'' AND substr({column},1,10)<?"
+    params: tuple = (cutoff,)
+    if extra:
+        where += f" {extra}"
+        if extra_cutoff:
+            params = (cutoff, cutoff)
+    if table == "settings_audit":
+        hb_where, hb_params = _heartbeat_audit_where()
+        if hb_where:
+            where = f"(({where}) OR {hb_where})"
+            params = params + hb_params
+    return where, params
 
 
 def cleanup_inventory(
@@ -156,6 +204,36 @@ def cleanup_inventory(
                     manifest_old += 1
             except OSError:
                 continue
+    slow_old = _count(
+        db, "SELECT COUNT(*) c FROM slow_requests WHERE created<>'' "
+            "AND substr(created,1,10)<?", (cutoff,)) if cutoff else 0
+    items.append({
+        "key": "slow_requests", "label": "慢请求记录",
+        "detail": f"保留 {days} 天，删 {cutoff} 之前" if cutoff
+                  else "保留天数 0：不清理",
+        "count": slow_old, "bytes": 0,
+    })
+    for key, label, column, extra, extra_cutoff in _RETENTION_TABLES:
+        if cutoff:
+            where, params = _retention_where(
+                key, column, extra, extra_cutoff, cutoff)
+            count = _count(
+                db, f"SELECT COUNT(*) c FROM {key} WHERE {where}", params)
+            detail = f"保留 {days} 天，删 {cutoff} 之前"
+            if key == "settings_snapshots":
+                detail += "（最新一份保留）"
+            elif key == "settings_audit":
+                detail += "（含心跳存量行）"
+        elif key == "settings_audit":
+            hb_where, hb_params = _heartbeat_audit_where()
+            count = _count(
+                db, f"SELECT COUNT(*) c FROM settings_audit WHERE {hb_where}",
+                hb_params) if hb_where else 0
+            detail = "保留天数 0：仅清心跳存量行"
+        else:
+            count, detail = 0, "保留天数 0：不清理"
+        items.append({"key": key, "label": label, "detail": detail,
+                      "count": count, "bytes": 0})
     items.append({
         "key": "orphan_manifests", "label": "孤儿删除清单",
         "detail": f"共 {len(manifests)} 份 manifest，删保留期之前的",
@@ -262,6 +340,24 @@ def run_cleanup(
                     "WHERE expires_at IS NOT NULL AND expires_at<?",
                 (now_ts,))
         results["url_cache"] = {"deleted": deleted, "bytes": 0}
+    if take("slow_requests") and cutoff:
+        results["slow_requests"] = {"deleted": _delete(
+            db, "DELETE FROM slow_requests WHERE created<>'' "
+                "AND substr(created,1,10)<?", (cutoff,)), "bytes": 0}
+    for key, _label, column, extra, extra_cutoff in _RETENTION_TABLES:
+        if not take(key):
+            continue
+        if cutoff:
+            where, params = _retention_where(
+                key, column, extra, extra_cutoff, cutoff)
+            results[key] = {"deleted": _delete(
+                db, f"DELETE FROM {key} WHERE {where}", params), "bytes": 0}
+        elif key == "settings_audit":
+            hb_where, hb_params = _heartbeat_audit_where()
+            if hb_where:
+                results[key] = {"deleted": _delete(
+                    db, f"DELETE FROM settings_audit WHERE {hb_where}",
+                    hb_params), "bytes": 0}
     if take("orphan_manifests") and cutoff:
         deleted = 0
         freed = 0
@@ -291,7 +387,8 @@ def maintenance_daily(
     summary["cleanup"] = run_cleanup(
         db, data_dir, settings,
         keys=["history", "transfers", "staging", "discover_cache",
-              "url_cache", "orphan_manifests"], now=now)
+              "url_cache", "slow_requests", "orphan_manifests",
+              *[key for key, *_ in _RETENTION_TABLES]], now=now)
     try:
         from .mediaserver.image_maint import (
             prune_variants, refresh_image_stats_cache)

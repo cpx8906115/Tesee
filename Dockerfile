@@ -9,6 +9,9 @@ RUN grep -v -E '^(pytest|pytest-asyncio)([<>=!~ ]|$)' /app/requirements.txt > /t
  && pip install --no-cache-dir --prefix=/install -r /tmp/requirements-runtime.txt
 
 COPY app /app/app
+COPY tools/check_static_assets.py /app/tools/check_static_assets.py
+# 图标必须是真 PNG（防 base64 文本冒充进镜像后被长缓存毒化）
+RUN python3 /app/tools/check_static_assets.py /app/app/static
 RUN python3 -m compileall -q /app/app
 
 FROM python:3.12-alpine

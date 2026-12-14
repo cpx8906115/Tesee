@@ -8,6 +8,53 @@ Tesee 的重要变更记录于此文件。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.5] - 2026-12-14
+
+### Added / 新增
+
+- **Media library expansion.** Home-video libraries, collections
+  (BoxSet), tags, similar titles, home carousel, person details,
+  genre filter, cover upload, pending-confirmation queue, manual
+  merge/split/primary version, field locking, rematch, local
+  NFO/image priority with atomic NFO write-back (cloud roots mirror
+  only), partial scans, task pause/resume/retry, per-library scan
+  schedules, local-root file watching, and image policies.
+- **媒体库扩展。** 家庭视频库、合集、标签、相似推荐、首页轮播、
+  人物资料、流派筛选、封面上传、待确认队列、手动合并/拆分/
+  主版本、字段锁定、重新匹配、本地 NFO/图片优先与原子写回
+  （云盘根仅镜像）、局部扫描、任务暂停/恢复/重试、按库计划、
+  本地根实时监听、图像策略。
+- **Web player.** Version picker, audio-track switching, embedded
+  subtitle extraction with offset, chapter skip, autoplay next,
+  status panel, codec pre-check and MSE fallback attempt. No
+  transcoding; STRM stays direct-link only.
+- **网页播放器。** 版本选择、音轨切换、内嵌字幕抽取与偏移、
+  章节跳过、自动连播、状态面板、编码预判与 MSE 降级尝试。
+  无转码，STRM 严守直连。
+
+### Fixed / 修复
+
+- **Reliability.** Poster-wall cards no longer collapse; unknown
+  upstream errors are retryable instead of terminal "link invalid";
+  side-effecting calls run once (signature pre-check); per-job
+  scheduler mutex; daily briefing dedupe; TMDB failures no longer
+  overwrite good metadata; match confidence persisted.
+- **可靠性。** 海报墙不再压卡；未知上游错误可重试而非终态
+  「链接失效」；有副作用调用只执行一次；调度 per-job 互斥；
+  每日简报去重；TMDB 失败不覆盖好元数据；置信度落库。
+
+### Changed / 变更
+
+- **Performance & cleanup.** Read connection pool, pure-ASGI
+  middleware, cache/SWR tuning, backfill yielding to playback,
+  Emby response caps, progressive PT search, compact dashboard
+  system card; dead endpoints, STRM sync subsystem and migration
+  scripts retired; 90-day retention for audit/task tables.
+- **性能与清理。** 读连接池、纯 ASGI 中间件、缓存/SWR 调优、
+  回填让行播放、Emby 响应封顶、PT 搜索渐进返回、仪表盘系统卡
+  紧凑化；死端点、STRM 同步子系统与迁移脚本退役；审计/任务表
+  90 天保留。
+
 ## [1.8.4] - 2026-12-13
 
 ### Added / 新增
@@ -333,9 +380,9 @@ Tesee 的重要变更记录于此文件。格式遵循
 
 ### Removed / 移除
 
-- 云盘挂载工具 integration removed; archiving now polls the cloud
+- CloudDrive2 integration removed; archiving now polls the cloud
   APIs directly.
-- 移除 云盘挂载工具 集成，归档改走网盘 API 轮询。
+- 移除 CloudDrive2 集成，归档改走网盘 API 轮询。
 
 ## [1.4.1] - 2026-12-11
 

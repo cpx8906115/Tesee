@@ -21,6 +21,32 @@ media_auto_scan_last_result（调度状态，供设置面板展示）。
 Media/Updated 在 30 秒防抖窗口内多次到达合并为一次触发。定时扫描
 执行前查 1 分钟负载，>4.0 跳过本轮（NAS CPU 约束）。
 
+扫描取消/强制全量：cancel_scan 置协作取消事件并取消后台任务，
+状态先报 cancelling（running+cancel_requested），真正停下后
+status=cancelled 且不做删除收尾、pending 补跑一并清除。
+force_full 绕过 115/光鸭目录增量快照（不传 snapshot_store，
+逐目录新鲜列举）并逐文件重取 API 源；客户端既有节流不变。
+扫描中请求 force_full 升级为 pending_force_full 补跑一轮。
+
+局部扫描/暂停/重试：scan_library_async(subtree=路径) 只扫根内
+子树（删除判定限定子树，云盘根列举同样限定），scan_item 按
+条目类型推导子树；pause_scan/resume_scan 协作暂停（状态
+paused、进度保留、取消仍可用），retry_scan 按 last_params
+（force_full/subtree/item_id/source）重跑失败/取消的一轮；
+扫描中再次触发按参数排队补跑（相同参数合并）。
+
+按库计划（ms_libraries.scan_schedule）：''=跟随全局间隔、
+'off'=不自动扫、'Nh'/'Nm'=固定间隔、'HH:MM'=每日本地时刻；
+scan_next_at/scan_last_at 持久化，重启后过期立即补跑、
+未到期按原计划（不被重启推后饿死）。全局轮只扫 '' 的库，
+自定义计划库按自身到期触发；负载跳过时自定义计划顺延
+15 分钟再试。
+
+本地监听（ms_libraries.watch_enabled，默认关）：仅本地文件
+系统根（115/光鸭云盘根跳过），inotify 递归监听（无新依赖，
+不可用时 mtime 轮询降级），事件 5 秒防抖合并后触发局部
+子树扫描；runtime start/stop 启停，状态进 scan_status.watch。
+
 播放解析复用播放子系统同一套直链缓存与网盘驱动：优先复用
 playback_runtime 的直链缓存/驱动，未提供时自建（同一 DB 缓存表）。
 """
@@ -28,15 +54,17 @@ playback_runtime 的直链缓存/驱动，未提供时自建（同一 DB 缓存�
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +94,64 @@ AUTO_SCAN_LOAD_LIMIT = 4.0
 #: 定时扫描间隔可选值（小时；0=关）。
 AUTO_SCAN_HOURS_CHOICES = (0, 1, 3, 6, 12, 24)
 AUTO_SCAN_DEFAULT_HOURS = 6
+#: 按库计划负载跳过时的顺延秒数（不推进整周期、不热重试）。
+SCHEDULE_LOAD_DEFER_SEC = 900.0
+
+_SCHEDULE_INTERVAL_RE = re.compile(r"^(\d+)\s*([hm])$")
+_SCHEDULE_DAILY_RE = re.compile(r"^(?:daily\s+)?(\d{1,2}):(\d{2})$")
+
+
+def parse_scan_schedule(value: Any) -> dict:
+    """解析按库扫描计划，返回 {kind, normalized, interval_sec,
+    hour, minute}；非法抛 ValueError（中文消息可直接上屏）。
+
+    格式约定：''/global=跟随全局；off=不自动扫；Nh/Nm=固定
+    间隔（1 分钟..30 天，如 6h/24h/30m）；HH:MM 或
+    daily HH:MM=每日本地时刻（如 03:30）。
+    """
+    text = str(value or "").strip().lower()
+    if text in ("", "global", "follow", "default"):
+        return {"kind": "global", "normalized": "",
+                "interval_sec": None, "hour": None, "minute": None}
+    if text in ("off", "none", "disabled", "0"):
+        return {"kind": "off", "normalized": "off",
+                "interval_sec": None, "hour": None, "minute": None}
+    match = _SCHEDULE_INTERVAL_RE.match(text)
+    if match:
+        amount = int(match.group(1))
+        interval = amount * (3600 if match.group(2) == "h" else 60)
+        if interval < 60 or interval > 30 * 24 * 3600:
+            raise ValueError(
+                "扫描间隔须在 1 分钟到 30 天之间（如 30m、6h、24h）")
+        return {"kind": "interval",
+                "normalized": f"{amount}{match.group(2)}",
+                "interval_sec": float(interval),
+                "hour": None, "minute": None}
+    match = _SCHEDULE_DAILY_RE.match(text)
+    if match:
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            raise ValueError("每日扫描时刻须为 HH:MM（如 03:30）")
+        return {"kind": "daily",
+                "normalized": f"{hour:02d}:{minute:02d}",
+                "interval_sec": None, "hour": hour, "minute": minute}
+    raise ValueError(
+        "扫描计划格式：留空=跟随全局、off=关闭、6h/24h=间隔、"
+        "03:30=每日时刻")
+
+
+def _next_daily_ts(hour: int, minute: int, after_ts: float) -> float:
+    """after_ts 之后下一个本地 HH:MM 的 epoch 秒（严格大于）。"""
+    after = datetime.fromtimestamp(after_ts).astimezone()
+    candidate = after.replace(
+        hour=int(hour), minute=int(minute), second=0, microsecond=0)
+    if candidate.timestamp() <= after_ts:
+        candidate = candidate + timedelta(days=1)
+    return candidate.timestamp()
+
+
+def _iso_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
 def _loadavg1() -> float:
@@ -178,11 +264,20 @@ class MediaServerRuntime:
         self._scan_lock = threading.Lock()
         self._scan_state: dict[int, dict] = {}
         self._scan_tasks: dict[int, asyncio.Task] = {}
+        self._scan_cancel_events: dict[int, threading.Event] = {}
+        #: 暂停事件：set=暂停请求中（扫描检查点等待恢复/取消）。
+        self._scan_pause_events: dict[int, threading.Event] = {}
         self._debounce_tasks: dict[int, asyncio.Task] = {}
         #: Media/Updated 防抖窗口（秒）；测试可注入短窗口。
         self.media_updated_debounce_sec = MEDIA_UPDATED_DEBOUNCE_SEC
         #: 定时扫描间隔秒数覆盖（测试钩子）；None 时按设置小时数换算。
         self.auto_scan_interval_sec: float | None = None
+        #: 本地监听防抖秒数（生产默认 5；测试可注入短窗口）。
+        self.watch_debounce_sec = 5.0
+        #: 本地监听轮询降级间隔秒数。
+        self.watch_poll_sec = 10.0
+        self._watcher: Any = None
+        self._watch_loop: asyncio.AbstractEventLoop | None = None
         self._auto_scan_task: asyncio.Task | None = None
         self._probe_sem: asyncio.Semaphore | None = None
         self._probing: set[int] = set()
@@ -207,10 +302,22 @@ class MediaServerRuntime:
         }
         #: 媒体流回填每条间隔秒（单并发 + 限速，护 0.4 核 CPU 上限）。
         self.media_probe_backfill_interval_sec = 1.0
+        #: 回填让行（B 组）：前台活跃窗口/降速间隔。前台信号来自
+        #: app.perf 的进程级请求计数（8120 浏览 + 8140 播放进度
+        #: 上报约每 10 秒一次，故窗口 12 秒覆盖播放期）；活跃时
+        #: 每条间隔拉长到 pause 秒（降速不暂停，持续浏览/播放也
+        #: 不饿死回填），空闲恢复基础间隔。测试可调。
+        self.backfill_foreground_window_sec = 12.0
+        self.backfill_foreground_pause_sec = 2.0
         #: 后台回填延迟启动秒：监听就绪后先让首屏预热/首击独占
         #: CPU 窗口，回填随后跟上（断点续跑，不丢进度）。测试可置 0。
         self.backfill_start_delay_sec = 20.0
         self._backfill_start_task: asyncio.Task | None = None
+        # 匹配置信度列启动即幂等补齐（旧库升级后不待首轮扫描
+        # 列即存在，存量行 NULL；失败静默，扫描时还会再确保）。
+        scanner_mod.ensure_match_confidence_column(db)
+        # 按库扫描计划/监听列同样启动即补齐（面板/调度直接读）。
+        scanner_mod.ensure_library_scan_columns(db)
 
     # -- 基础属性 ----------------------------------------------------------
     @property
@@ -291,6 +398,7 @@ class MediaServerRuntime:
             logger.info("媒体服务端未启用（media_server_enabled 关闭），不监听")
             return False
         if self._uv_server is not None and self.listening:
+            self.start_watchers()
             return True
         from .emby_api import make_emby_app
 
@@ -314,6 +422,7 @@ class MediaServerRuntime:
             if self._auto_scan_task is None or self._auto_scan_task.done():
                 self._auto_scan_task = asyncio.ensure_future(
                     self._auto_scan_loop())
+            self.start_watchers()
             self._schedule_backfills()
             return True
         self.listening = False
@@ -364,6 +473,11 @@ class MediaServerRuntime:
         for task in list(self._debounce_tasks.values()):
             task.cancel()
         self._debounce_tasks.clear()
+        self.stop_watchers()
+        for event in list(self._scan_pause_events.values()):
+            event.clear()  # 唤醒暂停等待，取消检查随即命中
+        for event in list(self._scan_cancel_events.values()):
+            event.set()
         for task in list(self._scan_tasks.values()):
             task.cancel()
         self._scan_tasks.clear()
@@ -391,11 +505,44 @@ class MediaServerRuntime:
             self._own_drives = None
 
     # -- 扫描 --------------------------------------------------------------
-    def _begin_scan(self, library_id: int) -> bool:
+    @staticmethod
+    def _scan_params(force_full: bool = False,
+                     subtree: str | None = None,
+                     item_id: int | None = None,
+                     source: str = "") -> dict:
+        """一轮扫描参数（last_params/pending 队列统一形态）。"""
+        return {
+            "force_full": bool(force_full),
+            "subtree": str(subtree or "").rstrip("/"),
+            "item_id": int(item_id) if item_id else None,
+            "source": str(source or ""),
+        }
+
+    @staticmethod
+    def _params_key(params: dict) -> tuple:
+        return (bool(params.get("force_full")),
+                str(params.get("subtree") or ""),
+                params.get("item_id"))
+
+    def _sync_pending_flags(self, state: dict) -> None:
+        """pending/pending_force_full 兼容字段随队列同步。"""
+        queue = state.get("pending_queue") or []
+        state["pending"] = bool(queue)
+        state["pending_force_full"] = any(
+            bool(p.get("force_full")) for p in queue)
+
+    def _begin_scan(self, library_id: int,
+                    force_full: bool = False,
+                    subtree: str | None = None,
+                    item_id: int | None = None,
+                    source: str = "") -> bool:
+        params = self._scan_params(force_full, subtree, item_id, source)
         with self._scan_lock:
             state = self._scan_state.get(int(library_id)) or {}
-            if state.get("status") == "running":
+            if state.get("status") in ("running", "paused"):
                 return False
+            self._scan_cancel_events[int(library_id)] = threading.Event()
+            self._scan_pause_events[int(library_id)] = threading.Event()
             self._scan_state[int(library_id)] = {
                 "status": "running",
                 "started_at": now_iso(),
@@ -403,29 +550,271 @@ class MediaServerRuntime:
                 "report": None,
                 "error": "",
                 "pending": False,
+                "pending_force_full": False,
+                "pending_queue": [],
+                "force_full": bool(force_full),
+                "subtree": params["subtree"],
+                "item_id": params["item_id"],
+                "source": params["source"],
+                "last_params": dict(params),
+                "cancel_requested": False,
+                "paused": False,
+                "pause_requested": False,
                 "progress": {"root": "", "phase": "", "dirs_done": 0,
                              "roots_done": 0, "roots_total": 0},
             }
             return True
 
-    def _mark_pending(self, library_id: int) -> None:
-        """扫描进行中再次触发：只标记 pending，结束后补跑一次（不排队多次）。"""
+    def _mark_pending(self, library_id: int,
+                      force_full: bool = False,
+                      subtree: str | None = None,
+                      item_id: int | None = None,
+                      source: str = "") -> bool:
+        """扫描进行中再次触发：按参数排队补跑（相同参数合并）。
+
+        全量补跑请求吸收已排队的局部请求（全量覆盖子树）；
+        取消已请求时不再排队，返回 False（状态如实报
+        cancelling）。pending/pending_force_full 兼容字段
+        随队列同步。
+        """
+        params = self._scan_params(force_full, subtree, item_id, source)
         with self._scan_lock:
             state = self._scan_state.get(int(library_id)) or {}
-            state["pending"] = True
+            if state.get("cancel_requested"):
+                return False
+            queue = list(state.get("pending_queue") or [])
+            if not params["subtree"] and not params["item_id"]:
+                # 全库补跑覆盖已排队局部；force_full 取或
+                merged_force = bool(params["force_full"]) or any(
+                    bool(p.get("force_full")) for p in queue)
+                queue = [self._scan_params(
+                    merged_force, source=params["source"])]
+            elif any(self._params_key(p) == self._params_key(params)
+                     for p in queue):
+                pass  # 相同参数已排队：合并
+            elif any(not p.get("subtree") and not p.get("item_id")
+                     and (p.get("force_full")
+                          or not params["force_full"])
+                     for p in queue):
+                pass  # 已排队全库轮覆盖本次局部
+            else:
+                queue.append(params)
+            state["pending_queue"] = queue
+            self._sync_pending_flags(state)
             self._scan_state[int(library_id)] = state
+            return True
 
     def _finish_scan(self, library_id: int, report: dict | None,
-                     error: str = "") -> None:
+                     error: str = "", status: str | None = None) -> None:
+        final_status = status or ("error" if error else "done")
         with self._scan_lock:
             state = self._scan_state.get(int(library_id)) or {}
+            params = dict(state.get("last_params") or {})
             state.update({
-                "status": "error" if error else "done",
+                "status": final_status,
                 "finished_at": now_iso(),
                 "report": report,
                 "error": error,
+                "paused": False,
+                "pause_requested": False,
             })
             self._scan_state[int(library_id)] = state
+            pause_event = self._scan_pause_events.get(int(library_id))
+        if pause_event is not None:
+            pause_event.clear()
+        self._record_scan_schedule_finish(
+            int(library_id), params, final_status)
+
+    def _record_scan_schedule_finish(
+            self, library_id: int, params: dict, status: str) -> None:
+        """扫描收尾落计划时刻：完成更新 scan_last_at；自动触发
+        的一轮（source=auto）推进 scan_next_at（失败/取消也
+        推进，避免到期热重试；手动/监听扫描不改计划）。"""
+        try:
+            scanner_mod.ensure_library_scan_columns(self.db)
+            library = self.db.ms_get_library(library_id)
+            if library is None:
+                return
+            updates: dict[str, Any] = {}
+            if status == "done":
+                updates["scan_last_at"] = _iso_from_ts(time.time())
+            if params.get("source") == "auto":
+                try:
+                    schedule = parse_scan_schedule(
+                        library.get("scan_schedule"))
+                except ValueError:
+                    schedule = {"kind": "global"}
+                now_ts = time.time()
+                if schedule["kind"] == "interval":
+                    updates["scan_next_at"] = _iso_from_ts(
+                        now_ts + float(schedule["interval_sec"]))
+                elif schedule["kind"] == "daily":
+                    updates["scan_next_at"] = _iso_from_ts(
+                        _next_daily_ts(
+                            int(schedule["hour"]),
+                            int(schedule["minute"]), now_ts))
+            if updates:
+                self.db.ms_update_library(library_id, updates)
+        except Exception:
+            logger.debug("扫描计划时刻落库失败", exc_info=True)
+
+    def pause_scan(self, library_id: int) -> dict:
+        """暂停正在跑的扫描（协作式）：状态立即报 paused、
+        进度保留，扫描在逐条/逐批/逐目录检查点停住等待；
+        恢复走 resume_scan，取消仍可用。未在扫描返回
+        not_running，不伪造暂停成功。"""
+        library_id = int(library_id)
+        with self._scan_lock:
+            state = dict(self._scan_state.get(library_id) or {})
+            if state.get("status") == "paused":
+                return {"library_id": library_id, "status": "paused",
+                        "paused": True, "pause_requested": True,
+                        "scan_status": "paused",
+                        "progress": dict(state.get("progress") or {})}
+            if state.get("status") != "running" \
+                    or state.get("cancel_requested"):
+                return {"library_id": library_id,
+                        "status": "not_running", "paused": False,
+                        "pause_requested": False,
+                        "scan_status": str(state.get("status")
+                                           or "idle")}
+            state["status"] = "paused"
+            state["paused"] = True
+            state["pause_requested"] = True
+            self._scan_state[library_id] = state
+            event = self._scan_pause_events.get(library_id)
+        if event is not None:
+            event.set()
+        return {"library_id": library_id, "status": "paused",
+                "paused": True, "pause_requested": True,
+                "scan_status": "paused",
+                "progress": dict(state.get("progress") or {}),
+                "last_params": dict(state.get("last_params") or {})}
+
+    def resume_scan(self, library_id: int) -> dict:
+        """恢复暂停中的扫描；未暂停如实返回 not_paused。"""
+        library_id = int(library_id)
+        with self._scan_lock:
+            state = dict(self._scan_state.get(library_id) or {})
+            if state.get("status") != "paused" \
+                    or state.get("cancel_requested"):
+                return {"library_id": library_id,
+                        "status": "not_paused", "paused": False,
+                        "pause_requested": bool(
+                            state.get("pause_requested")),
+                        "scan_status": str(state.get("status")
+                                           or "idle")}
+            state["status"] = "running"
+            state["paused"] = False
+            state["pause_requested"] = False
+            self._scan_state[library_id] = state
+            event = self._scan_pause_events.get(library_id)
+        if event is not None:
+            event.clear()
+        return {"library_id": library_id, "status": "resumed",
+                "paused": False, "pause_requested": False,
+                "scan_status": "running",
+                "progress": dict(state.get("progress") or {})}
+
+    async def _pause_checkpoint(self, library_id: int) -> None:
+        """扫描检查点：暂停中等待恢复；取消命中抛
+        ScanCancelledError（不做删除收尾）。"""
+        library_id = int(library_id)
+        while True:
+            with self._scan_lock:
+                state = self._scan_state.get(library_id) or {}
+                paused = bool(state.get("pause_requested"))
+                cancelled = bool(state.get("cancel_requested"))
+            cancel_event = self._scan_cancel_events.get(library_id)
+            if cancelled or (cancel_event is not None
+                             and cancel_event.is_set()):
+                raise scanner_mod.ScanCancelledError("扫描已取消")
+            if not paused:
+                return
+            await asyncio.sleep(0.05)
+
+    async def retry_scan(self, library_id: int) -> dict:
+        """按 last_params 重跑上次失败/取消的扫描。
+
+        正在跑/暂停中返回 already_running；无历史或上次已
+        成功返回 not_retryable（不伪造重试）。
+        """
+        library_id = int(library_id)
+        with self._scan_lock:
+            state = dict(self._scan_state.get(library_id) or {})
+        if state.get("status") in ("running", "paused"):
+            return {"library_id": library_id,
+                    "status": "already_running",
+                    "scan_status": str(state.get("status")),
+                    "last_params": dict(state.get("last_params")
+                                        or {})}
+        params = dict(state.get("last_params") or {})
+        if not params or state.get("status") not in (
+                "error", "cancelled"):
+            return {"library_id": library_id,
+                    "status": "not_retryable",
+                    "scan_status": str(state.get("status") or "idle"),
+                    "last_params": params}
+        result = await self.scan_library_async(
+            library_id, force_full=bool(params.get("force_full")),
+            subtree=params.get("subtree") or None,
+            item_id=params.get("item_id"),
+            source=str(params.get("source") or "retry"))
+        result["retried"] = True
+        result["last_params"] = params
+        return result
+
+    def cancel_scan(self, library_id: int) -> dict:
+        """请求取消正在跑/暂停的扫描（面板/API 入口）。
+
+        置协作取消事件（同步扫描线程在逐条/逐根安全点停下）
+        并取消后台任务（API 列举等 await 点立即中断）；清除
+        pending 补跑。返回 cancelling 表示已请求、尚未停稳，
+        scan_status 的 status 变 cancelled 才算真正结束；
+        未在扫描返回 not_running，不伪造取消成功。
+        """
+        library_id = int(library_id)
+        with self._scan_lock:
+            state = dict(self._scan_state.get(library_id) or {})
+            if state.get("status") not in ("running", "paused"):
+                return {"library_id": library_id,
+                        "status": "not_running",
+                        "cancel_requested": False,
+                        "scan_status": str(state.get("status") or "idle")}
+            was_paused = state.get("status") == "paused"
+            state["status"] = "running"
+            state["paused"] = False
+            state["pause_requested"] = False
+            state["cancel_requested"] = True
+            state["pending_queue"] = []
+            self._sync_pending_flags(state)
+            self._scan_state[library_id] = state
+            event = self._scan_cancel_events.get(library_id)
+            pause_event = self._scan_pause_events.get(library_id)
+            task = self._scan_tasks.get(library_id)
+        if pause_event is not None:
+            pause_event.clear()  # 唤醒暂停等待
+        if event is not None:
+            event.set()
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+        return {"library_id": library_id, "status": "cancelling",
+                "cancel_requested": True, "scan_status": "running",
+                "was_paused": was_paused,
+                "force_full": bool(state.get("force_full"))}
+
+    def cancel_all_scans(self) -> list[dict]:
+        """取消全部正在跑/暂停的库扫描，返回各库取消结果。"""
+        with self._scan_lock:
+            running = [lid for lid, state in self._scan_state.items()
+                       if state.get("status") in ("running", "paused")]
+        return [self.cancel_scan(lid) for lid in running]
+
 
     def _guangya_client(self):
         """光鸭 API 客户端：优先复用播放链路同一实例（避免双实例
@@ -499,12 +888,22 @@ class MediaServerRuntime:
             enabled = "1"
         return enabled not in ("0", "false", "no", "off", "")
 
-    async def _scan_coro(self, library_id: int) -> dict:
+    async def _scan_coro(self, library_id: int,
+                         force_full: bool = False,
+                         subtree: str | None = None,
+                         item_id: int | None = None,
+                         source: str = "") -> dict:
         """逐根流水线扫描：115 API 根先行，其次挂载根，光鸭 API
         根最后，逐根「快照增量列举→入库」；单根失败只跳过该根
         （条目保留），其他根照常完成；API 根删除须两轮缺失，
-        挂载根即时删除；收尾在全部根后统一执行。
+        挂载根即时删除；收尾在全部根后统一执行。force_full 时
+        不传目录快照（逐目录新鲜列举）且逐文件重取源，客户端
+        节流不变；取消命中不做删除收尾，报告 status=cancelled。
+        subtree 非空时只扫含该子树的根（云盘列举限定子树），
+        删除判定作用域限定为子树；暂停在逐根/逐目录/逐条
+        检查点等待（_pause_checkpoint）。
         """
+        subtree = str(subtree or "").rstrip("/") or None
         library = self.db.ms_get_library(int(library_id))
         if library is None:
             report = {
@@ -519,11 +918,26 @@ class MediaServerRuntime:
             "library_name": str(library.get("name") or ""),
             "status": "done", "mode": "mount",
             "scanned_files": 0, "movies": 0, "series": 0, "seasons": 0,
-            "episodes": 0, "subtitles": 0, "deleted": 0,
+            "episodes": 0, "folders": 0, "videos": 0,
+            "subtitles": 0, "deleted": 0,
             "missing_pending": 0, "images": 0,
+            "meta_failures": 0, "preserved": 0, "nfo": 0,
+            "local_images": 0, "cloud_meta_files": 0,
+            "force_full": bool(force_full),
+            "subtree": subtree or "",
+            "item_id": int(item_id) if item_id else None,
+            "source": str(source or ""),
             "roots_scanned": [], "roots_skipped": [], "errors": [],
             "duration_sec": 0.0,
         }
+        cancel_event = self._scan_cancel_events.get(int(library_id))
+
+        def _should_cancel() -> bool:
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            with self._scan_lock:
+                state = self._scan_state.get(int(library_id)) or {}
+            return bool(state.get("cancel_requested"))
         try:
             from .guangya_scan import (
                 GuangyaScanError,
@@ -540,6 +954,20 @@ class MediaServerRuntime:
                      for r in Database.ms_library_roots(library)]
             if not roots:
                 roots = [str(library.get("path") or "").rstrip("/")]
+            if subtree:
+                containing = [
+                    r for r in roots
+                    if scanner_mod._path_in_subtree(subtree, r)]
+                if not containing:
+                    report["status"] = "error"
+                    report["errors"].append(
+                        f"子树不在媒体库根目录下：{subtree}")
+                    report["duration_sec"] = round(
+                        time.monotonic() - started, 3)
+                    self._finish_scan(
+                        library_id, report, report["errors"][0])
+                    return report
+                roots = [max(containing, key=len)]
             gy_enabled = self._gy_api_enabled()
             gy_prefixes = {
                 root: (detect_guangya_prefix(root, self.settings)
@@ -563,6 +991,7 @@ class MediaServerRuntime:
                 [r for r in roots if _root_kind(r) == "p115"]
                 + [r for r in roots if _root_kind(r) == "mount"]
                 + [r for r in roots if _root_kind(r) == "guangya"])
+            scanner_mod.ensure_match_confidence_column(self.db)
             meta_cache = scanner_mod._MetaCache(self.meta_client())
             existing_index = (
                 self.db.ms_library_item_index(int(library_id))
@@ -570,6 +999,8 @@ class MediaServerRuntime:
                 or any(p115_prefixes.values()) else {})
             mount_scanned: list[str] = []
             api_scanned: list[str] = []
+            mount_scopes: list[str] = []
+            api_scopes: list[str] = []
             seen_paths: list[str] = []
             playable_ids: list[int] = []
             subtitle_mapping: dict[int, list[dict]] = {}
@@ -577,11 +1008,17 @@ class MediaServerRuntime:
             season_id_set: set[int] = set()
             client = None
 
+            async def _checkpoint() -> None:
+                await self._pause_checkpoint(int(library_id))
+
             def _progress(root: str, phase: str, count: int) -> None:
                 self._set_scan_progress(
                     library_id, root=root, phase=phase, dirs_done=count)
 
             for index, root in enumerate(ordered_roots):
+                await _checkpoint()
+                if _should_cancel():
+                    raise scanner_mod.ScanCancelledError("扫描已取消")
                 self._set_scan_progress(
                     library_id, root=root, phase="listing", dirs_done=0,
                     roots_done=index, roots_total=len(ordered_roots))
@@ -595,7 +1032,12 @@ class MediaServerRuntime:
                             self._p115_client(), root_library,
                             p115_prefixes[root],
                             settings=self.settings,
-                            snapshot_store=self._p115_snapshot_store(),
+                            # force_full 绕过增量快照：逐目录新鲜
+                            # 列举（115 客户端串行节流不变）
+                            snapshot_store=(None if force_full else
+                                            self._p115_snapshot_store()),
+                            subtree=subtree,
+                            pause_checkpoint=_checkpoint,
                             on_progress=lambda done, _req, r=root:
                                 _progress(r, "listing", done))
                     except P115ScanError as exc:
@@ -615,7 +1057,12 @@ class MediaServerRuntime:
                         listing = await list_guangya_library(
                             client, root_library, gy_prefixes[root],
                             settings=self.settings,
-                            snapshot_store=self._snapshot_store(),
+                            # force_full 绕过增量快照（光鸭客户端
+                            # 节流不变）
+                            snapshot_store=(None if force_full else
+                                            self._snapshot_store()),
+                            subtree=subtree,
+                            pause_checkpoint=_checkpoint,
                             on_progress=lambda done, _req, r=root:
                                 _progress(r, "listing", done))
                     except GuangyaScanError as exc:
@@ -626,6 +1073,9 @@ class MediaServerRuntime:
                         report["errors"].append(
                             f"根扫描失败已跳过（该根条目保留）：{root}")
                         continue
+                await _checkpoint()
+                if _should_cancel():
+                    raise scanner_mod.ScanCancelledError("扫描已取消")
                 result = await scanner_mod.scan_root_async(
                     self.db, library, self.data_dir, root,
                     listing=listing,
@@ -636,13 +1086,18 @@ class MediaServerRuntime:
                     image_webp=self.image_webp(),
                     meta_cache=meta_cache,
                     existing_index=existing_index,
-                    on_progress=_progress)
+                    on_progress=_progress,
+                    force_full=bool(force_full),
+                    should_cancel=_should_cancel,
+                    subtree=subtree,
+                    pause_checkpoint=_checkpoint)
                 if result.get("status") == "skipped":
                     report["roots_skipped"].append(root)
                     report["errors"].append(str(result.get("error") or root))
                     continue
                 if listing is not None:
                     api_scanned.append(root)
+                    api_scopes.append(subtree or root)
                     report["api_dirs"] = int(
                         report.get("api_dirs") or 0) + int(
                         getattr(listing, "dir_count", 0) or 0)
@@ -654,6 +1109,7 @@ class MediaServerRuntime:
                         getattr(listing, "cache_hits", 0) or 0)
                 else:
                     mount_scanned.append(root)
+                    mount_scopes.append(subtree or root)
                 seen_paths.extend(result.get("seen_paths") or [])
                 playable_ids.extend(result.get("playable_ids") or [])
                 subtitle_mapping.update(
@@ -662,8 +1118,12 @@ class MediaServerRuntime:
                     result.get("scanned_files") or 0)
                 series_id_set.update(result.get("series_ids") or [])
                 season_id_set.update(result.get("season_ids") or [])
-                for key in ("movies", "episodes", "images", "subtitles"):
+                for key in ("movies", "episodes", "folders", "videos",
+                            "images", "subtitles",
+                            "preserved", "nfo", "local_images",
+                            "cloud_meta_files"):
                     report[key] += int(result.get(key) or 0)
+            report["meta_failures"] = int(meta_cache.failures)
             report["series"] = len(series_id_set)
             report["seasons"] = len(season_id_set)
             report["roots_scanned"] = mount_scanned + api_scanned
@@ -680,62 +1140,168 @@ class MediaServerRuntime:
                 self._finish_scan(
                     library_id, report, report["errors"][0])
                 return report
+            await _checkpoint()
+            if _should_cancel():
+                raise scanner_mod.ScanCancelledError("扫描已取消")
             self._set_scan_progress(
                 library_id, root="", phase="deleting",
                 dirs_done=len(seen_paths),
                 roots_done=len(ordered_roots),
                 roots_total=len(ordered_roots))
             deleted, pending = scanner_mod.finalize_scan_deletions(
-                self.db, int(library_id), seen_paths, mount_scanned,
-                api_scanned, subtitle_mapping, playable_ids)
+                self.db, int(library_id), seen_paths, mount_scopes,
+                api_scopes, subtitle_mapping, playable_ids)
             report["deleted"] = deleted
             report["missing_pending"] = pending
             report["duration_sec"] = round(time.monotonic() - started, 3)
             self._finish_scan(library_id, report)
             return report
+        except scanner_mod.ScanCancelledError:
+            # 协作取消：不做删除收尾（seen 不全），已入库批次保留
+            report["status"] = "cancelled"
+            report["roots_scanned"] = mount_scanned + api_scanned \
+                if "mount_scanned" in locals() else []
+            report["duration_sec"] = round(time.monotonic() - started, 3)
+            self._finish_scan(library_id, report, status="cancelled")
+            return report
         except asyncio.CancelledError:
-            self._finish_scan(library_id, None, "扫描已取消")
+            report["status"] = "cancelled"
+            report["duration_sec"] = round(time.monotonic() - started, 3)
+            self._finish_scan(library_id, report, status="cancelled")
             raise
         except Exception as exc:
             logger.exception("媒体库扫描失败：%s", library_id)
             report = {
                 "library_id": int(library_id), "status": "error",
+                "force_full": bool(force_full),
+                "subtree": subtree or "",
+                "item_id": int(item_id) if item_id else None,
+                "source": str(source or ""),
                 "errors": [f"扫描失败：{type(exc).__name__}: {exc}"],
             }
             self._finish_scan(library_id, report, report["errors"][0])
             return report
 
-    async def _scan_runner(self, library_id: int) -> dict:
-        """扫描执行器：跑一轮扫描；期间有 pending 标记则结束后补跑一次。
+    async def _scan_runner(self, library_id: int,
+                           force_full: bool = False,
+                           subtree: str | None = None,
+                           item_id: int | None = None,
+                           source: str = "") -> dict:
+        """扫描执行器：跑一轮扫描；pending 队列逐个补跑。
 
-        调用前须已 _begin_scan 成功。手动/通知/定时扫描共用此执行器，
-        同一库同一时刻至多一个 runner，保证扫描互斥。
+        调用前须已 _begin_scan 成功。手动/通知/定时/监听扫描
+        共用此执行器，同一库同一时刻至多一个 runner，保证
+        扫描互斥。补跑轮参数取 pending 队列（force_full/
+        subtree/item_id/source）；已取消则清空队列不补跑。
         """
         library_id = int(library_id)
-        report = await self._scan_coro(library_id)
+        params = self._scan_params(force_full, subtree, item_id, source)
         while True:
+            report = await self._scan_coro(
+                library_id, force_full=params["force_full"],
+                subtree=params["subtree"] or None,
+                item_id=params["item_id"], source=params["source"])
             with self._scan_lock:
                 state = self._scan_state.get(library_id) or {}
-                if not state.get("pending"):
+                queue = list(state.get("pending_queue") or [])
+                if state.get("cancel_requested") \
+                        or state.get("status") == "cancelled" \
+                        or not queue:
+                    state["pending_queue"] = []
+                    self._sync_pending_flags(state)
+                    self._scan_state[library_id] = state
                     return report
-                state["pending"] = False
+                params = queue.pop(0)
+                state["pending_queue"] = queue
+                self._sync_pending_flags(state)
                 state.update({
                     "status": "running",
                     "started_at": now_iso(),
                     "finished_at": "",
                     "error": "",
+                    "force_full": bool(params.get("force_full")),
+                    "subtree": str(params.get("subtree") or ""),
+                    "item_id": params.get("item_id"),
+                    "source": str(params.get("source") or ""),
+                    "last_params": dict(params),
+                    "cancel_requested": False,
+                    "paused": False,
+                    "pause_requested": False,
                 })
                 self._scan_state[library_id] = state
-            report = await self._scan_coro(library_id)
+                self._scan_cancel_events[library_id] = threading.Event()
+                self._scan_pause_events[library_id] = threading.Event()
 
-    def scan_library(self, library_id: int) -> dict:
-        """同步扫描单个媒体库；扫描进行中则标记 pending 并返回 already_running。"""
+    def _already_running_result(self, library_id: int,
+                                force_full: bool,
+                                subtree: str | None = None,
+                                item_id: int | None = None,
+                                source: str = "") -> dict:
+        """扫描中再次触发的结果：排队补跑或取消中不排队（如实）。"""
+        queued = self._mark_pending(
+            library_id, force_full=force_full, subtree=subtree,
+            item_id=item_id, source=source)
+        with self._scan_lock:
+            state = dict(self._scan_state.get(int(library_id)) or {})
+        return {"library_id": int(library_id),
+                "status": "already_running" if queued else "cancelling",
+                "pending": queued,
+                "pending_force_full": bool(
+                    state.get("pending_force_full")),
+                "pending_queue": list(state.get("pending_queue") or []),
+                "force_full": bool(state.get("force_full")),
+                "subtree": str(subtree or "").rstrip("/"),
+                "item_id": int(item_id) if item_id else None,
+                "paused": bool(state.get("paused")),
+                "cancel_requested": bool(state.get("cancel_requested"))}
+
+    def _validate_subtree(self, library_id: int,
+                          subtree: str | None) -> str:
+        """校验子树在库根之下；合法返回 ''，否则返回错误消息。"""
+        if not subtree:
+            return ""
+        library = self.db.ms_get_library(int(library_id))
+        if library is None:
+            return f"媒体库不存在：{library_id}"
+        roots = [str(r).rstrip("/")
+                 for r in Database.ms_library_roots(library)]
+        if not roots:
+            roots = [str(library.get("path") or "").rstrip("/")]
+        scope = str(subtree).rstrip("/")
+        if not scope.startswith("/"):
+            return f"子树路径须为绝对路径：{subtree}"
+        if not any(scanner_mod._path_in_subtree(scope, root)
+                   for root in roots if root):
+            return f"子树不在媒体库根目录下：{scope}"
+        return ""
+
+    def scan_library(self, library_id: int,
+                     force_full: bool = False,
+                     subtree: str | None = None,
+                     item_id: int | None = None,
+                     source: str = "") -> dict:
+        """同步扫描单个媒体库；扫描进行中则排队补跑并返回
+        already_running。
+
+        force_full 绕过目录增量快照全量校验（节流不变）；
+        subtree 限定局部扫描（删除判定限子树）。取消后返回
+        报告 status=cancelled（不抛异常）。
+        """
         library_id = int(library_id)
-        if not self._begin_scan(library_id):
-            self._mark_pending(library_id)
-            return {"library_id": library_id, "status": "already_running",
-                    "pending": True}
-        coro = self._scan_runner(library_id)
+        error = self._validate_subtree(library_id, subtree)
+        if error:
+            return {"library_id": library_id, "status": "error",
+                    "subtree": str(subtree or "").rstrip("/"),
+                    "errors": [error], "error": error}
+        if not self._begin_scan(
+                library_id, force_full=force_full, subtree=subtree,
+                item_id=item_id, source=source):
+            return self._already_running_result(
+                library_id, force_full, subtree=subtree,
+                item_id=item_id, source=source)
+        coro = self._scan_runner(
+            library_id, force_full=force_full, subtree=subtree,
+            item_id=item_id, source=source)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -745,14 +1311,33 @@ class MediaServerRuntime:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result()
 
-    async def scan_library_async(self, library_id: int) -> dict:
-        """后台触发扫描，立即返回状态；扫描进行中标记 pending（结束后补跑）。"""
+    async def scan_library_async(self, library_id: int,
+                                 force_full: bool = False,
+                                 subtree: str | None = None,
+                                 item_id: int | None = None,
+                                 source: str = "") -> dict:
+        """后台触发扫描，立即返回状态；扫描进行中按参数排队补跑。
+
+        subtree 非空为局部扫描（只扫该子树、删除判定限子树，
+        云盘根列举同样限定）；子树不在库根下返回 status=error
+        不启动。
+        """
         library_id = int(library_id)
-        if not self._begin_scan(library_id):
-            self._mark_pending(library_id)
-            return {"library_id": library_id, "status": "already_running",
-                    "pending": True}
-        task = asyncio.create_task(self._scan_runner(library_id))
+        error = self._validate_subtree(library_id, subtree)
+        if error:
+            return {"library_id": library_id, "status": "error",
+                    "subtree": str(subtree or "").rstrip("/"),
+                    "item_id": int(item_id) if item_id else None,
+                    "errors": [error], "error": error}
+        if not self._begin_scan(
+                library_id, force_full=force_full, subtree=subtree,
+                item_id=item_id, source=source):
+            return self._already_running_result(
+                library_id, force_full, subtree=subtree,
+                item_id=item_id, source=source)
+        task = asyncio.create_task(self._scan_runner(
+            library_id, force_full=force_full, subtree=subtree,
+            item_id=item_id, source=source))
         self._scan_tasks[library_id] = task
 
         def _cleanup(done: asyncio.Task, lid: int = library_id) -> None:
@@ -760,23 +1345,88 @@ class MediaServerRuntime:
                 self._scan_tasks.pop(lid, None)
 
         task.add_done_callback(_cleanup)
-        return {"library_id": library_id, "status": "started"}
+        return {"library_id": library_id, "status": "started",
+                "force_full": bool(force_full),
+                "subtree": str(subtree or "").rstrip("/"),
+                "item_id": int(item_id) if item_id else None,
+                "source": str(source or "")}
+
+    @staticmethod
+    def _item_scan_subtree(item: dict) -> str:
+        """条目局部扫描子树：剧/季/文件夹扫自身目录；电影/单集/
+        视频扫所在目录（文件已消失时父目录扫描仍能清理该
+        条目，兄弟条目 seen 保留；云盘列举限该目录）。"""
+        path = str(item.get("path") or "").rstrip("/")
+        if not path:
+            return ""
+        if str(item.get("type") or "") in ("series", "season",
+                                           "folder"):
+            return path
+        return str(Path(path).parent)
+
+    async def scan_item(self, item_id: int,
+                        force_full: bool = False,
+                        source: str = "item") -> dict:
+        """单条目局部扫描：按条目类型推导子树触发扫描。
+
+        条目不存在/无所属库返回 status=error；扫描中则按
+        参数排队补跑（already_running）。
+        """
+        item = self.db.ms_get_item(int(item_id))
+        if item is None:
+            return {"item_id": int(item_id), "status": "error",
+                    "error": f"条目不存在：{item_id}",
+                    "errors": [f"条目不存在：{item_id}"]}
+        library_id = item.get("library_id")
+        if not library_id:
+            return {"item_id": int(item_id), "status": "error",
+                    "error": "条目不属于任何媒体库，无法局部扫描",
+                    "errors": ["条目不属于任何媒体库，无法局部扫描"]}
+        subtree = self._item_scan_subtree(item)
+        fallback = ""
+        if subtree and self._validate_subtree(
+                int(library_id), subtree):
+            # 导入存量条目路径不在现根之下：无法局部定位，
+            # 回落整库扫描（Refresh 不失效），结果如实标记。
+            subtree = ""
+            fallback = "full_library"
+        result = await self.scan_library_async(
+            int(library_id), force_full=force_full,
+            subtree=subtree or None, item_id=int(item_id),
+            source=source)
+        if fallback:
+            result["subtree_fallback"] = fallback
+        result["item_id"] = int(item_id)
+        result["item_name"] = str(item.get("name") or "")
+        result["item_type"] = str(item.get("type") or "")
+        return result
+
+    # 等价别名（与 scan_library_async 命名对齐）
+    scan_item_async = scan_item
 
     async def request_scan(
-        self, library_id: int, source: str = "notify"
+        self, library_id: int, source: str = "notify",
+        force_full: bool = False, subtree: str | None = None,
+        item_id: int | None = None,
     ) -> dict:
         """刷新通知/定时调度共用的扫描触发入口（pending 合并语义）。"""
-        result = await self.scan_library_async(int(library_id))
+        result = await self.scan_library_async(
+            int(library_id), force_full=force_full, subtree=subtree,
+            item_id=item_id, source=source)
         result["source"] = source
         return result
 
-    async def request_scan_all(self, source: str = "notify") -> list[dict]:
-        """触发全部媒体库增量扫描（各库独立 pending 合并）。"""
+    async def request_scan_all(self, source: str = "notify",
+                               force_full: bool = False) -> list[dict]:
+        """触发全部媒体库扫描（各库独立 pending 合并）。"""
         results = []
         for library in self.db.ms_list_libraries():
             results.append(
-                await self.request_scan(int(library["id"]), source=source))
+                await self.request_scan(
+                    int(library["id"]), source=source,
+                    force_full=force_full))
         return results
+
 
     def libraries_for_paths(self, paths: Any) -> list[int]:
         """按路径前缀匹配所属媒体库 id；无命中返回空列表。"""
@@ -852,37 +1502,53 @@ class MediaServerRuntime:
 
         self._debounce_tasks[library_id] = asyncio.create_task(_fire())
 
-    async def _scan_and_wait(self, library_id: int) -> dict:
-        """触发扫描并等待其完成（含 pending 补跑），返回最终报告。"""
+    async def _scan_and_wait(self, library_id: int,
+                             force_full: bool = False,
+                             subtree: str | None = None,
+                             item_id: int | None = None,
+                             source: str = "") -> dict:
+        """触发扫描并等待其完成（含 pending 补跑），返回最终报告。
+
+        扫描任务被 cancel_scan 取消时返回 status=cancelled 的
+        报告而非把 CancelledError 传给等待方；等待方自身被
+        取消则照常上抛。
+        """
         library_id = int(library_id)
-        while True:
-            with self._scan_lock:
-                state = self._scan_state.get(library_id) or {}
-                running = state.get("status") == "running"
-                task = self._scan_tasks.get(library_id)
-            if running:
-                # 已有扫描在跑：标记 pending，确保本轮结束后有一轮新鲜扫描
-                self._mark_pending(library_id)
-                if task is not None:
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        pass
-                    break
-                await asyncio.sleep(0.05)  # 同步扫描在其他线程：轮询等待
-                continue
-            await self.scan_library_async(library_id)
-            task = self._scan_tasks.get(library_id)
-            if task is None:
-                continue  # 与同步扫描竞态：回到循环重新判定
+
+        async def _await_scan(task: asyncio.Task) -> None:
             try:
                 await task
             except asyncio.CancelledError:
-                raise
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                # 扫描任务被取消（cancel_scan/stop）：报告已落状态
             except Exception:
                 pass
+
+        while True:
+            with self._scan_lock:
+                state = self._scan_state.get(library_id) or {}
+                running = state.get("status") in ("running", "paused")
+                task = self._scan_tasks.get(library_id)
+            if running:
+                # 已有扫描在跑：标记 pending，确保本轮结束后有一轮新鲜扫描
+                # （取消中则不排队，等待其停稳后返回 cancelled 报告）
+                self._mark_pending(
+                    library_id, force_full=force_full, subtree=subtree,
+                    item_id=item_id, source=source)
+                if task is not None:
+                    await _await_scan(task)
+                    break
+                await asyncio.sleep(0.05)  # 同步扫描在其他线程：轮询等待
+                continue
+            await self.scan_library_async(
+                library_id, force_full=force_full, subtree=subtree,
+                item_id=item_id, source=source)
+            task = self._scan_tasks.get(library_id)
+            if task is None:
+                continue  # 与同步扫描竞态：回到循环重新判定
+            await _await_scan(task)
             break
         with self._scan_lock:
             state = dict(self._scan_state.get(library_id) or {})
@@ -903,8 +1569,107 @@ class MediaServerRuntime:
             return max(0.0, float(self.auto_scan_interval_sec))
         return float(self.auto_scan_hours()) * 3600.0
 
+    # -- 按库扫描计划 --------------------------------------------------------
+    def library_scan_schedule(self, library: dict) -> dict:
+        """库计划解析结果（非法存量值按跟随全局并带 error）。"""
+        raw = str((library or {}).get("scan_schedule") or "")
+        try:
+            parsed = parse_scan_schedule(raw)
+            parsed["error"] = ""
+        except ValueError as exc:
+            parsed = parse_scan_schedule("")
+            parsed["error"] = str(exc)
+        parsed["raw"] = raw
+        return parsed
+
+    def set_library_scan_schedule(
+            self, library_id: int, schedule: Any) -> dict:
+        """设置按库计划并计算持久化 next_at，返回计划状态。
+
+        格式见 parse_scan_schedule；非法抛 ValueError，库不
+        存在抛 LookupError。间隔型：有上次完成时刻按
+        last+间隔（已过期则下个调度 tick 立即补跑），否则
+        now+间隔；每日型：下一个本地 HH:MM；跟随全局/关闭
+        清空 next_at。
+        """
+        parsed = parse_scan_schedule(schedule)
+        scanner_mod.ensure_library_scan_columns(self.db)
+        library = self.db.ms_get_library(int(library_id))
+        if library is None:
+            raise LookupError(f"媒体库不存在：{library_id}")
+        now_ts = time.time()
+        next_at = ""
+        if parsed["kind"] == "interval":
+            last_ts = self._parse_auto_scan_ts(
+                library.get("scan_last_at"))
+            due = (last_ts + float(parsed["interval_sec"])
+                   if last_ts is not None
+                   else now_ts + float(parsed["interval_sec"]))
+            next_at = _iso_from_ts(due)
+        elif parsed["kind"] == "daily":
+            next_at = _iso_from_ts(_next_daily_ts(
+                int(parsed["hour"]), int(parsed["minute"]), now_ts))
+        self.db.ms_update_library(int(library_id), {
+            "scan_schedule": parsed["normalized"],
+            "scan_next_at": next_at,
+        })
+        return {"library_id": int(library_id),
+                "scan_schedule": parsed["normalized"],
+                "kind": parsed["kind"],
+                "interval_sec": parsed["interval_sec"],
+                "next_at": next_at,
+                "last_at": str(library.get("scan_last_at") or "")}
+
+    def _library_schedule_due_ts(
+            self, library: dict, now_ts: float) -> float | None:
+        """自定义计划库的到期时刻；跟随全局/关闭/非法返回 None。
+
+        持久化 scan_next_at 优先：已过期立即到期（重启补跑），
+        未到期按原计划等（重启不推后）；间隔型以
+        last+间隔封顶，防旧值把扫描无限推后。无持久值时按
+        last+间隔 / 下一个每日时刻推导并持久化。
+        """
+        schedule = self.library_scan_schedule(library)
+        if schedule["kind"] not in ("interval", "daily"):
+            return None
+        persisted = self._parse_auto_scan_ts(
+            library.get("scan_next_at"))
+        last_ts = self._parse_auto_scan_ts(library.get("scan_last_at"))
+        if schedule["kind"] == "interval":
+            interval = float(schedule["interval_sec"])
+            if persisted is not None:
+                cap = (last_ts + interval if last_ts is not None
+                       else now_ts + interval)
+                due = min(persisted, cap)
+            elif last_ts is not None:
+                due = last_ts + interval
+            else:
+                due = now_ts + interval
+        else:
+            due = persisted if persisted is not None else _next_daily_ts(
+                int(schedule["hour"]), int(schedule["minute"]), now_ts)
+        if persisted is None or abs(due - persisted) > 1:
+            try:
+                self.db.ms_update_library(
+                    int(library["id"]),
+                    {"scan_next_at": _iso_from_ts(due)})
+            except Exception:
+                logger.debug("按库计划 next_at 持久化失败",
+                             exc_info=True)
+        return due
+
+    def _defer_library_schedule(self, library_id: int,
+                                defer_sec: float) -> None:
+        """负载跳过时顺延自定义计划（不推进整周期）。"""
+        try:
+            self.db.ms_update_library(int(library_id), {
+                "scan_next_at": _iso_from_ts(time.time() + defer_sec)})
+        except Exception:
+            logger.debug("按库计划顺延失败", exc_info=True)
+
     def auto_scan_status(self) -> dict:
-        """调度状态（设置面板展示）：间隔/下次运行/上次时间与结果。"""
+        """调度状态（设置面板展示）：全局间隔/下次/上次与结果，
+        附各库计划（schedule/kind/next_at/last_at）。"""
         last_result: dict = {}
         raw = sget(self.settings, "media_auto_scan_last_result", "")
         if raw:
@@ -914,11 +1679,25 @@ class MediaServerRuntime:
                     last_result = parsed
             except (TypeError, ValueError):
                 last_result = {}
+        libraries: dict[str, dict] = {}
+        try:
+            scanner_mod.ensure_library_scan_columns(self.db)
+            for library in self.db.ms_list_libraries():
+                schedule = self.library_scan_schedule(library)
+                libraries[str(int(library["id"]))] = {
+                    "schedule": schedule["normalized"],
+                    "kind": schedule["kind"],
+                    "next_at": str(library.get("scan_next_at") or ""),
+                    "last_at": str(library.get("scan_last_at") or ""),
+                }
+        except Exception:
+            logger.debug("按库计划状态读取失败", exc_info=True)
         return {
             "hours": self.auto_scan_hours(),
             "next_at": sget(self.settings, "media_auto_scan_next_at", ""),
             "last_at": sget(self.settings, "media_auto_scan_last_at", ""),
             "last_result": last_result,
+            "libraries": libraries,
         }
 
     def _record_auto_scan_result(self, result: dict) -> None:
@@ -926,40 +1705,58 @@ class MediaServerRuntime:
         sset(self.settings, "media_auto_scan_last_result",
              json.dumps(result, ensure_ascii=False))
 
-    async def run_auto_scan_once(self) -> dict:
-        """执行一轮定时增量扫描：串行扫全部库，负载过高时跳过。
+    async def run_auto_scan_once(
+            self, library_ids: list[int] | None = None,
+            record_global: bool = True) -> dict:
+        """执行一轮定时增量扫描：串行扫指定库，负载过高时跳过。
 
-        结果（扫描库数/新增条目数/跳过原因）写入 settings 供面板展示。
+        ``library_ids=None`` 扫全部非 off 库（手动调用口径）；
+        调度循环传到期库清单（全局轮只含跟随全局的库，
+        自定义计划库按自身到期）。结果写入 settings 供面板
+        展示（record_global=False 的自定义轮不污染全局
+        last_at/next_at 推导）。
         """
+        def _record(result: dict) -> dict:
+            if record_global:
+                self._record_auto_scan_result(result)
+            return result
+
         if not self.enabled():
-            result = {"libraries": 0, "added": 0, "skipped": "disabled"}
-            self._record_auto_scan_result(result)
-            return result
+            return _record({"libraries": 0, "added": 0,
+                            "skipped": "disabled"})
         if not self.license_allowed():
-            result = {"libraries": 0, "added": 0, "skipped": "license"}
-            self._record_auto_scan_result(result)
-            return result
+            return _record({"libraries": 0, "added": 0,
+                            "skipped": "license"})
         load = _loadavg1()
         if load > AUTO_SCAN_LOAD_LIMIT:
             logger.info("定时扫描跳过：系统负载 %.2f > %.1f",
                         load, AUTO_SCAN_LOAD_LIMIT)
-            result = {"libraries": 0, "added": 0, "skipped": "load",
-                      "load": round(load, 2)}
-            self._record_auto_scan_result(result)
-            return result
-        libraries = self.db.ms_list_libraries()
+            return _record({"libraries": 0, "added": 0,
+                            "skipped": "load", "load": round(load, 2)})
+        scanner_mod.ensure_library_scan_columns(self.db)
+        all_libraries = self.db.ms_list_libraries()
+        if library_ids is None:
+            libraries = [
+                lib for lib in all_libraries
+                if self.library_scan_schedule(lib)["kind"] != "off"]
+        else:
+            wanted = [int(i) for i in library_ids]
+            by_id = {int(lib["id"]): lib for lib in all_libraries}
+            libraries = [by_id[i] for i in wanted if i in by_id]
         added = 0
         for library in libraries:
             library_id = int(library["id"])
             before = self.db.ms_count_items(library_id=library_id)
-            report = await self._scan_and_wait(library_id)
+            report = await self._scan_and_wait(
+                library_id, source="auto")
             after = self.db.ms_count_items(library_id=library_id)
             deleted = int((report or {}).get("deleted") or 0)
             # after = before + 新增 - 删除 -> 新增 = after - before + 删除
             added += max(0, after - before + deleted)
         result = {"libraries": len(libraries), "added": added,
-                  "skipped": "", "load": round(load, 2)}
-        self._record_auto_scan_result(result)
+                  "skipped": "", "load": round(load, 2),
+                  "library_ids": [int(lib["id"]) for lib in libraries]}
+        _record(result)
         logger.info("定时扫描完成：%d 个库，新增 %d 条",
                     len(libraries), added)
         return result
@@ -980,7 +1777,7 @@ class MediaServerRuntime:
 
     def _auto_scan_due_ts(self, interval: float, now_ts: float,
                           *, respect_persisted: bool) -> float:
-        """算下一次定时扫描的到期时刻（epoch 秒）。
+        """算下一次全局定时扫描的到期时刻（epoch 秒）。
 
         启动（respect_persisted=True）：读持久化 media_auto_scan_next_at，
         已过期则立即补跑（返回过去时刻）；但旧版本每次启动把 next_at
@@ -1006,54 +1803,238 @@ class MediaServerRuntime:
 
     def _persist_auto_scan_next(self, next_at_ts: float) -> None:
         sset(self.settings, "media_auto_scan_next_at",
-             datetime.fromtimestamp(
-                 next_at_ts, tz=timezone.utc).isoformat())
+             _iso_from_ts(next_at_ts))
 
     async def _auto_scan_loop(self) -> None:
-        """定时扫描调度循环：按间隔触发，设置变更在 30 秒内感知。
+        """定时扫描调度循环：全局间隔 + 按库计划到期触发。
 
-        启动先读持久化 next_at：未到期按原计划等（重启不推后），
-        已过期立即补跑一轮（负载门控在 run_auto_scan_once 内不变）；
-        跑完后下一次 = 完成时刻+间隔并持久化。
+        全局：启动读持久化 next_at，未到期按原计划等、已过期
+        立即补跑，跑完下一次=完成+间隔并持久化；全局轮只扫
+        跟随全局（scan_schedule=''）的库。自定义计划库按
+        scan_next_at 到期触发（全局关闭时照常）；off 库不扫。
+        设置/计划变更在 30 秒内感知；负载跳过时自定义计划
+        顺延 15 分钟（全局按原口径推进整间隔）。
         """
         next_at_ts: float | None = None
         last_interval: float | None = None
         while True:
             try:
                 interval = self._auto_scan_interval_sec()
+                now_ts = time.time()
                 if interval <= 0:
                     if next_at_ts is not None:
                         next_at_ts = None
                         last_interval = None
                         sset(self.settings, "media_auto_scan_next_at", "")
-                    await asyncio.sleep(30)
+                else:
+                    if next_at_ts is None:
+                        next_at_ts = self._auto_scan_due_ts(
+                            interval, now_ts, respect_persisted=True)
+                        self._persist_auto_scan_next(next_at_ts)
+                    elif interval != last_interval:
+                        next_at_ts = self._auto_scan_due_ts(
+                            interval, now_ts, respect_persisted=False)
+                        self._persist_auto_scan_next(next_at_ts)
+                    last_interval = interval
+                # 按库计划到期判定（每 tick 重读，面板改计划即感知）
+                scanner_mod.ensure_library_scan_columns(self.db)
+                libraries = self.db.ms_list_libraries()
+                global_ids: list[int] = []
+                custom_due: list[int] = []
+                nearest: float | None = next_at_ts
+                for library in libraries:
+                    kind = self.library_scan_schedule(library)["kind"]
+                    if kind == "global":
+                        global_ids.append(int(library["id"]))
+                    elif kind in ("interval", "daily"):
+                        due = self._library_schedule_due_ts(
+                            library, now_ts)
+                        if due is None:
+                            continue
+                        if due <= now_ts:
+                            custom_due.append(int(library["id"]))
+                        elif nearest is None or due < nearest:
+                            nearest = due
+                global_due = bool(
+                    interval > 0 and next_at_ts is not None
+                    and next_at_ts <= now_ts)
+                if global_due or custom_due:
+                    due_ids = (list(global_ids) if global_due else []) \
+                        + [i for i in custom_due if i not in global_ids]
+                    if due_ids and self.enabled() \
+                            and self.license_allowed():
+                        result = await self.run_auto_scan_once(
+                            due_ids, record_global=global_due)
+                        if result.get("skipped") == "load":
+                            for lid in custom_due:
+                                self._defer_library_schedule(
+                                    lid, SCHEDULE_LOAD_DEFER_SEC)
+                    elif global_due:
+                        # 无跟随全局的库/服务未启用：仍推进全局
+                        # 计划并记录跳过原因（原口径）
+                        await self.run_auto_scan_once(
+                            [], record_global=True)
+                    else:
+                        # 仅自定义计划到期但服务未启用/无授权：
+                        # 保留到期状态，启用后补跑（不忙等）
+                        await asyncio.sleep(30)
+                    if global_due:
+                        next_at_ts = time.time() + interval
+                        self._persist_auto_scan_next(next_at_ts)
                     continue
-                if next_at_ts is None:
-                    # 启动（或刚从关闭切到开启）：尊重持久化计划/补跑过期
-                    next_at_ts = self._auto_scan_due_ts(
-                        interval, time.time(), respect_persisted=True)
-                    self._persist_auto_scan_next(next_at_ts)
-                elif interval != last_interval:
-                    next_at_ts = self._auto_scan_due_ts(
-                        interval, time.time(), respect_persisted=False)
-                    self._persist_auto_scan_next(next_at_ts)
-                last_interval = interval
-                remaining = next_at_ts - time.time()
-                if remaining > 0:
-                    await asyncio.sleep(min(30.0, remaining))
-                    continue
-                # 先把内存中的下一次推到一个间隔后：本轮抛异常时不
-                # 30 秒后立刻重试同一轮；持久化仍等跑完再写，进程
-                # 中途退出则旧 next_at 已过期、重启补跑。
-                next_at_ts = time.time() + interval
-                await self.run_auto_scan_once()
-                next_at_ts = time.time() + interval
-                self._persist_auto_scan_next(next_at_ts)
+                remaining = (nearest - time.time()
+                             if nearest is not None else 30.0)
+                await asyncio.sleep(
+                    min(30.0, max(0.05, remaining)))
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("定时扫描调度异常")
                 await asyncio.sleep(30)
+
+
+    # -- 本地根实时监听 --------------------------------------------------------
+    def _local_roots(self, library: dict) -> list[str]:
+        """库的本地文件系统根（跳过 115/光鸭云盘根）。"""
+        from .guangya_scan import detect_guangya_prefix
+        from .p115_scan import detect_p115_prefix
+
+        roots = [str(r).rstrip("/")
+                 for r in Database.ms_library_roots(library)]
+        if not roots:
+            roots = [str(library.get("path") or "").rstrip("/")]
+        local: list[str] = []
+        for root in roots:
+            if not root:
+                continue
+            if detect_p115_prefix(root, self.settings) is not None:
+                continue
+            if detect_guangya_prefix(root, self.settings) is not None:
+                continue
+            local.append(root)
+        return local
+
+    def _watch_desired(self) -> dict[int, list[str]]:
+        """期望监听集：watch_enabled=1 的库 -> 本地根清单。"""
+        scanner_mod.ensure_library_scan_columns(self.db)
+        desired: dict[int, list[str]] = {}
+        for library in self.db.ms_list_libraries():
+            if int(library.get("watch_enabled") or 0):
+                desired[int(library["id"])] = self._local_roots(library)
+        return desired
+
+    def _on_watch_event(self, library_id: int, subtree: str) -> None:
+        """监听线程回调：切回事件循环触发局部子树扫描。"""
+        loop = self._watch_loop
+        if loop is None or loop.is_closed():
+            logger.warning(
+                "监听事件无可用事件循环，跳过局部扫描：%s %s",
+                library_id, subtree)
+            return
+        future = asyncio.run_coroutine_threadsafe(
+            self.scan_library_async(
+                int(library_id), subtree=subtree, source="watch"),
+            loop)
+        future.add_done_callback(
+            lambda f: logger.debug(
+                "监听局部扫描触发结果：%s", f.exception())
+            if not f.cancelled() and f.exception() else None)
+
+    def start_watchers(self) -> bool:
+        """启动本地监听（runtime start 调用；也可单独调用）。
+
+        须在事件循环线程调用（回调切回该循环触发扫描）。
+        已启动时只刷新期望集。无启用库时不建线程、返回
+        False（开关打开时 set_library_watch 再启动）。
+        """
+        try:
+            self._watch_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.warning("本地监听启动需要事件循环线程")
+            return False
+        desired = self._watch_desired()
+        if self._watcher is not None and self._watcher.running:
+            self._watcher.debounce_sec = float(self.watch_debounce_sec)
+            self._watcher.poll_sec = float(self.watch_poll_sec)
+            self._watcher.set_libraries(desired)
+            return True
+        if not desired:
+            return False
+        from .watcher import LibraryWatcher
+
+        self._watcher = LibraryWatcher(
+            self._on_watch_event,
+            debounce_sec=float(self.watch_debounce_sec),
+            poll_sec=float(self.watch_poll_sec))
+        self._watcher.set_libraries(desired)
+        return self._watcher.start()
+
+    def stop_watchers(self) -> None:
+        """停止本地监听线程并释放 inotify fd。"""
+        if self._watcher is not None:
+            self._watcher.stop()
+            self._watcher = None
+
+    def refresh_watchers(self) -> None:
+        """根目录/开关变更后刷新监听集（未启动时按需启动）。"""
+        if self._watcher is not None and self._watcher.running:
+            self._watcher.set_libraries(self._watch_desired())
+        elif self.listening:
+            self.start_watchers()
+
+    def set_library_watch(self, library_id: int,
+                          enabled: bool) -> dict:
+        """按库监听开关：落 watch_enabled 并即时启停监听。
+
+        仅本地根被监听（云盘根跳过，状态 roots 只含本地根）；
+        库不存在抛 LookupError。
+        """
+        scanner_mod.ensure_library_scan_columns(self.db)
+        library = self.db.ms_get_library(int(library_id))
+        if library is None:
+            raise LookupError(f"媒体库不存在：{library_id}")
+        self.db.ms_update_library(
+            int(library_id),
+            {"watch_enabled": 1 if enabled else 0})
+        if enabled:
+            # 有事件循环时即时启动；无循环（如同步脚本）只落
+            # 开关，runtime start 时再启。
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self.start_watchers()
+        else:
+            self.refresh_watchers()
+        return self.watch_status().get(str(int(library_id)), {
+            "library_id": int(library_id),
+            "enabled": bool(enabled), "roots": [], "watching": False})
+
+    def watch_status(self) -> dict:
+        """监听状态：{library_id(str): {enabled, roots, watching,
+        backend, watched_roots, pending}}，含全部库。"""
+        scanner_mod.ensure_library_scan_columns(self.db)
+        watcher_status = {}
+        if self._watcher is not None:
+            watcher_status = self._watcher.status()
+        out: dict[str, dict] = {}
+        for library in self.db.ms_list_libraries():
+            library_id = int(library["id"])
+            enabled = bool(int(library.get("watch_enabled") or 0))
+            local_roots = self._local_roots(library)
+            live = watcher_status.get(library_id) or {}
+            out[str(library_id)] = {
+                "library_id": library_id,
+                "enabled": enabled,
+                "roots": local_roots,
+                "watching": bool(enabled and live.get("watching")),
+                "watched_roots": list(live.get("watched_roots") or []),
+                "backend": str(live.get("backend") or (
+                    self._watcher.backend if self._watcher else "")),
+                "pending": list(live.get("pending") or []),
+            }
+        return out
 
     def scan_status(self) -> dict:
         with self._scan_lock:
@@ -1062,7 +2043,18 @@ class MediaServerRuntime:
                 for lid, state in sorted(self._scan_state.items())
             }
         running = any(
-            state.get("status") == "running" for state in libraries.values())
+            state.get("status") in ("running", "paused")
+            for state in libraries.values())
+        # 兼容字段补齐（旧状态/假件）：paused/pause_requested/
+        # last_params 每库恒有
+        for state in libraries.values():
+            state.setdefault("paused", state.get("status") == "paused")
+            state.setdefault("pause_requested", bool(state.get("paused")))
+            state.setdefault("last_params", self._scan_params(
+                bool(state.get("force_full")),
+                state.get("subtree"), state.get("item_id"),
+                str(state.get("source") or "")))
+            state.setdefault("pending_queue", [])
         last_report = None
         for state in libraries.values():
             if state.get("report"):
@@ -1075,11 +2067,39 @@ class MediaServerRuntime:
             "port": self.port,
             "enabled": self.enabled(),
             "auto_scan": self.auto_scan_status(),
+            "watch": self.watch_status(),
             "people_backfill": self.people_backfill_status(),
+            "metadata_backfill": self.metadata_backfill_status(),
             "media_probe": self.media_probe_status(),
         }
 
     # -- 演职员回填 ----------------------------------------------------------
+    def _backfill_pause_sec(self, base_interval: float) -> float:
+        """本条回填后的实际间隔：前台活跃时降速让行。
+
+        base<=0 表示调用方明确不限速（测试/手动触发），保持 0
+        不让行；活跃信号读取失败按空闲处理，绝不卡住回填。
+        """
+        base = float(base_interval or 0.0)
+        if base <= 0:
+            return 0.0
+        try:
+            from ..perf import foreground_active
+
+            active = foreground_active(
+                float(getattr(self, "backfill_foreground_window_sec", 12.0)))
+        except Exception:
+            active = False
+        if not active:
+            return base
+        return max(base, float(
+            getattr(self, "backfill_foreground_pause_sec", 2.0) or 0.0))
+
+    async def _backfill_sleep(self, base_interval: float) -> None:
+        pause = self._backfill_pause_sec(base_interval)
+        if pause > 0:
+            await asyncio.sleep(pause)
+
     def people_backfill_status(self) -> dict:
         try:
             stats = self.db.ms_people_stats()
@@ -1156,20 +2176,231 @@ class MediaServerRuntime:
                         webp=self.image_webp())
                     self.db.ms_mark_people_fetched(int(row["id"]))
                     result["fetched"] += 1
-                if self.people_backfill_interval_sec > 0:
-                    await asyncio.sleep(self.people_backfill_interval_sec)
+                await self._backfill_sleep(
+                    self.people_backfill_interval_sec)
+        return result
+
+    def metadata_backfill_status(self) -> dict:
+        try:
+            stats = self.db.ms_metadata_backfill_stats()
+        except Exception:
+            stats = {"works": 0, "done": 0, "pending": 0,
+                     "collections": 0, "in_collection": 0,
+                     "people_pending": 0}
+        return {
+            **stats,
+            "running": bool(self._people_backfill_state.get("running")),
+            "last_run_at": self._people_backfill_state.get(
+                "last_run_at", ""),
+            "last_result": dict(
+                self._people_backfill_state.get("last_result") or {}),
+        }
+
+    async def run_metadata_backfill_once(
+        self, max_items: int = 200
+    ) -> dict:
+        """一趟回填：合集+关键词+评分（+未拉演职员顺带补）。
+
+        每条只发一次详情请求（append keywords，合集/评分在详情
+        本体）；断点靠 metadata_backfilled_at，限速同演职员
+        回填间隔。失败不标记下轮重试，TMDB 404 终局标记。
+        """
+        from .metadata import locked_columns
+        from .tmdb_meta import fetch_collection_images, store_people
+
+        result = {"processed": 0, "fetched": 0, "failed": 0,
+                  "collections": 0, "keywords": 0, "people_links": 0}
+        client = self.meta_client()
+        if client is None:
+            result["error"] = "TMDB 未配置"
+            return result
+        images_dir = self.data_dir / "media-images"
+        after_id = 0
+        while result["processed"] < max(1, int(max_items)):
+            batch = self.db.ms_metadata_backfill_candidates(
+                limit=min(50, max_items - result["processed"]),
+                after_id=after_id)
+            if not batch:
+                break
+            for row in batch:
+                after_id = int(row["id"])
+                result["processed"] += 1
+                media_type = "tv" if str(row.get("type")) == "series" \
+                    else "movie"
+                try:
+                    meta = await (
+                        client.tv_meta(int(row["tmdb_id"]))
+                        if media_type == "tv"
+                        else client.movie_meta(int(row["tmdb_id"])))
+                except Exception:
+                    meta = None
+                if meta is None:
+                    missing = False
+                    is_missing_fn = getattr(client, "is_missing", None)
+                    if callable(is_missing_fn):
+                        try:
+                            missing = bool(await is_missing_fn(
+                                media_type, int(row["tmdb_id"])))
+                        except Exception:
+                            missing = False
+                    if missing:
+                        self.db.ms_mark_metadata_backfilled(
+                            int(row["id"]))
+                        result["fetched"] += 1
+                        result["missing"] = result.get("missing", 0) + 1
+                    else:
+                        result["failed"] += 1
+                else:
+                    existing = self.db.ms_get_item(int(row["id"])) or {}
+                    locked = locked_columns(
+                        existing.get("locked_fields_json"))
+                    updates: dict[str, Any] = {}
+                    if meta.keywords:
+                        updates["keywords"] = list(meta.keywords)
+                        result["keywords"] += 1
+                    if meta.vote_average is not None \
+                            and "community_rating" not in locked:
+                        updates["community_rating"] = float(
+                            meta.vote_average)
+                    if meta.vote_count is not None:
+                        updates["vote_count"] = int(meta.vote_count)
+                    if meta.collection is not None:
+                        updates["collection_tmdb_id"] = int(
+                            meta.collection.tmdb_id)
+                        updates["collection_name"] = str(
+                            meta.collection.name or "")
+                        try:
+                            poster, backdrop = \
+                                await fetch_collection_images(
+                                    meta.collection, images_dir,
+                                    downloader=self.image_downloader,
+                                    download=self.download_images(),
+                                    image_size_mode=self.image_size_mode(),
+                                    webp=self.image_webp())
+                            self.db.ms_upsert_collection(
+                                meta.collection.tmdb_id,
+                                meta.collection.name,
+                                overview=meta.collection.overview,
+                                poster_path=poster,
+                                backdrop_path=backdrop)
+                            result["collections"] += 1
+                        except Exception:
+                            logger.debug(
+                                "合集回填落库失败（忽略）",
+                                exc_info=True)
+                    if updates:
+                        self.db.ms_update_item(int(row["id"]), updates)
+                    # 未拉过演职员的顺带补（同一次详情的 credits）
+                    if meta.people_fetched and not row.get(
+                            "people_fetched_at"):
+                        result["people_links"] += await store_people(
+                            self.db, int(row["id"]), meta.people,
+                            images_dir,
+                            downloader=self.image_downloader,
+                            download=self.download_images(),
+                            image_size_mode=self.image_size_mode(),
+                            webp=self.image_webp())
+                        self.db.ms_mark_people_fetched(int(row["id"]))
+                    self.db.ms_mark_metadata_backfilled(int(row["id"]))
+                    result["fetched"] += 1
+                await self._backfill_sleep(
+                    self.people_backfill_interval_sec)
+        return result
+
+    async def run_person_detail_backfill_once(
+        self, max_items: int = 100
+    ) -> dict:
+        """人物资料回填：简介/生日/出生地/部门 + 头像重试。
+
+        无头像且上次拉取超过 7 天的人物重新拉（TMDB 后补头像）；
+        限速同演职员回填。客户端不支持 person_detail 时跳过。
+        """
+        from datetime import timedelta
+
+        from .tmdb_meta import PersonMeta, fetch_person_poster
+
+        result = {"processed": 0, "fetched": 0, "failed": 0,
+                  "avatars": 0}
+        client = self.meta_client()
+        fetch_detail = getattr(client, "person_detail", None)
+        if client is None or not callable(fetch_detail):
+            result["error"] = "TMDB 未配置或不支持人物详情"
+            return result
+        images_dir = self.data_dir / "media-images"
+        retry_before = (
+            datetime.now(timezone.utc) - timedelta(days=7)
+        ).isoformat(timespec="seconds")
+        after_id = 0
+        while result["processed"] < max(1, int(max_items)):
+            batch = self.db.ms_person_detail_candidates(
+                limit=min(50, max_items - result["processed"]),
+                after_id=after_id, avatar_retry_before=retry_before)
+            if not batch:
+                break
+            for row in batch:
+                after_id = int(row["id"])
+                result["processed"] += 1
+                try:
+                    detail = await fetch_detail(int(row["tmdb_id"]))
+                except Exception:
+                    detail = None
+                if detail is None:
+                    # 标记已试（7 天后无头像再重试），避免空转
+                    self.db.ms_update_person_detail(int(row["id"]))
+                    result["failed"] += 1
+                else:
+                    poster = ""
+                    if detail.profile_path and not row.get(
+                            "poster_path"):
+                        poster = await fetch_person_poster(
+                            PersonMeta(
+                                tmdb_id=int(row["tmdb_id"]),
+                                name=detail.name or str(
+                                    row.get("name") or ""),
+                                profile_path=detail.profile_path),
+                            images_dir,
+                            downloader=self.image_downloader,
+                            download=self.download_images(),
+                            image_size_mode=self.image_size_mode(),
+                            webp=self.image_webp())
+                        if poster:
+                            result["avatars"] += 1
+                    self.db.ms_update_person_detail(
+                        int(row["id"]), overview=detail.biography,
+                        poster_path=poster, birthday=detail.birthday,
+                        deathday=detail.deathday,
+                        place_of_birth=detail.place_of_birth,
+                        department=detail.department)
+                    result["fetched"] += 1
+                await self._backfill_sleep(
+                    self.people_backfill_interval_sec)
         return result
 
     async def _people_backfill_loop(self) -> None:
         self._people_backfill_state["running"] = True
         try:
             while True:
-                result = await self.run_people_backfill_once(max_items=200)
+                # 一趟回填：合集/关键词/评分（顺带演职员），
+                # 随后人物资料/头像；存量大时每轮限量断点续跑
+                result = await self.run_metadata_backfill_once(
+                    max_items=200)
+                if result.get("processed", 0) == 0:
+                    # 元数据已齐：兜底旧演职员回填口径
+                    people_result = await self.run_people_backfill_once(
+                        max_items=200)
+                    result = {**result, "people": people_result}
+                person_result = \
+                    await self.run_person_detail_backfill_once(
+                        max_items=100)
+                result = {**result, "person_detail": person_result}
                 self._people_backfill_state["last_run_at"] = (
                     datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 self._people_backfill_state["last_result"] = result
                 stats = self.db.ms_people_stats()
-                if stats["pending"] <= 0:
+                meta_stats = self.db.ms_metadata_backfill_stats()
+                if stats["pending"] <= 0 \
+                        and meta_stats["pending"] <= 0 \
+                        and meta_stats["people_pending"] <= 0:
                     # 全部回填完后低频复查（新入库条目由扫描直接写入）
                     await asyncio.sleep(3600)
                 elif result["processed"] == 0 or result["fetched"] == 0:
@@ -1252,7 +2483,7 @@ class MediaServerRuntime:
         STRM 本地源 -> 映射直链 302；直链失败且源本地可读 -> file；
         否则 502。
         """
-        if str(item.get("type") or "") not in ("movie", "episode"):
+        if str(item.get("type") or "") not in ("movie", "episode", "video"):
             return StreamDecision(
                 kind="error", status=400, error="该条目不可播放")
         path = str(item.get("path") or "")
@@ -1359,7 +2590,7 @@ class MediaServerRuntime:
         播放，只需把下一集的预取窗口重置到起播时刻）。
         """
         item_id = int(item.get("id") or 0)
-        if not item_id or str(item.get("type") or "") not in ("movie", "episode"):
+        if not item_id or str(item.get("type") or "") not in ("movie", "episode", "video"):
             return False
         if item_id in self._prefetching:
             return False
@@ -1522,33 +2753,37 @@ class MediaServerRuntime:
 
     # -- 图片 ----------------------------------------------------------------
     def image_file(self, item: dict, image_type: str) -> Path | None:
-        """条目图片文件定位（含季/剧回退）；无图返回 None。"""
+        """条目图片文件定位（含季/剧/父文件夹回退）；无图返回 None。
+
+        image_type 取 Primary/Backdrop/Logo/Thumb（大小写不敏感）；
+        Logo/Thumb 无自身图时沿父级链回退（集->剧、视频->文件夹）。
+        """
         image_type = str(image_type or "").strip().lower()
-        if image_type not in ("primary", "backdrop"):
+        field_by_type = {
+            "primary": "poster_path", "backdrop": "backdrop_path",
+            "logo": "logo_path", "thumb": "thumb_path",
+        }
+        field_name = field_by_type.get(image_type)
+        if field_name is None:
             return None
-        candidates: list[str] = []
+        candidates: list[str] = [str(item.get(field_name) or "")]
         if image_type == "primary":
-            candidates = [
-                str(item.get("poster_path") or ""),
+            candidates += [
                 str(item.get("season_poster_path") or ""),
                 str(item.get("series_poster_path") or ""),
             ]
-        else:
-            candidates = [
-                str(item.get("backdrop_path") or ""),
-                str(item.get("series_backdrop_path") or ""),
-            ]
-        # 查询未附带关联字段时按父级链补查
+        elif image_type == "backdrop":
+            candidates.append(
+                str(item.get("series_backdrop_path") or ""))
+        # 查询未附带关联字段时按父级链补查（家庭视频层级可较深）
         if not any(candidates):
             parent_id = item.get("parent_id")
             depth = 0
-            while parent_id and depth < 3:
+            while parent_id and depth < 8:
                 parent = self.db.ms_get_item(int(parent_id))
                 if parent is None:
                     break
-                rel = (str(parent.get("poster_path") or "")
-                       if image_type == "primary"
-                       else str(parent.get("backdrop_path") or ""))
+                rel = str(parent.get(field_name) or "")
                 if rel:
                     candidates.append(rel)
                     break
@@ -1568,9 +2803,27 @@ class MediaServerRuntime:
     IMAGE_VARIANT_WIDTHS = (185, 342, 780)
 
     def image_variant(self, path: Path, width: int) -> Path:
-        """返回指定宽度的图片变体路径（生成并缓存）；失败回原图。"""
+        """返回指定宽度的图片变体路径（生成并缓存）；失败回原图。
+
+        同 (路径,宽度) 并发单飞：海报墙批量拉图只生成一份。
+        """
         if width not in self.IMAGE_VARIANT_WIDTHS:
             return path
+        locks = getattr(self, "_variant_locks", None)
+        if locks is None:
+            locks = {}
+            self._variant_locks = locks
+            self._variant_locks_guard = threading.Lock()
+        key = (str(path), int(width))
+        with self._variant_locks_guard:
+            lock = locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                locks[key] = lock
+        with lock:
+            return self._image_variant_locked(path, width)
+
+    def _image_variant_locked(self, path: Path, width: int) -> Path:
         try:
             variant_dir = path.parent / "variants"
             variant = variant_dir / f"{path.stem}__w{width}.webp"
@@ -1601,31 +2854,136 @@ class MediaServerRuntime:
         except Exception:
             return path
 
-    # -- 媒体库封面（2x2 蒙太奇） ------------------------------------------
+    # -- 媒体库封面（2x2 蒙太奇 + 管理员自定义上传） ---------------------
     COVER_WIDTH = 800
     COVER_HEIGHT = 450
     COVER_MAX_AGE_SEC = 24 * 3600
+    # 自定义封面：上传上限与允许的真实图片格式（按 PIL 解码判定，
+    # 不信扩展名/Content-Type）；像素上限防解压炸弹。
+    CUSTOM_COVER_MAX_BYTES = 10 * 1024 * 1024
+    CUSTOM_COVER_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "GIF"})
+    CUSTOM_COVER_MAX_PIXELS = 40_000_000
+    CUSTOM_COVER_MAX_DIMENSION = 1600
 
     def _library_cover_path(self, library_id: int) -> Path:
         return (self.data_dir / "media-images" / "libraries"
                 / f"{int(library_id)}.webp")
 
+    def _custom_library_cover_path(self, library_id: int) -> Path:
+        # <id>.custom.webp 与自动封面同目录：图片维护按 libraries/
+        # 前缀 + 首段数字 id 判定库封面并保护（孤儿清理不误删），
+        # 库删除后则随自动封面一并成孤儿可清理。
+        return (self.data_dir / "media-images" / "libraries"
+                / f"{int(library_id)}.custom.webp")
+
+    def custom_library_cover_file(
+            self, library_id: int) -> Path | None:
+        """管理员上传的自定义库封面文件（无 WebP 时为 .custom.jpg）。"""
+        dest = self._custom_library_cover_path(library_id)
+        if dest.is_file():
+            return dest
+        jpg = dest.with_suffix(".jpg")
+        return jpg if jpg.is_file() else None
+
+    def save_custom_library_cover(
+            self, library_id: int, data: bytes) -> Path:
+        """校验并保存自定义库封面（优先于自动拼贴），返回落盘路径。
+
+        类型/大小不合规抛 ValueError（中文消息可直接上屏）。
+        归一化：EXIF 方向、转 RGB、长边压到 1600、转 WebP
+        （无 WebP 支持时 JPEG），原子替换并清掉另一扩展名的旧图。
+        """
+        if not data:
+            raise ValueError("未选择封面图片")
+        if len(data) > self.CUSTOM_COVER_MAX_BYTES:
+            raise ValueError(
+                f"封面图片不能超过 "
+                f"{self.CUSTOM_COVER_MAX_BYTES // (1024 * 1024)} MB")
+        from PIL import Image, ImageOps
+
+        try:
+            with Image.open(io.BytesIO(data)) as probe:
+                fmt = str(probe.format or "").upper()
+                width, height = probe.size
+                probe.verify()
+        except Exception:
+            raise ValueError(
+                "封面须为 JPG/PNG/WebP/GIF 图片") from None
+        if fmt not in self.CUSTOM_COVER_FORMATS:
+            raise ValueError("封面须为 JPG/PNG/WebP/GIF 图片")
+        if width <= 0 or height <= 0 or \
+                width * height > self.CUSTOM_COVER_MAX_PIXELS:
+            raise ValueError("封面图片尺寸过大")
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                img.seek(0)  # GIF 取首帧
+                canvas = ImageOps.exif_transpose(img).convert("RGB")
+            canvas.thumbnail(
+                (self.CUSTOM_COVER_MAX_DIMENSION,
+                 self.CUSTOM_COVER_MAX_DIMENSION), Image.LANCZOS)
+            dest = self._custom_library_cover_path(library_id)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            from .tmdb_meta import webp_supported
+
+            if not webp_supported():
+                dest = dest.with_suffix(".jpg")
+            tmp = dest.with_suffix(f".{threading.get_ident()}.tmp")
+            if dest.suffix == ".webp":
+                canvas.save(tmp, format="WEBP", quality=85, method=4)
+            else:
+                canvas.save(tmp, format="JPEG", quality=88)
+            tmp.replace(dest)
+            stale = dest.with_suffix(
+                ".jpg" if dest.suffix == ".webp" else ".webp")
+            stale.unlink(missing_ok=True)
+            return dest
+        except ValueError:
+            raise
+        except Exception:
+            logger.exception(
+                "自定义库封面保存失败 library=%s", library_id)
+            raise ValueError("封面图片解析失败，请换一张试试") from None
+
+    def delete_custom_library_cover(self, library_id: int) -> bool:
+        """删除自定义封面恢复自动拼贴；有删除返回 True。"""
+        removed = False
+        dest = self._custom_library_cover_path(library_id)
+        for path in (dest, dest.with_suffix(".jpg")):
+            try:
+                path.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
+        if removed:
+            # 自动封面可能缺失/过期：后台补生成，下次取图即恢复
+            self._schedule_library_cover(library_id)
+        return removed
+
     def _library_poster_files(
             self, library_id: int, limit: int = 4) -> list[Path]:
-        """库内最近入库且有 poster 文件的 movie/series 海报路径。"""
+        """库内最近入库且有 poster/thumb 文件的条目海报路径。"""
         rows = self.db.query_all(
-            "SELECT poster_path FROM ms_items WHERE library_id=? "
-            "AND type IN ('movie', 'series') AND poster_path<>'' "
+            "SELECT poster_path, thumb_path FROM ms_items "
+            "WHERE library_id=? "
+            "AND type IN ('movie', 'series', 'folder', 'video') "
+            "AND (poster_path<>'' OR thumb_path<>'') "
             "ORDER BY added_at DESC, id DESC LIMIT 24",
             (int(library_id),))
         files: list[Path] = []
         for row in rows:
-            path = self.data_dir / str(row["poster_path"])
+            path = self.data_dir / str(
+                row.get("poster_path") or row.get("thumb_path") or "")
             if path.is_file():
                 files.append(path)
             if len(files) >= limit:
                 break
         return files
+
+    def _structure_generation(self) -> int:
+        """封面代际：结构代际（播放进度不触发封面重生成）。"""
+        fn = getattr(self.db, "ms_structure_generation", None) or getattr(
+            self.db, "ms_items_generation", None)
+        return int(fn()) if callable(fn) else 0
 
     def _library_cover_stale(self, library_id: int, path: Path) -> bool:
         """封面过期判定：文件缺失/超 24h/库 generation 已变化。
@@ -1649,7 +3007,7 @@ class MediaServerRuntime:
         except OSError:
             return True
         try:
-            current = int(self.db.ms_items_generation())
+            current = int(self._structure_generation())
         except Exception:
             return False
         if current == 0:
@@ -1662,7 +3020,11 @@ class MediaServerRuntime:
         输出 800x450 WebP（无 WebP 支持时 JPEG 同名 .webp 路径
         仍写 JPEG 字节由端点按内容下发——实际改写 .jpg 并清理旧
         .webp）。库内无海报返回 None；失败只记日志。
+        已有自定义封面时直接返回它，不再拼贴（省 CPU 且不覆盖）。
         """
+        custom = self.custom_library_cover_file(library_id)
+        if custom is not None:
+            return custom
         posters = self._library_poster_files(library_id, limit=4)
         if not posters:
             return None
@@ -1709,7 +3071,7 @@ class MediaServerRuntime:
             tmp.replace(dest)
             try:
                 dest.with_suffix(".gen").write_text(
-                    str(self.db.ms_items_generation()), encoding="utf-8")
+                    str(self._structure_generation()), encoding="utf-8")
             except Exception:
                 pass
             return dest
@@ -1737,8 +3099,12 @@ class MediaServerRuntime:
 
     def library_cover_file(
             self, library_id: int, generate: bool = True) -> Path | None:
-        """库封面文件：已有直接返回（过期后台重生成）；
-        缺失时同步生成（图片端点用），无海报返回 None。"""
+        """库封面文件：自定义封面优先；自动封面已有直接返回
+        （过期后台重生成）；缺失时同步生成（图片端点用），
+        无海报返回 None。"""
+        custom = self.custom_library_cover_file(library_id)
+        if custom is not None:
+            return custom
         dest = self._library_cover_path(library_id)
         if not dest.is_file():
             jpg = dest.with_suffix(".jpg")
@@ -1754,9 +3120,14 @@ class MediaServerRuntime:
         return self.generate_library_cover(library_id)
 
     def library_cover_tag(self, library_id: int) -> str:
-        """库封面 DTO tag：已有封面用 mtime 派生；未生成但库内有
-        海报时给占位 tag（播放器取图时端点同步生成）并后台生成；
-        无海报返回空串（DTO 不带 tag）。"""
+        """库封面 DTO tag：自定义封面优先（tag 带 custom- 前缀，
+        与自动封面切换时播放器缓存必失效）；已有自动封面用
+        mtime 派生；未生成但库内有海报时给占位 tag（播放器
+        取图时端点同步生成）并后台生成；无海报且无自定义
+        返回空串（DTO 不带 tag）。"""
+        custom = self.custom_library_cover_file(library_id)
+        if custom is not None:
+            return f"custom-{custom.stat().st_mtime_ns:x}"[:24]
         dest = self._library_cover_path(library_id)
         if not dest.is_file():
             jpg = dest.with_suffix(".jpg")
@@ -1769,7 +3140,7 @@ class MediaServerRuntime:
         if self._library_poster_files(library_id, limit=1):
             self._schedule_library_cover(library_id)
             try:
-                generation = self.db.ms_items_generation()
+                generation = self._structure_generation()
             except Exception:
                 generation = 0
             return f"cover-{int(library_id)}-{generation}"
@@ -1831,7 +3202,7 @@ class MediaServerRuntime:
         """
         item_id = int(item.get("id") or 0)
         if not item_id or str(item.get("type") or "") not in (
-                "movie", "episode"):
+                "movie", "episode", "video"):
             return False
         if not self.ffprobe_path:
             return False
@@ -1853,7 +3224,7 @@ class MediaServerRuntime:
         """详情/PlaybackInfo 命中无真实流条目时后台探测（不阻塞）。"""
         item_id = int(item.get("id") or 0)
         if not item_id or str(item.get("type") or "") not in (
-                "movie", "episode"):
+                "movie", "episode", "video"):
             return False
         if not self.ffprobe_path or not self.media_probe_enabled():
             return False
@@ -2014,8 +3385,8 @@ class MediaServerRuntime:
                 result["probed"] += 1
             else:
                 result["failed"] += 1
-            if self.media_probe_backfill_interval_sec > 0:
-                await asyncio.sleep(self.media_probe_backfill_interval_sec)
+            await self._backfill_sleep(
+                self.media_probe_backfill_interval_sec)
         return result
 
     async def _media_probe_backfill_loop(self) -> None:

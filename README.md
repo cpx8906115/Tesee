@@ -2,7 +2,7 @@
 
 > 中文说明：[README.zh-CN.md](README.zh-CN.md) · Design doc: [DESIGN.md](DESIGN.md) · Changelog: [CHANGELOG.md](CHANGELOG.md)
 
-Tesee is a self-hosted personal media automation tool. A single container runs the whole pipeline: discover charts → subscriptions / PT downloads → cloud-drive transfer → archive & rename + STRM generation → built-in media server (Emby protocol) with direct-link playback. Current version: **v1.8.4**.
+Tesee is a self-hosted personal media automation tool. A single container runs the whole pipeline: discover charts → subscriptions / PT downloads → cloud-drive transfer → archive & rename + STRM generation → built-in media server (Emby protocol) with direct-link playback. Current version: **v1.8.5**.
 
 **License**: a built-in community license — an offline Ed25519-signed token ships with the program. It is permanent, full-featured, and not bound to any machine. No activation, and Tesee never contacts a license server. The Settings → License section only shows the built-in license status.
 
@@ -81,7 +81,7 @@ Release images are published to GitHub Container Registry (GHCR) for `linux/amd6
 ```bash
 docker pull ghcr.io/cpx8906115/tesee:latest
 # or a pinned version
-docker pull ghcr.io/cpx8906115/tesee:v1.8.4
+docker pull ghcr.io/cpx8906115/tesee:v1.8.5
 ```
 
 In compose, replace `build: .` with the image reference; ports, volumes, and environment stay the same:

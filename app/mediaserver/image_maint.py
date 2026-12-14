@@ -5,7 +5,8 @@
 ``media-images/`` 引用字符串指向，且不属于下列保守保护类。
 引用集合覆盖：
 
-- ``ms_items.poster_path`` / ``backdrop_path``（含人物头像）；
+- ``ms_items.poster_path`` / ``backdrop_path`` / ``logo_path`` /
+  ``thumb_path``（含人物头像）；
 - 全库所有文本列中包含 ``media-images/`` 的值（逐表逐列扫描，
   归一化为 ``media-images/<相对路径>``），避免漏掉其他引用来源。
 
@@ -113,19 +114,26 @@ def collect_references(db: Any) -> dict[str, Any]:
     sources: dict[str, int] = {}
     try:
         rows = db.query_all(
-            "SELECT poster_path, backdrop_path FROM ms_items "
-            "WHERE poster_path<>'' OR backdrop_path<>''")
+            "SELECT poster_path, backdrop_path, logo_path, thumb_path "
+            "FROM ms_items WHERE poster_path<>'' OR backdrop_path<>'' "
+            "OR logo_path<>'' OR thumb_path<>''")
     except Exception:
-        rows = []
+        try:
+            rows = db.query_all(
+                "SELECT poster_path, backdrop_path FROM ms_items "
+                "WHERE poster_path<>'' OR backdrop_path<>''")
+        except Exception:
+            rows = []
     hit = 0
     for row in rows or []:
-        for col in ("poster_path", "backdrop_path"):
-            rel = normalize_ref(row[col])
+        for col in ("poster_path", "backdrop_path",
+                    "logo_path", "thumb_path"):
+            rel = normalize_ref(row.get(col))
             if rel:
                 refs.add(rel)
                 hit += 1
     if hit:
-        sources["ms_items.poster/backdrop"] = hit
+        sources["ms_items.poster/backdrop/logo/thumb"] = hit
     try:
         tables = [str(r["name"]) for r in db.query_all(
             "SELECT name FROM sqlite_master WHERE type='table'")]
@@ -642,7 +650,8 @@ def sample_webp_savings(
 def _update_references(db: Any, old_rel: str, new_rel: str) -> int:
     """把全库指向 old_rel 的引用改到 new_rel（WebP 替换后同步）。"""
     updated = 0
-    for col in ("poster_path", "backdrop_path"):
+    for col in ("poster_path", "backdrop_path",
+                "logo_path", "thumb_path"):
         try:
             rows = db.query_all(
                 f"SELECT id FROM ms_items WHERE {col}=?", (old_rel,))

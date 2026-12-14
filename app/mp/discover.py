@@ -704,6 +704,33 @@ def _item_from_dict(raw: dict[str, Any]) -> DiscoverItem:
     )
 
 
+_enrich_cache: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
+_enrich_locks: dict[tuple, Any] = {}
+ENRICH_CACHE_TTL_SEC = 300.0
+
+
+def _enrich_cache_key(db: Any, cached_items: list[dict[str, Any]]) -> tuple:
+    """标注缓存键：条目指纹 + 结构代际 + 订阅表指纹（增删即失效）。"""
+    import hashlib
+    import json as _json
+
+    fingerprint = hashlib.sha256(_json.dumps(
+        [[i.get("tmdb_id"), i.get("title"), i.get("media_type")]
+         for i in cached_items if isinstance(i, dict)],
+        ensure_ascii=False).encode()).hexdigest()
+    gen_fn = getattr(db, "ms_structure_generation", None)
+    generation = int(gen_fn()) if callable(gen_fn) else 0
+    subs_fp: Any = None
+    try:
+        row = db.query_one(
+            "SELECT COUNT(*) AS c, COALESCE(MAX(id),0) AS mx "
+            "FROM tesee_subs")
+        subs_fp = (int(row["c"]), int(row["mx"])) if row else None
+    except Exception:
+        subs_fp = None
+    return (id(db), fingerprint, generation, subs_fp)
+
+
 async def enrich_cached_items(
     db: Any,
     cached_items: list[dict[str, Any]],
@@ -715,11 +742,32 @@ async def enrich_cached_items(
     items = [_item_from_dict(item) for item in cached_items if isinstance(item, dict)]
     if not items:
         return []
-    try:
-        enriched = await asyncio.wait_for(enrich_items(db, items, emby=emby), timeout=timeout)
-    except Exception:
-        enriched = items
-    return [item.to_dict() for item in enriched]
+    import copy as _copy
+    import time as _time
+
+    key = _enrich_cache_key(db, cached_items)
+    hit = _enrich_cache.get(key)
+    if hit is not None and _time.monotonic() - hit[0] < ENRICH_CACHE_TTL_SEC:
+        return _copy.deepcopy(hit[1])
+    lock = _enrich_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _enrich_locks[key] = lock
+    async with lock:
+        hit = _enrich_cache.get(key)
+        if hit is not None and \
+                _time.monotonic() - hit[0] < ENRICH_CACHE_TTL_SEC:
+            return _copy.deepcopy(hit[1])
+        try:
+            enriched = await asyncio.wait_for(
+                enrich_items(db, items, emby=emby), timeout=timeout)
+        except Exception:
+            enriched = items
+        result = [item.to_dict() for item in enriched]
+        if len(_enrich_cache) > 64:
+            _enrich_cache.clear()
+        _enrich_cache[key] = (_time.monotonic(), _copy.deepcopy(result))
+        return result
 
 
 def discover_refresh_targets(settings: Any) -> list[tuple[str, str, str]]:
@@ -757,13 +805,6 @@ def discover_due_targets(
         if not view["fresh"] and view["retry_due"]:
             due.append((source, media_type, board))
     return due
-
-
-def discover_refresh_due(
-    db: Any, settings: Any, *, now: datetime | None = None
-) -> bool:
-    """任一榜单缓存过期且到重试时间 → True（后台定时刷新判断）。"""
-    return bool(discover_due_targets(db, settings, now=now))
 
 
 async def refresh_discover_if_due(

@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .db import now_iso
+from .db import STAGING_SCHEMA, now_iso
 from .settings_util import (sget as _sget, sget_bool, sget_float as _sget_float, sget_int,
                            sset as _sset_util)
 
@@ -122,30 +122,7 @@ def _iter_staging_files(root: Path) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 def ensure_table(db: Any) -> None:
-    db.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS staging_uploads (
-            id             INTEGER PRIMARY KEY AUTOINCREMENT,
-            path           TEXT NOT NULL UNIQUE,
-            rel_path       TEXT NOT NULL DEFAULT '',
-            name           TEXT NOT NULL DEFAULT '',
-            size           INTEGER NOT NULL DEFAULT 0,
-            sha1           TEXT NOT NULL DEFAULT '',
-            status         TEXT NOT NULL DEFAULT 'pending',
-            attempts       INTEGER NOT NULL DEFAULT 0,
-            last_error     TEXT NOT NULL DEFAULT '',
-            next_retry_at  REAL NOT NULL DEFAULT 0,
-            first_seen_at  REAL NOT NULL DEFAULT 0,
-            last_size      INTEGER NOT NULL DEFAULT -1,
-            last_mtime     REAL NOT NULL DEFAULT 0,
-            cloud_name     TEXT NOT NULL DEFAULT '',
-            pickcode       TEXT NOT NULL DEFAULT '',
-            notified       INTEGER NOT NULL DEFAULT 0,
-            created_at     TEXT NOT NULL DEFAULT '',
-            updated_at     TEXT NOT NULL DEFAULT ''
-        );
-        """
-    )
+    db.executescript(STAGING_SCHEMA)
 
 
 def _row_for(db: Any, path: str) -> dict | None:

@@ -2,7 +2,8 @@
 
 设计（沿用 MyHaven 的模式）：
 - WAL 模式、外键开启、行以 dict 返回。
-- 复用单条长连接并用一把锁串行化，保证调度循环 + Web 请求多线程下安全；
+- 写路径复用单条长连接并用一把锁串行化；只读路径走有界 RO 连接池
+  （WAL 下多读并行，不占写锁），保证调度循环 + Web 请求多线程下安全；
   连接调优：cache_size=-64000（64MB 页缓存）、synchronous=NORMAL、
   busy_timeout=5000、temp_store=MEMORY。
 - 建表全部 ``IF NOT EXISTS``，幂等。
@@ -14,8 +15,11 @@
 from __future__ import annotations
 
 import json
+import queue
+import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -36,6 +40,210 @@ RAPID_HISTORY_STATUSES = (
 
 #: 增量跳过只对这些「已完成」状态生效；failed/need_upload 下次仍重试。
 RAPID_SUCCESS_STATUSES = ("rapid_ok", "uploaded", "skipped_exists")
+
+# 子系统建表 SQL 单一事实来源：mp/pt/perf/staging 的 ensure_* 直接
+# 引用这里的常量（此前各模块各存一份与 _SCHEMA 重复的 DDL）。
+STAGING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS staging_uploads (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    path           TEXT NOT NULL UNIQUE,
+    rel_path       TEXT NOT NULL DEFAULT '',
+    name           TEXT NOT NULL DEFAULT '',
+    size           INTEGER NOT NULL DEFAULT 0,
+    sha1           TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'pending',
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_error     TEXT NOT NULL DEFAULT '',
+    next_retry_at  REAL NOT NULL DEFAULT 0,
+    first_seen_at  REAL NOT NULL DEFAULT 0,
+    last_size      INTEGER NOT NULL DEFAULT -1,
+    last_mtime     REAL NOT NULL DEFAULT 0,
+    cloud_name     TEXT NOT NULL DEFAULT '',
+    pickcode       TEXT NOT NULL DEFAULT '',
+    notified       INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL DEFAULT ''
+);
+
+"""
+
+MP_SCHEMA = """
+CREATE TABLE IF NOT EXISTS mp_library_scan (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scanned_at TEXT NOT NULL DEFAULT '',
+    series_count INTEGER NOT NULL DEFAULT 0,
+    missing_series_count INTEGER NOT NULL DEFAULT 0,
+    missing_episodes_count INTEGER NOT NULL DEFAULT 0,
+    report_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'done',
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mp_subtitle_missing (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL UNIQUE,
+    item_type TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    series_title TEXT NOT NULL DEFAULT '',
+    season INTEGER,
+    episode INTEGER,
+    tmdb_id TEXT NOT NULL DEFAULT '',
+    media_path TEXT NOT NULL DEFAULT '',
+    missing_langs TEXT NOT NULL DEFAULT '',
+    present_langs TEXT NOT NULL DEFAULT '',
+    has_sidecar INTEGER NOT NULL DEFAULT 0,
+    scanned_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mp_subtitle_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    season INTEGER,
+    episode INTEGER,
+    language TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    saved_path TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mp_download_archive_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    content_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mp_chat_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mp_pending_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool TEXT NOT NULL DEFAULT '',
+    args_json TEXT NOT NULL DEFAULT '{}',
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    result TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS mp_discover_cache (
+    cache_key TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT '',
+    board TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'empty',
+    error TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL DEFAULT '',
+    attempted_at TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mp_library_scan_at ON mp_library_scan(scanned_at);
+CREATE INDEX IF NOT EXISTS idx_mp_subtitle_records_created ON mp_subtitle_records(created);
+CREATE INDEX IF NOT EXISTS idx_mp_chat_created ON mp_chat_history(created);
+CREATE INDEX IF NOT EXISTS idx_mp_pending_status ON mp_pending_actions(status);
+"""
+
+PT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pt_sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    base_url TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 100,
+    category TEXT NOT NULL DEFAULT 'tesee',
+    cat_movie TEXT NOT NULL DEFAULT '',
+    cat_tv TEXT NOT NULL DEFAULT '',
+    last_check_at TEXT NOT NULL DEFAULT '',
+    last_check_ok INTEGER NOT NULL DEFAULT 0,
+    last_check_msg TEXT NOT NULL DEFAULT '',
+    last_stats_json TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS pt_subs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT 'tv',
+    tmdb_id TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    season INTEGER NOT NULL DEFAULT 1,
+    total_eps INTEGER NOT NULL DEFAULT 0,
+    keywords TEXT NOT NULL DEFAULT '',
+    target_res TEXT NOT NULL DEFAULT '',
+    min_seeders INTEGER NOT NULL DEFAULT 0,
+    site_ids TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'following',
+    state_reason TEXT NOT NULL DEFAULT '',
+    missing_eps_json TEXT NOT NULL DEFAULT '[]',
+    owned_eps_json TEXT NOT NULL DEFAULT '[]',
+    last_check TEXT NOT NULL DEFAULT '',
+    search_backoff_streak INTEGER NOT NULL DEFAULT 0,
+    next_search_at TEXT NOT NULL DEFAULT '',
+    last_search_sig TEXT NOT NULL DEFAULT '',
+    last_search_at TEXT NOT NULL DEFAULT '',
+    tmdb_checked_at TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS pt_downloads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id INTEGER REFERENCES pt_subs(id) ON DELETE SET NULL,
+    site_id INTEGER NOT NULL DEFAULT 0,
+    torrent_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    episodes_json TEXT NOT NULL DEFAULT '[]',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    free INTEGER NOT NULL DEFAULT 0,
+    seeders INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, torrent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pt_subs_enabled ON pt_subs(enabled);
+CREATE INDEX IF NOT EXISTS idx_pt_downloads_sub ON pt_downloads(sub_id);
+CREATE TABLE IF NOT EXISTS pt_checkins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER NOT NULL DEFAULT 0,
+    date TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    bonus TEXT NOT NULL DEFAULT '',
+    bonus_value REAL,
+    streak_days INTEGER,
+    message TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL DEFAULT '',
+    updated TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, date)
+);
+CREATE INDEX IF NOT EXISTS idx_pt_checkins_site_date ON pt_checkins(site_id, date);
+"""
+
+SLOW_REQUESTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS slow_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    method TEXT,
+    path TEXT,
+    duration_ms REAL,
+    status_code INTEGER,
+    created TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_slow_requests_created ON slow_requests(created);
+CREATE INDEX IF NOT EXISTS idx_slow_requests_path ON slow_requests(path);
+"""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -88,6 +296,8 @@ CREATE TABLE IF NOT EXISTS file_states (
     processed    INTEGER DEFAULT 0
 );
 
+-- STRM 同步子系统已退役：sync_tasks/sync_runs 仅留表（存量数据
+-- 按保留期清理），不再有引擎/端点/CRUD。
 CREATE TABLE IF NOT EXISTS sync_tasks (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT,
@@ -249,15 +459,10 @@ CREATE TABLE IF NOT EXISTS guangya_path_cache (
 CREATE INDEX IF NOT EXISTS idx_guangya_path_updated
     ON guangya_path_cache(updated_at);
 
-CREATE INDEX IF NOT EXISTS idx_play_records_created ON play_records(created);
 CREATE INDEX IF NOT EXISTS idx_play_records_result ON play_records(result);
 
-CREATE INDEX IF NOT EXISTS idx_history_task ON history(task_id);
 CREATE INDEX IF NOT EXISTS idx_history_created ON history(created);
 CREATE INDEX IF NOT EXISTS idx_tasks_enabled ON tasks(enabled);
-CREATE INDEX IF NOT EXISTS idx_sync_tasks_enabled ON sync_tasks(enabled);
-CREATE INDEX IF NOT EXISTS idx_sync_runs_task ON sync_runs(task_id);
-CREATE INDEX IF NOT EXISTS idx_sync_runs_status ON sync_runs(status);
 
 -- Tesee 融入：订阅追更相关表（字段与 Tesee 原表对齐，便于迁移脚本逐行搬运）
 CREATE TABLE IF NOT EXISTS tesee_sub_rules (
@@ -428,27 +633,7 @@ CREATE TABLE IF NOT EXISTS tesee_tasks (
     message  TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS staging_uploads (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    path           TEXT NOT NULL UNIQUE,
-    rel_path       TEXT NOT NULL DEFAULT '',
-    name           TEXT NOT NULL DEFAULT '',
-    size           INTEGER NOT NULL DEFAULT 0,
-    sha1           TEXT NOT NULL DEFAULT '',
-    status         TEXT NOT NULL DEFAULT 'pending',
-    attempts       INTEGER NOT NULL DEFAULT 0,
-    last_error     TEXT NOT NULL DEFAULT '',
-    next_retry_at  REAL NOT NULL DEFAULT 0,
-    first_seen_at  REAL NOT NULL DEFAULT 0,
-    last_size      INTEGER NOT NULL DEFAULT -1,
-    last_mtime     REAL NOT NULL DEFAULT 0,
-    cloud_name     TEXT NOT NULL DEFAULT '',
-    pickcode       TEXT NOT NULL DEFAULT '',
-    notified       INTEGER NOT NULL DEFAULT 0,
-    created_at     TEXT NOT NULL DEFAULT '',
-    updated_at     TEXT NOT NULL DEFAULT ''
-);
-
+""" + STAGING_SCHEMA + """
 CREATE TABLE IF NOT EXISTS tesee_app_logs (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     ts      TEXT NOT NULL DEFAULT '',
@@ -472,176 +657,16 @@ CREATE INDEX IF NOT EXISTS idx_tesee_candidates_first_seen ON tesee_candidates(f
 CREATE INDEX IF NOT EXISTS idx_tesee_checkin_site_day ON tesee_checkin_log(site, day);
 CREATE INDEX IF NOT EXISTS idx_tesee_app_logs_ts ON tesee_app_logs(ts);
 CREATE INDEX IF NOT EXISTS idx_rapid_tasks_enabled ON rapid_tasks(enabled);
-CREATE INDEX IF NOT EXISTS idx_rapid_runs_task ON rapid_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_rapid_runs_status ON rapid_runs(status);
-CREATE INDEX IF NOT EXISTS idx_rapid_history_task ON rapid_history(task_id);
 CREATE INDEX IF NOT EXISTS idx_rapid_history_created ON rapid_history(created_at);
-CREATE INDEX IF NOT EXISTS idx_rapid_history_status ON rapid_history(status);
 CREATE INDEX IF NOT EXISTS idx_rapid_history_sha1 ON rapid_history(sha1);
 CREATE INDEX IF NOT EXISTS idx_clean_tasks_enabled ON clean_tasks(enabled);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_task ON clean_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_clean_runs_status ON clean_runs(status);
 
 -- 下载整理工具 同类功能（app/mp）：缺集扫描缓存 / 字幕 / 下载归档日志 / 助手
-CREATE TABLE IF NOT EXISTS mp_library_scan (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    scanned_at TEXT NOT NULL DEFAULT '',
-    series_count INTEGER NOT NULL DEFAULT 0,
-    missing_series_count INTEGER NOT NULL DEFAULT 0,
-    missing_episodes_count INTEGER NOT NULL DEFAULT 0,
-    report_json TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'done',
-    error TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_subtitle_missing (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id TEXT NOT NULL UNIQUE,
-    item_type TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    series_title TEXT NOT NULL DEFAULT '',
-    season INTEGER,
-    episode INTEGER,
-    tmdb_id TEXT NOT NULL DEFAULT '',
-    media_path TEXT NOT NULL DEFAULT '',
-    missing_langs TEXT NOT NULL DEFAULT '',
-    present_langs TEXT NOT NULL DEFAULT '',
-    has_sidecar INTEGER NOT NULL DEFAULT 0,
-    scanned_at TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_subtitle_records (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    season INTEGER,
-    episode INTEGER,
-    language TEXT NOT NULL DEFAULT '',
-    provider TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    saved_path TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_download_archive_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    hash TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT '',
-    content_path TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    detail TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_chat_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    role TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL DEFAULT '',
-    tool_name TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_pending_actions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tool TEXT NOT NULL DEFAULT '',
-    args_json TEXT NOT NULL DEFAULT '{}',
-    summary TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending',
-    result TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT '',
-    decided_at TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_discover_cache (
-    cache_key TEXT PRIMARY KEY,
-    source TEXT NOT NULL DEFAULT '',
-    media_type TEXT NOT NULL DEFAULT '',
-    board TEXT NOT NULL DEFAULT '',
-    payload_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'empty',
-    error TEXT NOT NULL DEFAULT '',
-    fetched_at TEXT NOT NULL DEFAULT '',
-    attempted_at TEXT NOT NULL DEFAULT '',
-    expires_at TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_mp_library_scan_at ON mp_library_scan(scanned_at);
-CREATE INDEX IF NOT EXISTS idx_mp_subtitle_records_created ON mp_subtitle_records(created);
-CREATE INDEX IF NOT EXISTS idx_mp_chat_created ON mp_chat_history(created);
-CREATE INDEX IF NOT EXISTS idx_mp_pending_status ON mp_pending_actions(status);
-CREATE TABLE IF NOT EXISTS pt_sites (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL DEFAULT '',
-    base_url TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    priority INTEGER NOT NULL DEFAULT 100,
-    category TEXT NOT NULL DEFAULT 'tesee',
-    cat_movie TEXT NOT NULL DEFAULT '',
-    cat_tv TEXT NOT NULL DEFAULT '',
-    last_check_at TEXT NOT NULL DEFAULT '',
-    last_check_ok INTEGER NOT NULL DEFAULT 0,
-    last_check_msg TEXT NOT NULL DEFAULT '',
-    last_stats_json TEXT NOT NULL DEFAULT '{}',
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS pt_subs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL DEFAULT '',
-    media_type TEXT NOT NULL DEFAULT 'tv',
-    tmdb_id TEXT NOT NULL DEFAULT '',
-    year TEXT NOT NULL DEFAULT '',
-    season INTEGER NOT NULL DEFAULT 1,
-    total_eps INTEGER NOT NULL DEFAULT 0,
-    keywords TEXT NOT NULL DEFAULT '',
-    target_res TEXT NOT NULL DEFAULT '',
-    min_seeders INTEGER NOT NULL DEFAULT 0,
-    site_ids TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    state TEXT NOT NULL DEFAULT 'following',
-    state_reason TEXT NOT NULL DEFAULT '',
-    missing_eps_json TEXT NOT NULL DEFAULT '[]',
-    owned_eps_json TEXT NOT NULL DEFAULT '[]',
-    last_check TEXT NOT NULL DEFAULT '',
-    search_backoff_streak INTEGER NOT NULL DEFAULT 0,
-    next_search_at TEXT NOT NULL DEFAULT '',
-    last_search_sig TEXT NOT NULL DEFAULT '',
-    last_search_at TEXT NOT NULL DEFAULT '',
-    tmdb_checked_at TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS pt_downloads (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    sub_id INTEGER REFERENCES pt_subs(id) ON DELETE SET NULL,
-    site_id INTEGER NOT NULL DEFAULT 0,
-    torrent_id TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    episodes_json TEXT NOT NULL DEFAULT '[]',
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    free INTEGER NOT NULL DEFAULT 0,
-    seeders INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT '',
-    UNIQUE(site_id, torrent_id)
-);
-CREATE INDEX IF NOT EXISTS idx_pt_subs_enabled ON pt_subs(enabled);
-CREATE INDEX IF NOT EXISTS idx_pt_downloads_sub ON pt_downloads(sub_id);
-CREATE TABLE IF NOT EXISTS pt_checkins (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    site_id INTEGER NOT NULL DEFAULT 0,
-    date TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    bonus TEXT NOT NULL DEFAULT '',
-    bonus_value REAL,
-    streak_days INTEGER,
-    message TEXT NOT NULL DEFAULT '',
-    checked_at TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT '',
-    UNIQUE(site_id, date)
-);
-CREATE INDEX IF NOT EXISTS idx_pt_checkins_site_date ON pt_checkins(site_id, date);
+""" + MP_SCHEMA + """
+""" + PT_SCHEMA + """
 
 -- 常用查询列补索引（2026-12-08 复核）：全部 IF NOT EXISTS 幂等，
 -- 已有库在下次 init 时自动补齐，不改表结构与业务语义。
@@ -671,8 +696,7 @@ CREATE INDEX IF NOT EXISTS idx_tesee_subs_tmdb ON tesee_subs(tmdb_id, media_type
 CREATE INDEX IF NOT EXISTS idx_tesee_checkin_site_ok ON tesee_checkin_log(site, ok);
 -- tesee_app_logs：按级别+时间筛选日志页
 CREATE INDEX IF NOT EXISTS idx_tesee_app_logs_level_ts ON tesee_app_logs(level, ts);
--- sync_runs / rapid_runs：按任务查运行中记录（task_id+status）
-CREATE INDEX IF NOT EXISTS idx_sync_runs_task_status ON sync_runs(task_id, status);
+-- rapid_runs：按任务查运行中记录（task_id+status）
 CREATE INDEX IF NOT EXISTS idx_rapid_runs_task_status ON rapid_runs(task_id, status);
 -- rapid_history：按任务+状态筛选、按状态+日期统计
 CREATE INDEX IF NOT EXISTS idx_rapid_history_task_status ON rapid_history(task_id, status);
@@ -727,16 +751,7 @@ CREATE INDEX IF NOT EXISTS idx_settings_audit_key ON settings_audit(key, ts);
 CREATE INDEX IF NOT EXISTS idx_settings_snapshots_ts ON settings_snapshots(ts);
 
 -- 后端优化：慢请求观测 / 登录限流 / 服务端会话（app.perf / app.security）
-CREATE TABLE IF NOT EXISTS slow_requests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    method TEXT,
-    path TEXT,
-    duration_ms REAL,
-    status_code INTEGER,
-    created TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_slow_requests_created ON slow_requests(created);
-CREATE INDEX IF NOT EXISTS idx_slow_requests_path ON slow_requests(path);
+""" + SLOW_REQUESTS_SCHEMA + """
 CREATE TABLE IF NOT EXISTS login_attempts (
     ip TEXT PRIMARY KEY,
     fail_count INTEGER NOT NULL DEFAULT 0,
@@ -764,6 +779,11 @@ CREATE TABLE IF NOT EXISTS ms_libraries (
     path       TEXT NOT NULL DEFAULT '',
     root_paths TEXT NOT NULL DEFAULT '[]',
     lib_type   TEXT NOT NULL DEFAULT 'mixed',
+    image_policy_json TEXT NOT NULL DEFAULT '{}',
+    scan_schedule TEXT NOT NULL DEFAULT '',
+    watch_enabled INTEGER NOT NULL DEFAULT 0,
+    scan_next_at TEXT NOT NULL DEFAULT '',
+    scan_last_at TEXT NOT NULL DEFAULT '',
     created_at TEXT,
     updated_at TEXT
 );
@@ -779,6 +799,8 @@ CREATE TABLE IF NOT EXISTS ms_items (
     overview            TEXT NOT NULL DEFAULT '',
     poster_path         TEXT NOT NULL DEFAULT '',
     backdrop_path       TEXT NOT NULL DEFAULT '',
+    logo_path           TEXT NOT NULL DEFAULT '',
+    thumb_path          TEXT NOT NULL DEFAULT '',
     path                TEXT NOT NULL DEFAULT '',
     source_path         TEXT NOT NULL DEFAULT '',
     season_no           INTEGER,
@@ -798,7 +820,23 @@ CREATE TABLE IF NOT EXISTS ms_items (
     file_size           INTEGER,
     file_mtime          REAL,
     missing_rounds      INTEGER NOT NULL DEFAULT 0,
-    people_fetched_at   TEXT
+    people_fetched_at   TEXT,
+    match_confidence    REAL,
+    locked_fields_json  TEXT NOT NULL DEFAULT '[]',
+    manual_group_key    TEXT NOT NULL DEFAULT '',
+    primary_version     INTEGER NOT NULL DEFAULT 0,
+    match_confirmed     INTEGER NOT NULL DEFAULT 0,
+    collection_tmdb_id  INTEGER,
+    collection_name     TEXT NOT NULL DEFAULT '',
+    keywords_json       TEXT NOT NULL DEFAULT '[]',
+    custom_tags_json    TEXT NOT NULL DEFAULT '[]',
+    vote_count          INTEGER,
+    metadata_backfilled_at TEXT,
+    person_birthday     TEXT NOT NULL DEFAULT '',
+    person_deathday     TEXT NOT NULL DEFAULT '',
+    person_place_of_birth TEXT NOT NULL DEFAULT '',
+    person_department   TEXT NOT NULL DEFAULT '',
+    person_meta_fetched_at TEXT
 );
 -- 演职员：人物条目复用 ms_items（type='person'，library_id 为 NULL，
 -- tmdb_id 为 TMDB 人物 id，poster_path 为本地头像缓存相对路径）；
@@ -817,16 +855,16 @@ CREATE INDEX IF NOT EXISTS idx_ms_item_people_item
 CREATE INDEX IF NOT EXISTS idx_ms_item_people_person
     ON ms_item_people(person_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ms_items_lib_path ON ms_items(library_id, path);
-CREATE INDEX IF NOT EXISTS idx_ms_items_parent ON ms_items(parent_id);
-CREATE INDEX IF NOT EXISTS idx_ms_items_library_type ON ms_items(library_id, type);
-CREATE INDEX IF NOT EXISTS idx_ms_items_type ON ms_items(type);
-CREATE INDEX IF NOT EXISTS idx_ms_items_sort ON ms_items(sort_name);
+-- 冗余索引已退役（旧库由 _migrate_ms_columns DROP）：parent /
+-- library_type / type 分别是 parent_type_ep / lib_type_sort /
+-- type_added_id 的前缀；type_added 被 type_added_id 反向扫描覆盖；
+-- sort 为 BINARY 排序，全部查询 ORDER BY sort_name COLLATE NOCASE
+-- 用不上（EXPLAIN 仍走 TEMP B-TREE）。
 CREATE INDEX IF NOT EXISTS idx_ms_items_tmdb ON ms_items(tmdb_id, type);
 CREATE INDEX IF NOT EXISTS idx_ms_items_added ON ms_items(added_at);
 CREATE INDEX IF NOT EXISTS idx_ms_items_emby ON ms_items(emby_id);
 CREATE INDEX IF NOT EXISTS idx_ms_items_lib_parent_sort
     ON ms_items(library_id, parent_id, sort_name);
-CREATE INDEX IF NOT EXISTS idx_ms_items_type_added ON ms_items(type, added_at);
 CREATE INDEX IF NOT EXISTS idx_ms_items_type_added_id ON ms_items(type, added_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ms_items_lib_type_sort
     ON ms_items(library_id, type, sort_name);
@@ -931,32 +969,6 @@ _HISTORY_FIELDS = (
     "created",
 )
 
-_SYNC_TASK_FIELDS = (
-    "name",
-    "media_dir",
-    "strm_dir",
-    "strm_exts",
-    "metadata_exts",
-    "exclude_words",
-    "enabled",
-    "dry_run",
-    "remove_orphans",
-    "copy_metadata",
-    "interval_minutes",
-    "last_run_at",
-    "last_stats_json",
-)
-
-_SYNC_TASK_FLAG_FIELDS = ("enabled", "dry_run", "remove_orphans", "copy_metadata")
-
-_SYNC_RUN_FIELDS = (
-    "task_id",
-    "started_at",
-    "finished_at",
-    "status",
-    "stats_json",
-    "error",
-)
 
 _RAPID_TASK_FIELDS = (
     "name",
@@ -1162,60 +1174,6 @@ def _normalize_history_data(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _normalize_sync_task_data(data: dict[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key in _SYNC_TASK_FIELDS:
-        if key not in data:
-            continue
-        value = data[key]
-        if key in _SYNC_TASK_FLAG_FIELDS:
-            if value is None:
-                continue
-            out[key] = _to_int_flag(value)
-        elif key == "interval_minutes":
-            if value is None or value == "":
-                out[key] = 0
-            else:
-                try:
-                    out[key] = max(0, int(float(value)))
-                except (TypeError, ValueError):
-                    out[key] = 0
-        elif key == "last_stats_json":
-            if isinstance(value, (dict, list)):
-                out[key] = json.dumps(value, ensure_ascii=False, default=str)
-            elif value is None:
-                out[key] = None
-            else:
-                out[key] = str(value)
-        elif key == "last_run_at":
-            out[key] = None if value is None else str(value)
-        else:
-            out[key] = "" if value is None else str(value)
-    return out
-
-
-def _normalize_sync_run_data(data: dict[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key in _SYNC_RUN_FIELDS:
-        if key not in data:
-            continue
-        value = data[key]
-        if key == "task_id":
-            out[key] = None if value is None or value == "" else int(value)
-        elif key == "stats_json":
-            if isinstance(value, (dict, list)):
-                out[key] = json.dumps(value, ensure_ascii=False, default=str)
-            elif value is None:
-                out[key] = None
-            else:
-                out[key] = str(value)
-        elif key == "status":
-            out[key] = str(value) if value else "running"
-        else:
-            out[key] = None if value is None else str(value)
-    return out
-
-
 def _to_int_value(value: Any, default: int = 0, min_value: int | None = None) -> int:
     if value is None or value == "":
         result = default
@@ -1338,11 +1296,32 @@ class Database:
     （``list_tasks(db)`` 等），也有本类方法（``db.list_tasks()``），二者等价。
     """
 
+    #: 只读连接池上限（文件库）；池满时短暂等待，超时走一次性溢出
+    #: 连接（用完即关），避免嵌套借用把自己等死。
+    RO_POOL_SIZE = 4
+    RO_POOL_WAIT_SEC = 5.0
+    #: 代际 bump 合并窗口（秒）：窗口内多次同域 bump 只即时生效
+    #: 一次，余下合并为窗口末尾的一次尾随 bump（见 _ms_bump_generation）。
+    MS_BUMP_COALESCE_SEC = 0.5
+
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._memory = self.path == ":memory:"
         self._lock = threading.RLock()
         self._shared: sqlite3.Connection | None = None
+        # 只读连接池（B 组）：WAL 下多读并行，写路径仍走共享长连接
+        # + _lock 不变。池上限 4（0.4 核容器下足够，防连接/页缓存
+        # 无界增长）；_local 记录本线程是否已在写连接上下文内，
+        # 嵌套纯读须回共享连接才能看到未提交写（read-your-write）。
+        self._ro_pool: queue.Queue[sqlite3.Connection] = queue.Queue(
+            maxsize=self.RO_POOL_SIZE)
+        self._ro_created = 0
+        self._ro_lock = threading.Lock()
+        self._local = threading.local()
+        # 代际 bump 合并去抖状态（见 _ms_bump_generation）。
+        self._ms_bump_lock = threading.RLock()
+        self._ms_bump_last: dict[str, float] = {}
+        self._ms_bump_timers: dict[str, threading.Timer] = {}
         if not self._memory:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.init()
@@ -1392,42 +1371,111 @@ class Database:
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        """连接上下文：正常退出提交，异常回滚；复用共享长连接。"""
+        """连接上下文：正常退出提交，异常回滚；复用共享长连接。
+
+        写路径不变（共享连接 + _lock 串行化）。进入时标记本线程
+        深度，嵌套的 query_one/query_all 纯读据此回共享连接，
+        保证能看到本事务未提交的写。
+        """
         with self._lock:
             conn = self._get_shared_connection()
+            depth = int(getattr(self._local, "write_depth", 0))
+            self._local.write_depth = depth + 1
             try:
                 yield conn
-                conn.commit()
+                # 只读/无变更不 commit：避免每查询一次 WAL 写事务
+                if conn.in_transaction:
+                    conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                self._local.write_depth = depth
 
-    @contextmanager
-    def read_connection(self) -> Iterator[sqlite3.Connection]:
-        """只读连接：文件库开独立 RO 连接，不占用共享连接锁。
-
-        长读（搜索索引构建、分组/聚合冷建的整表取数）走此连接：
-        WAL 下 RO 读者与共享连接的读写互不阻塞，预热长步骤不再
-        让首击渲染路径的查询在 ``self._lock`` 上排队。内存库无
-        第二连接可用，回退共享连接（测试小库无此竞争问题）。
-        """
-        if self._memory:
-            with self.connection() as conn:
-                yield conn
-            return
+    # -- 只读连接池 ----------------------------------------------------
+    def _new_ro_connection(self) -> sqlite3.Connection:
         from urllib.parse import quote
 
         conn = sqlite3.connect(
             f"file:{quote(self.path)}?mode=ro", uri=True,
             timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA cache_size=-64000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        # 只读连接不写 WAL：query_only 兜底防误写借错连接
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    def _checkout_ro(self) -> tuple[sqlite3.Connection, bool]:
+        """借一条 RO 连接，返回 (连接, 是否池内连接)。
+
+        池内有空闲直接复用；未达上限新建入池计数；池满等待
+        RO_POOL_WAIT_SEC，超时给一次性溢出连接（不入池），
+        嵌套借用/长读占满时不死锁、也不无界建连。
+        """
         try:
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA cache_size=-64000")
-            conn.execute("PRAGMA temp_store=MEMORY")
+            return self._ro_pool.get_nowait(), True
+        except queue.Empty:
+            pass
+        with self._ro_lock:
+            if self._ro_created < self.RO_POOL_SIZE:
+                self._ro_created += 1
+                try:
+                    return self._new_ro_connection(), True
+                except BaseException:
+                    self._ro_created -= 1
+                    raise
+        try:
+            return self._ro_pool.get(timeout=self.RO_POOL_WAIT_SEC), True
+        except queue.Empty:
+            return self._new_ro_connection(), False
+
+    def _checkin_ro(self, conn: sqlite3.Connection, pooled: bool) -> None:
+        """归还 RO 连接：先回滚结束读事务（释放 WAL 快照，下次
+        借出看到最新已提交数据），坏连接关闭并释放池名额。"""
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("SELECT 1")
+        except sqlite3.Error:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            if pooled:
+                with self._ro_lock:
+                    self._ro_created = max(0, self._ro_created - 1)
+            return
+        if not pooled:
+            conn.close()
+            return
+        try:
+            self._ro_pool.put_nowait(conn)
+        except queue.Full:  # close() 排空后归还等竞态：直接关
+            conn.close()
+            with self._ro_lock:
+                self._ro_created = max(0, self._ro_created - 1)
+
+    @contextmanager
+    def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """只读连接：文件库从 RO 连接池借用，不占用共享连接锁。
+
+        长读（搜索索引构建、分组/聚合冷建的整表取数）与普通纯读
+        走此连接：WAL 下多名 RO 读者与共享连接的读写互不阻塞，
+        预热长步骤不再让首击渲染路径的查询在 ``self._lock`` 上
+        排队。内存库无第二连接可用，回退共享连接（测试小库无此
+        竞争问题）。借出连接禁止写（mode=ro + query_only）。
+        """
+        if self._memory:
+            with self.connection() as conn:
+                yield conn
+            return
+        conn, pooled = self._checkout_ro()
+        try:
             yield conn
         finally:
-            conn.close()
+            self._checkin_ro(conn, pooled)
 
     def query_one_ro(self, sql: str, params: Sequence[Any] = ()) -> dict | None:
         """只读单行查询（独立 RO 连接，不占共享连接锁）。"""
@@ -1627,6 +1675,26 @@ class Database:
             "file_mtime": "REAL",
             "missing_rounds": "INTEGER NOT NULL DEFAULT 0",
             "people_fetched_at": "TEXT",
+            "match_confidence": "REAL",
+            "logo_path": "TEXT NOT NULL DEFAULT ''",
+            "thumb_path": "TEXT NOT NULL DEFAULT ''",
+            "locked_fields_json": "TEXT NOT NULL DEFAULT '[]'",
+            "manual_group_key": "TEXT NOT NULL DEFAULT ''",
+            "primary_version": "INTEGER NOT NULL DEFAULT 0",
+            "match_confirmed": "INTEGER NOT NULL DEFAULT 0",
+            # 第 4 批：合集/关键词/自定义标签/评分人数/回填标记/
+            # 人物资料（生日等）
+            "collection_tmdb_id": "INTEGER",
+            "collection_name": "TEXT NOT NULL DEFAULT ''",
+            "keywords_json": "TEXT NOT NULL DEFAULT '[]'",
+            "custom_tags_json": "TEXT NOT NULL DEFAULT '[]'",
+            "vote_count": "INTEGER",
+            "metadata_backfilled_at": "TEXT",
+            "person_birthday": "TEXT NOT NULL DEFAULT ''",
+            "person_deathday": "TEXT NOT NULL DEFAULT ''",
+            "person_place_of_birth": "TEXT NOT NULL DEFAULT ''",
+            "person_department": "TEXT NOT NULL DEFAULT ''",
+            "person_meta_fetched_at": "TEXT",
         }
         with self.connection() as conn:
             existing = {
@@ -1647,6 +1715,36 @@ class Database:
                 conn.execute(
                     "ALTER TABLE ms_libraries ADD COLUMN root_paths "
                     "TEXT NOT NULL DEFAULT '[]'")
+            if lib_existing and "image_policy_json" not in lib_existing:
+                conn.execute(
+                    "ALTER TABLE ms_libraries ADD COLUMN "
+                    "image_policy_json TEXT NOT NULL DEFAULT '{}'")
+            # 按库扫描计划/本地监听（第 3 批）：scan_schedule
+            # ''=跟随全局、'off'、'Nh'/'Nm' 间隔或 'HH:MM' 每日；
+            # scan_next_at/scan_last_at 持久化调度时刻（重启不饿死）。
+            for column, ddl in (
+                    ("scan_schedule", "TEXT NOT NULL DEFAULT ''"),
+                    ("watch_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                    ("scan_next_at", "TEXT NOT NULL DEFAULT ''"),
+                    ("scan_last_at", "TEXT NOT NULL DEFAULT ''")):
+                if lib_existing and column not in lib_existing:
+                    conn.execute(
+                        f"ALTER TABLE ms_libraries ADD COLUMN "
+                        f"{column} {ddl}")
+            # 第 4 批索引（补列后建，旧库不因缺列失败）
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ms_items_collection "
+                "ON ms_items(collection_tmdb_id, type)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ms_items_backfill "
+                "ON ms_items(type, tmdb_id, metadata_backfilled_at)")
+            # 冗余索引退役（理由见 _SCHEMA 处注释）：旧库逐个 DROP，
+            # 新库无此索引时 IF EXISTS 无副作用，可重复执行。
+            for redundant in (
+                    "idx_ms_items_parent", "idx_ms_items_library_type",
+                    "idx_ms_items_type", "idx_ms_items_sort",
+                    "idx_ms_items_type_added"):
+                conn.execute(f"DROP INDEX IF EXISTS {redundant}")
         # 多根回填：旧库 root_paths 为空时按条目路径推导（幂等）
         try:
             self.ms_backfill_library_roots()
@@ -1684,24 +1782,57 @@ class Database:
         )
         return self.execute(sql, [data[c] for c in cols])
 
+    _READ_SQL_RE = re.compile(
+        r"^\s*(?:SELECT|WITH)\b", re.IGNORECASE)
+    _WRITE_SQL_RE = re.compile(
+        r"\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|"
+        r"VACUUM|REINDEX|ATTACH|DETACH)\b", re.IGNORECASE)
+
+    def _use_ro_pool(self, sql: str) -> bool:
+        """纯读语句走 RO 池：文件库、SELECT/WITH 开头且不含写
+        关键词（WITH...INSERT 等回写路径）、本线程不在写连接
+        上下文内（否则看不到未提交写）。其余保持原共享连接。"""
+        if self._memory or int(getattr(self._local, "write_depth", 0)):
+            return False
+        return bool(self._READ_SQL_RE.match(sql or "")) and \
+            not self._WRITE_SQL_RE.search(sql or "")
+
     def query_one(self, sql: str, params: Sequence[Any] = ()) -> dict | None:
-        """查询单行，返回 dict 或 ``None``。"""
+        """查询单行，返回 dict 或 ``None``（纯读走 RO 连接池）。"""
+        if self._use_ro_pool(sql):
+            return self.query_one_ro(sql, params)
         with self.connection() as conn:
             row = conn.execute(sql, tuple(params)).fetchone()
             return dict(row) if row is not None else None
 
     def query_all(self, sql: str, params: Sequence[Any] = ()) -> list[dict]:
-        """查询多行，返回 dict 列表。"""
+        """查询多行，返回 dict 列表（纯读走 RO 连接池）。"""
+        if self._use_ro_pool(sql):
+            return self.query_all_ro(sql, params)
         with self.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
             return [dict(r) for r in rows]
 
     def close(self) -> None:
-        """关闭共享长连接（后续操作会自动重建）。"""
+        """关闭共享长连接与池内空闲 RO 连接（后续操作自动重建）。"""
         with self._lock:
             if self._shared is not None:
                 self._shared.close()
                 self._shared = None
+        drained = 0
+        while True:
+            try:
+                conn = self._ro_pool.get_nowait()
+            except queue.Empty:
+                break
+            drained += 1
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        if drained:
+            with self._ro_lock:
+                self._ro_created = max(0, self._ro_created - drained)
 
     # -- 设置审计 / 快照（方法版，委托模块级函数） ------------------------
     def add_settings_audit(self, key: str, source: str, sensitive: bool,
@@ -1790,39 +1921,8 @@ class Database:
     def clear_history(self) -> int:
         return clear_history(self)
 
-    # -- sync_tasks / sync_runs CRUD（方法版，委托模块级函数） -----------
-    def list_sync_tasks(self) -> list[dict]:
-        return list_sync_tasks(self)
-
-    def get_sync_task(self, task_id: int) -> dict | None:
-        return get_sync_task(self, task_id)
-
-    def create_sync_task(self, data: dict | None = None, **kwargs: Any) -> int:
-        return create_sync_task(self, data, **kwargs)
-
-    def update_sync_task(self, task_id: int, data: dict | None = None, **kwargs: Any) -> bool:
-        return update_sync_task(self, task_id, data, **kwargs)
-
-    def delete_sync_task(self, task_id: int) -> bool:
-        return delete_sync_task(self, task_id)
-
-    def create_sync_run(self, task_id: int, dry_run: int = 0) -> int:
-        return create_sync_run(self, task_id, dry_run=dry_run)
-
-    def update_sync_run(self, run_id: int, data: dict | None = None, **kwargs: Any) -> bool:
-        return update_sync_run(self, run_id, data, **kwargs)
-
-    def get_sync_run(self, run_id: int) -> dict | None:
-        return get_sync_run(self, run_id)
-
-    def list_sync_runs(self, task_id: int, limit: int = 20) -> list[dict]:
-        return list_sync_runs(self, task_id, limit=limit)
-
     def latest_runs_by_task(self, table: str, task_ids: Sequence[int]) -> dict[int, dict]:
         return latest_runs_by_task(self, table, task_ids)
-
-    def get_running_sync_run(self, task_id: int) -> dict | None:
-        return get_running_sync_run(self, task_id)
 
     # -- rapid / clean CRUD（方法版，委托模块级函数） ---------------------
     def list_rapid_tasks(self) -> list[dict]:
@@ -2092,16 +2192,24 @@ class Database:
     # 分页（LIMIT/OFFSET + COUNT），不全表加载。ms_query_items 在传入
     # user_id 时 LEFT JOIN 播放状态并附带 child_count / recursive_item_count
     # 与季/剧关联字段，供 Emby DTO 直接组装。
-    _MS_LIB_TYPES = ("movies", "tvshows", "mixed")
-    _MS_ITEM_TYPES = ("movie", "series", "season", "episode", "person")
+    _MS_LIB_TYPES = ("movies", "tvshows", "mixed", "homevideos")
+    _MS_ITEM_TYPES = ("movie", "series", "season", "episode", "person",
+                      "folder", "video", "boxset")
     _MS_ITEM_FIELDS = (
         "library_id", "parent_id", "type", "name", "sort_name", "year",
-        "tmdb_id", "overview", "poster_path", "backdrop_path", "path",
+        "tmdb_id", "overview", "poster_path", "backdrop_path",
+        "logo_path", "thumb_path", "path",
         "source_path", "season_no", "episode_no", "runtime_ticks",
         "genres_json", "community_rating", "official_rating",
         "intro_start_ticks", "intro_end_ticks", "credits_start_ticks",
         "runtime_probed_at", "emby_id",
         "cloud_file_id", "file_size", "file_mtime", "people_fetched_at",
+        "locked_fields_json", "manual_group_key",
+        "primary_version", "match_confirmed",
+        "collection_tmdb_id", "collection_name", "keywords_json",
+        "custom_tags_json", "vote_count", "metadata_backfilled_at",
+        "person_birthday", "person_deathday", "person_place_of_birth",
+        "person_department", "person_meta_fetched_at",
     )
 
     # -- ms_libraries ------------------------------------------------------
@@ -2111,6 +2219,41 @@ class Database:
     def ms_get_library(self, library_id: int) -> dict | None:
         return self.query_one(
             "SELECT * FROM ms_libraries WHERE id=?", (int(library_id),))
+
+    @staticmethod
+    def ms_default_image_policy() -> dict:
+        """按库图像策略默认值（四类全开、来源 both）。"""
+        from .mediaserver.metadata import default_image_policy
+
+        return default_image_policy()
+
+    def ms_library_image_policy(
+            self, library: dict | int | None) -> dict:
+        """读库图像策略（传库行或库 id），返回归一化完整策略。
+
+        结构见 metadata.default_image_policy；旧库无列/空值时
+        返回默认值。库不存在（传 id）同样返回默认值。
+        """
+        from .mediaserver.metadata import normalize_image_policy
+
+        row = library
+        if isinstance(library, int) or (
+                isinstance(library, str) and library.isdigit()):
+            row = self.ms_get_library(int(library))
+        if not isinstance(row, dict):
+            return normalize_image_policy(None)
+        return normalize_image_policy(
+            row.get("image_policy_json", row.get("image_policy")))
+
+    def ms_set_library_image_policy(
+            self, library_id: int, policy: Any) -> dict:
+        """写库图像策略（归一化后落 image_policy_json），返回策略。"""
+        from .mediaserver.metadata import normalize_image_policy
+
+        normalized = normalize_image_policy(policy)
+        self.ms_update_library(
+            int(library_id), {"image_policy": normalized})
+        return normalized
 
     # -- 多根回填与覆盖 ----------------------------------------------------
     @staticmethod
@@ -2381,6 +2524,25 @@ class Database:
         if "lib_type" in data or "type" in data:
             lib_type = str(data.get("lib_type", data.get("type")) or "mixed").lower()
             values["lib_type"] = lib_type if lib_type in self._MS_LIB_TYPES else "mixed"
+        if "image_policy" in data or "image_policy_json" in data:
+            from .mediaserver.metadata import normalize_image_policy
+
+            values["image_policy_json"] = json.dumps(
+                normalize_image_policy(
+                    data.get("image_policy", data.get("image_policy_json"))),
+                ensure_ascii=False)
+        # 按库扫描计划/监听：格式校验与 next_at 计算在 runtime 层，
+        # db 层只落归一化后的原始值（旧库缺列时由迁移/懒加列兜底，
+        # 调用方须先确保列存在，见 scanner.ensure_library_scan_columns）。
+        if "scan_schedule" in data:
+            values["scan_schedule"] = str(
+                data.get("scan_schedule") or "").strip()
+        if "watch_enabled" in data:
+            values["watch_enabled"] = _to_int_flag(
+                data.get("watch_enabled"))
+        for key in ("scan_next_at", "scan_last_at"):
+            if key in data:
+                values[key] = str(data.get(key) or "")
         return values
 
     def ms_create_library(self, data: dict | None = None, **kwargs: Any) -> int:
@@ -2391,6 +2553,7 @@ class Database:
         values.setdefault("path", "")
         values.setdefault("root_paths", "[]")
         values.setdefault("lib_type", "mixed")
+        values.setdefault("image_policy_json", "{}")
         values["created_at"] = now_iso()
         values["updated_at"] = now_iso()
         cols = ", ".join(values.keys())
@@ -2629,9 +2792,12 @@ class Database:
         int_fields = ("library_id", "parent_id", "year", "tmdb_id",
                       "season_no", "episode_no", "runtime_ticks",
                       "intro_start_ticks", "intro_end_ticks",
-                      "credits_start_ticks", "file_size")
+                      "credits_start_ticks", "file_size", "primary_version",
+                      "match_confirmed", "collection_tmdb_id",
+                      "vote_count")
         for key in self._MS_ITEM_FIELDS:
-            if key == "genres_json":
+            if key in ("genres_json", "keywords_json",
+                       "custom_tags_json"):
                 continue
             if key not in data:
                 continue
@@ -2654,6 +2820,18 @@ class Database:
                 values["genres_json"] = genres
             else:
                 values["genres_json"] = "[]"
+        for json_key, alias in (("keywords_json", "keywords"),
+                                ("custom_tags_json", "custom_tags")):
+            if alias in data or json_key in data:
+                raw = data.get(alias, data.get(json_key))
+                if isinstance(raw, (list, tuple)):
+                    values[json_key] = json.dumps(
+                        [str(v) for v in raw if str(v).strip()],
+                        ensure_ascii=False)
+                elif isinstance(raw, str) and raw.strip():
+                    values[json_key] = raw
+                else:
+                    values[json_key] = "[]"
         if values.get("runtime_ticks") is None and "runtime_ticks" in values:
             values["runtime_ticks"] = 0
         if "name" in values and not values.get("sort_name"):
@@ -2683,6 +2861,7 @@ class Database:
         分组结构缓存不用此代际（见 ms_structure_generation），
         否则播放进度上报将反复冲掉结构缓存。
         """
+        self._ms_flush_pending_bumps()
         return int(getattr(self, "_ms_items_generation", 0))
 
     def ms_structure_generation(self) -> int:
@@ -2691,13 +2870,16 @@ class Database:
         媒体流写入影响主版本评分（真实流/分辨率），成员顺序随之
         变化，故流写必须失效结构；播放状态写不递增。
         """
+        self._ms_flush_pending_bumps()
         return int(getattr(self, "_ms_structure_generation", 0))
 
     def ms_playstate_generation(self) -> int:
         """播放状态代际：播放状态写递增（ps 依赖缓存与结构代际组合判定）。"""
+        self._ms_flush_pending_bumps()
         return int(getattr(self, "_ms_playstate_generation", 0))
 
     def ms_people_generation(self) -> int:
+        self._ms_flush_pending_bumps()
         return int(getattr(self, "_ms_people_generation", 0))
 
     def ms_search_generation(self) -> int:
@@ -2706,12 +2888,34 @@ class Database:
         播放状态写不递增（搜索索引内容与播放状态无关），避免
         播放进度上报频繁触发 20 万级索引重建。
         """
+        self._ms_flush_pending_bumps()
         return int(getattr(self, "_ms_search_generation", 0))
 
-    def _ms_bump_generation(self, scope: str = "items") -> None:
-        # 只递增代际号，不再清缓存：旧条目由 _ms_count_cached 以
-        # stale-while-revalidate 方式先行返回并后台重建，避免
-        # 数据变更后首个请求同步承担数秒的分组冷建。
+    def _ms_flush_pending_bumps(self) -> None:
+        """读代际前先落盘合并中的尾随 bump（无待落盘时零锁快路）。
+
+        合并只省「无人观察期间」的重复递增：缓存失效判定读到
+        代际时，窗口内全部写必须已反映在代际上，否则缓存会按
+        新代际记账却装旧数据。读时 flush 使可观察语义与逐次
+        bump 完全一致，合并收益保留在扫描/回填突发写之间
+        无读者的时段（有效递增次数被读频率封顶）。
+        """
+        timers = getattr(self, "_ms_bump_timers", None)
+        if not timers:
+            return
+        with self._ms_bump_lock:
+            pending = list(self._ms_bump_timers.items())
+            if not pending:
+                return
+            self._ms_bump_timers.clear()
+            now = time.monotonic()
+            for scope, timer in pending:
+                timer.cancel()
+                self._ms_bump_last[scope] = now
+                self._ms_bump_generation_now(scope)
+
+    def _ms_bump_generation_now(self, scope: str) -> None:
+        """实际递增代际（调用方须持 _ms_bump_lock）。"""
         if scope == "people":
             self._ms_people_generation = self.ms_people_generation() + 1
         elif scope == "search":
@@ -2734,6 +2938,49 @@ class Database:
                 self.ms_structure_generation() + 1)
             self._ms_items_generation = self.ms_items_generation() + 1
             self._ms_search_generation = self.ms_search_generation() + 1
+
+    def _ms_bump_generation(self, scope: str = "items") -> None:
+        # 只递增代际号，不再清缓存：旧条目由 _ms_count_cached 以
+        # stale-while-revalidate 方式先行返回并后台重建，避免
+        # 数据变更后首个请求同步承担数秒的分组冷建。
+        #
+        # 合并去抖（B 组）：扫描/回填逐条写会在短窗口内同域 bump
+        # 数十次，每次都让 SWR 缓存判定失效并触发后台重建判定。
+        # 窗口内首次立即 bump，其余合并为一次尾随 bump；代际
+        # getter 读前 flush 尾随（见 _ms_flush_pending_bumps），
+        # 写后读的失效语义与逐次 bump 一致，不会出现「合并掉
+        # 后缓存按新代际记账却装旧数据」。计数器读-改-写全程
+        # 持锁，多线程 bump 不丢增量。
+        window = float(getattr(self, "MS_BUMP_COALESCE_SEC", 0.5) or 0.0)
+        lock = getattr(self, "_ms_bump_lock", None)
+        if lock is None:  # __new__ 构造的替身对象兜底
+            lock = self._ms_bump_lock = threading.RLock()
+            self._ms_bump_last = {}
+            self._ms_bump_timers = {}
+        now = time.monotonic()
+        with lock:
+            last = self._ms_bump_last.get(scope)
+            if window <= 0 or last is None or now - last >= window:
+                timer = self._ms_bump_timers.pop(scope, None)
+                if timer is not None:
+                    timer.cancel()
+                self._ms_bump_last[scope] = now
+                self._ms_bump_generation_now(scope)
+                return
+            if scope in self._ms_bump_timers:
+                return  # 已有尾随 bump 排队，本次并入
+            delay = max(0.0, last + window - now)
+
+            def _trailing(scope: str = scope) -> None:
+                with lock:
+                    self._ms_bump_timers.pop(scope, None)
+                    self._ms_bump_last[scope] = time.monotonic()
+                    self._ms_bump_generation_now(scope)
+
+            timer = threading.Timer(delay, _trailing)
+            timer.daemon = True
+            self._ms_bump_timers[scope] = timer
+            timer.start()
 
     def _ms_generation_for(self, scope: str) -> Any:
         if scope == "people":
@@ -2907,6 +3154,18 @@ class Database:
             params.append(int(episode_no))
         return self.query_one(sql + " ORDER BY id LIMIT 1", tuple(params))
 
+    @staticmethod
+    def _ms_strip_locked(existing: dict | None, updates: dict) -> dict:
+        """字段锁定：扫描/upsert 不得覆盖锁定字段（编辑端点绕过）。"""
+        if not existing:
+            return updates
+        from .mediaserver.metadata import locked_columns
+
+        locked = locked_columns(existing.get("locked_fields_json"))
+        if not locked:
+            return updates
+        return {k: v for k, v in updates.items() if k not in locked}
+
     def ms_upsert_item(self, data: dict | None = None, **kwargs: Any) -> int:
         """按 (library_id, path) 唯一键 upsert 单个条目，返回条目 id。
 
@@ -2915,6 +3174,7 @@ class Database:
         """
         merged = dict(data or {})
         merged.update(kwargs)
+        bypass_locks = bool(merged.pop("_bypass_locks", False))
         values = self._ms_item_values(merged)
         values.setdefault("library_id", None)
         values.setdefault("type", "movie")
@@ -2936,6 +3196,8 @@ class Database:
         item_id = int(existing["id"])
         updates = {k: v for k, v in values.items()
                    if k not in ("library_id", "path")}
+        if not bypass_locks:
+            updates = self._ms_strip_locked(existing, updates)
         if updates:
             updates["updated_at"] = now_iso()
             assignments = ", ".join(f"{k}=?" for k in updates)
@@ -2998,6 +3260,7 @@ class Database:
                     if k not in ("library_id", "path")
                     and existing.get(k) != v
                 }
+                changed = self._ms_strip_locked(existing, changed)
                 if "tmdb_id" in changed:
                     # tmdb 识别变化：旧演职员链接失效，待重拉 credits
                     changed["people_fetched_at"] = None
@@ -3330,7 +3593,10 @@ class Database:
         """人物参演/参与的作品条目（电影/剧集，去重按名排序）。"""
         # 以链接表 person_id 索引驱动（防规划器改扫作品表）
         return self.query_all(
-            "SELECT i.* FROM ms_item_people l "
+            "SELECT i.*, "
+            "GROUP_CONCAT(DISTINCT NULLIF(l.role, '')) AS person_role, "
+            "GROUP_CONCAT(DISTINCT l.kind) AS person_kind "
+            "FROM ms_item_people l "
             "INDEXED BY idx_ms_item_people_person "
             "CROSS JOIN ms_items i ON i.id=l.item_id "
             "WHERE l.person_id=? "
@@ -3393,6 +3659,242 @@ class Database:
                 "SELECT COUNT(*) AS c FROM ms_items WHERE type='person'"),
             "links": _count("SELECT COUNT(*) AS c FROM ms_item_people"),
         }
+
+    # -- 合集 / 回填 / 人物资料 / 自定义标签（第 4 批） --------------------
+    def ms_upsert_collection(
+        self, tmdb_id: int, name: str, overview: str = "",
+        poster_path: str = "", backdrop_path: str = "",
+    ) -> int:
+        """按 TMDB 合集 id upsert 合集条目（type='boxset'），返回 id。
+
+        与人物同理复用 ms_items（library_id 为 NULL）；非空字段
+        才覆盖，避免后到成员清掉已有海报/简介。
+        """
+        tmdb_id = int(tmdb_id or 0)
+        if not tmdb_id:
+            return 0
+        existing = self.query_one(
+            "SELECT * FROM ms_items WHERE type='boxset' AND tmdb_id=? "
+            "ORDER BY id LIMIT 1", (tmdb_id,))
+        now = now_iso()
+        if existing is None:
+            new_id = self.execute(
+                "INSERT INTO ms_items (library_id, parent_id, type, name, "
+                "sort_name, tmdb_id, overview, poster_path, "
+                "backdrop_path, path, added_at, updated_at) VALUES "
+                "(NULL, NULL, 'boxset', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(name or ""), str(name or ""), tmdb_id,
+                 str(overview or ""), str(poster_path or ""),
+                 str(backdrop_path or ""),
+                 f"tmdb-collection-{tmdb_id}", now, now))
+            self._ms_bump_generation()
+            return new_id
+        boxset_id = int(existing["id"])
+        updates: dict[str, Any] = {}
+        for key, value in (("name", name), ("overview", overview),
+                           ("poster_path", poster_path),
+                           ("backdrop_path", backdrop_path)):
+            if value and str(existing.get(key) or "") != str(value):
+                updates[key] = str(value)
+        if "name" in updates:
+            updates["sort_name"] = updates["name"]
+        if updates:
+            updates["updated_at"] = now
+            assignments = ", ".join(f"{k}=?" for k in updates)
+            self.execute(
+                f"UPDATE ms_items SET {assignments} WHERE id=?",
+                (*updates.values(), boxset_id))
+            self._ms_bump_generation()
+        return boxset_id
+
+    def ms_get_boxset_by_tmdb(
+            self, collection_tmdb_id: int) -> dict | None:
+        """按 TMDB 合集 id 直查 boxset 行（type+tmdb_id 索引命中）。"""
+        return self.query_one(
+            "SELECT * FROM ms_items WHERE type='boxset' AND tmdb_id=? "
+            "ORDER BY id LIMIT 1", (int(collection_tmdb_id),))
+
+    def ms_list_collections(
+        self, start: int = 0, limit: int | None = 200,
+    ) -> tuple[list[dict], int]:
+        """合集列表（含成员计数）：只列至少有一部本地成员的合集。
+
+        member_count 按不同 tmdb_id 计（多版本同片只算一部），
+        item_count 为成员行数。按名称排序分页。
+        """
+        rows = self.query_all(
+            "SELECT b.*, "
+            "COUNT(DISTINCT m.tmdb_id) AS member_count, "
+            "COUNT(m.id) AS item_count, "
+            "MIN(m.year) AS first_year, MAX(m.year) AS last_year "
+            "FROM ms_items b "
+            "JOIN ms_items m ON m.collection_tmdb_id=b.tmdb_id "
+            "AND m.type='movie' "
+            "WHERE b.type='boxset' "
+            "GROUP BY b.id HAVING member_count > 0 "
+            "ORDER BY b.sort_name COLLATE NOCASE, b.id")
+        total = len(rows)
+        page_limit = 10000 if limit is None else max(0, int(limit))
+        return rows[max(0, int(start or 0)):
+                    max(0, int(start or 0)) + page_limit], total
+
+    def ms_collection_items(
+        self, collection_tmdb_id: int,
+    ) -> list[dict]:
+        """合集成员电影行（按年份/名称；多版本分组由调用方做）。"""
+        return self.query_all(
+            "SELECT * FROM ms_items WHERE collection_tmdb_id=? "
+            "AND type='movie' "
+            "ORDER BY COALESCE(year, 9999), sort_name COLLATE NOCASE, id",
+            (int(collection_tmdb_id),))
+
+    def ms_metadata_backfill_candidates(
+        self, limit: int = 50, after_id: int = 0
+    ) -> list[dict]:
+        """待一趟回填的电影/剧集（有 tmdb_id 且未标记回填）。"""
+        return self.query_all(
+            "SELECT id, type, tmdb_id, name, people_fetched_at "
+            "FROM ms_items "
+            "WHERE type IN ('movie', 'series') AND tmdb_id IS NOT NULL "
+            "AND tmdb_id > 0 AND (metadata_backfilled_at IS NULL "
+            "OR metadata_backfilled_at='') AND id > ? "
+            # 电影优先：合集只来自电影，先出合集再补剧集
+            "ORDER BY (type='series'), id LIMIT ?",
+            (int(after_id or 0), max(1, int(limit or 50))))
+
+    def ms_mark_metadata_backfilled(
+        self, item_id: int, fetched_at: str | None = None
+    ) -> bool:
+        return self.execute(
+            "UPDATE ms_items SET metadata_backfilled_at=?, "
+            "updated_at=? WHERE id=?",
+            (fetched_at or now_iso(), now_iso(), int(item_id))) > 0
+
+    def ms_metadata_backfill_stats(self) -> dict[str, int]:
+        def _count(sql: str) -> int:
+            row = self.query_one(sql) or {}
+            return int(row.get("c") or 0)
+
+        works = _count(
+            "SELECT COUNT(*) AS c FROM ms_items "
+            "WHERE type IN ('movie','series') AND tmdb_id > 0")
+        done = _count(
+            "SELECT COUNT(*) AS c FROM ms_items "
+            "WHERE type IN ('movie','series') AND tmdb_id > 0 "
+            "AND metadata_backfilled_at IS NOT NULL "
+            "AND metadata_backfilled_at != ''")
+        return {
+            "works": works, "done": done,
+            "pending": max(works - done, 0),
+            "collections": _count(
+                "SELECT COUNT(*) AS c FROM ms_items "
+                "WHERE type='boxset'"),
+            "in_collection": _count(
+                "SELECT COUNT(*) AS c FROM ms_items "
+                "WHERE type='movie' AND collection_tmdb_id > 0"),
+            "people_pending": _count(
+                "SELECT COUNT(*) AS c FROM ms_items "
+                "WHERE type='person' AND tmdb_id > 0 AND "
+                "(person_meta_fetched_at IS NULL "
+                "OR person_meta_fetched_at='')"),
+        }
+
+    def ms_person_detail_candidates(
+        self, limit: int = 50, after_id: int = 0,
+        avatar_retry_before: str = "",
+    ) -> list[dict]:
+        """待补人物资料/头像重试的人物行。
+
+        未拉过资料的优先；已拉过但仍无头像且上次拉取早于
+        avatar_retry_before（ISO）时重试头像（TMDB 后补头像）。
+        """
+        return self.query_all(
+            "SELECT id, tmdb_id, name, poster_path, overview, "
+            "person_meta_fetched_at FROM ms_items "
+            "WHERE type='person' AND tmdb_id IS NOT NULL "
+            "AND tmdb_id > 0 AND id > ? AND ("
+            "person_meta_fetched_at IS NULL "
+            "OR person_meta_fetched_at='' "
+            "OR ((poster_path IS NULL OR poster_path='') "
+            "AND person_meta_fetched_at < ?)) "
+            "ORDER BY id LIMIT ?",
+            (int(after_id or 0), str(avatar_retry_before or ""),
+             max(1, int(limit or 50))))
+
+    def ms_update_person_detail(
+        self, person_id: int, *, overview: str = "",
+        poster_path: str = "", birthday: str = "",
+        deathday: str = "", place_of_birth: str = "",
+        department: str = "", fetched_at: str | None = None,
+    ) -> bool:
+        """写人物资料并标记拉取时刻；非空字段才覆盖存量。"""
+        existing = self.ms_get_item(int(person_id))
+        if existing is None:
+            return False
+        updates: dict[str, Any] = {
+            "person_meta_fetched_at": fetched_at or now_iso(),
+            "updated_at": now_iso(),
+        }
+        for key, value in (
+                ("overview", overview), ("poster_path", poster_path),
+                ("person_birthday", birthday),
+                ("person_deathday", deathday),
+                ("person_place_of_birth", place_of_birth),
+                ("person_department", department)):
+            if value and str(existing.get(key) or "") != str(value):
+                updates[key] = str(value)
+        assignments = ", ".join(f"{k}=?" for k in updates)
+        ok = self.execute(
+            f"UPDATE ms_items SET {assignments} WHERE id=?",
+            (*updates.values(), int(person_id))) > 0
+        if ok:
+            self._ms_bump_generation("people")
+        return ok
+
+    def ms_set_custom_tags(
+        self, item_id: int, tags: Sequence[str]
+    ) -> list[str] | None:
+        """整体替换条目自定义标签（去重/截断），返回落库标签。"""
+        clean: list[str] = []
+        for tag in tags or []:
+            text = str(tag or "").strip()[:32]
+            if text and text not in clean:
+                clean.append(text)
+            if len(clean) >= 20:
+                break
+        ok = self.execute(
+            "UPDATE ms_items SET custom_tags_json=?, updated_at=? "
+            "WHERE id=?",
+            (json.dumps(clean, ensure_ascii=False), now_iso(),
+             int(item_id))) > 0
+        if not ok:
+            return None
+        self._ms_bump_generation()
+        return clean
+
+    def ms_home_carousel_pool(
+        self, limit: int = 300, user_id: int | None = None
+    ) -> list[dict]:
+        """首页轮播候选池：有背景图的电影/剧集，按评分取前 N。
+
+        只取顶层条目并带播放状态（冷却判定）；日种子挑选在
+        网页层做，池子稳定排序保证同日结果可复现。
+        """
+        return self.query_all(
+            "SELECT i.*, ps.played AS ps_played, "
+            "ps.last_played_at AS ps_last_played_at, "
+            "ps.position_ticks AS ps_position_ticks "
+            "FROM ms_items i "
+            "LEFT JOIN ms_playstate ps ON ps.item_id=i.id "
+            "AND ps.user_id=? "
+            "WHERE i.type IN ('movie', 'series') "
+            "AND i.parent_id IS NULL "
+            "AND i.backdrop_path IS NOT NULL AND i.backdrop_path != '' "
+            "ORDER BY COALESCE(i.community_rating, 0) DESC, "
+            "COALESCE(i.vote_count, 0) DESC, i.id "
+            "LIMIT ?",
+            (int(user_id) if user_id is not None else -1,
+             max(1, int(limit or 300))))
 
     def ms_count_items(
         self, library_id: int | None = None, item_type: str | None = None
@@ -3510,8 +4012,8 @@ class Database:
 
         口径与旧逐行子查询一致：child_count 为直接子级数；
         recursive_item_count 剧集为其各季子级总数、季为
-        child_count、其余 0。两条 GROUP BY 聚合替代每行
-        2 次相关子查询。
+        child_count、家庭视频文件夹为全部后代数、其余 0。
+        GROUP BY 聚合替代每行相关子查询。
         """
         if not rows:
             return rows
@@ -3537,12 +4039,26 @@ class Database:
                     f"WHERE s.parent_id IN ({marks}) GROUP BY s.parent_id",
                     tuple(chunk)):
                 recursive_counts[int(r["sid"])] = int(r["c"] or 0)
+        folder_ids = [
+            int(r["id"]) for r in rows if str(r.get("type")) == "folder"]
+        for start in range(0, len(folder_ids), 500):
+            chunk = folder_ids[start:start + 500]
+            marks = ", ".join("?" for _ in chunk)
+            for r in self.query_all(
+                    "WITH RECURSIVE sub(root, id) AS ("
+                    "SELECT parent_id, id FROM ms_items "
+                    f"WHERE parent_id IN ({marks}) "
+                    "UNION ALL SELECT sub.root, c.id FROM ms_items c "
+                    "JOIN sub ON c.parent_id=sub.id) "
+                    "SELECT root AS sid, COUNT(*) AS c FROM sub "
+                    "GROUP BY root", tuple(chunk)):
+                recursive_counts[int(r["sid"])] = int(r["c"] or 0)
         for r in rows:
             item_id = int(r["id"])
             child_count = child_counts.get(item_id, 0)
             r["child_count"] = child_count
             item_type = str(r.get("type"))
-            if item_type == "series":
+            if item_type in ("series", "folder"):
                 r["recursive_item_count"] = recursive_counts.get(
                     item_id, 0)
             elif item_type == "season":
@@ -3696,9 +4212,10 @@ class Database:
                 where.append(f"i.type IN ({marks})")
                 params.extend(clean_types)
         elif not ids:
-            # 未限定类型时人物条目不混入媒体列表（人物走 /Persons
-            # 或显式 IncludeItemTypes=Person）；按 Ids 查人物不受影响。
-            where.append("i.type != 'person'")
+            # 未限定类型时人物/合集条目不混入媒体列表（人物走
+            # /Persons、合集走显式 IncludeItemTypes=BoxSet）；
+            # 按 Ids 查不受影响。
+            where.append("i.type NOT IN ('person', 'boxset')")
         if search:
             pattern = f"%{self._ms_escape_like(str(search))}%"
             where.append(
@@ -3746,7 +4263,8 @@ class Database:
     # 9 year, 10 added_at, 11 path, 12 source_path, 13 poster_path,
     # 14 name_cf, 15 sort_cf, 16 initials, 17 initials_alts,
     # 18 initials_charset, 19 series_cf, 20 series_initials,
-    # 21 series_alts, 22 series_charset
+    # 21 series_alts, 22 series_charset, 23 manual_group_key,
+    # 24 primary_version
     def _ms_search_index(self) -> list[tuple]:
         """搜索索引条目表（搜索代际 + SWR 缓存）：条目写后后台重建。
 
@@ -3804,8 +4322,8 @@ class Database:
         from array import array
 
         entries = self._ms_search_index_build()
-        type_rank = {"movie": 0, "series": 0, "season": 1,
-                     "episode": 2, "person": 3}
+        type_rank = {"movie": 0, "series": 0, "video": 0, "folder": 1,
+                     "season": 1, "episode": 2, "person": 3}
         tails: dict[int, tuple] = {}
         blobs: list[tuple[str, str]] = []
         shards: dict[str, dict[str, Any]] = {}
@@ -4029,7 +4547,8 @@ class Database:
                 chunk = cursor.execute(
                     "SELECT id, type, library_id, parent_id, season_no, "
                     "episode_no, tmdb_id, year, added_at, name, sort_name, "
-                    "path, source_path, poster_path FROM ms_items "
+                    "path, source_path, poster_path, manual_group_key, "
+                    "primary_version FROM ms_items "
                     "WHERE id > ? ORDER BY id LIMIT 2000",
                     (last_id,)).fetchall()
                 if not chunk:
@@ -4081,7 +4600,8 @@ class Database:
                 series_id, season_no_fb, r[6], r[7], str(r[8] or ""),
                 str(r[11] or ""), str(r[12] or ""), str(r[13] or ""),
                 name_cf, sort_cf, initials, alts, charset,
-                series_cf, s_initials, s_alts, s_charset))
+                series_cf, s_initials, s_alts, s_charset,
+                str(r[14] or ""), int(r[15] or 0)))
         return entries
 
     @staticmethod
@@ -4523,6 +5043,8 @@ class Database:
             "season_no_fb": entry[7], "tmdb_id": entry[8],
             "path": entry[11], "source_path": entry[12],
             "poster_path": entry[13],
+            "manual_group_key": entry[23] if len(entry) > 23 else "",
+            "primary_version": entry[24] if len(entry) > 24 else 0,
         }
 
     def _ms_search_grouped_structure_compute(
@@ -4755,7 +5277,8 @@ class Database:
         slim_sql = (
             "SELECT i.id, i.type, i.library_id, i.tmdb_id, i.parent_id, "
             "i.season_no, i.episode_no, i.path, i.source_path, "
-            "i.poster_path FROM ms_items i ")
+            "i.poster_path, i.manual_group_key, i.primary_version "
+            "FROM ms_items i ")
         if ps_order_user is not None:
             slim = self.query_all_ro_batched(
                 slim_sql
@@ -5153,7 +5676,7 @@ class Database:
             # （type 索引 3.8 万行）逐个探季行，单查约 200ms
             rows = self.query_all(
                 "SELECT e.id AS id FROM ms_items s "
-                "INDEXED BY idx_ms_items_parent "
+                "INDEXED BY idx_ms_items_parent_type_ep "
                 "CROSS JOIN ms_items e "
                 "INDEXED BY idx_ms_items_parent_type_ep "
                 "ON e.parent_id=s.id "
@@ -5167,6 +5690,13 @@ class Database:
                 "AND COALESCE(e.season_no, 0)=? AND e.episode_no=?",
                 (int(series_id), int(season_no), int(episode_no),
                  int(series_id), int(season_no), int(episode_no)))
+            member_ids = sorted({int(r["id"]) for r in rows} | {item_id})
+        elif key is not None and key[0] == "manual":
+            _kind, library_id, manual_key = key
+            rows = self.query_all(
+                "SELECT id FROM ms_items WHERE library_id=? "
+                "AND manual_group_key=? AND type IN ('movie','episode')",
+                (int(library_id), str(manual_key)))
             member_ids = sorted({int(r["id"]) for r in rows} | {item_id})
         elif key is not None and key[0] == "mv":
             _kind, library_id, tmdb_id = key
@@ -5330,7 +5860,7 @@ class Database:
         for _ in range(3):
             rows = conn.execute(
                 "SELECT id, path FROM ms_items WHERE library_id=? "
-                "AND type IN ('season', 'series') AND id NOT IN "
+                "AND type IN ('season', 'series', 'folder') AND id NOT IN "
                 "(SELECT DISTINCT parent_id FROM ms_items "
                 "WHERE parent_id IS NOT NULL)",
                 (library_id,)).fetchall()
@@ -5417,14 +5947,14 @@ class Database:
         if grouped:
             rows, _total, _vm = self.ms_query_items_grouped(
                 library_id=library_id, recursive=True,
-                types=types or ("movie", "series", "episode"),
+                types=types or ("movie", "series", "episode", "video"),
                 sort="DateCreated", sort_order="Descending",
                 start=start, limit=max(1, int(limit or 20)),
                 user_id=user_id)
             return rows
         rows, _total = self.ms_query_items(
             library_id=library_id, recursive=True,
-            types=types or ("movie", "series", "episode"),
+            types=types or ("movie", "series", "episode", "video"),
             sort="DateCreated", sort_order="Descending",
             start=start, limit=max(1, int(limit or 20)), user_id=user_id)
         return rows
@@ -5437,7 +5967,7 @@ class Database:
             rows = self.query_all(
                 self._MS_ITEM_SELECT_BASE_PS
                 + "WHERE ps.user_id=? AND ps.position_ticks>0 "
-                  "AND ps.played=0 AND i.type IN ('movie', 'episode') "
+                  "AND ps.played=0 AND i.type IN ('movie', 'episode', 'video') "
                   "ORDER BY ps.last_played_at DESC, ps.item_id DESC "
                   "LIMIT 10000",
                 (int(user_id), int(user_id)))
@@ -5455,7 +5985,7 @@ class Database:
         rows = self.query_all(
             self._MS_ITEM_SELECT_BASE_PS
             + "WHERE ps.user_id=? AND ps.position_ticks>0 AND ps.played=0 "
-              "AND i.type IN ('movie', 'episode') "
+              "AND i.type IN ('movie', 'episode', 'video') "
               "ORDER BY ps.last_played_at DESC, ps.item_id DESC "
               "LIMIT ? OFFSET ?",
             (int(user_id), int(user_id), max(1, int(limit or 12)),
@@ -5977,7 +6507,7 @@ class Database:
         return self.query_all(
             "SELECT i.* FROM ms_items i "
             "LEFT JOIN ms_media_streams s ON s.item_id=i.id "
-            "WHERE i.type IN ('movie', 'episode') AND i.id > ? "
+            "WHERE i.type IN ('movie', 'episode', 'video') AND i.id > ? "
             "AND (s.item_id IS NULL "
             "OR ((s.streams_json IS NULL OR s.streams_json IN ('', '[]')) "
             "AND (s.probed_at IS NULL OR s.probed_at='' "
@@ -5993,7 +6523,7 @@ class Database:
 
         playable = _count(
             "SELECT COUNT(*) AS c FROM ms_items "
-            "WHERE type IN ('movie', 'episode')")
+            "WHERE type IN ('movie', 'episode', 'video')")
         with_streams = _count(
             "SELECT COUNT(*) AS c FROM ms_media_streams "
             "WHERE streams_json NOT IN ('', '[]')")
@@ -6206,137 +6736,8 @@ def mark_file_processed(db: Database, path: str) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# sync_tasks / sync_runs CRUD（STRM 同步任务）
-# ---------------------------------------------------------------------------
-def list_sync_tasks(db: Database) -> list[dict]:
-    """全部同步任务，按 id 升序。"""
-    return db.query_all("SELECT * FROM sync_tasks ORDER BY id ASC")
-
-
-def get_sync_task(db: Database, task_id: int) -> dict | None:
-    """按 id 取同步任务，不存在返回 None。"""
-    return db.query_one("SELECT * FROM sync_tasks WHERE id=?", (int(task_id),))
-
-
-def create_sync_task(db: Database, data: dict | None = None, **kwargs: Any) -> int:
-    """新建同步任务，返回新任务 id。
-
-    默认值：enabled=0、dry_run=1、remove_orphans=1、copy_metadata=1、
-    interval_minutes=0（不定时）。strm_exts/metadata_exts/exclude_words
-    存分号分隔字符串。
-    """
-    merged: dict[str, Any] = {}
-    if data:
-        merged.update(data)
-    merged.update(kwargs)
-    fields = _normalize_sync_task_data(merged)
-    fields.setdefault("name", "")
-    fields.setdefault("media_dir", "")
-    fields.setdefault("strm_dir", "")
-    fields.setdefault("strm_exts", "")
-    fields.setdefault("metadata_exts", "")
-    fields.setdefault("exclude_words", "")
-    fields.setdefault("enabled", 0)
-    fields.setdefault("dry_run", 1)
-    fields.setdefault("remove_orphans", 1)
-    fields.setdefault("copy_metadata", 1)
-    fields.setdefault("interval_minutes", 0)
-    now = now_iso()
-    fields["created"] = now
-    fields["updated"] = now
-    cols = list(fields.keys())
-    sql = (
-        f"INSERT INTO sync_tasks ({', '.join(cols)}) "
-        f"VALUES ({', '.join('?' for _ in cols)})"
-    )
-    return db.execute(sql, [fields[c] for c in cols])
-
-
-def update_sync_task(
-    db: Database, task_id: int, data: dict | None = None, **kwargs: Any
-) -> bool:
-    """更新同步任务字段（只更新传入的字段），返回是否命中一行。"""
-    merged: dict[str, Any] = {}
-    if data:
-        merged.update(data)
-    merged.update(kwargs)
-    fields = _normalize_sync_task_data(merged)
-    if not fields:
-        return get_sync_task(db, task_id) is not None
-    fields["updated"] = now_iso()
-    assignments = ", ".join(f"{c}=?" for c in fields)
-    rowcount = db.execute(
-        f"UPDATE sync_tasks SET {assignments} WHERE id=?",
-        [*fields.values(), int(task_id)],
-    )
-    return rowcount > 0
-
-
-def delete_sync_task(db: Database, task_id: int) -> bool:
-    """删除同步任务及其运行记录，返回是否命中一行。"""
-    db.execute("DELETE FROM sync_runs WHERE task_id=?", (int(task_id),))
-    return db.execute("DELETE FROM sync_tasks WHERE id=?", (int(task_id),)) > 0
-
-
-def create_sync_run(db: Database, task_id: int, dry_run: int = 0) -> int:
-    """新建一条同步运行记录（status=running），返回 run id。
-
-    stats_json 预置 dry_run 标记与零值统计，便于运行中增量更新。
-    """
-    stats = {
-        "dry_run": bool(dry_run),
-        "scanned_files": 0,
-        "strm_created": 0,
-        "strm_updated": 0,
-        "strm_skipped": 0,
-        "strm_reused": 0,
-        "orphans_removed": 0,
-        "metadata_copied": 0,
-        "errors": 0,
-        "error_items": [],
-    }
-    return db.execute(
-        "INSERT INTO sync_runs (task_id, started_at, finished_at, status, stats_json, error) "
-        "VALUES (?, ?, NULL, 'running', ?, '')",
-        (int(task_id), now_iso(), json.dumps(stats, ensure_ascii=False)),
-    )
-
-
-def update_sync_run(
-    db: Database, run_id: int, data: dict | None = None, **kwargs: Any
-) -> bool:
-    """更新同步运行记录字段（stats_json 可传 dict），返回是否命中一行。"""
-    merged: dict[str, Any] = {}
-    if data:
-        merged.update(data)
-    merged.update(kwargs)
-    fields = _normalize_sync_run_data(merged)
-    if not fields:
-        return get_sync_run(db, run_id) is not None
-    assignments = ", ".join(f"{c}=?" for c in fields)
-    rowcount = db.execute(
-        f"UPDATE sync_runs SET {assignments} WHERE id=?",
-        [*fields.values(), int(run_id)],
-    )
-    return rowcount > 0
-
-
-def get_sync_run(db: Database, run_id: int) -> dict | None:
-    """按 id 取同步运行记录，不存在返回 None。"""
-    return db.query_one("SELECT * FROM sync_runs WHERE id=?", (int(run_id),))
-
-
-def list_sync_runs(db: Database, task_id: int, limit: int = 20) -> list[dict]:
-    """某任务的运行记录，按 id 降序（最新在前）。"""
-    limit = max(1, int(limit))
-    return db.query_all(
-        "SELECT * FROM sync_runs WHERE task_id=? ORDER BY id DESC LIMIT ?",
-        (int(task_id), limit),
-    )
-
-
-_RUN_TABLES = ("sync_runs", "rapid_runs", "clean_runs")
+# 运行记录批量查询（rapid_runs / clean_runs）
+_RUN_TABLES = ("rapid_runs", "clean_runs")
 
 
 def latest_runs_by_task(
@@ -6345,7 +6746,7 @@ def latest_runs_by_task(
     """批量取多个任务各自最新一条运行记录（按 id 最大），返回 {task_id: row}。
 
     一次查询替代逐任务 list_*_runs(limit=1) 的 N+1；table 仅允许
-    sync_runs / rapid_runs / clean_runs 三个运行记录表。
+    rapid_runs / clean_runs 两个运行记录表。
     """
     if table not in _RUN_TABLES:
         raise ValueError(f"unsupported runs table: {table}")
@@ -6360,15 +6761,6 @@ def latest_runs_by_task(
         ids,
     )
     return {int(r["task_id"]): r for r in rows}
-
-
-def get_running_sync_run(db: Database, task_id: int) -> dict | None:
-    """某任务当前 running 的运行记录（取最新一条），无则 None。"""
-    return db.query_one(
-        "SELECT * FROM sync_runs WHERE task_id=? AND status='running' "
-        "ORDER BY id DESC LIMIT 1",
-        (int(task_id),),
-    )
 
 
 # ---------------------------------------------------------------------------

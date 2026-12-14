@@ -21,11 +21,6 @@ def make_code(name, size, sha1, preid) -> str:
     return f"{safe_name}|{int(size)}|{str(sha1).upper()}|{str(preid).upper()}"
 
 
-def make_link(name, size, sha1, preid) -> str:
-    """生成 ``115://`` 形式的秒传链接。"""
-    return _LINK_PREFIX + make_code(name, size, sha1, preid)
-
-
 def parse_codes(text) -> tuple[list[dict], list[str]]:
     """逐行解析秒传码文本，返回 ``(成功列表, 错误行列表)``。
 

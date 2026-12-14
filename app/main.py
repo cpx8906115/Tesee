@@ -10,9 +10,6 @@
   app.ai.AIClient(base_url, model, api_key)。
 - app.watcher.process_task(task, db, settings) / run_once(db, settings)（async）。
 - app.archiver.default_category_rules / build_target_relpath / category_for。
-- app.db 同步 CRUD：list_sync_tasks/get_sync_task/create_sync_task/update_sync_task/
-  delete_sync_task/list_sync_runs/get_sync_run；app.syncer.start_sync/scan_and_sync/
-  scheduler_loop（STRM 同步任务，见 /sync 页面）。
 - app.db 秒传 CRUD：create_rapid_task/list_rapid_tasks/get_rapid_task/update_rapid_task/
   delete_rapid_task/list_rapid_runs/list_rapid_history/rapid_counts 与
   create_clean_task/list_clean_tasks/get_clean_task/update_clean_task/delete_clean_task/
@@ -36,18 +33,17 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from fastapi import APIRouter, FastAPI, Form, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from .settings_util import (TRUTHY_OK, format_duration, format_size, sget, sget_bool as _sget_bool_util,
                            sget_int, sget_secret, sset as _sset_util, sset_secret as _sset_secret_util,
                            to_int as _to_int, truthy)
-from .settings_util import await_maybe as _maybe_await
+from .settings_util import await_maybe as _maybe_await, pick_call_args
 from .web_util import redirect_to as _redirect, render_page as _render
 
 logger = logging.getLogger("mymedia.web")
@@ -156,14 +152,16 @@ def sget_bool(settings: Any, key: str, default: bool = False) -> bool:
 def _db_query_all(db: Any, sql: str, params: tuple = ()) -> list[dict[str, Any]] | None:
     fn = getattr(db, "query_all", None)
     if callable(fn):
-        for attempt in ((sql, tuple(params)), (sql, list(params)), (sql,)):
-            try:
-                return _rows(fn(*attempt))
-            except TypeError:
-                continue
-            except Exception:
-                return None
-        return None
+        # 预检选参数形态后只执行一次，内部 TypeError 不换形态重查。
+        picked = pick_call_args(fn, [((sql, tuple(params)), {}),
+                                     ((sql, list(params)), {}),
+                                     ((sql,), {})])
+        if picked is None:
+            return None
+        try:
+            return _rows(fn(*picked[0], **picked[1]))
+        except Exception:
+            return None
     conn = getattr(db, "_conn", None) or getattr(db, "conn", None) or getattr(db, "connection", None)
     if conn is not None:
         try:
@@ -196,13 +194,13 @@ from .clients.p115 import qr_token as p115_qr_token  # noqa: E402
 from .config import DEFAULT_SETTINGS, SettingsStore  # noqa: E402
 from .crypto import CredentialCipher  # noqa: E402
 from .db import (  # noqa: E402
-    Database, create_clean_task, create_rapid_task, create_sync_task,
-    create_task, delete_clean_task, delete_rapid_task, delete_sync_task, delete_task,
-    get_clean_task, get_history, get_rapid_task, get_sync_run, get_sync_task, get_task,
+    Database, create_clean_task, create_rapid_task,
+    create_task, delete_clean_task, delete_rapid_task, delete_task,
+    get_clean_task, get_history, get_rapid_task, get_task,
     latest_runs_by_task, list_clean_runs, list_clean_tasks, list_history,
-    list_rapid_history, list_rapid_runs, list_rapid_tasks, list_sync_runs,
-    list_sync_tasks, list_tasks, update_clean_task, update_rapid_task,
-    update_sync_task, update_task,
+    list_rapid_history, list_rapid_runs, list_rapid_tasks,
+    list_tasks, update_clean_task, update_rapid_task,
+    update_task,
 )
 from .db import get_rapid_stats as rapid_counts  # noqa: E402
 from .parser import extract_tmdb_hint, parse_filename  # noqa: E402
@@ -213,22 +211,15 @@ from .rapid import run_clean_task as rapid_run_clean  # noqa: E402
 from .rapid import run_due as rapid_run_due  # noqa: E402
 from .rapid import run_rapid_task as rapid_run_task  # noqa: E402
 from .recognize import recognize  # noqa: E402
-from .syncer import (  # noqa: E402
-    AUDIO_EXT_TEMPLATE, METADATA_EXT_TEMPLATE, VIDEO_EXT_TEMPLATE, start_sync,
-)
-from .syncer import mark_interrupted_sync_runs  # noqa: E402
-from .syncer import parse_exts as sync_parse_exts  # noqa: E402
-from .syncer import scheduler_loop as sync_scheduler_loop  # noqa: E402
 from .tmdb import TMDBClient  # noqa: E402
 from .watcher import process_task, run_once  # noqa: E402
 
-SYNC_READY = True
 RAPID_READY = True
 P115_READY = True
 CORE_READY = {
     "db": True, "config": True, "crypto": True, "parser": True, "tmdb": True,
     "ai": True, "recognize": True, "archiver": True, "watcher": True,
-    "syncer": True, "rapid_db": True, "p115": True, "rapid": True,
+    "rapid_db": True, "p115": True, "rapid": True,
 }
 
 
@@ -918,113 +909,6 @@ def _history_total(db: Any) -> int | None:
     return None
 
 
-# --- STRM 同步任务调用适配 ---
-
-def _normalize_sync_task(t: dict[str, Any]) -> dict[str, Any]:
-    t = dict(t)
-    for k in ("name", "media_dir", "strm_dir", "strm_exts", "metadata_exts",
-              "exclude_words", "last_run_at", "last_stats_json", "created", "updated"):
-        t[k] = "" if t.get(k) is None else str(t.get(k))
-    t["id"] = _to_int(t.get("id"), 0) or 0
-    t["enabled"] = 1 if _truthy(t.get("enabled")) else 0
-    t["dry_run"] = 1 if _truthy(t.get("dry_run", 1)) else 0
-    t["remove_orphans"] = 1 if _truthy(t.get("remove_orphans", 1)) else 0
-    t["copy_metadata"] = 1 if _truthy(t.get("copy_metadata", 1)) else 0
-    t["interval_minutes"] = _to_int(t.get("interval_minutes"), 0) or 0
-    return t
-
-
-def _list_sync_tasks(db: Any) -> list[dict[str, Any]]:
-    try:
-        res = list_sync_tasks(db)
-    except Exception:
-        logger.exception("list_sync_tasks 调用失败")
-        return []
-    return [_normalize_sync_task(t) for t in _rows(res)]
-
-
-def _get_sync_task_pair(db: Any, task_id: int) -> tuple[Any, dict[str, Any] | None]:
-    try:
-        raw = get_sync_task(db, task_id)
-    except Exception:
-        logger.exception("get_sync_task 调用失败")
-        return None, None
-    d = _row(raw)
-    return raw, (_normalize_sync_task(d) if d else None)
-
-
-def _create_sync_task(db: Any, data: dict[str, Any]) -> Any:
-    return create_sync_task(db, data)
-
-
-def _update_sync_task(db: Any, task_id: int, data: dict[str, Any]) -> Any:
-    return update_sync_task(db, task_id, data)
-
-
-def _delete_sync_task(db: Any, task_id: int) -> Any:
-    return delete_sync_task(db, task_id)
-
-
-def _list_sync_runs(db: Any, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
-    try:
-        res = list_sync_runs(db, task_id, limit=limit)
-    except Exception:
-        logger.exception("list_sync_runs 调用失败")
-        return []
-    return _rows(res)
-
-
-def _get_sync_run(db: Any, run_id: int) -> dict[str, Any] | None:
-    try:
-        raw = get_sync_run(db, run_id)
-    except Exception:
-        logger.exception("get_sync_run 调用失败")
-        return None
-    return _row(raw)
-
-
-def _parse_stats(raw: Any) -> dict[str, Any]:
-    stats: dict[str, Any] = {}
-    if isinstance(raw, dict):
-        stats = dict(raw)
-    elif isinstance(raw, str) and raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                stats = parsed
-        except Exception:
-            stats = {}
-    for k in ("scanned_files", "strm_created", "strm_updated", "strm_skipped",
-              "strm_reused", "orphans_removed", "metadata_copied", "errors"):
-        stats[k] = _to_int(stats.get(k), 0) or 0
-    items = stats.get("error_items")
-    stats["error_items"] = items if isinstance(items, list) else []
-    stats["dry_run"] = _truthy(stats.get("dry_run"))
-    return stats
-
-
-def _sync_stats_summary(stats: dict[str, Any]) -> str:
-    return (
-        f"扫描 {stats['scanned_files']} · 沿用现有 {stats['strm_reused']} · "
-        f"新建 {stats['strm_created']} · 更新 {stats['strm_updated']} · "
-        f"跳过 {stats['strm_skipped']} · 孤儿 {stats['orphans_removed']} · "
-        f"元数据 {stats['metadata_copied']} · 错误 {stats['errors']}"
-    )
-
-
-def _sync_status_meta(status: Any) -> tuple[str, str]:
-    s = str(status or "").lower()
-    if s == "running":
-        return "同步中", "warn"
-    if s == "done":
-        return "完成", "ok"
-    if s == "failed":
-        return "失败", "err"
-    if s == "interrupted":
-        return "已中断", "warn"
-    return "—", "muted"
-
-
 def _duration_str(started: Any, finished: Any) -> str:
     start_dt = _parse_ts(started)
     if start_dt is None:
@@ -1038,47 +922,6 @@ def _duration_str(started: Any, finished: Any) -> str:
     if seconds < 60:
         return f"{seconds:.1f} 秒"
     return f"{int(seconds // 60)} 分 {int(seconds % 60)} 秒"
-
-
-def _enrich_sync_run(run: dict[str, Any]) -> dict[str, Any]:
-    run = dict(run)
-    label, badge = _sync_status_meta(run.get("status"))
-    stats = _parse_stats(run.get("stats_json"))
-    run["status_label"] = label
-    run["badge"] = badge
-    run["started_fmt"] = _fmt_ts(run.get("started_at"))
-    run["finished_fmt"] = _fmt_ts(run.get("finished_at"))
-    run["duration"] = _duration_str(run.get("started_at"), run.get("finished_at"))
-    run["dry_run"] = bool(stats.get("dry_run"))
-    run["stats"] = stats
-    run["stats_summary"] = _sync_stats_summary(stats)
-    run["error"] = str(run.get("error") or "")
-    return run
-
-
-def _apply_latest_sync_run(task: dict[str, Any],
-                           latest_raw: dict[str, Any] | None) -> dict[str, Any]:
-    task = dict(task)
-    latest = _enrich_sync_run(latest_raw) if latest_raw else None
-    task["running"] = bool(latest and str(latest.get("status") or "").lower() == "running")
-    task["last_run_id"] = latest.get("id") if latest else None
-    if latest:
-        task["last_status_label"] = latest["status_label"]
-        task["badge"] = latest["badge"]
-        task["last_stats_summary"] = latest["stats_summary"]
-        task["last_run_at_fmt"] = latest["started_fmt"]
-    else:
-        task["last_status_label"] = "未运行"
-        task["badge"] = "muted"
-        task["last_stats_summary"] = ""
-        task["last_run_at_fmt"] = _fmt_ts(task.get("last_run_at"))
-    return task
-
-
-def _enrich_sync_tasks(db: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """批量版：一次查询取全部同步任务最新运行记录（替代逐任务 N+1）。"""
-    latest_map = _latest_runs_map(db, "sync_runs", tasks)
-    return [_apply_latest_sync_run(t, latest_map.get(int(t["id"]))) for t in tasks]
 
 
 async def _process_task(task_raw: Any, db: Any, settings: Any) -> list[dict[str, Any]]:
@@ -1551,18 +1394,36 @@ _PUBLIC_PATHS = {
 }
 
 
-class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
+class AuthMiddleware:
+    """登录门控（纯 ASGI，不缓冲响应体）：BaseHTTPMiddleware 会
+    把每个请求/响应过一遍 anyio 内存流与任务组，海报墙批量拉图
+    与流式响应下开销明显；此处只读 scope 头部判定，放行时原样
+    透传 receive/send，重定向直接以 ASGI 响应发出。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
         path = request.url.path
         if path in _PUBLIC_PATHS or path.startswith("/static/"):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
         settings = request.app.state.settings
         if not sget(settings, "web_password_hash", ""):
-            return RedirectResponse("/setup", status_code=303)
+            await RedirectResponse("/setup", status_code=303)(
+                scope, receive, send)
+            return
         payload = _session_payload(request)
         expected = sget(settings, "web_username", "admin") or "admin"
         if payload is None or payload.get("u") != expected:
-            return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
+            await RedirectResponse(
+                f"/login?next={quote(path)}", status_code=303)(
+                scope, receive, send)
+            return
         # 服务端会话校验：sid 必须在 sessions 表中有效（30 秒缓存）。
         # 无 sid 的旧 cookie 视为未登录——升级后重新登录一次即可，
         # 保证改密码/踢下线能真正失效全部旧会话。
@@ -1570,8 +1431,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if session_store is not None:
             sid = payload.get("sid", "")
             if not sid or session_store.validate(sid) != expected:
-                return RedirectResponse(f"/login?next={quote(path)}", status_code=303)
-        return await call_next(request)
+                await RedirectResponse(
+                    f"/login?next={quote(path)}", status_code=303)(
+                    scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 class CacheHeadersMiddleware:
@@ -1930,7 +1794,9 @@ async def api_prefs_theme_set(request: Request) -> JSONResponse:
 
 @router.get("/favicon.ico")
 async def favicon() -> FileResponse:
-    return FileResponse(STATIC_DIR / "icon-180.png")
+    # favicon URL 无版本号，不下发长缓存，避免坏图标被浏览器长期缓存
+    return FileResponse(STATIC_DIR / "icon-180.png",
+                        headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/sw.js")
@@ -2009,6 +1875,7 @@ def _ms_item_view(row: dict[str, Any]) -> dict[str, Any]:
         "movie": "movie", "video": "movie", "film": "movie",
         "series": "series", "tvshow": "series", "tv": "series", "show": "series",
         "season": "season", "episode": "episode", "person": "person",
+        "boxset": "boxset",
     }
     item_type = type_map.get(type_raw, type_raw or "movie")
     progress = _ms_seconds(
@@ -2069,6 +1936,20 @@ def _ms_item_view(row: dict[str, Any]) -> dict[str, Any]:
         "recent_label": str(_ms_first(row, "recent_label", default="") or ""),
         "poster_url": f"/media/api/items/{item_id}/image/Primary",
         "backdrop_url": f"/media/api/items/{item_id}/image/Backdrop",
+        "keywords": _ms_genres({"genres_json": row.get("keywords_json")}),
+        "custom_tags": _ms_genres(
+            {"genres_json": row.get("custom_tags_json")}),
+        "vote_count": _to_int(row.get("vote_count"), None),
+        "collection_tmdb_id": _to_int(row.get("collection_tmdb_id"), None),
+        "collection_name": str(row.get("collection_name") or ""),
+        "member_count": _to_int(row.get("member_count"), None),
+        "person_birthday": str(row.get("person_birthday") or ""),
+        "person_deathday": str(row.get("person_deathday") or ""),
+        "person_place_of_birth": str(
+            row.get("person_place_of_birth") or ""),
+        "person_department": str(row.get("person_department") or ""),
+        "person_role": str(row.get("person_role") or "").replace(
+            ",", " / "),
         "raw": row,
     }
 
@@ -2302,6 +2183,9 @@ async def media_home(request: Request):
     recent: list[dict[str, Any]] = []
     ms_error = ""
 
+    carousel: list[dict[str, Any]] = []
+    collections: list[dict[str, Any]] = []
+
     def _load() -> tuple[list, list, list]:
         libs = [_ms_library_view(
             db, lib,
@@ -2318,17 +2202,36 @@ async def media_home(request: Request):
                 _ms_item_view(r) for r in adapter.ms_recent(db, limit=24)]
             recent_total = len(recent_items)
         recent_items = [v for v in recent_items if not v["is_season"]]
-        return libs, resume_items, recent_items, int(recent_total)
+        # 首页推荐轮播 + 合集（第 4 批，失败降级为空）
+        carousel_items: list[dict[str, Any]] = []
+        collection_items: list[dict[str, Any]] = []
+        try:
+            from .mediaserver.web import _carousel_items, _collections_payload
+
+            carousel_items = [
+                _ms_item_view({
+                    **c, "name": c.get("name"),
+                    "community_rating": c.get("community_rating")})
+                for c in _carousel_items(db, None)]
+            collection_items = [
+                _ms_item_view(c)
+                for c in _collections_payload(db, limit=24)["items"]]
+        except Exception:
+            logger.debug("首页轮播/合集加载失败（降级）", exc_info=True)
+        return (libs, resume_items, recent_items, int(recent_total),
+                carousel_items, collection_items)
 
     recent_total = 0
     try:
         # 同步 DB 组装移线程池，避免冷缓存聚合查询阻塞事件循环
-        libraries, resume, recent, recent_total = await asyncio.to_thread(_load)
+        (libraries, resume, recent, recent_total,
+         carousel, collections) = await asyncio.to_thread(_load)
     except Exception as exc:
         logger.exception("媒体库首页数据读取失败")
         ms_error = f"媒体服务端数据读取失败：{exc}"
     return _render(request, "media_home.html", libraries=libraries,
                    resume=resume, recent=recent, recent_total=recent_total,
+                   carousel=carousel, collections=collections,
                    recent_loaded=len(recent), ms_error=ms_error,
                    ms_ready=getattr(request.app.state, "mediaserver", None) is not None)
 
@@ -2363,11 +2266,11 @@ async def media_library(request: Request, library_id: str):
         views = [v for v in views if _ms_is_top_level(v)]
         return views, int(total if total is not None else len(views))
 
-    page_items, total = _fetch(page)
+    page_items, total = await asyncio.to_thread(_fetch, page)
     total_pages = max(1, (total + _MS_PER_PAGE - 1) // _MS_PER_PAGE)
     if page > total_pages:
         page = total_pages
-        page_items, total = _fetch(page)
+        page_items, total = await asyncio.to_thread(_fetch, page)
     page_numbers = [n for n in range(max(1, page - 2), min(total_pages, page + 2) + 1)]
     return _render(
         request, "media_library.html",
@@ -2421,13 +2324,13 @@ def _ms_primary_row(db: Any, row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-@router.get("/media/items/{item_id}")
-async def media_item(request: Request, item_id: str):
+def _media_item_ctx(request: Request, item_id: str) -> dict[str, Any] | None:
+    """详情页同步组装（A3：端点经 to_thread 执行）。"""
     adapter = _ms_adapter()
     db = _db(request)
     row = adapter.ms_get_item(db, _ms_id(item_id))
     if row is None:
-        return _redirect("/media", err="条目不存在")
+        return None
     row = _ms_primary_row(db, dict(row))
     item = _ms_enrich_episode(db, _ms_item_view(row))
     seasons: list[dict[str, Any]] = []
@@ -2440,8 +2343,27 @@ async def media_item(request: Request, item_id: str):
         if lib is not None:
             library = _ms_library_view(db, lib)
     people = _ms_people_views(db, item["id"])
-    return _render(request, "media_item.html", item=item, seasons=seasons,
-                   subtitles=subtitles, library=library, people=people)
+    collection = None
+    if item.get("collection_tmdb_id"):
+        try:
+            getter = getattr(db, "ms_get_boxset_by_tmdb", None)
+            boxset = getter(int(item["collection_tmdb_id"])) \
+                if callable(getter) else None
+            if boxset is not None:
+                collection = _ms_item_view(boxset)
+        except Exception:
+            collection = None
+    return {"item": item, "seasons": seasons, "subtitles": subtitles,
+            "library": library, "people": people,
+            "collection": collection}
+
+
+@router.get("/media/items/{item_id}")
+async def media_item(request: Request, item_id: str):
+    ctx = await asyncio.to_thread(_media_item_ctx, request, item_id)
+    if ctx is None:
+        return _redirect("/media", err="条目不存在")
+    return _render(request, "media_item.html", **ctx)
 
 
 _KIND_LABELS = {
@@ -2508,6 +2430,52 @@ async def media_person(request: Request, person_id: str):
         items = [_ms_item_view(r) for r in raw_items]
     return _render(request, "media_person.html", person=person,
                    items=items)
+
+
+@router.get("/media/collections")
+async def media_collections_page(request: Request):
+    """合集列表页。"""
+    db = _db(request)
+    def _load() -> list[dict[str, Any]]:
+        rows, _total = db.ms_list_collections(limit=500)
+        return [_ms_item_view(r) for r in rows]
+
+    collections: list[dict[str, Any]] = []
+    try:
+        collections = await asyncio.to_thread(_load)
+    except Exception:
+        logger.debug("合集列表加载失败", exc_info=True)
+    return _render(request, "media_collections.html",
+                   collections=collections)
+
+
+@router.get("/media/collections/{collection_id}")
+async def media_collection_page(request: Request, collection_id: str):
+    """合集详情页（成员按年份排序，多版本分组）。"""
+    adapter = _ms_adapter()
+    db = _db(request)
+    row = adapter.ms_get_item(db, _ms_id(collection_id))
+    if row is None or str(row.get("type") or "") != "boxset":
+        return _redirect("/media/collections", err="合集不存在")
+    collection = _ms_item_view(row)
+    items: list[dict[str, Any]] = []
+    try:
+        members = db.ms_collection_items(int(row.get("tmdb_id") or 0))
+        if members:
+            enriched, _t = db.ms_query_items(
+                ids=[int(r["id"]) for r in members], limit=len(members))
+            by_id = {int(r["id"]): r for r in enriched}
+            members = [by_id.get(int(r["id"]), r) for r in members]
+            members, _vm = db.ms_group_item_rows(members)
+            members.sort(key=lambda r: (
+                int(r.get("year") or 9999),
+                str(r.get("sort_name") or ""), int(r["id"])))
+        items = [_ms_item_view(r) for r in members]
+    except Exception:
+        logger.debug("合集成员加载失败", exc_info=True)
+    collection["member_count"] = len(items)
+    return _render(request, "media_collection.html",
+                   collection=collection, items=items)
 
 
 @router.get("/media/play/{item_id}")
@@ -2742,11 +2710,9 @@ async def logout(request: Request):
 def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
     """仪表盘同步组装（多次 SQLite 查询），经 to_thread 执行。
 
-    同步任务最新运行记录与今日归档成功数均为单次批量查询
-    （latest_runs_by_task / COUNT 聚合），无逐任务 N+1。
+    今日归档成功数为单次 COUNT 聚合，无逐任务 N+1。
     """
     tasks = _list_tasks(db)
-    sync_tasks = _enrich_sync_tasks(db, _list_sync_tasks(db))
     recent = [_enrich_history(h) for h in _list_history(db, limit=10, offset=0)]
     rapid_counts_data = _rapid_counts(db)
     p115_state = _p115_dashboard_state(settings)
@@ -2767,8 +2733,8 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
     try:
         # 海报墙按条目代际缓存：仅条目写操作（入库/删除）才失效，
         # 避免每次打开仪表盘都跑全表排序查询（曾约 300ms）。
-        generation = db.ms_items_generation() \
-            if hasattr(db, "ms_items_generation") else None
+        generation = db.ms_structure_generation() \
+            if hasattr(db, "ms_structure_generation") else None
         cached_wall = getattr(db, "_poster_wall_cache", None)
         if generation is not None and isinstance(cached_wall, tuple) \
                 and cached_wall[0] == generation:
@@ -2805,7 +2771,6 @@ def _dashboard_sync_data(db: Any, settings: Any) -> dict[str, Any]:
         logger.exception("仪表盘海报墙查询失败（不影响页面）")
     return {
         "tasks": tasks,
-        "sync_tasks": sync_tasks,
         "recent": recent,
         "rapid_counts_data": rapid_counts_data,
         "p115_state": p115_state,
@@ -2854,35 +2819,33 @@ async def dashboard(request: Request):
     system_task = asyncio.create_task(_dashboard_system_status(request))
     sync_data = await sync_task
     tasks = sync_data["tasks"]
-    sync_tasks = sync_data["sync_tasks"]
     recent = sync_data["recent"]
     rapid_counts_data = sync_data["rapid_counts_data"]
     p115_state = sync_data["p115_state"]
     play_stats = sync_data["play_stats"]
     timeline = sync_data["timeline"]
-    tesee_stats = await tesee_task
-    warm_event = getattr(request.app.state, "warm_done_event", None)
-    system_pending = not getattr(
-        request.app.state, "_warm_system_done", True)
-    if (warm_event is not None and not warm_event.is_set()) \
-            or system_pending:
-        # 预热未完成窗口：系统状态冷建（docker stats 数秒）不拖住
-        # 首屏，竞速超时先渲染占位，30 秒轮询补齐真实值。
-        try:
-            system_status = await asyncio.wait_for(
-                asyncio.shield(system_task), timeout=WARM_SYSTEM_RACE_SEC)
-        except TimeoutError:
-            system_status = {}
-    else:
-        system_status = await system_task
+    # 恒竞速占位（A13）：追更统计/系统状态慢时不拖住首屏，
+    # 超时先渲染占位（默认统计/空系统卡），轮询补齐真实值。
+    try:
+        tesee_stats = await asyncio.wait_for(
+            asyncio.shield(tesee_task), timeout=WARM_SYSTEM_RACE_SEC)
+    except TimeoutError:
+        tesee_stats = {
+            "subs_total": 0, "subs_enabled": 0, "subs_following": 0,
+            "subs_done": 0, "unlocks_today": 0, "unlocks_total": 0,
+            "transfers_today": 0, "transfers_pending": 0,
+            "transfers_total": 0, "checkins_today": 0,
+            "points": None, "points_display": "—",
+        }
+    try:
+        system_status = await asyncio.wait_for(
+            asyncio.shield(system_task), timeout=WARM_SYSTEM_RACE_SEC)
+    except TimeoutError:
+        system_status = {}
     return _render(
         request, "dashboard.html",
         tasks_total=len(tasks),
         tasks_enabled=sum(1 for t in tasks if t["enabled"]),
-        sync_total=len(sync_tasks),
-        sync_enabled=sum(1 for t in sync_tasks if t["enabled"]),
-        sync_running=sum(1 for t in sync_tasks if t.get("running")),
-        sync_ready=SYNC_READY,
         rapid_total=rapid_counts_data["total"],
         rapid_today=rapid_counts_data["today"],
         rapid_need_upload=rapid_counts_data["need_upload"],
@@ -3089,209 +3052,6 @@ async def tasks_scan(request: Request, task_id: int):
         summary = "扫描完成：未发现可处理文件（新文件需再次扫描确认稳定后才会处理）"
     request.app.state.last_scan = {"ts": _now_str(), "task": task["name"], "summary": summary}
     return _redirect("/tasks", msg=f"「{task['name']}」{summary}")
-
-
-# --- STRM 同步任务 ---
-
-def _sync_form_defaults() -> dict[str, Any]:
-    return {
-        "name": "", "media_dir": "", "strm_dir": "",
-        "strm_exts": VIDEO_EXT_TEMPLATE, "metadata_exts": METADATA_EXT_TEMPLATE,
-        "exclude_words": "", "enabled": False, "dry_run": True,
-        "remove_orphans": True, "copy_metadata": True, "interval_minutes": 0,
-    }
-
-
-def _sync_form_from_task(task: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "name": task.get("name", ""), "media_dir": task.get("media_dir", ""),
-        "strm_dir": task.get("strm_dir", ""),
-        "strm_exts": task.get("strm_exts") or VIDEO_EXT_TEMPLATE,
-        "metadata_exts": task.get("metadata_exts") or METADATA_EXT_TEMPLATE,
-        "exclude_words": task.get("exclude_words", ""),
-        "enabled": bool(task.get("enabled")), "dry_run": bool(task.get("dry_run")),
-        "remove_orphans": bool(task.get("remove_orphans")),
-        "copy_metadata": bool(task.get("copy_metadata")),
-        "interval_minutes": int(task.get("interval_minutes") or 0),
-    }
-
-
-def _parse_sync_form(name: str, media_dir: str, strm_dir: str, strm_exts: str,
-                     metadata_exts: str, exclude_words: str, interval_minutes: str,
-                     enabled: Any, dry_run: Any, remove_orphans: Any,
-                     copy_metadata: Any, flags_present: Any,
-                     existing: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str]:
-    name = (name or "").strip()
-    media_dir = (media_dir or "").strip()
-    strm_dir = (strm_dir or "").strip()
-    if not name:
-        return None, "任务名称不能为空"
-    if not media_dir:
-        return None, "媒体目录不能为空"
-    if not strm_dir:
-        return None, "STRM 目录不能为空"
-    strm_exts = (strm_exts or "").strip()
-    if not sync_parse_exts(strm_exts):
-        return None, "STRM 扩展名不能为空（分号分隔，如 mkv;mp4）"
-    interval_v = _to_int(interval_minutes, 0)
-    if interval_v is None or interval_v < 0 or interval_v > 10080:
-        return None, "定时间隔须为 0–10080 分钟之间的整数（0=不定时）"
-    if flags_present:
-        enabled_v = 1 if _truthy(enabled) else 0
-        dry_run_v = 1 if _truthy(dry_run) else 0
-        orphans_v = 1 if _truthy(remove_orphans) else 0
-        metadata_v = 1 if _truthy(copy_metadata) else 0
-    elif existing is not None:
-        enabled_v = int(existing.get("enabled", 0))
-        dry_run_v = int(existing.get("dry_run", 1))
-        orphans_v = int(existing.get("remove_orphans", 1))
-        metadata_v = int(existing.get("copy_metadata", 1))
-    else:
-        enabled_v, dry_run_v, orphans_v, metadata_v = 0, 1, 1, 1
-    return {
-        "name": name, "media_dir": media_dir, "strm_dir": strm_dir,
-        "strm_exts": strm_exts, "metadata_exts": (metadata_exts or "").strip(),
-        "exclude_words": (exclude_words or "").strip(),
-        "enabled": enabled_v, "dry_run": dry_run_v, "remove_orphans": orphans_v,
-        "copy_metadata": metadata_v, "interval_minutes": interval_v,
-    }, ""
-
-
-@router.get("/sync")
-async def sync_tasks_page(request: Request):
-    db = _db(request)
-    tasks = _enrich_sync_tasks(db, _list_sync_tasks(db))
-    return _render(request, "sync_tasks.html", tasks=tasks, sync_ready=SYNC_READY)
-
-
-@router.get("/sync/new")
-async def sync_tasks_new_page(request: Request):
-    return _render(request, "sync_task_form.html", form=_sync_form_defaults(),
-                   is_new=True, action="/sync", page_title="新建同步任务",
-                   video_template=VIDEO_EXT_TEMPLATE, audio_template=AUDIO_EXT_TEMPLATE,
-                   metadata_template=METADATA_EXT_TEMPLATE)
-
-
-@router.post("/sync")
-async def sync_tasks_create(request: Request, name: str = Form(""),
-                            media_dir: str = Form(""), strm_dir: str = Form(""),
-                            strm_exts: str = Form(""), metadata_exts: str = Form(""),
-                            exclude_words: str = Form(""),
-                            interval_minutes: str = Form("0"),
-                            enabled: str | None = Form(None),
-                            dry_run: str | None = Form(None),
-                            remove_orphans: str | None = Form(None),
-                            copy_metadata: str | None = Form(None),
-                            flags_present: str | None = Form(None)):
-    data, err = _parse_sync_form(name, media_dir, strm_dir, strm_exts, metadata_exts,
-                                 exclude_words, interval_minutes, enabled, dry_run,
-                                 remove_orphans, copy_metadata, flags_present, None)
-    if data is None:
-        return _redirect("/sync/new", err=err)
-    try:
-        _create_sync_task(_db(request), data)
-    except Exception:
-        logger.exception("create_sync_task 失败")
-        return _redirect("/sync/new", err="同步任务创建失败，请查看日志")
-    return _redirect("/sync", msg=f"同步任务「{data['name']}」已创建（默认停用、演练模式，确认无误后在编辑页启用）")
-
-
-@router.get("/sync/{task_id:int}/edit")
-async def sync_tasks_edit_page(request: Request, task_id: int):
-    _, task = _get_sync_task_pair(_db(request), task_id)
-    if task is None:
-        return _redirect("/sync", err="同步任务不存在")
-    return _render(request, "sync_task_form.html", form=_sync_form_from_task(task),
-                   is_new=False, action=f"/sync/{task_id}",
-                   page_title=f"编辑同步任务 · {task['name']}",
-                   video_template=VIDEO_EXT_TEMPLATE, audio_template=AUDIO_EXT_TEMPLATE,
-                   metadata_template=METADATA_EXT_TEMPLATE)
-
-
-@router.post("/sync/{task_id:int}")
-async def sync_tasks_update(request: Request, task_id: int, name: str = Form(""),
-                            media_dir: str = Form(""), strm_dir: str = Form(""),
-                            strm_exts: str = Form(""), metadata_exts: str = Form(""),
-                            exclude_words: str = Form(""),
-                            interval_minutes: str = Form("0"),
-                            enabled: str | None = Form(None),
-                            dry_run: str | None = Form(None),
-                            remove_orphans: str | None = Form(None),
-                            copy_metadata: str | None = Form(None),
-                            flags_present: str | None = Form(None)):
-    db = _db(request)
-    _, existing = _get_sync_task_pair(db, task_id)
-    if existing is None:
-        return _redirect("/sync", err="同步任务不存在")
-    data, err = _parse_sync_form(name, media_dir, strm_dir, strm_exts, metadata_exts,
-                                 exclude_words, interval_minutes, enabled, dry_run,
-                                 remove_orphans, copy_metadata, flags_present, existing)
-    if data is None:
-        return _redirect(f"/sync/{task_id}/edit", err=err)
-    try:
-        _update_sync_task(db, task_id, data)
-    except Exception:
-        logger.exception("update_sync_task 失败")
-        return _redirect(f"/sync/{task_id}/edit", err="同步任务更新失败，请查看日志")
-    return _redirect("/sync", msg=f"同步任务「{data['name']}」已更新")
-
-
-@router.post("/sync/{task_id:int}/delete")
-async def sync_tasks_delete(request: Request, task_id: int):
-    db = _db(request)
-    _, task = _get_sync_task_pair(db, task_id)
-    try:
-        _delete_sync_task(db, task_id)
-    except Exception:
-        logger.exception("delete_sync_task 失败")
-        return _redirect("/sync", err="同步任务删除失败，请查看日志")
-    return _redirect("/sync", msg=f"同步任务「{task['name'] if task else task_id}」已删除")
-
-
-@router.post("/sync/{task_id:int}/run")
-async def sync_tasks_run(request: Request, task_id: int):
-    db = _db(request)
-    raw, task = _get_sync_task_pair(db, task_id)
-    if task is None:
-        return _redirect("/sync", err="同步任务不存在")
-    if not SYNC_READY:
-        return _redirect("/sync", err="同步模块未就绪，无法运行同步")
-    try:
-        result = start_sync(raw if isinstance(raw, dict) else task, db)
-    except Exception as exc:
-        logger.exception("start_sync 失败")
-        return _redirect("/sync", err=f"同步启动失败：{str(exc)[:200]}")
-    if result.get("already_running"):
-        return _redirect("/sync", msg=f"「{task['name']}」正在同步中，请稍后在运行记录查看结果")
-    mode = "演练" if result.get("dry_run") else "实跑"
-    return _redirect("/sync", msg=f"「{task['name']}」同步已启动（{mode}），稍后在运行记录查看结果")
-
-
-@router.get("/sync/{task_id:int}/runs")
-async def sync_runs_page(request: Request, task_id: int):
-    db = _db(request)
-    _, task = _get_sync_task_pair(db, task_id)
-    if task is None:
-        return _redirect("/sync", err="同步任务不存在")
-    runs = [_enrich_sync_run(r) for r in _list_sync_runs(db, task_id, limit=50)]
-    return _render(request, "sync_runs.html", task=task, runs=runs)
-
-
-@router.get("/sync/{task_id:int}/runs/{run_id:int}")
-async def sync_run_detail_page(request: Request, task_id: int, run_id: int):
-    db = _db(request)
-    _, task = _get_sync_task_pair(db, task_id)
-    if task is None:
-        return _redirect("/sync", err="同步任务不存在")
-    run_raw = _get_sync_run(db, run_id)
-    if run_raw is None or _to_int(run_raw.get("task_id")) != task_id:
-        return _redirect(f"/sync/{task_id}/runs", err="运行记录不存在")
-    run = _enrich_sync_run(run_raw)
-    stats = run["stats"]
-    return _render(
-        request, "sync_run.html", task=task, run=run, stats=stats,
-        error_items=stats["error_items"][:50], errors_total=stats["errors"],
-    )
 
 
 # --- 115 账号 ---
@@ -3869,15 +3629,17 @@ def _execute_rc(db: Any, sql: str, params: tuple = ()) -> int | None:
     fn = getattr(db, "execute", None)
     if not callable(fn):
         return None
-    for attempt in ((sql, tuple(params)), (sql, list(params))):
-        try:
-            result = fn(*attempt)
-            return int(result) if isinstance(result, int) else -1
-        except TypeError:
-            continue
-        except Exception:
-            return None
-    return None
+    # 写 SQL：预检选参数形态后只执行一次，已执行后抛 TypeError
+    # 不得换形态重写（防重复写）。
+    picked = pick_call_args(fn, [((sql, tuple(params)), {}),
+                                 ((sql, list(params)), {})])
+    if picked is None:
+        return None
+    try:
+        result = fn(*picked[0], **picked[1])
+        return int(result) if isinstance(result, int) else -1
+    except Exception:
+        return None
 
 
 def _reset_file_state(db: Any, source_path: str, task_id: int | None) -> None:
@@ -4116,12 +3878,6 @@ async def history_rename_submit(
         )
     except Exception:
         logger.exception("重命名后刷新 Emby 失败")
-    try:
-        from .syncer import trigger_sync_for_path
-
-        trigger_sync_for_path(db, str(result.get("target_path") or ""))
-    except Exception:
-        logger.exception("重命名后触发 STRM 同步失败")
 
     return _redirect(
         "/history",
@@ -4297,31 +4053,8 @@ async def recognize_submit(request: Request, file_name: str = Form(""),
     return _render(request, "recognize.html", **ctx)
 
 
-# --- 设置 ---
-
-async def _change_password(request: Request, current_password: str, new_password: str,
-                           confirm_password: str) -> tuple[bool, str]:
-    settings = _settings(request)
-    stored = sget(settings, "web_password_hash", "")
-    # argon2 验证/哈希放线程池，不阻塞事件循环
-    if not await asyncio.to_thread(verify_password, current_password or "", stored):
-        return False, "当前密码不正确"
-    if len(new_password or "") < 8:
-        return False, "新密码至少 8 位"
-    if new_password != confirm_password:
-        return False, "两次输入的新密码不一致"
-    hashed = await asyncio.to_thread(hash_password, new_password)
-    sset(settings, "web_password_hash", hashed)
-    # 改密码后删除其他会话（当前会话保留）
-    session_store = getattr(request.app.state, "session_store", None)
-    if session_store is not None:
-        session_store.delete_others(_current_session_id(request))
-    return True, "密码已修改"
-
-
-# 设置中心（GET/POST /settings 及各分组保存）已迁至 app.settings_center.router，
-# 在 create_app 中挂载；旧 POST /settings 与 POST /settings/password 兼容端点
-# 同样由 settings_center 提供。_change_password 保留供本模块内部复用参考。
+# 设置中心（GET/POST /settings 及各分组保存）在 app.settings_center.router，
+# create_app 中挂载。
 
 
 # ---------------------------------------------------------------------------
@@ -4411,14 +4144,20 @@ def _build_mp_runtime(db: Any, settings: Any, license_manager: Any = None) -> An
 
 
 class _CachedStaticFiles(StaticFiles):
-    """静态资源长缓存：模板引用均带 ?v= 版本号，内容变更即换 URL，
-    故可安全下发 immutable 一年缓存，登录页同样受益。"""
+    """静态资源缓存：仅带 ?v= 版本号的引用下发 immutable 一年长缓存
+    （内容变更即换 URL）；无版本引用只给短缓存，避免损坏内容（如图标
+    被写成 base64 文本）被 immutable 毒缓存一年无法自愈。"""
 
     async def get_response(self, path: str, scope: Any):  # type: ignore[override]
         response = await super().get_response(path, scope)
         if response.status_code in (200, 206, 304):
-            response.headers["Cache-Control"] = (
-                "public, max-age=31536000, immutable")
+            query = (scope.get("query_string", b"") or b"").decode(
+                "latin-1")
+            if "v" in parse_qs(query):
+                response.headers["Cache-Control"] = (
+                    "public, max-age=31536000, immutable")
+            else:
+                response.headers["Cache-Control"] = "public, max-age=3600"
         return response
 
 
@@ -4635,7 +4374,7 @@ def _seed_db_cache(db: Any, entries: Any, *, fresh: bool) -> int:
             db._ms_count_cache = cache
         except Exception:
             return 0
-    generation_fn = getattr(db, "ms_items_generation", None)
+    generation_fn = getattr(db, "ms_structure_generation", None)
     generation = int(generation_fn()) if callable(generation_fn) else 0
     now = time.monotonic()
     seeded = 0
@@ -4755,7 +4494,7 @@ def _save_warm_snapshot(app: FastAPI) -> bool:
             for key, payload in media_web.export_list_cache()]
     except Exception:
         web_entries = []
-    generation_fn = getattr(db, "ms_items_generation", None)
+    generation_fn = getattr(db, "ms_structure_generation", None)
     generation = int(generation_fn()) if callable(generation_fn) else 0
     payload = {
         "version": WARM_SNAPSHOT_VERSION,
@@ -4788,7 +4527,7 @@ def _save_warm_snapshot(app: FastAPI) -> bool:
 def _save_warm_snapshot_if_changed(app: FastAPI) -> bool:
     """代际变化才重存快照（运行期节流与关机补存共用）。"""
     db = getattr(app.state, "db", None)
-    generation_fn = getattr(db, "ms_items_generation", None)
+    generation_fn = getattr(db, "ms_structure_generation", None)
     generation = int(generation_fn()) if callable(generation_fn) else 0
     saved = getattr(app.state, "_warm_snapshot_saved", None)
     if saved is not None and saved[0] == generation:
@@ -4825,7 +4564,7 @@ def _seed_from_snapshot(app: FastAPI) -> dict[str, Any]:
     if fresh:
         wall = snapshot.get("poster_wall")
         if isinstance(wall, list):
-            generation_fn = getattr(db, "ms_items_generation", None)
+            generation_fn = getattr(db, "ms_structure_generation", None)
             generation = int(generation_fn()) \
                 if callable(generation_fn) else 0
             try:
@@ -4839,16 +4578,14 @@ def _seed_from_snapshot(app: FastAPI) -> dict[str, Any]:
             entries = [
                 (_decode_cache_key(entry["key"]), entry["value"])
                 for entry in (snapshot.get("web_list") or [])]
-            generation_fn = getattr(db, "ms_items_generation", None)
-            generation = int(generation_fn()) \
-                if callable(generation_fn) else 0
+            generation = media_web._list_generation(db)
             report["web_seeded"] = media_web.import_list_cache(
                 entries, generation)
         except Exception:
             logger.debug("网页列表快照回填失败", exc_info=True)
         # 指纹一致且种子已回填：视为已保存状态（记本进程代际，
         # 节流重存据此判断；无写入的纯重启不重复落盘）
-        generation_fn = getattr(db, "ms_items_generation", None)
+        generation_fn = getattr(db, "ms_structure_generation", None)
         state._warm_snapshot_saved = (
             int(generation_fn()) if callable(generation_fn) else 0,
             fingerprint)
@@ -4997,12 +4734,6 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     cipher = _build_cipher(data_path)
     settings = _build_settings(db, cipher)
     apply_log_level(sget(settings, "log_level", "INFO"))
-    try:
-        _interrupted = mark_interrupted_sync_runs(db)
-        if _interrupted:
-            logger.warning("启动标记 %s 条卡死 sync_runs 为 interrupted", _interrupted)
-    except Exception:
-        logger.exception("启动标记卡死 sync_runs 失败")
 
     session_secret = sget_secret(settings, "session_secret") or sget(settings, "session_secret", "")
     if not session_secret:
@@ -5023,10 +4754,17 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         install_log_redaction()  # 幂等：补上 uvicorn 启动后新建的 handler
+        # 同步阻塞调用线程池限流（B 组）：to_thread 默认执行器与
+        # anyio 同步端点池各设上限，防扎堆同步调用打爆 0.4 核；
+        # 8140 Emby 应用同事件循环，一并覆盖。
+        try:
+            from .perf import install_threadpool_limits
+
+            install_threadpool_limits()
+        except Exception:
+            logger.exception("线程池限流设置失败（继续启动）")
         task: asyncio.Task | None = None
-        sync_stop = threading.Event()
         rapid_stop = threading.Event()
-        app.state.sync_stop_event = sync_stop
         app.state.rapid_stop_event = rapid_stop
         app.state.startup_delay = delay
         app.state.background_started = False
@@ -5036,13 +4774,6 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
             if start_watcher:
                 task = asyncio.create_task(_watcher_loop(app))
                 logger.info("后台轮询已启动，间隔 %s 秒", _poll_interval(settings))
-                if SYNC_READY:
-                    threading.Thread(
-                        target=sync_scheduler_loop, args=(db, sync_stop),
-                        kwargs={"license_manager": license_manager},
-                        name="sync-scheduler", daemon=True,
-                    ).start()
-                    logger.info("STRM 同步调度线程已启动")
                 threading.Thread(
                     target=_rapid_scheduler_loop, args=(app, rapid_stop),
                     name="rapid-scheduler", daemon=True,
@@ -5334,7 +5065,6 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
                     mp_runtime.stop()
                 except Exception:
                     logger.exception("MP 调度停止失败")
-        sync_stop.set()
         rapid_stop.set()
         if task is not None:
             task.cancel()
@@ -5478,8 +5208,8 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
 
     app.add_middleware(SecurityHeadersMiddleware)
     # gzip 压缩（HTML/JSON/静态资源；登录页同样受益）。
-    # 最后添加即最外层，压缩全部响应；小于 500 字节不压缩。
-    app.add_middleware(GZipMiddleware, minimum_size=500)
+    # 最后添加即最外层；level 6、小于 1000 字节不压缩（小响应压缩收益低）。
+    app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
     app.include_router(router)
     from .global_logs import router as _global_logs_router
 
@@ -5499,19 +5229,17 @@ def create_app(data_dir: str | Path = "./data", start_watcher: bool = True,
     if tesee_web is not None:
         app.include_router(tesee_web.router)
         app.include_router(tesee_web.oauth_router)
-    # 播放（/playback）+ 账号中心（/accounts）+ 全局状态（/api/status）
+    # 播放（/playback）+ 全局状态（/api/status）
     try:
-        from .accounts import router as _accounts_router
         from .playback.web import router as _playback_router
         from .status import router as _status_router
         from .system_status import router as _system_status_router
 
         app.include_router(_playback_router)
-        app.include_router(_accounts_router)
         app.include_router(_status_router)
         app.include_router(_system_status_router)
     except Exception:
-        logger.exception("播放/账号/状态路由加载失败")
+        logger.exception("播放/状态路由加载失败")
     # 媒体服务端 Web API（/media/api/*、/media/stream/*；页面路由在主 router）
     try:
         from .mediaserver.panel import router as _ms_panel_router

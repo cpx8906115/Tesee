@@ -21,6 +21,8 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .db import SLOW_REQUESTS_SCHEMA as _SCHEMA
+
 logger = logging.getLogger("mymedia.perf")
 
 SLOW_THRESHOLD_MS = 2000.0
@@ -29,18 +31,6 @@ SLOW_THRESHOLD_MS = 2000.0
 IMAGE_SLOW_THRESHOLD_MS = 5000.0
 WINDOW_SEC = 3600.0
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slow_requests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    method TEXT,
-    path TEXT,
-    duration_ms REAL,
-    status_code INTEGER,
-    created TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_slow_requests_created ON slow_requests(created);
-CREATE INDEX IF NOT EXISTS idx_slow_requests_path ON slow_requests(path);
-"""
 
 
 def ensure_perf_tables(db: Any) -> None:
@@ -94,6 +84,38 @@ class RequestMetrics:
             self._samples.clear()
 
 
+_ID_SEGMENT_RE = None
+
+
+def normalize_perf_path(path: str) -> str:
+    """慢请求路径归一化：数字/UUID/长 hex 段折叠为 {id}，防 Top10 被 id 打散。"""
+    global _ID_SEGMENT_RE
+    if _ID_SEGMENT_RE is None:
+        import re
+
+        _ID_SEGMENT_RE = re.compile(
+            r"^(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[0-9a-fA-F]{24,})$")
+    parts = []
+    for segment in str(path or "").split("/"):
+        parts.append("{id}" if _ID_SEGMENT_RE.match(segment) else segment)
+    return "/".join(parts) or "/"
+
+
+SLOW_RETENTION_DAYS = 90
+
+
+def prune_slow_requests(db: Any, *, days: int = SLOW_RETENTION_DAYS,
+                        now: datetime | None = None) -> int:
+    """删保留期（默认 90 天）之前的 slow_requests，返回删除行数。"""
+    try:
+        cutoff = _iso((now or _utc_now()) - timedelta(days=int(days)))
+        return int(db.execute(
+            "DELETE FROM slow_requests WHERE created<?", (cutoff,)) or 0)
+    except Exception:
+        logger.exception("slow_requests 保留期清理失败")
+        return 0
+
+
 def record_slow_request(db: Any, method: str, path: str,
                         duration_ms: float, status_code: int) -> None:
     """落一条慢请求记录（失败只记日志，不影响响应）。"""
@@ -101,7 +123,7 @@ def record_slow_request(db: Any, method: str, path: str,
         db.execute(
             "INSERT INTO slow_requests (method, path, duration_ms, status_code, created) "
             "VALUES (?, ?, ?, ?, ?)",
-            (str(method or "")[:16], str(path or "")[:512],
+            (str(method or "")[:16], normalize_perf_path(path)[:512],
              round(float(duration_ms), 1), int(status_code or 0), _iso(_utc_now())),
         )
     except Exception:
@@ -158,6 +180,80 @@ def perf_summary(db: Any, metrics: RequestMetrics | None = None) -> dict[str, An
     }
 
 
+# ---------------------------------------------------------------------------
+# 前台活跃信号（B 组回填让行）：PerfMiddleware 在主应用（8120）与
+# Emby 应用（8140，同进程同事件循环）共用，故进程级计数即可覆盖
+# 浏览与播放进度上报。后台回填据此降速，避免与前台抢 0.4 核 CPU。
+# ---------------------------------------------------------------------------
+
+_activity_lock = threading.Lock()
+_activity_inflight = 0
+_activity_last_at = 0.0
+
+
+def note_request_start() -> None:
+    global _activity_inflight, _activity_last_at
+    with _activity_lock:
+        _activity_inflight += 1
+        _activity_last_at = time.monotonic()
+
+
+def note_request_end() -> None:
+    global _activity_inflight, _activity_last_at
+    with _activity_lock:
+        _activity_inflight = max(0, _activity_inflight - 1)
+        _activity_last_at = time.monotonic()
+
+
+def foreground_active(window_sec: float = 3.0, *,
+                      now: float | None = None) -> bool:
+    """有请求在途，或最近 window_sec 内有请求完成/开始 → 前台活跃。"""
+    ts = time.monotonic() if now is None else float(now)
+    with _activity_lock:
+        return _activity_inflight > 0 or \
+            (ts - _activity_last_at) < float(window_sec)
+
+
+def reset_foreground_activity() -> None:
+    """清活跃信号（测试用）。"""
+    global _activity_inflight, _activity_last_at
+    with _activity_lock:
+        _activity_inflight = 0
+        _activity_last_at = 0.0
+
+
+#: 同步阻塞调用线程池上限（B 组）：asyncio.to_thread 默认执行器
+#: 与 anyio 同步端点池默认各 32/40 线程，0.4 核容器下扎堆同步
+#: 调用只会互相饿死并放大 DB 锁竞争。8 足够覆盖并发页面组装，
+#: 超出部分在队列等待（背压）而非新开线程打爆。
+THREADPOOL_MAX_WORKERS = 8
+
+
+def install_threadpool_limits(
+        max_workers: int = THREADPOOL_MAX_WORKERS) -> int:
+    """给当前事件循环的默认执行器与 anyio 线程池设上限。
+
+    在 lifespan 启动时调用一次（8140 Emby 应用与主应用同循环，
+    一并覆盖）。返回实际设置的上限；无运行中循环时抛 RuntimeError
+    由调用方决定是否忽略。
+    """
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = max(1, int(max_workers))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="tesee-io"))
+    try:
+        import anyio
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = \
+            workers
+    except Exception:
+        logger.debug("anyio 线程池限流设置失败（忽略）", exc_info=True)
+    return workers
+
+
 class PerfMiddleware:
     """纯 ASGI 耗时中间件：计数全部请求，超阈值落 slow_requests。
 
@@ -176,6 +272,7 @@ class PerfMiddleware:
         started = time.monotonic()
         status_code = 0
         finished = False
+        note_request_start()
 
         def _settle() -> None:
             nonlocal finished
@@ -227,3 +324,4 @@ class PerfMiddleware:
             await self.app(scope, receive, send_with_timing)
         finally:
             _settle()
+            note_request_end()

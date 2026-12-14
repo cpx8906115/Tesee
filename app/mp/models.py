@@ -1,7 +1,8 @@
 """MP 子包数据表：缺集扫描缓存 / 字幕缺失与记录 / 下载归档日志 / 助手对话。
 
-表名统一 ``mp_*`` 前缀。建表 SQL 同时写入 ``app/db.py`` 的 _SCHEMA（主应用
-启动即建表），本模块的 :func:`ensure_tables` 幂等兜底，独立使用时也能建表。
+表名统一 ``mp_*`` 前缀。建表 SQL 单一事实来源在 ``app/db.py`` 的
+MP_SCHEMA（主应用 _SCHEMA 引用同一常量），本模块的
+:func:`ensure_tables` 幂等兜底，独立使用时也能建表。
 """
 
 from __future__ import annotations
@@ -9,93 +10,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..db import now_iso
+from ..db import MP_SCHEMA as SCHEMA, now_iso
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS mp_library_scan (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    scanned_at TEXT NOT NULL DEFAULT '',
-    series_count INTEGER NOT NULL DEFAULT 0,
-    missing_series_count INTEGER NOT NULL DEFAULT 0,
-    missing_episodes_count INTEGER NOT NULL DEFAULT 0,
-    report_json TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'done',
-    error TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_subtitle_missing (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id TEXT NOT NULL UNIQUE,
-    item_type TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    series_title TEXT NOT NULL DEFAULT '',
-    season INTEGER,
-    episode INTEGER,
-    tmdb_id TEXT NOT NULL DEFAULT '',
-    media_path TEXT NOT NULL DEFAULT '',
-    missing_langs TEXT NOT NULL DEFAULT '',
-    present_langs TEXT NOT NULL DEFAULT '',
-    has_sidecar INTEGER NOT NULL DEFAULT 0,
-    scanned_at TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_subtitle_records (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    item_id TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    season INTEGER,
-    episode INTEGER,
-    language TEXT NOT NULL DEFAULT '',
-    provider TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    saved_path TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_download_archive_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    hash TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT '',
-    content_path TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    detail TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_chat_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    role TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL DEFAULT '',
-    tool_name TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_pending_actions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tool TEXT NOT NULL DEFAULT '',
-    args_json TEXT NOT NULL DEFAULT '{}',
-    summary TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending',
-    result TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT '',
-    decided_at TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS mp_discover_cache (
-    cache_key TEXT PRIMARY KEY,
-    source TEXT NOT NULL DEFAULT '',
-    media_type TEXT NOT NULL DEFAULT '',
-    board TEXT NOT NULL DEFAULT '',
-    payload_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'empty',
-    error TEXT NOT NULL DEFAULT '',
-    fetched_at TEXT NOT NULL DEFAULT '',
-    attempted_at TEXT NOT NULL DEFAULT '',
-    expires_at TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_mp_library_scan_at ON mp_library_scan(scanned_at);
-CREATE INDEX IF NOT EXISTS idx_mp_subtitle_records_created ON mp_subtitle_records(created);
-CREATE INDEX IF NOT EXISTS idx_mp_chat_created ON mp_chat_history(created);
-CREATE INDEX IF NOT EXISTS idx_mp_pending_status ON mp_pending_actions(status);
-"""
 
 
 def ensure_tables(db: Any) -> None:

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextvars
+import threading
 import json
 import re
 import secrets
@@ -66,6 +67,7 @@ AUDIT_EXEMPT_KEYS = frozenset({
     "last_backup_at",
     "backup_failure_alert_date",
     "checkin_brief_sent_date",
+    "daily_briefing_sent_date",
     "mp_subtitle_last_auto_date",
     # 登录态探活/刷新状态
     "p115_check_at",
@@ -99,12 +101,11 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "radar_poll_interval_sec": "1200",
     "tesee_scheduler_enabled": "1",
     "checkin_enabled": "1",
+    "auto_transfer": "1",
     "p115_checkin_enabled": "1",
-    # 每日签到时间（HH:MM，本地时间；checkin_hour/minute 为历史兼容键，
-    # 保存/导入时与 checkin_time 同步，调度以 effective_checkin_hhmm 为准）
+    # 每日签到时间（HH:MM，本地时间；canonical 键 checkin_time，
+    # 历史键 checkin_hour/minute 仅读时回落、不再写入/导出）
     "checkin_time": "06:13",
-    "checkin_hour": "6",
-    "checkin_minute": "13",
     # 网盘目标目录
     "guangya_target_dir": "来自：分享",
     "guangya_offline_dir": "来自：离线",
@@ -165,7 +166,6 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "re0_session": "",
     "re0_bound_user": "",
     # 网盘登录态（p115_cookie 与秒传模块共用同一会话）
-    "guangya_token": "",
     "guangya_refresh_token": "",
     "p115_cookie": "",
     "p123_token": "",
@@ -225,6 +225,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "qb_archive_enabled": "0",
     "qb_archive_task_id": "0",
     "qb_poll_interval_sec": "60",
+    "qb_archive_retry_max": "5",
     # PT 站点（NexusPHP）：站点 Cookie 经 secret 机制加密存储
     # （键 pt_site_cookie_{id}，不在默认值表内）；保存路径为 qB 侧路径。
     "pt_enabled": "1",
@@ -235,6 +236,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "pt_request_interval_sec": "1",
     # PT 每日签到时间（HH:MM 明确时刻，本地时间；签到页与 PT 设置共用此键）
     "pt_checkin_time": "07:30",
+    "pt_checkin_enabled": "1",
     "pt_savepath_tv": "/downloads/tv",
     "pt_savepath_movie": "/downloads/movies",
     # ---- 授权（app.license）----
@@ -253,6 +255,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     # 端口在运行时启动时绑定，变更后重启 Tesee 生效。
     # media_server_id 为服务器标识（非敏感，键名不命中敏感词表）。
     "media_server_enabled": "1",
+    "media_download_images": "1",
     "media_server_port": "8140",
     "media_server_name": "Tesee",
     "media_server_id": "",
@@ -466,27 +469,36 @@ class SettingsStore:
 
     # 读缓存 TTL（秒）：设置页一次组装要读上百个键，逐键查库在
     # 生产库上可达秒级；批量加载一次 + 本实例写入即时更新缓存。
-    _CACHE_TTL_SEC = 3.0
+    _CACHE_TTL_SEC = 45.0
 
     def __init__(self, db: Database, cipher: CredentialCipher | None = None) -> None:
         self.db = db
         self.cipher = cipher
         self._cache: dict[str, str] | None = None
         self._cache_ts = 0.0
+        self._cache_lock = threading.Lock()
+        self._decrypt_cache: dict[str, str] = {}
         self._ensure_session_secret()
 
     # -- 内部 ----------------------------------------------------------
     def _load_cache(self) -> dict[str, str]:
+        # TTL 45s + 单飞：并发过期只查一次全表；本实例写入即时
+        # 更新缓存（_store/delete），外部直写至多延迟一个 TTL。
         now = time.monotonic()
         if self._cache is not None and now - self._cache_ts < self._CACHE_TTL_SEC:
             return self._cache
-        rows = self.db.query_all("SELECT key, value FROM settings")
-        self._cache = {
-            str(r["key"]): ("" if r["value"] is None else str(r["value"]))
-            for r in rows
-        }
-        self._cache_ts = now
-        return self._cache
+        with self._cache_lock:
+            now = time.monotonic()
+            if self._cache is not None and \
+                    now - self._cache_ts < self._CACHE_TTL_SEC:
+                return self._cache
+            rows = self.db.query_all("SELECT key, value FROM settings")
+            self._cache = {
+                str(r["key"]): ("" if r["value"] is None else str(r["value"]))
+                for r in rows
+            }
+            self._cache_ts = now
+            return self._cache
 
 
     def _raw(self, key: str) -> str | None:
@@ -498,8 +510,17 @@ class SettingsStore:
         return cache.get(key)
 
     def _decrypt(self, raw: str) -> str:
+        # 解密缓存：同一密文重复读（设置页上百键/调度轮询）不再
+        # 反复 Fernet 解密；写入时清缓存防旧值。
+        cached = self._decrypt_cache.get(raw)
+        if cached is not None:
+            return cached
         if self.cipher is not None:
-            return self.cipher.try_decrypt_value(raw)
+            plain = self.cipher.try_decrypt_value(raw)
+            if len(self._decrypt_cache) > 512:
+                self._decrypt_cache.clear()
+            self._decrypt_cache[raw] = plain
+            return plain
         # 无 cipher 时无法解密：密文按未配置处理，绝不外泄密文。
         if CredentialCipher.is_encrypted(raw):
             return ""
@@ -514,6 +535,7 @@ class SettingsStore:
         if self._cache is not None:
             self._cache[key] = text
             self._cache_ts = time.monotonic()
+        self._decrypt_cache.clear()
 
     def _ensure_session_secret(self) -> None:
         """首次启动自动生成 session_secret 并落库；已存在则不动。"""
@@ -587,6 +609,7 @@ class SettingsStore:
         if self._cache is not None:
             self._cache.pop(key, None)
             self._cache_ts = time.monotonic()
+        self._decrypt_cache.clear()
         self._audit(key, old, "")
 
     def is_set(self, key: str) -> bool:

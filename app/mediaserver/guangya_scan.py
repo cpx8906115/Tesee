@@ -26,6 +26,10 @@
 - 失败语义：任一目录列举失败（限流/超时/鉴权）抛 GuangyaScanError，
   调用方中止本轮扫描且不删除存量条目；成功列表下「文件消失」由
   db.ms_mark_missing_items 两轮缺失才删，双重防误删。
+- 局部列举：``subtree`` 限定根内子树（目录递归 / 单文件只列
+  父目录一层并过滤），子树目录已消失返回空清单（删除判定由
+  调用方限定子树、两轮缺失才删）；``pause_checkpoint`` 逐目录
+  暂停等待。
 - STRM 源：新/变化的 .strm 经 direct_url 下载文本（download_text）；
   未变化的复用存量 source_path（scanner 侧判定），避免全量下载。
 """
@@ -335,6 +339,7 @@ class ApiListing:
     media_files: list[str]
     subtitles: dict[str, list[str]]
     file_meta: dict[str, dict]  # path -> {file_id, size, mtime}
+    meta_files: dict[str, list[str]] = field(default_factory=dict)
     dir_count: int = 0
     request_count: int = 0
     cache_hits: int = 0  # 快照复用的目录数
@@ -553,7 +558,8 @@ async def list_guangya_library(
     settings: Any = None, api_base: str | None = None,
     snapshot_store: GuangyaSnapshotStore | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-    now: float | None = None,
+    now: float | None = None, subtree: str | None = None,
+    pause_checkpoint: Callable[[], Any] | None = None,
 ) -> ApiListing:
     """递归列光鸭库：产出逻辑路径媒体清单 + file_id/大小/修改时间。
 
@@ -570,7 +576,13 @@ async def list_guangya_library(
     回调一次（供扫描状态展示）。
     """
     lib_root = "/" + str(library.get("path") or "").strip().strip("/")
-    rel_root = cloud_rel_path(lib_root, mount_prefix)
+    subtree_norm = ("/" + str(subtree).strip().strip("/")
+                    if str(subtree or "").strip().strip("/") else "")
+    subtree_is_file = bool(subtree_norm) and \
+        Path(subtree_norm).suffix.lower() in VIDEO_EXTS
+    start_root = (str(Path(subtree_norm).parent) if subtree_is_file
+                  else subtree_norm or lib_root)
+    rel_root = cloud_rel_path(start_root, mount_prefix)
     base = (guangya_api_base(mount_prefix, settings)
             if api_base is None else str(api_base or "").strip().strip("/"))
     stats = _ListStats()
@@ -604,7 +616,17 @@ async def list_guangya_library(
                     await _resolve_dir_id_utime(
                         client, rel_root, api_base=base, store=store,
                         stats=stats, now=now)
-            except GuangyaScanError:
+            except GuangyaScanError as exc:
+                if subtree_norm and "目录不存在" in str(exc):
+                    # 局部扫描的子树已消失：空清单（两轮缺失才删，
+                    # 作用域限子树）；全量扫描根消失仍抛错保护。
+                    return ApiListing(
+                        media_files=[], subtitles={}, file_meta={},
+                        meta_files={}, dir_count=0,
+                        request_count=stats.requests,
+                        cache_hits=stats.cache_hits,
+                        _client=client, _snapshot_store=store,
+                        _dir_id_by_path={})
                 raise
             except Exception as exc:
                 raise GuangyaScanError(f"光鸭库根定位失败：{exc}") from exc
@@ -617,13 +639,16 @@ async def list_guangya_library(
 
         media_files: list[str] = []
         subtitles: dict[str, list[str]] = {}
+        meta_files: dict[str, list[str]] = {}
         file_meta: dict[str, dict] = {}
         seen_logical: set[str] = set()
-        dir_id_by_path: dict[str, str] = {lib_root: root_id}
+        dir_id_by_path: dict[str, str] = {start_root: root_id}
         # (dir_id, dir_utime, logical_dir, 预列条目或 None, dir_sig)
         stack: list[tuple[str, float, str, list[FileEntry] | None, str]] = [
-            (root_id, root_utime, lib_root, root_entries, root_sig)]
+            (root_id, root_utime, start_root, root_entries, root_sig)]
         while stack:
+            if pause_checkpoint is not None:
+                await pause_checkpoint()
             dir_id, dir_utime, logical_dir, entries, dir_sig = stack.pop()
             if entries is None:
                 entries = await _list_dir_cached(
@@ -668,10 +693,9 @@ async def list_guangya_library(
                         "mtime": float(getattr(entry, "modified", 0.0) or 0.0),
                     }
                     if ext != ".strm":
-                        rel = logical[len(lib_root) + 1:] \
-                            if logical.startswith(lib_root + "/") else name
-                        api_rel = "/".join(
-                            part for part in (base, rel_root, rel) if part)
+                        api_rel = "/".join(part for part in (
+                            base, cloud_rel_path(logical, mount_prefix))
+                            if part)
                         meta["source"] = f"/CloudNAS/光鸭云盘/{api_rel}"
                     file_meta[logical_file] = meta
                 elif ext in SUBTITLE_EXTS:
@@ -681,19 +705,32 @@ async def list_guangya_library(
                         "size": int(entry.size or 0),
                         "mtime": float(getattr(entry, "modified", 0.0) or 0.0),
                     }
-            # 逆序入栈保持与排序一致的深度优先处理顺序
-            stack.extend(reversed(subdirs))
+                elif ext == ".nfo" or ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    # NFO/本地图片列举放行（仅登记，不下载内容，防风控）
+                    meta_files.setdefault(logical_dir, []).append(logical)
+            # 逆序入栈保持与排序一致的深度优先处理顺序；
+            # 单文件子树只列父目录一层，不 descend 兄弟目录
+            if not subtree_is_file:
+                stack.extend(reversed(subdirs))
     finally:
         if store is not None:
             store.save()
+    if subtree_is_file:
+        stem = subtree_norm[:-len(Path(subtree_norm).suffix)]
+        media_files = [f for f in media_files
+                       if f in (subtree_norm, stem + ".strm")]
+        keep = set(media_files) | {
+            p for v in subtitles.values() for p in v}
+        file_meta = {k: v for k, v in file_meta.items() if k in keep}
     media_files.sort()
     logger.info(
         "光鸭 API 列表完成：%s 目录 %d（快照命中 %d），媒体 %d，请求 %d",
-        lib_root, stats.dirs_done, stats.cache_hits,
+        start_root, stats.dirs_done, stats.cache_hits,
         len(media_files), stats.requests)
     return ApiListing(
         media_files=media_files, subtitles=subtitles,
-        file_meta=file_meta, dir_count=stats.dirs_done,
+        file_meta=file_meta, meta_files=meta_files,
+        dir_count=stats.dirs_done,
         request_count=stats.requests, cache_hits=stats.cache_hits,
         _client=client, _snapshot_store=store,
         _dir_id_by_path=dir_id_by_path)

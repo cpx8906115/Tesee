@@ -24,7 +24,12 @@ TYPE_MAP = {
     "season": "Season",
     "episode": "Episode",
     "person": "Person",
+    "folder": "Folder",
+    "video": "Video",
+    "boxset": "BoxSet",
 }
+#: 可播放条目类型（MediaSources/MediaStreams/VideoType 输出面）。
+PLAYABLE_TYPES = ("movie", "episode", "video")
 LIBRARY_ID_PREFIX = "lib-"
 
 # -- DTO 组装缓存（列表热路径提速） --------------------------------------
@@ -79,32 +84,6 @@ def _cache_put(cache: OrderedDict, key: Any, value: Any, maxsize: int) -> None:
 def _stat(name: str) -> None:
     with _cache_lock:
         _cache_stats[name] = _cache_stats.get(name, 0) + 1
-
-
-def clear_dto_caches() -> None:
-    """清空全部 DTO 组装缓存（测试/运维用）。"""
-    with _cache_lock:
-        for cache in (_static_dto_cache, _person_static_dto_cache,
-                      _item_json_cache, _person_json_cache,
-                      _people_dto_cache, _combined_streams_cache):
-            cache.clear()
-        for name in _cache_stats:
-            _cache_stats[name] = 0
-
-
-def dto_cache_stats() -> dict:
-    """缓存命中统计与当前占用（测试/运维用）。"""
-    with _cache_lock:
-        stats = dict(_cache_stats)
-        stats.update({
-            "static_size": len(_static_dto_cache),
-            "person_static_size": len(_person_static_dto_cache),
-            "json_size": len(_item_json_cache),
-            "person_json_size": len(_person_json_cache),
-            "people_size": len(_people_dto_cache),
-            "streams_size": len(_combined_streams_cache),
-        })
-        return stats
 
 
 def library_view_id(library_id: int) -> str:
@@ -169,6 +148,12 @@ def _parse_genres_cached(raw: str) -> tuple[str, ...]:
     return ()
 
 
+def parse_json_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(v) for v in raw if str(v).strip()]
+    return list(_parse_genres_cached(str(raw or "[]")))
+
+
 def user_data(item: dict, playstate: dict | None = None) -> dict:
     """UserData：优先用查询附带的 ps_* 字段，其次用显式 playstate。"""
     if playstate is None and "ps_position_ticks" in item:
@@ -226,9 +211,13 @@ _ITEM_FP_FIELDS = (
     "path", "child_count", "recursive_item_count", "parent_id",
     "library_id", "year", "added_at", "tmdb_id", "community_rating",
     "official_rating", "poster_path", "updated_at", "backdrop_path",
+    "logo_path", "thumb_path",
     "season_no", "series_id", "series_name", "episode_no", "season_name",
     "series_poster_path", "series_updated_at", "series_backdrop_path",
-    "source_path", "file_size",
+    "source_path", "file_size", "keywords_json", "custom_tags_json",
+    "collection_tmdb_id", "collection_name", "vote_count",
+    "person_birthday", "person_deathday", "person_place_of_birth",
+    "person_department", "member_count", "item_count",
 )
 
 
@@ -577,7 +566,7 @@ def _static_cache_key(
     if item_id <= 0:
         return None
     is_person = item_type == "person"
-    playable = item_type in ("movie", "episode")
+    playable = item_type in PLAYABLE_TYPES
     sources_eff = bool(include_media_sources and playable)
     streams_eff = bool(
         not sources_eff and include_media_streams and playable)
@@ -630,8 +619,8 @@ def _build_static_dto(
         "Overview": str(item.get("overview") or ""),
         "RunTimeTicks": int(item.get("runtime_ticks") or 0),
         "Path": str(item.get("path") or ""),
-        "IsFolder": item_type in ("series", "season"),
-        "MediaType": "" if is_person else "Video",
+        "IsFolder": item_type in ("series", "season", "folder", "boxset"),
+        "MediaType": "" if is_person or item_type in ("folder", "boxset") else "Video",
         "LocationType": "FileSystem",
         "ChildCount": int(item.get("child_count") or 0),
         "RecursiveItemCount": int(item.get("recursive_item_count") or 0),
@@ -658,12 +647,47 @@ def _build_static_dto(
         dto["CommunityRating"] = float(item["community_rating"])
     if item.get("official_rating"):
         dto["OfficialRating"] = str(item["official_rating"])
+    # 第 4 批：标签（自定义+关键词）/票数/合集/人物资料
+    tags = parse_json_list(item.get("custom_tags_json"))
+    for keyword in parse_json_list(item.get("keywords_json")):
+        if keyword not in tags:
+            tags.append(keyword)
+    if tags:
+        dto["Tags"] = tags
+        dto["TagItems"] = [{"Name": t, "Id": t} for t in tags]
+    if item.get("vote_count") is not None:
+        dto["VoteCount"] = int(item["vote_count"])
+    if item_type == "boxset":
+        dto["ChildCount"] = int(
+            item.get("member_count") or item.get("child_count") or 0)
+        dto["RecursiveItemCount"] = int(
+            item.get("item_count")
+            or item.get("recursive_item_count") or 0)
+    if is_person:
+        if item.get("person_birthday"):
+            dto["BirthDate"] = (
+                f"{item['person_birthday']}T00:00:00.0000000Z")
+            dto["PremiereDate"] = dto["BirthDate"]
+        if item.get("person_deathday"):
+            dto["DeathDate"] = (
+                f"{item['person_deathday']}T00:00:00.0000000Z")
+            dto["EndDate"] = dto["DeathDate"]
+        if item.get("person_place_of_birth"):
+            dto["PlaceOfBirth"] = str(item["person_place_of_birth"])
+        if item.get("person_department"):
+            dto["Department"] = str(item["person_department"])
+    image_tags: dict[str, str] = {}
     poster = str(item.get("poster_path") or "")
     if poster:
         tag = image_tag(poster, item.get("updated_at"))
-        dto["ImageTags"] = {"Primary": tag}
+        image_tags["Primary"] = tag
         if is_person:
             dto["PrimaryImageTag"] = tag
+    for kind, field_name in (("Logo", "logo_path"), ("Thumb", "thumb_path")):
+        rel = str(item.get(field_name) or "")
+        if rel:
+            image_tags[kind] = image_tag(rel, item.get("updated_at"))
+    dto["ImageTags"] = image_tags
     backdrop = str(item.get("backdrop_path") or "")
     if backdrop:
         dto["BackdropImageTags"] = [image_tag(backdrop, item.get("updated_at"))]
@@ -697,10 +721,10 @@ def _build_static_dto(
             dto["ParentBackdropImageTags"] = [image_tag(
                 str(item["series_backdrop_path"]),
                 item.get("series_updated_at"))]
-    if item_type in ("movie", "episode"):
+    if item_type in PLAYABLE_TYPES:
         dto["VideoType"] = "VideoFile"
         dto["CanDownload"] = True
-    if include_media_sources and item_type in ("movie", "episode"):
+    if include_media_sources and item_type in PLAYABLE_TYPES:
         if versions and len(versions) > 1:
             sources = [
                 media_source(
@@ -715,7 +739,7 @@ def _build_static_dto(
             source = media_source(item, token, subtitles, media_info)
             dto["MediaSources"] = [source]
             dto["MediaStreams"] = source["MediaStreams"]
-    elif include_media_streams and item_type in ("movie", "episode"):
+    elif include_media_streams and item_type in PLAYABLE_TYPES:
         dto["MediaStreams"] = media_streams_for(
             item, subtitles, media_info, token)
     return dto
@@ -860,7 +884,8 @@ def library_dto(library: dict, server_id: str, child_count: int = 0,
     带 Primary/Backdrop，播放器据此取 /Items/{lib}/Images/Primary。
     """
     lib_type = str(library.get("lib_type") or "mixed").lower()
-    collection_type = lib_type if lib_type in ("movies", "tvshows") else ""
+    collection_type = lib_type if lib_type in (
+        "movies", "tvshows", "homevideos") else ""
     return {
         "Id": library_view_id(int(library.get("id") or 0)),
         "Name": str(library.get("name") or ""),

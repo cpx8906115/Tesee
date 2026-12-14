@@ -8,17 +8,20 @@ pt_site_clients（{site_id: client} 工厂或 dict）/ mp_qb（qB）/ pt_tmdb。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
 from fastapi import APIRouter, Form, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 
 from ..config import format_pt_checkin_hhmm, parse_hhmm
 from ..mp.common import sget, sget_bool, sget_int, sset, truthy
 from ..mp.qbittorrent import QBittorrentClient
 from . import models
-from .engine import PtCheckinEngine, PtSubsEngine, push_manual_download
+from .engine import (PtCheckinEngine, PtSubsEngine,
+                     iter_completed_site_searches, push_manual_download,
+                     sort_search_results)
 from .nexus import NexusPHPClient, PTError, normalize_base_url
 from ..settings_util import format_size
 from ..web_util import redirect_to as _redirect, render_page as _render
@@ -267,10 +270,7 @@ async def pt_checkin_run_all(request: Request):
 # 站点搜索
 # ---------------------------------------------------------------------------
 
-@router.get("/pt/search")
-async def pt_search_page(request: Request):
-    settings = _settings(request)
-    sites = models.list_sites(_db(request), settings, enabled_only=True)
+def _search_params(request: Request) -> tuple[str, str, int]:
     keyword = str(request.query_params.get("q") or "").strip()
     media_type = str(request.query_params.get("media_type") or "tv")
     if media_type not in ("movie", "tv"):
@@ -279,43 +279,102 @@ async def pt_search_page(request: Request):
         site_id = int(request.query_params.get("site_id") or 0)
     except ValueError:
         site_id = 0
+    return keyword, media_type, site_id
+
+
+def _search_targets(request: Request, site_id: int) -> tuple[list[dict], list[dict]]:
+    sites = models.list_sites(_db(request), _settings(request), enabled_only=True)
+    return sites, [s for s in sites if not site_id or int(s["id"]) == site_id]
+
+
+def _enrich_results(request: Request, site: dict, found: list) -> list[dict]:
+    """单站结果补齐展示字段 + 已下载标记（批量查，防 N+1）。"""
+    torrents = [dict(t) for t in (found or [])]
+    downloads_map = models.get_downloads_map(
+        _db(request), [(int(site["id"]), str(t["id"])) for t in torrents])
+    for torrent in torrents:
+        torrent["site_id"] = int(site["id"])
+        torrent["site_name"] = site["name"]
+        torrent["size_text"] = torrent.get("size_text") or _human_bytes(
+            int(torrent.get("size_bytes") or 0))
+        existing = downloads_map.get((int(site["id"]), str(torrent["id"])))
+        torrent["downloaded"] = bool(existing and existing.get("status") == "pushed")
+    return torrents
+
+
+@router.get("/pt/search")
+async def pt_search_page(request: Request):
+    """搜索页秒回外壳；结果经 /pt/search/stream 逐站渐进返回。
+
+    ?sync=1 为无 JS 回退：服务端等全部站返回后整页渲染（旧行为）。
+    """
+    keyword, media_type, site_id = _search_params(request)
+    sites, targets = _search_targets(request, site_id)
     results: list[dict] = []
     errors: list[str] = []
-    if keyword:
-        targets = [s for s in sites if not site_id or int(s["id"]) == site_id]
-        if not targets:
-            errors.append("没有可用的 PT 站点，请先在站点设置添加并启用")
-        async def _search_one(site: dict) -> tuple[dict, list, str]:
-            cat = str(site.get("cat_movie") if media_type == "movie" else site.get("cat_tv") or "")
-            try:
-                found = await asyncio.wait_for(
-                    _site_client(request, site).search(keyword, cat=cat),
-                    timeout=6.0)
-                return site, list(found or []), ""
-            except Exception as exc:
-                return site, [], f"{site['name']}：{str(exc)[:160]}"
-
-        # 三站并行搜索：单站超时/失败只记该站错误，不影响其余站点
-        for site, found, error in await asyncio.gather(
-                *(_search_one(site) for site in targets)):
+    streaming = bool(keyword) and request.query_params.get("sync") != "1"
+    if keyword and not targets:
+        errors.append("没有可用的 PT 站点，请先在站点设置添加并启用")
+        streaming = False
+    if keyword and targets and not streaming:
+        async for site, found, error in iter_completed_site_searches(
+                targets, lambda s: _search_one_site(request, s, keyword, media_type)):
             if error:
-                errors.append(error)
+                errors.append(f"{site['name']}：{error}")
                 continue
-            for torrent in found:
-                torrent = dict(torrent)
-                torrent["site_id"] = int(site["id"])
-                torrent["site_name"] = site["name"]
-                torrent["size_text"] = torrent.get("size_text") or _human_bytes(
-                    int(torrent.get("size_bytes") or 0))
-                existing = models.get_download(_db(request), int(site["id"]), str(torrent["id"]))
-                torrent["downloaded"] = bool(existing and existing.get("status") == "pushed")
-                results.append(torrent)
-        results.sort(key=lambda t: (not t.get("free"), -int(t.get("seeders") or 0)))
+            results.extend(_enrich_results(request, site, found))
+        results = sort_search_results(results)
     return _render(
         request, "pt_search.html",
         sites=sites, keyword=keyword, media_type=media_type, site_id=site_id,
-        results=results, errors=errors,
+        results=results, errors=errors, streaming=streaming,
+        stream_sites=[s["name"] for s in targets] if streaming else [],
     )
+
+
+async def _search_one_site(request: Request, site: dict, keyword: str,
+                           media_type: str) -> tuple[list, str]:
+    cat = str(site.get("cat_movie") if media_type == "movie"
+              else site.get("cat_tv") or "")
+    try:
+        found = await asyncio.wait_for(
+            _site_client(request, site).search(keyword, cat=cat), timeout=6.0)
+        return list(found or []), ""
+    except Exception as exc:
+        return [], str(exc)[:160]
+
+
+@router.get("/pt/search/stream")
+async def pt_search_stream(request: Request):
+    """NDJSON 渐进搜索：start → 每站完成一条 site 事件 → done。
+
+    前端每收到一站即合并重排（免费优先）渲染，不等最慢站（单站 6s 超时）。
+    """
+    keyword, media_type, site_id = _search_params(request)
+    _sites, targets = _search_targets(request, site_id)
+
+    async def _events():
+        yield json.dumps(
+            {"type": "start", "sites": [s["name"] for s in targets]},
+            ensure_ascii=False) + "\n"
+        total = 0
+        if keyword and targets:
+            async for site, found, error in iter_completed_site_searches(
+                    targets,
+                    lambda s: _search_one_site(request, s, keyword, media_type)):
+                batch = [] if error else _enrich_results(request, site, found)
+                total += len(batch)
+                yield json.dumps(
+                    {"type": "site", "site_name": site["name"],
+                     "results": batch,
+                     "error": f"{site['name']}：{error}" if error else ""},
+                    ensure_ascii=False, default=str) + "\n"
+        yield json.dumps({"type": "done", "total": total},
+                         ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        _events(), media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @router.post("/pt/search/download")

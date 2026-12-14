@@ -254,6 +254,3 @@ async def old_tesee_logs_redirect(request: Request):
     return RedirectResponse("/logs" + (f"?{qs}" if qs else ""), status_code=303)
 
 
-@router.post("/tesee/logs/clear")
-async def old_tesee_logs_clear(request: Request):
-    return await global_logs_clear(request)

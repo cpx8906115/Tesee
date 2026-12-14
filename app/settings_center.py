@@ -20,8 +20,6 @@ PT 页「站点设置」（/pt/settings）；旧锚点 #subs / #pt-sites 由设�
 - 网盘登录动作复用既有端点：115 扫码走 /p115/qr/*，光鸭/123 扫码与短信走
   /tesee/accounts/{pan}/qr/* 与 /sms/*，测试连接走 /tesee/accounts/{svc}/test，
   HDHaven 绑定走 /oauth/hdhaven/start；本模块只新增令牌/账号保存与分组保存端点。
-- 旧 POST /settings 与 POST /settings/password 保留兼容（旧表单/旧测试），
-  语义与原主应用实现一致，保存后跳回对应分组锚点。
 """
 
 from __future__ import annotations
@@ -371,8 +369,15 @@ async def _call_client(request: Request, coro: Any, timeout: float | None = None
 # password_hash 由调用方用 hash_password 生成后传入 data。
 # ---------------------------------------------------------------------------
 
-MS_LIB_TYPES = ("movies", "tvshows", "mixed")
-MS_LIB_TYPE_LABELS = {"movies": "电影", "tvshows": "剧集", "mixed": "混合"}
+MS_LIB_TYPES = ("movies", "tvshows", "mixed", "homevideos")
+MS_LIB_TYPE_LABELS = {"movies": "电影", "tvshows": "剧集", "mixed": "混合",
+                      "homevideos": "家庭视频"}
+#: 图像策略表单类型（字段名 image_policy_<type>_enabled/_source）
+MS_IMAGE_POLICY_TYPES = (
+    ("primary", "海报"), ("backdrop", "背景"),
+    ("logo", "Logo"), ("thumb", "缩略图"))
+MS_IMAGE_POLICY_SOURCES = (
+    ("both", "本地+TMDB"), ("local", "仅本地"), ("tmdb", "仅TMDB"))
 
 
 def _ms_row(row: Any) -> dict[str, Any] | None:
@@ -649,9 +654,16 @@ _EXPORT_EXCLUDED = {
     "media_server_id", "guangya_device_id", "guangya_smid",
     "license_token", "license_eol_token",
 }
-_EXPORT_EXTRA_KEYS = {
-    "scheduler_autostart", "subs_interval_sec", "radar_interval_sec",
-    "unlock_per_run_max", "checkin_time", "guangya_phone",
+_EXPORT_EXTRA_KEYS = {"guangya_phone"}
+
+# 导入兼容：旧导出文件中的别名键映射到 canonical（canonical 优先，
+# 写只写 canonical）。checkin_hour/minute 在 apply_import 中合并。
+_LEGACY_IMPORT_KEYS = {
+    "scheduler_autostart": "tesee_scheduler_enabled",
+    "subs_interval_sec": "subs_poll_interval_sec",
+    "radar_interval_sec": "radar_poll_interval_sec",
+    "unlock_per_run_max": "unlock_max_per_run",
+    "guangya_token": "guangya_access_token",
 }
 EXPORTABLE_KEYS = frozenset(
     (set(DEFAULT_SETTINGS) | set(TG_EVENT_KEYS.values()) | _EXPORT_EXTRA_KEYS)
@@ -660,13 +672,12 @@ EXPORTABLE_KEYS = frozenset(
 _INT_RANGES: dict[str, tuple[int, int]] = {
     "poll_interval_sec": (10, 86400), "max_files_per_run": (1, 10000),
     "unlock_daily_max": (0, 100000), "unlock_max_per_run": (0, 1000),
-    "unlock_per_run_max": (0, 1000), "unlock_max_points_per_item": (0, 10 ** 9),
+"unlock_max_points_per_item": (0, 10 ** 9),
     "unlock_min_balance_reserve": (0, 10 ** 9), "transfer_delay_sec": (0, 86400),
     "p115_offline_daily_max": (0, 10000), "transfer_retry_max": (0, 100),
     "transfer_retry_base_sec": (0, 86400), "transfer_retry_max_delay_sec": (0, 604800),
-    "subs_poll_interval_sec": (60, 604800), "subs_interval_sec": (60, 604800),
-    "radar_poll_interval_sec": (60, 604800), "radar_interval_sec": (60, 604800),
-    "checkin_hour": (0, 23), "checkin_minute": (0, 59),
+    "subs_poll_interval_sec": (60, 604800),
+    "radar_poll_interval_sec": (60, 604800),
     "hdhaven_daily_max": (1, 100000), "hdhaven_direct_max_points": (0, 100000),
     "re0_direct_max_points": (0, 100000),
     "subtitle_daily_max": (0, 10000),
@@ -688,7 +699,7 @@ _ENUM_VALUES: dict[str, tuple[str, ...]] = {
     "subtitle_provider": ("opensubtitles", "shooter"),
 }
 _BOOL_KEYS = frozenset({
-    "auto_unlock", "checkin_enabled", "p115_checkin_enabled", "re0_checkin_enabled", "tesee_scheduler_enabled", "scheduler_autostart",
+    "auto_unlock", "auto_transfer", "checkin_enabled", "p115_checkin_enabled", "re0_checkin_enabled", "tesee_scheduler_enabled", "pt_checkin_enabled", "media_download_images",
     "tg_notify_enabled", "subtitle_auto_enabled", "mp_discover_douban_enabled",
     "qb_archive_enabled", "prefetch_next_episode",
 } | set(TG_EVENT_KEYS.values()))
@@ -775,11 +786,9 @@ def build_export(settings: Any, passphrase: str | None = None) -> dict[str, Any]
                 plain[key] = ""
         else:
             plain[key] = sget(settings, key, "")
-    # 签到时间三键以有效值为准导出，保证导入往返不漂移
+    # 签到时间以有效值为准导出（canonical 单键），保证导入往返不漂移
     _ch, _cm = effective_checkin_hhmm(settings)
     plain["checkin_time"] = f"{_ch:02d}:{_cm:02d}"
-    plain["checkin_hour"] = str(_ch)
-    plain["checkin_minute"] = str(_cm)
     doc: dict[str, Any] = {
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
@@ -848,6 +857,26 @@ def apply_import(settings: Any, db: Any, values: dict[str, Any],
     snapshot_id = create_settings_snapshot(db, settings, source)
     report: list[dict[str, Any]] = []
     applied_values: dict[str, str] = {}
+    # 旧导出别名键映射到 canonical（canonical 已在文件中时别名丢弃）；
+    # checkin_hour/minute 合并为 checkin_time（无 checkin_time 时）。
+    values = dict(values)
+    for legacy, canonical in _LEGACY_IMPORT_KEYS.items():
+        if legacy in values:
+            if canonical not in values:
+                values[canonical] = values[legacy]
+            del values[legacy]
+    if "checkin_time" not in values and (
+            "checkin_hour" in values or "checkin_minute" in values):
+        cur_hour, cur_minute = effective_checkin_hhmm(settings)
+        try:
+            hour = int(values.get("checkin_hour", cur_hour))
+            minute = int(values.get("checkin_minute", cur_minute))
+        except (TypeError, ValueError):
+            hour, minute = -1, -1
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            values["checkin_time"] = f"{hour:02d}:{minute:02d}"
+    values.pop("checkin_hour", None)
+    values.pop("checkin_minute", None)
     for key in sorted(values):
         value = values[key]
         if key not in EXPORTABLE_KEYS:
@@ -866,23 +895,6 @@ def apply_import(settings: Any, db: Any, values: dict[str, Any],
             sset(settings, key, normalized)
         applied_values[key] = normalized
         report.append({"key": key, "status": "applied", "reason": ""})
-    # 签到时间三键同步：导入任一键后以导入值为准对齐 checkin_time 与
-    # 历史键 checkin_hour/minute，避免调度/展示口径漂移。
-    if {"checkin_time", "checkin_hour", "checkin_minute"} & set(applied_values):
-        from .config import parse_hhmm
-
-        parsed = parse_hhmm(applied_values.get("checkin_time"))
-        if parsed is None:
-            cur_hour, cur_minute = effective_checkin_hhmm(settings)
-            hour = int(applied_values["checkin_hour"]) \
-                if "checkin_hour" in applied_values else cur_hour
-            minute = int(applied_values["checkin_minute"]) \
-                if "checkin_minute" in applied_values else cur_minute
-            parsed = (hour, minute)
-        hour, minute = parsed
-        sset(settings, "checkin_time", f"{hour:02d}:{minute:02d}")
-        sset(settings, "checkin_hour", str(hour))
-        sset(settings, "checkin_minute", str(minute))
     if "log_level" in applied_values:
         from .logredact import apply_log_level
 
@@ -1446,6 +1458,8 @@ def media_panel_extra_view(request: Request, settings: Any) -> dict[str, Any]:
         **_ms_image_maint_view(request, settings),
         "ms_lib_types": MS_LIB_TYPES,
         "ms_lib_type_labels": MS_LIB_TYPE_LABELS,
+        "ms_image_policy_types": MS_IMAGE_POLICY_TYPES,
+        "ms_image_policy_sources": MS_IMAGE_POLICY_SOURCES,
         "ms_import_running": bool(import_state.get("running")),
         "ms_import_report": _ms_import_report_view(
             getattr(request.app.state, "ms_import_report", None)),
@@ -1592,97 +1606,6 @@ async def settings_media_server_save(request: Request):
     return _redirect_anchor("media-server", msg="媒体服务端设置已保存")
 
 
-@router.post("/settings/media-server/images/scan")
-async def settings_ms_images_scan(request: Request):
-    """孤儿图片扫描（只读）：刷新统计缓存并报告孤儿数/字节。"""
-    import asyncio
-
-    from .mediaserver.image_maint import (
-        human_bytes, refresh_image_stats_cache)
-
-    settings = _settings(request)
-    try:
-        stats = await asyncio.to_thread(
-            refresh_image_stats_cache, _db(request),
-            request.app.state.data_dir, settings)
-    except Exception as exc:
-        logger.exception("孤儿图片扫描失败")
-        return _redirect_panel("images", err=f"扫描失败：{exc}")
-    return _redirect_panel(
-        "images",
-        msg=f"扫描完成：共 {stats.get('total_files', 0)} 张图片"
-            f"（{human_bytes(int(stats.get('total_bytes') or 0))}），"
-            f"孤儿 {stats.get('orphan_files', 0)} 张"
-            f"（{human_bytes(int(stats.get('orphan_bytes') or 0))}）")
-
-
-@router.post("/settings/media-server/images/delete-orphans")
-async def settings_ms_images_delete_orphans(request: Request):
-    """直接删除孤儿图片（先落盘 manifest 备查，删后报回收）。"""
-    import asyncio
-
-    from .mediaserver.image_maint import (
-        delete_orphans, human_bytes, refresh_image_stats_cache)
-
-    settings = _settings(request)
-    try:
-        result = await asyncio.to_thread(
-            delete_orphans, _db(request),
-            request.app.state.data_dir)
-        await asyncio.to_thread(
-            refresh_image_stats_cache, _db(request),
-            request.app.state.data_dir, settings)
-    except Exception as exc:
-        logger.exception("孤儿图片删除失败")
-        return _redirect_panel("images", err=f"删除失败：{exc}")
-    msg = (f"已删除孤儿图片 {result['deleted']} 张，回收 "
-           f"{human_bytes(int(result['bytes_reclaimed']))}；"
-           f"删除清单已存 {Path(str(result['manifest'])).name}")
-    if result["failed"]:
-        msg += f"；{len(result['failed'])} 张删除失败已跳过（见清单）"
-    return _redirect_panel("images", msg=msg)
-
-
-@router.post("/settings/media-server/images/webp/start")
-async def settings_ms_images_webp_start(request: Request):
-    """启动存量图片批量转 WebP（后台线程，进度落 settings）。"""
-    import asyncio
-
-    from .mediaserver.image_maint import run_webp_batch
-    from .mediaserver.tmdb_meta import webp_supported
-
-    settings = _settings(request)
-    if not webp_supported():
-        return _redirect_panel(
-            "images",
-            err="Pillow 无 WebP 支持，批量转换不可用（新下载亦降级）")
-    existing = getattr(request.app.state, "image_webp_task", None)
-    if existing is not None and not existing.done():
-        return _redirect_panel("images", msg="WebP 批量转换已在运行")
-    sset(settings, "image_webp_stop", "0")
-
-    async def _run() -> None:
-        try:
-            await asyncio.to_thread(
-                run_webp_batch, _db(request),
-                request.app.state.data_dir, settings)
-        except Exception:
-            logger.exception("WebP 批量转换失败")
-
-    request.app.state.image_webp_task = _spawn_background(_run())
-    return _redirect_panel(
-        "images",
-        msg="WebP 批量转换已启动：先抽样测收益，再逐张转换"
-            "（转后更小才替换），进度见下方小节")
-
-
-@router.post("/settings/media-server/images/webp/stop")
-async def settings_ms_images_webp_stop(request: Request):
-    sset(_settings(request), "image_webp_stop", "1")
-    return _redirect_panel(
-        "images", msg="已请求停止 WebP 转换（当前文件处理完后停）")
-
-
 @router.post("/settings/system/cleanup")
 async def settings_system_cleanup(request: Request):
     """日志与数据清理：item=<key> 单项，item=all 全部。"""
@@ -1746,6 +1669,23 @@ def _ms_library_form(form: Any) -> tuple[dict[str, Any] | None, str]:
         "lib_type": lib_type,
         "type": lib_type, "collection_type": lib_type,
     }
+    # 图像策略：表单带 image_policy_present 标记时才解析（旧表单
+    # 无此字段时不触碰存量策略）；checkbox 未勾选即关闭该类。
+    if str(form.get("image_policy_present") or "").strip():
+        policy: dict[str, dict[str, Any]] = {}
+        for kind, _label in MS_IMAGE_POLICY_TYPES:
+            source = str(
+                form.get(f"image_policy_{kind}_source") or "both"
+            ).strip().lower()
+            if source not in ("local", "tmdb", "both"):
+                source = "both"
+            policy[kind] = {
+                "enabled": str(
+                    form.get(f"image_policy_{kind}_enabled") or ""
+                ).strip().lower() in ("1", "true", "yes", "on"),
+                "source": source,
+            }
+        data["image_policy"] = policy
     return data, ""
 
 
@@ -1872,101 +1812,6 @@ async def settings_media_server_library_scan(request: Request, library_id: int):
                 "（进度见扫描状态，刷新页面查看）")
     return _redirect_panel(
         "libraries", msg="扫描已启动，进度见各媒体库的扫描状态（刷新页面查看）")
-
-
-@router.post("/settings/media-server/people-backfill")
-async def settings_media_server_people_backfill(request: Request):
-    runtime = _ms_runtime(request)
-    starter = getattr(runtime, "start_people_backfill", None) \
-        if runtime is not None else None
-    if not callable(starter):
-        return _redirect_panel(
-            "people",
-            err="媒体服务端运行时未就绪，无法启动演职员回填")
-    try:
-        started = starter()
-    except Exception as exc:
-        logger.exception("演职员回填启动失败")
-        return _redirect_panel(
-            "people", err=f"演职员回填启动失败：{exc}")
-    if started:
-        return _redirect_panel(
-            "people",
-            msg="演职员回填已启动，进度见下方回填状态（刷新页面查看）")
-    return _redirect_panel(
-        "people", msg="演职员回填正在运行中，进度见下方回填状态")
-
-
-@router.post("/settings/media-server/users")
-async def settings_media_server_user_create(request: Request):
-    form = await request.form()
-    name = str(form.get("name") or form.get("username") or "").strip()
-    password = str(form.get("password") or "")
-    if not name:
-        return _redirect_panel("users", err="媒体用户名不能为空")
-    if len(password) < 4:
-        return _redirect_panel("users", err="媒体用户密码至少 4 位")
-    try:
-        password_hash = await asyncio.to_thread(hash_password, password)
-        ms_create_user(_db(request), {
-            "name": name, "username": name, "password_hash": password_hash,
-        })
-    except Exception as exc:
-        logger.exception("媒体用户创建失败")
-        return _redirect_panel("users", err=f"媒体用户创建失败：{exc}")
-    return _redirect_panel("users", msg="媒体用户已添加")
-
-
-@router.post("/settings/media-server/users/{user_id}/password")
-async def settings_media_server_user_password(request: Request, user_id: int):
-    form = await request.form()
-    password = str(form.get("password") or "")
-    if len(password) < 4:
-        return _redirect_panel("users", err="新密码至少 4 位")
-    try:
-        password_hash = await asyncio.to_thread(hash_password, password)
-        ms_update_user(_db(request), user_id, {"password_hash": password_hash})
-    except Exception as exc:
-        logger.exception("媒体用户改密失败")
-        return _redirect_panel("users", err=f"改密失败：{exc}")
-    return _redirect_panel("users", msg="媒体用户密码已更新")
-
-
-@router.post("/settings/media-server/users/{user_id}/delete")
-async def settings_media_server_user_delete(request: Request, user_id: int):
-    try:
-        ms_delete_user(_db(request), user_id)
-    except Exception as exc:
-        logger.exception("媒体用户删除失败")
-        return _redirect_panel("users", err=f"媒体用户删除失败：{exc}")
-    return _redirect_panel("users", msg="媒体用户已删除")
-
-
-@router.post("/settings/media-server/api-keys")
-async def settings_media_server_api_key_create(request: Request):
-    form = await request.form()
-    name = str(form.get("name") or "").strip()
-    if not name:
-        return _redirect_panel("users", err="API Key 名称不能为空")
-    try:
-        _key_id, raw_key = ms_create_api_key(_db(request), name)
-    except Exception as exc:
-        logger.exception("API Key 生成失败")
-        return _redirect_panel("users", err=f"API Key 生成失败：{exc}")
-    # 明文只暂存于内存供下一次设置页渲染显示一次，绝不落库/写日志/进 URL
-    request.app.state.ms_new_api_key = {"name": name, "key": raw_key}
-    return _redirect_panel(
-        "users", msg="API Key 已生成，明文仅显示一次，请立即复制保存")
-
-
-@router.post("/settings/media-server/api-keys/{key_id}/revoke")
-async def settings_media_server_api_key_revoke(request: Request, key_id: int):
-    try:
-        ms_revoke_api_key(_db(request), key_id)
-    except Exception as exc:
-        logger.exception("API Key 吊销失败")
-        return _redirect_panel("users", err=f"API Key 吊销失败：{exc}")
-    return _redirect_panel("users", msg="API Key 已吊销")
 
 
 # ---------------------------------------------------------------------------
@@ -2269,22 +2114,6 @@ async def settings_media_server_import_status(request: Request):
 # 账户与安全
 # ---------------------------------------------------------------------------
 
-async def _change_password(settings: Any, current_password: str, new_password: str,
-                     confirm_password: str, request: Request | None = None) -> tuple[bool, str]:
-    stored = sget(settings, "web_password_hash", "")
-    # argon2 验证/哈希走线程池，避免低 CPU 容器上阻塞事件循环。
-    if not await asyncio.to_thread(verify_password, current_password or "", stored):
-        return False, "当前密码不正确"
-    if len(new_password or "") < 8:
-        return False, "新密码至少 8 位"
-    if new_password != confirm_password:
-        return False, "两次输入的新密码不一致"
-    sset(settings, "web_password_hash", await asyncio.to_thread(hash_password, new_password))
-    if request is not None:
-        _kick_other_sessions(request)  # 改密码后删除其他会话
-    return True, "密码已修改"
-
-
 @router.post("/settings/security")
 async def settings_security_save(request: Request, new_username: str = Form(""),
                                  current_password: str = Form(""),
@@ -2308,62 +2137,6 @@ async def settings_security_save(request: Request, new_username: str = Form(""),
         _kick_other_sessions(request)  # 改密码后删除其他会话
         return _set_session(request, _redirect_anchor("security", msg="账户已更新，密码已修改，其他会话已下线"), username)
     return _set_session(request, _redirect_anchor("security", msg="账户已更新"), username)
-
-
-@router.post("/settings/password")
-async def settings_password_compat(request: Request, current_password: str = Form(""),
-                                   new_password: str = Form(""),
-                                   confirm_password: str = Form("")):
-    """兼容旧「修改密码」端点（语义与原主应用一致）。"""
-    ok, msg = await _change_password(_settings(request), current_password, new_password, confirm_password, request=request)
-    if not ok:
-        return _redirect_anchor("security", err=msg)
-    return _set_session(request, _redirect_anchor("security", msg=msg), _username(request))
-
-
-# ---------------------------------------------------------------------------
-# 旧 POST /settings 兼容（原主设置表单字段）
-# ---------------------------------------------------------------------------
-
-@router.post("/settings")
-async def settings_legacy_submit(request: Request, tmdb_api_key: str = Form(""),
-                                 ai_base_url: str = Form(""), ai_model: str = Form(""),
-                                 ai_api_key: str = Form(""), emby_url: str = Form(""),
-                                 emby_api_key: str = Form(""), tg_bot_token: str = Form(""),
-                                 tg_chat_id: str = Form(""), poll_interval_sec: str = Form(""),
-                                 max_files_per_run: str = Form(""),
-                                 current_password: str = Form(""), new_password: str = Form(""),
-                                 confirm_password: str = Form("")):
-    settings = _settings(request)
-    poll_v = _to_int(poll_interval_sec)
-    max_v = _to_int(max_files_per_run)
-    if poll_interval_sec.strip() and (poll_v is None or poll_v < 10 or poll_v > 86400):
-        return _redirect_anchor("system", err="轮询间隔须为 10–86400 秒之间的整数")
-    if max_files_per_run.strip() and (max_v is None or max_v < 1 or max_v > 10000):
-        return _redirect_anchor("system", err="每轮最大文件数须为 1–10000 之间的整数")
-    if tmdb_api_key.strip():
-        sset_secret(settings, "tmdb_api_key", tmdb_api_key.strip())
-    if ai_api_key.strip():
-        sset_secret(settings, "ai_api_key", ai_api_key.strip())
-    if emby_api_key.strip():
-        sset_secret(settings, "emby_api_key", emby_api_key.strip())
-    if tg_bot_token.strip():
-        sset_secret(settings, "tg_bot_token", tg_bot_token.strip())
-    sset(settings, "ai_base_url", ai_base_url.strip())
-    sset(settings, "ai_model", ai_model.strip())
-    sset(settings, "emby_url", emby_url.strip())
-    sset(settings, "tg_chat_id", tg_chat_id.strip())
-    if poll_v is not None:
-        sset(settings, "poll_interval_sec", str(poll_v))
-    if max_v is not None:
-        sset(settings, "max_files_per_run", str(max_v))
-    if new_password:
-        ok, msg = await _change_password(settings, current_password, new_password, confirm_password, request=request)
-        if not ok:
-            return _redirect_anchor("security", err=f"设置已保存，但密码修改失败：{msg}")
-        return _set_session(
-            request, _redirect_anchor("media", msg="设置已保存，密码已修改"), _username(request))
-    return _redirect_anchor("media", msg="设置已保存")
 
 
 # ---------------------------------------------------------------------------
@@ -2582,7 +2355,6 @@ async def settings_system_save(request: Request):
         sset_secret(settings, "backup_password", backup_password)
     scheduler_on = "1" if form.get("tesee_scheduler_enabled") else "0"
     sset(settings, "tesee_scheduler_enabled", scheduler_on)
-    sset(settings, "scheduler_autostart", scheduler_on)
     from .logredact import apply_log_level
 
     apply_log_level(level)
@@ -2680,8 +2452,8 @@ async def settings_guangya_token_save(request: Request, guangya_refresh_token: s
     if guangya_refresh_token.strip():
         sset_secret(settings, "guangya_refresh_token", guangya_refresh_token.strip())
     if guangya_access_token.strip():
-        # 与追更账号绑定页一致：粘贴的 access_token 写入 guangya_token
-        sset_secret(settings, "guangya_token", guangya_access_token.strip())
+        # canonical 键 guangya_access_token（历史键 guangya_token 仅读回落）
+        sset_secret(settings, "guangya_access_token", guangya_access_token.strip())
     return _redirect_anchor("pan-accounts", msg="光鸭令牌已保存，可点「测试连接」确认")
 
 

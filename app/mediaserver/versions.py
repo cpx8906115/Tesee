@@ -72,6 +72,9 @@ def episode_series_id(row: dict) -> int:
 def group_key(row: dict) -> tuple | None:
     """条目多版本分组键；None 表示不分组（单条自成一组）。"""
     item_type = str(row.get("type") or "")
+    manual = str(row.get("manual_group_key") or "").strip()
+    if manual and item_type in ("movie", "episode"):
+        return ("manual", _to_int(row.get("library_id")), manual)
     if item_type == "episode":
         episode_no = row.get("episode_no")
         if episode_no is None or _to_int(episode_no) < 1:
@@ -130,7 +133,10 @@ def version_score(
         pixels = _pixels(parse_filename_streams(row))
     has_poster = 1 if str(row.get("poster_path") or "") else 0
     has_path = 1 if (row.get("path") or row.get("source_path")) else 0
-    return (has_real, pixels, has_poster, has_path, -_to_int(row.get("id")))
+    # 手动指定主版本压过自动评分
+    primary = 1 if _to_int(row.get("primary_version")) else 0
+    return (primary, has_real, pixels, has_poster, has_path,
+            -_to_int(row.get("id")))
 
 
 def order_versions(

@@ -85,6 +85,35 @@ def score_candidate(
     return score
 
 
+def sort_search_results(results: list[dict]) -> list[dict]:
+    """手动搜索排序：免费优先，其次做种数（渐进返回时每批到达后重排）。"""
+    return sorted(results, key=lambda t: (not t.get("free"),
+                                          -int(t.get("seeders") or 0)))
+
+
+async def iter_completed_site_searches(sites, search_one):
+    """多站并行搜索，逐站完成即产出 (site, found, error)，不等最慢站。
+
+    search_one(site) -> (found, error)；异常收敛为该站 error，不拖垮其余站。
+    调用方据此流式回已完成站结果，后台其余站继续跑完补齐。
+    """
+    async def _run(site):
+        try:
+            found, error = await search_one(site)
+            return site, list(found or []), str(error or "")
+        except Exception as exc:  # 单站失败只记该站
+            return site, [], str(exc)[:160]
+
+    tasks = [asyncio.ensure_future(_run(site)) for site in sites]
+    try:
+        for coro in asyncio.as_completed(tasks):
+            yield await coro
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+
 class _SiteClientMixin:
     """站点客户端构造 + 请求间隔（订阅/签到两引擎共用）。"""
 
@@ -350,15 +379,19 @@ class PtSubsEngine(_SiteClientMixin):
                 await self._sleep_interval()
             return found
 
-        # 站点间并行（站内多搜索词仍串行+间隔，尊重单站频率）
-        per_site = await asyncio.gather(
-            *(_collect_site(site) for site in sites), return_exceptions=True)
+        async def _collect_pair(site: dict):
+            return await _collect_site(site), ""
+
+        # 站点间并行、逐站完成即收（站内多搜索词仍串行+间隔，尊重单站频率）；
+        # 候选最终按评分降序定序，贪心选种结果不随站点返回先后漂移
         candidates: list[dict] = []
-        for site, outcome in zip(sites, per_site):
-            if isinstance(outcome, BaseException):
-                log.warning("PT 搜索失败 site=%s：%s", site.get("name"), outcome)
+        async for site, found, error in iter_completed_site_searches(
+                sites, _collect_pair):
+            if error:
+                log.warning("PT 搜索失败 site=%s：%s", site.get("name"), error)
                 continue
-            candidates.extend(outcome)
+            candidates.extend(found)
+        candidates.sort(key=lambda c: -float(c.get("score") or 0))
         return candidates
 
     def _select(self, candidates: list[dict], missing: set[int],

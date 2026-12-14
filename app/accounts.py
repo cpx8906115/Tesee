@@ -5,8 +5,7 @@
   （状态接口须快）；真实探活在设置页网盘分组的「测试连接」动作里完成，
   探活结果回写 ``p115_check_ok/p115_check_at``、``guangya_verified_at``、
   ``p123_verified_at`` 后在此统一呈现；
-- 账号管理入口已统一到设置中心 ``/settings#pan-accounts``；``/accounts``
-  旧入口 303 跳转至此。登录动作复用既有端点：115 扫码 ``/p115/qr/*``，
+- 账号管理入口在设置中心 ``/settings#pan-accounts``。登录动作复用既有端点：115 扫码 ``/p115/qr/*``，
   光鸭/123 扫码与短信 ``/tesee/accounts/{pan}/qr/*`` 与 ``/sms/*``，
   状态数据与本模块同源；
 - 凭据只判断「是否已设置」，绝不回显明文。
@@ -18,13 +17,9 @@ import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, Request
 from .settings_util import sget as _sget, sget_secret as _sget_secret
 
 logger = logging.getLogger("mymedia.accounts")
-
-router = APIRouter()
-
 
 def _p115_status(settings: Any) -> dict[str, Any]:
     userid = _sget(settings, "p115_userid", "")
@@ -121,24 +116,3 @@ def drives_level(statuses: dict[str, dict[str, Any]]) -> str:
     if "warn" in levels:
         return "warn"
     return "ok"
-
-
-# ---------------------------------------------------------------------------
-# /accounts 旧入口：设置中心重构后统一跳转 /settings#pan-accounts。
-# 本模块保留 drive_account_statuses / drives_level 供设置中心与状态接口复用；
-# accounts.html 模板保留但不再渲染（旧链接经此跳转进入设置页网盘分组）。
-# ---------------------------------------------------------------------------
-
-@router.get("/accounts")
-async def accounts_page(request: Request):
-    from urllib.parse import urlencode
-
-    from fastapi.responses import RedirectResponse
-
-    qs: dict[str, str] = {}
-    for key in ("msg", "err"):
-        value = request.query_params.get(key, "")
-        if value:
-            qs[key] = value
-    url = "/settings" + (("?" + urlencode(qs)) if qs else "") + "#pan-accounts"
-    return RedirectResponse(url, status_code=303)

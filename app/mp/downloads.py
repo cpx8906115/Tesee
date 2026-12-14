@@ -30,7 +30,6 @@ from ..db import add_history, get_task, list_tasks, mark_file_processed
 from ..notify import emby_refresh
 from ..parser import extract_tmdb_hint
 from ..recognize import recognize
-from ..syncer import trigger_sync_for_path
 from ..tmdb import TMDBClient
 from ..ai import AIClient
 from . import models
@@ -332,10 +331,6 @@ async def archive_download_files(
             await emby_refresh(
                 sget(settings, "emby_url"), sget_secret(settings, "emby_api_key")
             )
-            try:
-                trigger_sync_for_path(db, result["target_path"])
-            except Exception:
-                pass
         results.append({**result, "source_path": str(source), "file_name": source.name})
     return results
 

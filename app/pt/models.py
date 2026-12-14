@@ -1,7 +1,8 @@
 """PT 站点模块数据表：站点 / PT 订阅 / 下载记录。
 
-表名统一 ``pt_*`` 前缀。建表 SQL 同时写入 ``app/db.py`` 的 _SCHEMA（主应用
-启动即建表），本模块的 :func:`ensure_tables` 幂等兜底。
+表名统一 ``pt_*`` 前缀。建表 SQL 单一事实来源在 ``app/db.py`` 的
+PT_SCHEMA（主应用 _SCHEMA 引用同一常量），本模块的
+:func:`ensure_tables` 幂等兜底。
 
 站点 Cookie 不落本表：经 SettingsStore 的 secret 机制加密存储，键名为
 ``pt_site_cookie_{site_id}``（与其它凭据同一加密通道，页面不回显明文）。
@@ -12,87 +13,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..db import now_iso
+from ..db import PT_SCHEMA as SCHEMA, now_iso
 from ..mp.common import sget_secret, sset_secret
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS pt_sites (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL DEFAULT '',
-    base_url TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    priority INTEGER NOT NULL DEFAULT 100,
-    category TEXT NOT NULL DEFAULT 'tesee',
-    cat_movie TEXT NOT NULL DEFAULT '',
-    cat_tv TEXT NOT NULL DEFAULT '',
-    last_check_at TEXT NOT NULL DEFAULT '',
-    last_check_ok INTEGER NOT NULL DEFAULT 0,
-    last_check_msg TEXT NOT NULL DEFAULT '',
-    last_stats_json TEXT NOT NULL DEFAULT '{}',
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS pt_subs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL DEFAULT '',
-    media_type TEXT NOT NULL DEFAULT 'tv',
-    tmdb_id TEXT NOT NULL DEFAULT '',
-    year TEXT NOT NULL DEFAULT '',
-    season INTEGER NOT NULL DEFAULT 1,
-    total_eps INTEGER NOT NULL DEFAULT 0,
-    keywords TEXT NOT NULL DEFAULT '',
-    target_res TEXT NOT NULL DEFAULT '',
-    min_seeders INTEGER NOT NULL DEFAULT 0,
-    site_ids TEXT NOT NULL DEFAULT '',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    state TEXT NOT NULL DEFAULT 'following',
-    state_reason TEXT NOT NULL DEFAULT '',
-    missing_eps_json TEXT NOT NULL DEFAULT '[]',
-    owned_eps_json TEXT NOT NULL DEFAULT '[]',
-    last_check TEXT NOT NULL DEFAULT '',
-    search_backoff_streak INTEGER NOT NULL DEFAULT 0,
-    next_search_at TEXT NOT NULL DEFAULT '',
-    last_search_sig TEXT NOT NULL DEFAULT '',
-    last_search_at TEXT NOT NULL DEFAULT '',
-    tmdb_checked_at TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS pt_downloads (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    sub_id INTEGER REFERENCES pt_subs(id) ON DELETE SET NULL,
-    site_id INTEGER NOT NULL DEFAULT 0,
-    torrent_id TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    episodes_json TEXT NOT NULL DEFAULT '[]',
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    free INTEGER NOT NULL DEFAULT 0,
-    seeders INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '',
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT '',
-    UNIQUE(site_id, torrent_id)
-);
-CREATE INDEX IF NOT EXISTS idx_pt_subs_enabled ON pt_subs(enabled);
-CREATE INDEX IF NOT EXISTS idx_pt_downloads_sub ON pt_downloads(sub_id);
-CREATE TABLE IF NOT EXISTS pt_checkins (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    site_id INTEGER NOT NULL DEFAULT 0,
-    date TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT '',
-    bonus TEXT NOT NULL DEFAULT '',
-    bonus_value REAL,
-    streak_days INTEGER,
-    message TEXT NOT NULL DEFAULT '',
-    checked_at TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    created TEXT NOT NULL DEFAULT '',
-    updated TEXT NOT NULL DEFAULT '',
-    UNIQUE(site_id, date)
-);
-CREATE INDEX IF NOT EXISTS idx_pt_checkins_site_date ON pt_checkins(site_id, date);
-"""
 
 
 def ensure_tables(db: Any) -> None:
@@ -327,6 +250,34 @@ def delete_sub(db: Any, sub_id: int) -> None:
 # ---------------------------------------------------------------------------
 # 下载记录（去重与集数覆盖依据）
 # ---------------------------------------------------------------------------
+
+def get_downloads_map(
+        db: Any, pairs: list[tuple[int, str]]) -> dict[tuple[int, str], dict]:
+    """批量查下载记录 {(site_id, torrent_id): row}（搜索页防 N+1）。"""
+    ensure_tables(db)
+    out: dict[tuple[int, str], dict] = {}
+    unique = list(dict.fromkeys(
+        (int(s), str(t)) for s, t in pairs if str(t)))
+    for start in range(0, len(unique), 200):
+        chunk = unique[start:start + 200]
+        marks = ", ".join("(?,?)" for _ in chunk)
+        params: list[Any] = []
+        for site_id, torrent_id in chunk:
+            params.extend([site_id, torrent_id])
+        try:
+            rows = db.query_all(
+                "SELECT * FROM pt_downloads "
+                f"WHERE (site_id, torrent_id) IN ({marks})", tuple(params))
+        except Exception:
+            rows = []
+            for site_id, torrent_id in chunk:
+                row = get_download(db, site_id, torrent_id)
+                if row:
+                    rows.append(row)
+        for row in rows or []:
+            out[(int(row["site_id"]), str(row["torrent_id"]))] = row
+    return out
+
 
 def get_download(db: Any, site_id: int, torrent_id: str) -> dict | None:
     ensure_tables(db)

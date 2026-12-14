@@ -25,6 +25,9 @@ file_meta 的 file_id 存 pickcode（写入 ms_items.cloud_file_id 作
 复用，避免无信号时深层变化长期不可见；归档成功后按路径失效
 目标/来源目录链快照，Tesee 驱动的变更立即可见。列举失败清
 该目录快照并抛 P115ScanError（调用方中止本根且不删条目）。
+局部列举：``subtree`` 限定根内子树（目录递归 / 单文件只列
+父目录一层并过滤），子树目录已消失返回空清单（两轮缺失才
+删、作用域限子树）；``pause_checkpoint`` 逐目录暂停等待。
 """
 
 from __future__ import annotations
@@ -369,6 +372,7 @@ class P115ApiListing:
     media_files: list[str] = field(default_factory=list)
     subtitles: dict[str, list[str]] = field(default_factory=dict)
     file_meta: dict[str, dict] = field(default_factory=dict)
+    meta_files: dict[str, list[str]] = field(default_factory=dict)
     dir_count: int = 0
     file_count: int = 0
     request_count: int = 0
@@ -488,7 +492,8 @@ async def list_p115_library(
     settings: Any = None, api_base: str | None = None,
     snapshot_store: P115SnapshotStore | None = None,
     on_progress: Callable[[int, int], None] | None = None,
-    now: float | None = None,
+    now: float | None = None, subtree: str | None = None,
+    pause_checkpoint: Callable[[], Any] | None = None,
 ) -> P115ApiListing:
     """递归列 115 库：产出逻辑 .strm 路径清单 + pickcode/大小/时间。
 
@@ -499,7 +504,13 @@ async def list_p115_library(
     requests) 每处理完一个目录回调一次。
     """
     lib_root = "/" + str(library.get("path") or "").strip().strip("/")
-    rel_root = cloud_rel_path(lib_root, mount_prefix)
+    subtree_norm = ("/" + str(subtree).strip().strip("/")
+                    if str(subtree or "").strip().strip("/") else "")
+    subtree_is_file = bool(subtree_norm) and \
+        Path(subtree_norm).suffix.lower() in VIDEO_EXTS
+    start_root = (str(Path(subtree_norm).parent) if subtree_is_file
+                  else subtree_norm or lib_root)
+    rel_root = cloud_rel_path(start_root, mount_prefix)
     base = (p115_api_base(mount_prefix, settings)
             if api_base is None
             else str(api_base or "").strip().strip("/"))
@@ -514,6 +525,7 @@ async def list_p115_library(
     root_entries: list[FileEntry] | None = None
     media_files: list[str] = []
     subtitles: dict[str, list[str]] = {}
+    meta_files: dict[str, list[str]] = {}
     file_meta: dict[str, dict] = {}
     dir_id_by_path: dict[str, str] = {}
     seen_logical: set[str] = set()
@@ -543,7 +555,18 @@ async def list_p115_library(
                     await _resolve_dir_id_version(
                         client, rel_root, api_base=base, store=store,
                         stats=stats, now=now)
-            except P115ScanError:
+            except P115ScanError as exc:
+                if subtree_norm and "目录不存在" in str(exc):
+                    # 局部扫描的子树已消失：空清单（两轮缺失才删，
+                    # 作用域限子树）；全量扫描根消失仍抛错保护。
+                    return P115ApiListing(
+                        media_files=[], subtitles={}, file_meta={},
+                        meta_files={}, dir_count=0,
+                        request_count=stats.requests,
+                        cache_hits=stats.cache_hits,
+                        mount_prefix=mount_prefix, api_base=base,
+                        _client=client, _snapshot_store=store,
+                        _dir_id_by_path={})
                 raise
             except Exception as exc:
                 raise P115ScanError(f"115 库根定位失败：{exc}") from exc
@@ -555,13 +578,15 @@ async def list_p115_library(
                 client, root_id, root_version, root_sig,
                 api_root_rel, store, stats, now=now, force_fresh=True)
 
-        dir_id_by_path[lib_root] = root_id
+        dir_id_by_path[start_root] = root_id
         # (cid, version, sig, logical_dir, api_rel_dir, 预列条目)
         stack: list[tuple[str, float, str, str, str,
                           list[FileEntry] | None]] = [
-            (root_id, root_version, root_sig, lib_root,
+            (root_id, root_version, root_sig, start_root,
              api_root_rel, root_entries)]
         while stack:
+            if pause_checkpoint is not None:
+                await pause_checkpoint()
             cid, version, sig, logical_dir, api_dir, entries = \
                 stack.pop()
             if entries is None:
@@ -616,18 +641,30 @@ async def list_p115_library(
                 elif ext in SUBTITLE_EXTS:
                     subtitles.setdefault(logical_dir, []).append(logical)
                     file_meta[logical] = meta
-            stack.extend(reversed(subdirs))
+                elif ext == ".nfo" or ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    meta_files.setdefault(logical_dir, []).append(logical)
+            # 单文件子树只列父目录一层，不 descend 兄弟目录
+            if not subtree_is_file:
+                stack.extend(reversed(subdirs))
     finally:
         if store is not None:
             store.save()
+    if subtree_is_file:
+        stem = subtree_norm[:-len(Path(subtree_norm).suffix)]
+        media_files = [f for f in media_files
+                       if f in (subtree_norm, stem + ".strm")]
+        keep = set(media_files) | {
+            p for v in subtitles.values() for p in v}
+        file_meta = {k: v for k, v in file_meta.items() if k in keep}
     media_files.sort()
     logger.info(
         "115 API 列表完成：%s 目录 %d（快照命中 %d），媒体 %d，请求 %d",
-        lib_root, stats.dirs_done, stats.cache_hits,
+        start_root, stats.dirs_done, stats.cache_hits,
         len(media_files), stats.requests)
     return P115ApiListing(
         media_files=media_files, subtitles=subtitles,
-        file_meta=file_meta, dir_count=stats.dirs_done,
+        file_meta=file_meta, meta_files=meta_files,
+        dir_count=stats.dirs_done,
         file_count=file_count, request_count=stats.requests,
         cache_hits=stats.cache_hits, collisions=collisions,
         mount_prefix=mount_prefix, api_base=base, root_id=root_id,

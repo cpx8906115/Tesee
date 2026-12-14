@@ -51,7 +51,6 @@ from urllib.parse import quote
 import httpx
 from fastapi import APIRouter, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
-from starlette.middleware.base import BaseHTTPMiddleware
 from .settings_util import sget, sget_secret, sset as _sset, sset_secret as _sset_secret
 
 logger = logging.getLogger("mymedia.license")
@@ -691,24 +690,38 @@ def _locked_message(manager: LicenseManager, feature: str) -> str:
     return f"当前授权不包含「{label}」功能"
 
 
-class LicenseMiddleware(BaseHTTPMiddleware):
-    """授权门控中间件（须在 AuthMiddleware 之后执行：先登录校验，再授权校验）。"""
+class LicenseMiddleware:
+    """授权门控中间件（纯 ASGI，不缓冲响应体；须在 AuthMiddleware
+    之后执行：先登录校验，再授权校验）。判定只读 scope 头部，
+    放行原样透传，锁定响应直接以 ASGI 形式发出。"""
 
-    async def dispatch(self, request: Request, call_next):
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
         manager = get_license_manager(request)
         if manager is None or manager.mode == "off":
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
         feature = feature_for_path(request.url.path)
         if feature is None or manager.feature_allowed(feature):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
         message = _locked_message(manager, feature)
         accept = request.headers.get("accept", "")
         if request.url.path.startswith("/api/") or "application/json" in accept:
-            return JSONResponse(
+            response = JSONResponse(
                 {"error": "license_required", "state": manager.state(),
                  "feature": feature, "message": message},
                 status_code=403)
-        return RedirectResponse(f"/license?err={quote(message)}", status_code=303)
+        else:
+            response = RedirectResponse(
+                f"/settings?err={quote(message)}#license", status_code=303)
+        await response(scope, receive, send)
 
 
 # ---------------------------------------------------------------------------
@@ -721,23 +734,23 @@ def license_banner(request: Request) -> dict[str, str] | None:
     if manager is None or manager.mode == "off":
         return None
     path = request.url.path
-    if path in ("/login", "/setup", "/license") or path.startswith("/static/"):
+    if path in ("/login", "/setup", "/license", "/settings") or path.startswith("/static/"):
         return None
     status = manager.status()
     state = status["state"]
     if state == STATE_GRACE:
         days = status.get("grace_days_remaining")
         days_text = f"，剩余宽限 {days} 天" if days is not None else ""
-        return {"level": "warn", "href": "/license",
+        return {"level": "warn", "href": "/settings#license",
                 "text": f"授权服务器连接失败{days_text}，功能照常使用，联网后将自动复验"}
     if state == STATE_UNLICENSED:
-        return {"level": "err", "href": "/license",
+        return {"level": "err", "href": "/settings#license",
                 "text": "Tesee 尚未激活，核心功能已锁定，请先完成授权激活"}
     if state == STATE_EXPIRED:
-        return {"level": "err", "href": "/license",
+        return {"level": "err", "href": "/settings#license",
                 "text": "授权已过期，核心功能已锁定，请续期后重新激活"}
     if state == STATE_REVOKED:
-        return {"level": "err", "href": "/license",
+        return {"level": "err", "href": "/settings#license",
                 "text": "授权已被吊销，核心功能已锁定"}
     return None
 
@@ -799,36 +812,23 @@ async def license_reverify_loop(
 router = APIRouter()
 
 
-def _render_license(request: Request, status_code: int = 200, **ctx: Any):
-    templates = request.app.state.templates
-    manager = get_license_manager(request)
-    base: dict[str, Any] = {
-        "username": _sget(request.app.state.settings, "web_username", "admin") or "admin",
-        "current_path": request.url.path,
-        "msg": request.query_params.get("msg", ""),
-        "err": request.query_params.get("err", ""),
-        "license": manager.status() if manager is not None else None,
-        "feature_labels": FEATURE_LABELS,
-    }
-    try:
-        from .status import ui_status_context
-
-        base["ui_status"] = ui_status_context(request)
-    except Exception:
-        base["ui_status"] = {}
-    base.update(ctx)
-    return templates.TemplateResponse(request, "license.html", base, status_code=status_code)
-
-
 def _redirect_license(msg: str = "", err: str = "") -> RedirectResponse:
+    """授权操作后回设置页授权卡（唯一入口；旧 /license 页已合并至此）。"""
     if err:
-        return RedirectResponse(f"/license?err={quote(err)}", status_code=303)
-    return RedirectResponse(f"/license?msg={quote(msg)}", status_code=303)
+        return RedirectResponse(f"/settings?err={quote(err)}#license", status_code=303)
+    return RedirectResponse(f"/settings?msg={quote(msg)}#license", status_code=303)
 
 
 @router.get("/license")
 async def license_page(request: Request):
-    return _render_license(request)
+    """旧授权页 URL：重定向到设置页授权卡，透传 msg/err。"""
+    params = []
+    for key in ("msg", "err"):
+        value = request.query_params.get(key, "")
+        if value:
+            params.append(f"{key}={quote(value)}")
+    query = ("?" + "&".join(params)) if params else ""
+    return RedirectResponse(f"/settings{query}#license", status_code=303)
 
 
 @router.post("/license/activate")

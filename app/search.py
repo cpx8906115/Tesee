@@ -111,7 +111,6 @@ def _search_tasks(db: Any, pattern: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     specs = (
         ("归档任务", "tasks", "/tasks/{id}/edit"),
-        ("同步任务", "sync_tasks", "/sync/{id}/edit"),
         ("秒传任务", "rapid_tasks", "/rapid/{id}/edit"),
     )
     for label, table, url_template in specs:

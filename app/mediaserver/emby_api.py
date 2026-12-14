@@ -11,7 +11,7 @@
 
 刷新通知（自动扫描触发）：``POST /Library/Refresh`` 扫全部库、
 ``POST /Library/Media/Updated`` 按 Updates 路径映射库（30 秒防抖
-合并）、``POST /Items/{id}/Refresh`` 扫条目所属库；均异步执行并
+合并）、``POST /Items/{id}/Refresh`` 局部扫条目子树；均异步执行并
 立即返回 204，扫描中重复触发由 runtime pending 机制补跑一次。
 
 用户作用域：``/Users/{id}/...`` 与令牌用户不一致时 403；管理员可
@@ -51,7 +51,9 @@ SERVER_VERSION = "4.8.0.0"
 _TYPE_FROM_EMBY = {
     "movie": "movie", "series": "series", "season": "season",
     "episode": "episode", "person": "person",
+    "folder": "folder", "video": "video", "boxset": "boxset",
 }
+_PLAYABLE = ("movie", "episode", "video")
 
 
 def _error(status: int, code: str, message: str = "") -> JSONResponse:
@@ -60,7 +62,9 @@ def _error(status: int, code: str, message: str = "") -> JSONResponse:
 
 
 _LANDING_PATHS = ("/", "/web", "/web/", "/web/index.html")
-_DEFAULT_MEDIA_WEB_URL = ""
+# 管理端默认端口：落地页「打开媒体库」链接按请求 Host 推导到此端口，
+# 不写死任何个人域名；管理端端口/域名不同时用 media_web_url 设置覆盖。
+_ADMIN_PORT = 8120
 
 
 class _LicenseMiddleware:
@@ -136,6 +140,31 @@ def _split_csv(raw: str) -> list[str]:
     return [part.strip() for part in str(raw or "").split(",") if part.strip()]
 
 
+# 大列表响应封顶：显式 Limit 尊重但不超过硬上限，TotalRecordCount
+# 仍报真实总数，客户端按 StartIndex 分页取余下（SenPlayer/Infuse
+# 与内部 mp 客户端均分页）。Episodes 单剧全集列表内部缺集扫描
+# 无 Limit 依赖全量，硬上限放宽到 2000。
+_MAX_LIMIT = 1000
+_MAX_EPISODES_LIMIT = 2000
+
+
+def _capped_limit(query: dict[str, str], default: int,
+                  hard: int = _MAX_LIMIT,
+                  zero_means_all: bool = False) -> int:
+    """解析 Limit 并封顶：缺失/非法取 default；超硬上限截断。
+
+    ``zero_means_all`` 的端点旧语义 Limit<=0 为「全部」（旧封顶
+    10000），现截到硬上限；其余端点 Limit<=0 回落 default（负数
+    直达 SQLite LIMIT -1 等于不限量，必须拦下）。
+    """
+    if not _q(query, "Limit"):
+        return min(default, hard)
+    limit = _q_int(query, "Limit", default)
+    if limit <= 0:
+        return hard if zero_means_all else min(default, hard)
+    return min(limit, hard)
+
+
 async def _json_body(request: Request) -> dict:
     try:
         data = await request.json()
@@ -155,6 +184,13 @@ def make_emby_app(runtime: Any) -> FastAPI:
         title="Tesee Media Server", docs_url=None, redoc_url=None,
         openapi_url=None)
     app.add_middleware(_LicenseMiddleware, runtime=runtime)
+    # 8140 同挂 perf 中间件：慢请求落 slow_requests（路径归一化），
+    # 指标/DB 经 app.state 注入（与主应用同口径）。
+    from ..perf import PerfMiddleware, RequestMetrics
+
+    app.state.db = runtime.db
+    app.state.perf_metrics = RequestMetrics()
+    app.add_middleware(PerfMiddleware)
     router = APIRouter()
 
     def db() -> Any:
@@ -342,7 +378,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
     def _primary_item(item: dict, uid: int | None = None) -> dict:
         """解析条目所属组主条目行（无组时自身）。"""
-        if str(item.get("type")) not in ("movie", "episode"):
+        if str(item.get("type")) not in _PLAYABLE:
             return item
         group = _version_group(int(item["id"]), uid, row=item)
         return group[0] if group else item
@@ -454,7 +490,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         整页预取的播放状态（键为条目 id，缺键=无记录），给出时
         不再逐条查询。"""
         versions_payload: list[dict] | None = None
-        if detail and str(item.get("type")) in ("movie", "episode"):
+        if detail and str(item.get("type")) in _PLAYABLE:
             # 详情传组内任一 id 返回主条目 DTO（含全部 MediaSources，
             # 字幕合并组内全部外挂字幕，People 按主条目）
             group = _version_group(int(item["id"]), user_id, row=item)
@@ -473,7 +509,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
             elif user_id is not None:
                 playstate = db().ms_get_playstate(
                     int(user_id), int(item["id"]))
-        playable = str(item.get("type")) in ("movie", "episode")
+        playable = str(item.get("type")) in _PLAYABLE
         subtitles = None
         if detail and playable:
             if versions_payload:
@@ -564,7 +600,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if include_media_streams:
             media_map = db().ms_get_media_streams_batch(
                 [int(item["id"]) for item in items
-                 if str(item.get("type")) in ("movie", "episode")])
+                 if str(item.get("type")) in _PLAYABLE])
         # 多版本成员的流/字幕整页预取，避免逐组重复批量查询
         versions_media_map: dict[int, dict] | None = None
         versions_subs_map: dict[int, list[dict]] | None = None
@@ -641,15 +677,14 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 "StartIndex": 0,
             }
         start = max(0, _q_int(query, "StartIndex", 0))
-        limit_raw = _q(query, "Limit")
-        limit = _q_int(query, "Limit", 100) if limit_raw else 100
-        if limit <= 0:
-            limit = 10000
+        limit = _capped_limit(query, 100, zero_means_all=True)
         parent_raw = _q(query, "ParentId")
         library_id = parse_library_view_id(parent_raw)
         parent_id: int | None = None
         recursive = _q_bool(query, "Recursive", False)
-        if parent_raw and library_id is None:
+        wants_collections = parent_raw.lower() in (
+            "collections", "boxsets")
+        if parent_raw and library_id is None and not wants_collections:
             if parent_raw.isdigit():
                 parent_id = int(parent_raw)
             else:
@@ -668,6 +703,41 @@ def make_emby_app(runtime: Any) -> FastAPI:
         include_people = True  # 列表恒带演职员：部分播放器 Fields 不含 People 也期望演员表
         include_media_streams = bool(
             fields & {"mediastreams", "mediasources"})
+        # 合集（BoxSet）：ParentId=collections 或
+        # IncludeItemTypes=BoxSet 列合集；ParentId 指向合集条目
+        # 时列成员（多版本分组、按年份排序）
+        if wants_collections or types == ["boxset"]:
+            rows, total = db().ms_list_collections(
+                start=start, limit=limit)
+            return items_response(
+                rows, total, start, user_id, token,
+                include_people=False)
+        if parent_id is not None and ids is None:
+            parent_item = get_item_or_404(str(parent_id))
+            if parent_item is not None and str(
+                    parent_item.get("type")) == "boxset":
+                members = db().ms_collection_items(
+                    int(parent_item.get("tmdb_id") or 0))
+                version_map: dict[int, list[dict]] = {}
+                if members:
+                    enriched, _t = db().ms_query_items(
+                        ids=[int(r["id"]) for r in members],
+                        limit=len(members), user_id=user_id)
+                    by_id = {int(r["id"]): r for r in enriched}
+                    members = [by_id.get(int(r["id"]), r)
+                               for r in members]
+                    members, version_map = db().ms_group_item_rows(
+                        members, user_id=user_id)
+                    members.sort(key=lambda r: (
+                        int(r.get("year") or 9999),
+                        str(r.get("sort_name") or ""),
+                        int(r["id"])))
+                total = len(members)
+                return items_response(
+                    members[start:start + limit], total, start,
+                    user_id, token, include_people=include_people,
+                    include_media_streams=include_media_streams,
+                    version_map=version_map)
         person_ids = [
             int(p) for p in _split_csv(_q(query, "PersonIds"))
             if p.isdigit()]
@@ -769,6 +839,31 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 child_count=db().ms_library_top_count(lid),
                 recursive_count=db().ms_count_items(library_id=lid),
                 cover_tag=_library_cover_tag(lid)))
+        # 合集视图（Emby Collections）：有本地成员的合集才出现
+        try:
+            _rows, collection_total = db().ms_list_collections(limit=1)
+        except Exception:
+            collection_total = 0
+        if collection_total:
+            views.append({
+                "Id": "collections",
+                "Name": "合集",
+                "ServerId": server_id(),
+                "Type": "CollectionFolder",
+                "CollectionType": "boxsets",
+                "IsFolder": True,
+                "LocationType": "FileSystem",
+                "Path": "",
+                "ChildCount": int(collection_total),
+                "RecursiveItemCount": int(collection_total),
+                "ImageTags": {},
+                "BackdropImageTags": [],
+                "UserData": {
+                    "PlaybackPositionTicks": 0, "PlayCount": 0,
+                    "IsFavorite": False, "Played": False,
+                    "PlayedPercentage": 0.0,
+                },
+            })
         return views
 
     def _library_cover_tag(library_id: int) -> str:
@@ -894,11 +989,13 @@ def make_emby_app(runtime: Any) -> FastAPI:
             "MovieCount": counts.get("movie", 0),
             "SeriesCount": counts.get("series", 0),
             "EpisodeCount": counts.get("episode", 0),
+            "VideoCount": counts.get("video", 0),
+            "FolderCount": counts.get("folder", 0),
             "ArtistCount": 0, "ProgramCount": 0, "TrailerCount": 0,
             "SongCount": 0, "AlbumCount": 0, "MusicVideoCount": 0,
-            "BoxSetCount": 0, "BookCount": 0,
+            "BoxSetCount": counts.get("boxset", 0), "BookCount": 0,
             "ItemCount": sum(
-                n for t, n in counts.items() if t != "person"),
+                n for t, n in counts.items() if t not in ("person", "boxset")),
         }
 
     @router.get("/Users/{user_id}")
@@ -936,7 +1033,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 "Name": str(library.get("name") or ""),
                 "Locations": db().ms_library_roots(library),
                 "CollectionType": lib_type if lib_type in (
-                    "movies", "tvshows") else "",
+                    "movies", "tvshows", "homevideos") else "",
                 "ItemId": library_view_id(lid),
                 "Id": library_view_id(lid),
                 "Guid": library_view_id(lid),
@@ -944,7 +1041,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                     "EnableRealtimeMonitor": False,
                     "EnableChapterImageExtraction": False,
                     "ExtractChapterImagesDuringLibraryScan": False,
-                    "EnableInternetProviders": True,
+                    "EnableInternetProviders": lib_type != "homevideos",
                     "SaveLocalMetadata": False,
                     "PreferredMetadataLanguage": "zh",
                     "MetadataCountryCode": "CN",
@@ -981,7 +1078,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
             return scope_error
         query = _query(request)
         start = max(0, _q_int(query, "StartIndex", 0))
-        limit = _q_int(query, "Limit", 12) or 12
+        limit = _capped_limit(query, 12)
         # 一次取全部续播组（内部本就全量分组后切片），
         # 总数与分页同源，避免旧路径同查询跑两遍
         resumable = db().ms_resume(
@@ -1000,12 +1097,12 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if scope_error is not None:
             return scope_error
         query = _query(request)
-        limit = _q_int(query, "Limit", 16) or 16
+        limit = _capped_limit(query, 16)
         library_id = parse_library_view_id(_q(query, "ParentId"))
         types, _folder = parse_types(query)
         items, _total, version_map = db().ms_query_items_grouped(
             library_id=library_id, recursive=True,
-            types=types or ("movie", "series", "episode"),
+            types=types or ("movie", "series", "episode", "video"),
             sort="DateCreated", sort_order="Descending",
             start=0, limit=limit, user_id=int(user_id))
         token = extract_token(request)
@@ -1167,9 +1264,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if scope_error is not None:
             return scope_error
         start = max(0, _q_int(query, "StartIndex", 0))
-        limit = _q_int(query, "Limit", 100) or 100
-        if limit <= 0:
-            limit = 10000
+        limit = _capped_limit(query, 100, zero_means_all=True)
         rows, total = db().ms_query_people(
             search=_q(query, "SearchTerm") or None,
             start=start, limit=limit)
@@ -1197,7 +1292,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         target, scope_error = resolve_user_for_query(request, user, query)
         if scope_error is not None:
             return scope_error
-        limit = _q_int(query, "Limit", 12) or 12
+        limit = _capped_limit(query, 12)
         uid = int((target or user)["id"])
         items = db().ms_next_up(uid, limit=limit, grouped=True)
         return items_response(items, len(items), 0, uid,
@@ -1240,7 +1335,9 @@ def make_emby_app(runtime: Any) -> FastAPI:
             return _error(404, "item_not_found", "剧集不存在")
         uid = int((target or user)["id"])
         start = max(0, _q_int(query, "StartIndex", 0))
-        limit = _q_int(query, "Limit", 10000) or 10000
+        limit = _capped_limit(
+            query, _MAX_EPISODES_LIMIT, hard=_MAX_EPISODES_LIMIT,
+            zero_means_all=True)
         # 播放器单集页由此列表构建：Fields 含 People 或缺省时都带
         # 演职员（单集继承所属剧集）
         include_people = True  # 单集列表恒带演职员（继承剧集）
@@ -1352,7 +1449,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
         item = get_playable_item(item_id, int(user["id"]))
         if item is None:
             return _error(404, "item_not_found", "条目不存在")
-        if str(item.get("type")) not in ("movie", "episode"):
+        if str(item.get("type")) not in _PLAYABLE:
             return _error(400, "not_playable", "该条目不可播放")
         # 多版本：传组内任一 id 返回全部 MediaSources（主版本在前）
         group = _version_group(int(item["id"]), int(user["id"]), row=item)
@@ -1426,7 +1523,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 else:
                     return _error(404, "item_not_found", "媒体源不存在")
             target = member
-        elif str(item.get("type")) in ("movie", "episode"):
+        elif str(item.get("type")) in _PLAYABLE:
             group = _version_group(int(item["id"]), int(user["id"]), row=item)
             if group:
                 target = group[0]
@@ -1617,7 +1714,7 @@ def make_emby_app(runtime: Any) -> FastAPI:
 
     @router.post("/Items/{item_id}/Refresh")
     async def item_refresh(request: Request, item_id: str) -> Any:
-        """刷新单条目/媒体库：lib-{n} 扫该库，条目扫其所属库。"""
+        """刷新单条目/媒体库：lib-{n} 扫该库，条目局部扫其子树。"""
         auth_error = require_refresh_auth(request)
         if auth_error is not None:
             return auth_error
@@ -1632,7 +1729,14 @@ def make_emby_app(runtime: Any) -> FastAPI:
             return _error(404, "item_not_found", "条目不存在")
         item_library = item.get("library_id")
         if item_library:
-            await runtime.request_scan(int(item_library), source="notify")
+            # 单条目刷新走局部子树扫描（不扫整库）；旧运行时
+            # 无 scan_item 时回落整库扫描。
+            scan_item = getattr(runtime, "scan_item", None)
+            if callable(scan_item):
+                await scan_item(int(item["id"]), source="notify")
+            else:
+                await runtime.request_scan(
+                    int(item_library), source="notify")
         else:
             await runtime.request_scan_all(source="notify")
         return Response(status_code=204)
@@ -1648,12 +1752,14 @@ def make_emby_app(runtime: Any) -> FastAPI:
         if scope_error is not None:
             return scope_error
         term = _q(query, "SearchTerm")
-        limit = _q_int(query, "Limit", 20) or 20
+        limit = _capped_limit(query, 20)
         if not term:
             return {"SearchHints": [], "TotalRecordCount": 0}
         uid = int((target or user)["id"])
         items, total, _vm = db().ms_query_items_grouped(
-            recursive=True, types=["movie", "series", "episode", "person"],
+            recursive=True,
+            types=["movie", "series", "episode", "person", "folder",
+                   "video"],
             search=term, limit=limit, user_id=uid)
         hints = []
         for item in items:
@@ -1663,10 +1769,12 @@ def make_emby_app(runtime: Any) -> FastAPI:
                 "Type": {
                     "movie": "Movie", "series": "Series",
                     "episode": "Episode", "person": "Person",
+                    "folder": "Folder", "video": "Video",
                 }.get(str(item.get("type")), "Movie"),
                 "MediaType": (
-                    "" if str(item.get("type")) == "person" else "Video"),
-                "IsFolder": str(item.get("type")) == "series",
+                    "" if str(item.get("type")) in ("person", "folder")
+                    else "Video"),
+                "IsFolder": str(item.get("type")) in ("series", "folder"),
             }
             if item.get("year"):
                 hint["ProductionYear"] = int(item["year"])
@@ -1680,18 +1788,31 @@ def make_emby_app(runtime: Any) -> FastAPI:
         return {"SearchHints": hints, "TotalRecordCount": int(total)}
 
     # -- 落地页（仅无前缀根路径与 /web/*，免鉴权） ---------------------
-    def _media_web_url() -> str:
+    def _media_web_url(request: Request) -> str:
         from .runtime import sget
 
         value = sget(getattr(runtime, "settings", None),
                      "media_web_url", "").strip()
-        return value or _DEFAULT_MEDIA_WEB_URL
+        if value:
+            return value
+        # 未配置时按请求 Host 推导：同主机名、管理端默认端口。
+        # 带显式端口（直连媒体端口）→ 换管理端端口；无端口（反代
+        # 80/443）→ 同源 /media。无 Host 时退回相对路径。
+        host = request.url.hostname or ""
+        if not host:
+            return "/media"
+        if ":" in host:  # IPv6 字面量
+            host = f"[{host}]"
+        scheme = request.url.scheme or "http"
+        if request.url.port:
+            return f"{scheme}://{host}:{_ADMIN_PORT}/media"
+        return f"{scheme}://{host}/media"
 
-    def _landing_html() -> str:
+    def _landing_html(request: Request) -> str:
         import html as _html
 
         name = _html.escape(runtime.server_name())
-        web_url = _html.escape(_media_web_url(), quote=True)
+        web_url = _html.escape(_media_web_url(request), quote=True)
         if runtime.license_allowed():
             status = "媒体服务端运行中"
             status_class = "ok"
@@ -1740,8 +1861,8 @@ def make_emby_app(runtime: Any) -> FastAPI:
     @app.get("/web/", response_class=HTMLResponse, include_in_schema=False)
     @app.get("/web/index.html", response_class=HTMLResponse,
              include_in_schema=False)
-    async def landing() -> HTMLResponse:
-        return HTMLResponse(_landing_html())
+    async def landing(request: Request) -> HTMLResponse:
+        return HTMLResponse(_landing_html(request))
 
     app.include_router(router)
     app.include_router(router, prefix="/emby")

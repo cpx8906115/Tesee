@@ -43,6 +43,7 @@ IMAGE_SIZES = {
     "backdrop": BACKDROP_SIZE,
     "still": STILL_SIZE,
     "logo": LOGO_SIZE,
+    "thumb": "w780",
     "profile": PROFILE_SIZE,
 }
 
@@ -54,6 +55,7 @@ IMAGE_SIZES_COMPACT = {
     "backdrop": "w780",
     "still": "w185",
     "logo": "w185",
+    "thumb": "w342",
     "profile": PROFILE_SIZE,
 }
 
@@ -64,6 +66,7 @@ IMAGE_OVERSIZE_BYTES = {
     "backdrop": 400 * 1024,
     "still": 120 * 1024,
     "logo": 120 * 1024,
+    "thumb": 200 * 1024,
     "profile": 80 * 1024,
 }
 
@@ -74,6 +77,7 @@ IMAGE_OVERSIZE_BYTES_COMPACT = {
     "backdrop": 200 * 1024,
     "still": 60 * 1024,
     "logo": 60 * 1024,
+    "thumb": 100 * 1024,
     "profile": 80 * 1024,
 }
 
@@ -123,6 +127,31 @@ class PersonMeta:
 
 
 @dataclass
+class CollectionMeta:
+    """TMDB 合集（belongs_to_collection）：id/名/简介/海报/背景。"""
+
+    tmdb_id: int
+    name: str = ""
+    overview: str = ""
+    poster_path: str = ""
+    backdrop_path: str = ""
+
+
+@dataclass
+class PersonDetailMeta:
+    """TMDB 人物详情：简介/生日/逝世/出生地/部门/头像。"""
+
+    tmdb_id: int
+    name: str = ""
+    biography: str = ""
+    birthday: str = ""
+    deathday: str = ""
+    place_of_birth: str = ""
+    department: str = ""
+    profile_path: str = ""
+
+
+@dataclass
 class MediaMeta:
     tmdb_id: int
     media_type: str  # movie / tv
@@ -131,6 +160,8 @@ class MediaMeta:
     overview: str = ""
     poster_path: str = ""  # TMDB 图片路径，如 /abc.jpg
     backdrop_path: str = ""
+    logo_path: str = ""  # images.logos 首选（zh>en>无语言）
+    thumb_path: str = ""  # images.backdrops 首选（横版缩略图）
     genres: list[str] = field(default_factory=list)
     runtime_minutes: int = 0
     episode_runtime_minutes: int = 0
@@ -138,6 +169,11 @@ class MediaMeta:
     people: list[PersonMeta] = field(default_factory=list)
     # credits 是否成功拉取（区分「拉取失败保留旧链接」与「成功但无人」）
     people_fetched: bool = False
+    # 第 4 批：合集/关键词/评分（一趟回填同请求取回）
+    collection: CollectionMeta | None = None
+    keywords: list[str] = field(default_factory=list)
+    vote_average: float | None = None
+    vote_count: int | None = None
 
 
 def _year_from_date(value: Any) -> int | None:
@@ -181,6 +217,56 @@ def meta_from_detail(data: dict, media_type: str) -> MediaMeta | None:
             episode_runtime = int(run_times[0] or 0)
         except (TypeError, ValueError):
             episode_runtime = 0
+    images = data.get("images") if isinstance(
+        data.get("images"), dict) else {}
+
+    def _pick_image(entries: Any) -> str:
+        rows = [e for e in entries or [] if isinstance(e, dict)
+                and str(e.get("file_path") or "")]
+        for lang in ("zh", "en", None):
+            for entry in rows:
+                if entry.get("iso_639_1") == lang:
+                    return str(entry["file_path"])
+        return str(rows[0]["file_path"]) if rows else ""
+
+    # 关键词：movie 在 keywords.keywords、tv 在 keywords.results
+    keywords: list[str] = []
+    raw_keywords = data.get("keywords")
+    if isinstance(raw_keywords, dict):
+        entries = raw_keywords.get("keywords") \
+            or raw_keywords.get("results") or []
+    elif isinstance(raw_keywords, list):
+        entries = raw_keywords
+    else:
+        entries = []
+    for entry in entries or []:
+        name = str(entry.get("name") or "").strip() \
+            if isinstance(entry, dict) else str(entry or "").strip()
+        if name and name not in keywords:
+            keywords.append(name)
+    collection = None
+    raw_collection = data.get("belongs_to_collection")
+    if isinstance(raw_collection, dict) and raw_collection.get("id"):
+        try:
+            collection = CollectionMeta(
+                tmdb_id=int(raw_collection["id"]),
+                name=str(raw_collection.get("name") or ""),
+                overview=str(raw_collection.get("overview") or ""),
+                poster_path=str(raw_collection.get("poster_path") or ""),
+                backdrop_path=str(
+                    raw_collection.get("backdrop_path") or ""))
+        except (TypeError, ValueError):
+            collection = None
+    try:
+        vote_average = float(data["vote_average"]) \
+            if data.get("vote_average") is not None else None
+    except (TypeError, ValueError):
+        vote_average = None
+    try:
+        vote_count = int(data["vote_count"]) \
+            if data.get("vote_count") is not None else None
+    except (TypeError, ValueError):
+        vote_count = None
     meta = MediaMeta(
         tmdb_id=int(data["id"]),
         media_type=media_type,
@@ -189,9 +275,17 @@ def meta_from_detail(data: dict, media_type: str) -> MediaMeta | None:
         overview=str(data.get("overview") or ""),
         poster_path=str(data.get("poster_path") or ""),
         backdrop_path=str(data.get("backdrop_path") or ""),
+        logo_path=str(data.get("logo_path") or "")
+        or _pick_image(images.get("logos")),
+        thumb_path=str(data.get("thumb_path") or "")
+        or _pick_image(images.get("backdrops")),
         genres=_genre_names(data.get("genres") or data.get("genre_ids"), media_type),
         runtime_minutes=runtime,
         episode_runtime_minutes=episode_runtime,
+        collection=collection,
+        keywords=keywords[:30],
+        vote_average=vote_average,
+        vote_count=vote_count,
     )
     for season in data.get("seasons") or []:
         if not isinstance(season, dict):
@@ -342,6 +436,26 @@ def season_from_detail(data: dict) -> SeasonMeta | None:
     return season
 
 
+def person_detail_from_json(data: Any) -> PersonDetailMeta | None:
+    """TMDB /person/{id} JSON -> PersonDetailMeta。"""
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    try:
+        tmdb_id = int(data["id"])
+    except (TypeError, ValueError):
+        return None
+    return PersonDetailMeta(
+        tmdb_id=tmdb_id,
+        name=str(data.get("name") or ""),
+        biography=str(data.get("biography") or ""),
+        birthday=str(data.get("birthday") or ""),
+        deathday=str(data.get("deathday") or ""),
+        place_of_birth=str(data.get("place_of_birth") or ""),
+        department=str(data.get("known_for_department") or ""),
+        profile_path=str(data.get("profile_path") or ""),
+    )
+
+
 def meta_from_match(match: Any) -> MediaMeta | None:
     """TMDBMatch -> MediaMeta（无简介/图片的降级形态）。"""
     if match is None:
@@ -379,7 +493,14 @@ class MetaClient:
         get_json = getattr(self.client, "_get_json", None)
         params_fn = getattr(self.client, "_params", None)
         if callable(get_json) and callable(params_fn):
-            data = get_json(f"/{media_type}/{int(tmdb_id)}", params_fn())
+            params = params_fn()
+            if isinstance(params, dict):
+                # 同请求附带 images+keywords（logo/thumb/关键词来源），
+                # 不另发请求；语言限定 zh/en/无语言，避免图片列表膨胀。
+                params = {**params,
+                          "append_to_response": "images,keywords",
+                          "include_image_language": "zh,en,null"}
+            data = get_json(f"/{media_type}/{int(tmdb_id)}", params)
             if inspect.isawaitable(data):
                 data = await data
             return data if isinstance(data, dict) else None
@@ -467,6 +588,27 @@ class MetaClient:
             return await self._attach_people(
                 meta_from_detail(data, "tv"), data)
         return meta_from_match(await self._call("get_tv", int(tmdb_id)))
+
+    async def person_detail(
+            self, tmdb_id: int) -> PersonDetailMeta | None:
+        """人物详情（简介/生日/头像）；失败返回 None 供下轮重试。"""
+        for name in ("get_person_detail", "person_detail"):
+            data = await self._call(name, int(tmdb_id))
+            if isinstance(data, PersonDetailMeta):
+                return data
+            if isinstance(data, dict):
+                return person_detail_from_json(data)
+        get_json = getattr(self.client, "_get_json", None)
+        params_fn = getattr(self.client, "_params", None)
+        if callable(get_json) and callable(params_fn):
+            try:
+                data = get_json(f"/person/{int(tmdb_id)}", params_fn())
+                if inspect.isawaitable(data):
+                    data = await data
+            except Exception:
+                return None
+            return person_detail_from_json(data)
+        return None
 
     async def season_meta(self, tmdb_id: int, season_no: int) -> SeasonMeta | None:
         data = await self._call("get_season_detail", int(tmdb_id), int(season_no))
@@ -858,6 +1000,51 @@ async def download_image_result(
 
 
 
+async def _fetch_cached_image(
+    src: str, cache_kind: str, size_kind: str,
+    meta: MediaMeta | None, images_dir: Path,
+    downloader: Any = None, download: bool = True,
+    season_no: int | None = None, episode_no: int | None = None,
+    fallback_key: str = "", image_size_mode: str = "sized",
+    replace_oversized: bool = False,
+    stats: dict[str, int] | None = None, webp: bool = False,
+) -> str:
+    """单张 TMDB 图片下载/缓存命中，返回 media-images 相对路径。"""
+    if not src:
+        return ""
+    name = image_cache_name(
+        cache_kind, meta.tmdb_id if meta else None,
+        meta.media_type if meta else "", season_no, episode_no,
+        fallback_key)
+    dest = images_dir / name
+    existing = _existing_image_dest(dest, bool(webp))
+    exists = existing.exists() and existing.stat().st_size > 0
+    if exists and not (
+            download and replace_oversized
+            and is_oversized_image(existing, size_kind, image_size_mode)):
+        return f"media-images/{existing.name}"
+    if not download:
+        return f"media-images/{existing.name}" if exists else ""
+    result = await download_image_result(
+        src, dest, size=image_size_for_kind(size_kind, mode=image_size_mode),
+        downloader=downloader, kind=size_kind,
+        image_size_mode=image_size_mode,
+        replace_oversized=replace_oversized, webp=webp)
+    if stats is not None:
+        if result["status"] == "replaced":
+            stats["images_replaced"] = int(
+                stats.get("images_replaced", 0)) + 1
+            stats["image_bytes_reclaimed"] = int(
+                stats.get("image_bytes_reclaimed", 0)) + int(
+                    result["bytes_reclaimed"])
+        elif result["status"] == "kept_oversized":
+            stats["images_replacement_failed"] = int(
+                stats.get("images_replacement_failed", 0)) + 1
+    await asyncio.sleep(0)
+    return (f"media-images/{Path(str(result.get('dest') or name)).name}"
+            if result["ok"] else "")
+
+
 async def fetch_poster_backdrop(
     meta: MediaMeta | None, images_dir: Path,
     downloader: Any = None, download: bool = True,
@@ -866,6 +1053,7 @@ async def fetch_poster_backdrop(
     fallback_key: str = "", poster_kind: str = "poster",
     image_size_mode: str = "sized", replace_oversized: bool = False,
     stats: dict[str, int] | None = None, webp: bool = False,
+    want_poster: bool = True, want_backdrop: bool = True,
 ) -> tuple[str, str]:
     """下载海报/背景并返回 (poster_rel, backdrop_rel) 相对路径。
 
@@ -876,58 +1064,56 @@ async def fetch_poster_backdrop(
     ``replace_oversized=True``（导入器重跑存量替换）时超尺寸缓存
     用展示尺寸重下覆盖；``stats`` 可选收集 images_replaced /
     images_replacement_failed / image_bytes_reclaimed 计数。
+    ``want_poster/want_backdrop=False``（图像策略关/来源非 TMDB）
+    时不下载也不返回缓存，对应项为空串。
 
     ``backdrop_path=None``（默认）用 meta 的背景图；显式传 ``""``
     表示跳过背景下载——季/集条目背景由端点回落父级剧背景，
     不再为每集重复下载一份剧级背景副本（曾产生约 9k 个
     无引用背景文件，图片治理轮次根因修复）。
     """
-    poster_src = poster_path or (meta.poster_path if meta else "")
-    backdrop_src = (meta.backdrop_path if meta else "") \
-        if backdrop_path is None else backdrop_path
-    tmdb_id = meta.tmdb_id if meta else None
-    media_type = meta.media_type if meta else ""
-    out: list[str] = []
-    for cache_kind, size_kind, src in (
-            ("poster", poster_kind, poster_src),
-            ("backdrop", "backdrop", backdrop_src)):
-        if not src:
-            out.append("")
-            continue
-        name = image_cache_name(
-            cache_kind, tmdb_id, media_type, season_no, episode_no,
-            fallback_key)
-        dest = images_dir / name
-        existing = _existing_image_dest(dest, bool(webp))
-        exists = existing.exists() and existing.stat().st_size > 0
-        if exists and not (
-                download and replace_oversized
-                and is_oversized_image(existing, size_kind, image_size_mode)):
-            out.append(f"media-images/{existing.name}")
-            continue
-        if not download:
-            out.append(f"media-images/{existing.name}" if exists else "")
-            continue
-        result = await download_image_result(
-            src, dest, size=image_size_for_kind(size_kind, mode=image_size_mode),
-            downloader=downloader, kind=size_kind,
-            image_size_mode=image_size_mode,
-            replace_oversized=replace_oversized, webp=webp)
-        if stats is not None:
-            if result["status"] == "replaced":
-                stats["images_replaced"] = int(
-                    stats.get("images_replaced", 0)) + 1
-                stats["image_bytes_reclaimed"] = int(
-                    stats.get("image_bytes_reclaimed", 0)) + int(
-                        result["bytes_reclaimed"])
-            elif result["status"] == "kept_oversized":
-                stats["images_replacement_failed"] = int(
-                    stats.get("images_replacement_failed", 0)) + 1
-        out.append(
-            f"media-images/{Path(str(result.get('dest') or name)).name}"
-            if result["ok"] else "")
-        await asyncio.sleep(0)
-    return out[0], out[1]
+    poster_src = (poster_path or (meta.poster_path if meta else "")) \
+        if want_poster else ""
+    backdrop_src = ((meta.backdrop_path if meta else "")
+                    if backdrop_path is None else backdrop_path) \
+        if want_backdrop else ""
+    common = dict(
+        downloader=downloader, download=download, season_no=season_no,
+        episode_no=episode_no, fallback_key=fallback_key,
+        image_size_mode=image_size_mode,
+        replace_oversized=replace_oversized, stats=stats, webp=webp)
+    poster = await _fetch_cached_image(
+        poster_src, "poster", poster_kind, meta, images_dir, **common)
+    backdrop = await _fetch_cached_image(
+        backdrop_src, "backdrop", "backdrop", meta, images_dir, **common)
+    return poster, backdrop
+
+
+async def fetch_logo_thumb(
+    meta: MediaMeta | None, images_dir: Path,
+    downloader: Any = None, download: bool = True,
+    fallback_key: str = "", image_size_mode: str = "sized",
+    webp: bool = False, want_logo: bool = True,
+    want_thumb: bool = True,
+) -> tuple[str, str]:
+    """下载 TMDB logo/thumb 并返回 (logo_rel, thumb_rel)。
+
+    来源为详情 append_to_response=images 解析出的
+    meta.logo_path/thumb_path（高层假客户端可直接填这两个
+    字段）；meta 无图或 want_*=False 时对应项为空串。
+    logo 按 w300、thumb 按 w780（compact 档 w185/w342）。
+    """
+    common = dict(
+        downloader=downloader, download=download,
+        fallback_key=fallback_key, image_size_mode=image_size_mode,
+        webp=webp)
+    logo = await _fetch_cached_image(
+        meta.logo_path if meta and want_logo else "",
+        "logo", "logo", meta, images_dir, **common)
+    thumb = await _fetch_cached_image(
+        meta.thumb_path if meta and want_thumb else "",
+        "thumb", "thumb", meta, images_dir, **common)
+    return logo, thumb
 
 
 async def fetch_person_poster(
@@ -952,6 +1138,21 @@ async def fetch_person_poster(
     if not result["ok"]:
         return ""
     return f"media-images/{Path(str(result.get('dest') or name)).name}"
+
+
+async def fetch_collection_images(
+    collection: CollectionMeta, images_dir: Path,
+    downloader: Any = None, download: bool = True,
+    image_size_mode: str = "sized", webp: bool = False,
+) -> tuple[str, str]:
+    """下载合集海报/背景，返回相对路径（缓存名 tmdb-collection-*）。"""
+    shim = MediaMeta(
+        tmdb_id=collection.tmdb_id, media_type="collection",
+        title=collection.name, poster_path=collection.poster_path,
+        backdrop_path=collection.backdrop_path)
+    return await fetch_poster_backdrop(
+        shim, images_dir, downloader=downloader, download=download,
+        image_size_mode=image_size_mode, webp=webp)
 
 
 async def store_people(

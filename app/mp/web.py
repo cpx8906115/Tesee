@@ -1,5 +1,5 @@
 """MP 页面层：/mp/discover 发现、/mp/subtitles 字幕、/mp/downloads 下载、
-/mp/library-scan 缺集扫描、/mp/assistant 助手、/mp/settings MP 设置。
+/mp/library-scan 缺集扫描、/mp/assistant 助手。
 
 复用主应用登录守卫与模板环境；客户端可经 app.state.mp_* 注入（测试 mock）：
 mp_emby / mp_tmdb / mp_douban / mp_qb / mp_subtitle_provider / mp_ai_chat /
@@ -11,15 +11,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from . import assistant as assistant_mod
 from . import models
 from .common import (
-    is_set, sget, sget_bool, sget_int, sget_secret, sset, sset_secret, tg_notify, to_int, truthy,
+    is_set, sget, sget_bool, sget_int, sget_secret, tg_notify, truthy,
 )
 from .discover import (
     BOARD_LABELS, BOARDS, DOUBAN_BOARDS, DoubanClient,
@@ -583,68 +582,6 @@ async def assistant_action_reject(request: Request, action_id: int):
     if result.get("ok"):
         return _redirect("/mp/assistant", msg="已取消该操作")
     return _redirect("/mp/assistant", err=str(result.get("message") or "取消失败"))
-
-
-# ---------------------------------------------------------------------------
-# MP 设置
-# ---------------------------------------------------------------------------
-
-@router.get("/settings")
-async def mp_settings_page(request: Request):
-    """旧 MP 设置页：已统一归置到设置中心媒体分组，303 跳转。"""
-    from urllib.parse import urlencode
-
-    qs: dict[str, str] = {}
-    for key in ("msg", "err"):
-        value = request.query_params.get(key, "")
-        if value:
-            qs[key] = value
-    url = "/settings" + (("?" + urlencode(qs)) if qs else "") + "#media"
-    return RedirectResponse(url, status_code=303)
-
-
-@router.post("/settings")
-async def mp_settings_submit(request: Request):
-    form = await request.form()
-    settings = _settings(request)
-
-    def _form(key: str) -> str:
-        return str(form.get(key) or "").strip()
-
-    def _flag(key: str) -> str:
-        return "1" if truthy(form.get(key)) else "0"
-
-    if _form("opensubtitles_api_key"):
-        sset_secret(settings, "opensubtitles_api_key", _form("opensubtitles_api_key"))
-    sset(settings, "opensubtitles_username", _form("opensubtitles_username"))
-    if _form("opensubtitles_password"):
-        sset_secret(settings, "opensubtitles_password", _form("opensubtitles_password"))
-    provider = _form("subtitle_provider").lower()
-    sset(settings, "subtitle_provider", provider if provider in ("opensubtitles", "shooter") else "opensubtitles")
-    sset(settings, "subtitle_auto_enabled", _flag("subtitle_auto_enabled"))
-    daily_max = to_int(_form("subtitle_daily_max"), 20)
-    sset(settings, "subtitle_daily_max", str(max(0, daily_max or 0)))
-    sset(settings, "subtitle_languages", _form("subtitle_languages") or "zh-CN,zh-TW,en")
-    sset(settings, "subtitle_interval_sec", _form("subtitle_interval_sec") or "3")
-    auto_hour = to_int(_form("subtitle_auto_hour"), 3)
-    sset(settings, "subtitle_auto_hour", str(min(23, max(0, auto_hour or 0))))
-
-    sset(settings, "qb_url", _form("qb_url"))
-    sset(settings, "qb_username", _form("qb_username"))
-    if _form("qb_password"):
-        sset_secret(settings, "qb_password", _form("qb_password"))
-    sset(settings, "qb_download_dir", _form("qb_download_dir"))
-    sset(settings, "qb_archive_enabled", _flag("qb_archive_enabled"))
-    sset(settings, "qb_archive_task_id", str(to_int(_form("qb_archive_task_id"), 0) or 0))
-    poll = to_int(_form("qb_poll_interval_sec"), 60)
-    sset(settings, "qb_poll_interval_sec", str(max(30, poll or 60)))
-
-    sset(settings, "mp_discover_douban_enabled", _flag("mp_discover_douban_enabled"))
-    sset(settings, "tg_notify_subtitle", _flag("tg_notify_subtitle"))
-    sset(settings, "tg_notify_download", _flag("tg_notify_download"))
-    sset(settings, "tg_notify_library_scan", _flag("tg_notify_library_scan"))
-    return RedirectResponse(
-        "/settings?" + urlencode({"msg": "MP 设置已保存"}) + "#media", status_code=303)
 
 
 @router.post("/settings/test-qb")
