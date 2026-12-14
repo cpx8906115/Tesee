@@ -374,8 +374,8 @@ async def test_snapshot_legacy_no_sig_compat(tmp_path):
     relisted = await list_guangya_library(
         client, library, "/media/光鸭云盘", snapshot_store=store2,
         now=t0 + 60)
-    # 无签名判未命中：根 1 + 3 片目录重列补写
-    assert relisted.request_count == 4
+    # 无签名判未命中：重定位根补 sig（2 次）+ 根 1 + 3 片目录重列补写
+    assert relisted.request_count == 6
     assert len(relisted.media_files) == 3
     payload2 = json.loads(snap_path.read_text(encoding="utf-8"))
     # 三个片目录记录已补写签名（库根恒新鲜列举，sig 可为空）
