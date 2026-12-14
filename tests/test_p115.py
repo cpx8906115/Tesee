@@ -37,7 +37,7 @@ from app.p115cipher import (
     make_sig,
     make_token,
 )
-from app.p115code import make_code, make_link, parse_codes
+from app.p115code import make_code, parse_codes
 from app.p115hash import hash_file, sha1_range
 
 COOKIE = "UID=10001_A1_1700000000; CID=cidval; SEID=seidval; KID=kidval"
@@ -340,8 +340,6 @@ def test_code_roundtrip_chinese():
     ok, errors = parse_codes(code)
     assert errors == []
     assert ok == [{"name": "沧元图 S01E107.mkv", "size": 12345, "sha1": sha1, "preid": preid}]
-    ok2, _ = parse_codes(make_link("沧元图 S01E107.mkv", 12345, sha1, preid))
-    assert ok2 == ok
 
 
 def test_code_parse_variants_and_errors():

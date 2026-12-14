@@ -337,16 +337,22 @@ def test_assistant_chat_and_confirm(app, client):
 
 
 def test_mp_settings_secrets_not_echoed(app, client):
-    resp = client.post("/mp/settings", data={
+    resp = client.post("/settings/media", data={
         "opensubtitles_api_key": "OS-SECRET-1",
-        "qb_password": "QB-SECRET-1",
-        "qb_url": "http://127.0.0.1:9090",
         "subtitle_provider": "opensubtitles",
         "subtitle_daily_max": "20",
-        "tg_notify_subtitle": "1",
     }, follow_redirects=False)
     assert resp.status_code == 303, resp.text
-    page = client.get("/mp/settings")
+    resp = client.post("/settings/downloader", data={
+        "qb_password": "QB-SECRET-1",
+        "qb_url": "http://127.0.0.1:9090",
+    }, follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    resp = client.post("/settings/notify", data={
+        "tg_notify_enabled": "1", "tg_notify_subtitle": "1",
+    }, follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    page = client.get("/settings")
     assert "OS-SECRET-1" not in page.text and "QB-SECRET-1" not in page.text
     assert app.state.settings.get_secret("opensubtitles_api_key") == "OS-SECRET-1"
     assert app.state.settings.get_secret("qb_password") == "QB-SECRET-1"

@@ -149,7 +149,7 @@ def test_web_warm_and_list_cache_snapshot_roundtrip(db: Database):
     _seed_movie(db, lib, "网页甲", 701)
     timings = media_web.warm_list_cache(db, None)
     assert "web_home_ms" in timings and "web_libraries_ms" in timings
-    generation = db.ms_items_generation()
+    generation = media_web._list_generation(db)
     home = media_web._list_cache_get(("home", None, generation))
     assert home is not None and home["recent_total"] == 1
 
@@ -161,7 +161,7 @@ def test_web_warm_and_list_cache_snapshot_roundtrip(db: Database):
     home2 = media_web._list_cache_get(("home", None, generation))
     assert home2 is not None and home2["recent_total"] == 1
     lib_payload = media_web._list_cache_get(
-        ("library", lib, 0, 60, "SortName", "", "", None, generation))
+        ("library", lib, 0, 60, "SortName", "", "", "", None, generation))
     assert lib_payload is not None and lib_payload["total"] == 1
 
 

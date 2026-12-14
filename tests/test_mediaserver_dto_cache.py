@@ -15,8 +15,6 @@ from fastapi.testclient import TestClient
 
 from app.mediaserver import dto as dto_mod
 from app.mediaserver.dto import (
-    clear_dto_caches,
-    dto_cache_stats,
     item_dto,
     item_dto_json_bytes,
     people_dto,
@@ -32,11 +30,36 @@ from tests.test_mediaserver_helpers import (  # noqa: F401
 )
 
 
+def _clear_dto_caches():
+    with dto_mod._cache_lock:
+        for cache in (dto_mod._static_dto_cache,
+                      dto_mod._person_static_dto_cache,
+                      dto_mod._item_json_cache,
+                      dto_mod._person_json_cache,
+                      dto_mod._people_dto_cache,
+                      dto_mod._combined_streams_cache):
+            cache.clear()
+        for name in dto_mod._cache_stats:
+            dto_mod._cache_stats[name] = 0
+
+
+def _dto_stats():
+    with dto_mod._cache_lock:
+        stats = dict(dto_mod._cache_stats)
+        stats.update({
+            "static_size": len(dto_mod._static_dto_cache),
+            "person_static_size": len(dto_mod._person_static_dto_cache),
+            "json_size": len(dto_mod._item_json_cache),
+            "person_json_size": len(dto_mod._person_json_cache),
+        })
+        return stats
+
+
 @pytest.fixture(autouse=True)
 def _clean_caches():
-    clear_dto_caches()
+    _clear_dto_caches()
     yield
-    clear_dto_caches()
+    _clear_dto_caches()
 
 
 def _people():
@@ -146,19 +169,19 @@ def _starlette_bytes(dto):
 def test_cache_hit_equals_direct(factory, kwargs):
     item = factory()
     cold = item_dto(item, "srv", **kwargs)
-    stats_after_cold = dto_cache_stats()
+    stats_after_cold = _dto_stats()
     warm = item_dto(item, "srv", **kwargs)
     assert warm == cold
     assert list(warm.keys()) == list(cold.keys())  # 键序一致
-    stats = dto_cache_stats()
+    stats = _dto_stats()
     assert stats["static_hit"] == stats_after_cold["static_hit"] + 1
     # JSON 片段与 dict 渲染逐字节一致，命中后不变
     fragment = item_dto_json_bytes(item, "srv", **kwargs)
     assert fragment == _starlette_bytes(cold)
     assert item_dto_json_bytes(item, "srv", **kwargs) == fragment
-    assert dto_cache_stats()["json_hit"] >= 1
+    assert _dto_stats()["json_hit"] >= 1
     # 清缓存后直算仍一致
-    clear_dto_caches()
+    _clear_dto_caches()
     assert item_dto(item, "srv", **kwargs) == cold
     assert item_dto_json_bytes(item, "srv", **kwargs) == fragment
 
@@ -190,7 +213,7 @@ def test_people_dto_cache_equivalence():
     people = _people()
     cold = people_dto(people)
     assert people_dto(people) == cold
-    assert dto_cache_stats()["people_hit"] >= 1
+    assert _dto_stats()["people_hit"] >= 1
     # 返回拷贝：改写不污染缓存
     cold[0]["Name"] = "篡改"
     assert people_dto(people)[0]["Name"] == "主演甲"
@@ -336,7 +359,7 @@ def test_cache_bounded(monkeypatch):
     monkeypatch.setattr(dto_mod, "_JSON_CACHE_MAX", 8)
     for i in range(30):
         item_dto_json_bytes(_episode(id=3000 + i), "srv")
-    stats = dto_cache_stats()
+    stats = _dto_stats()
     assert stats["static_size"] <= 8
     assert stats["json_size"] <= 8
 
@@ -344,7 +367,7 @@ def test_cache_bounded(monkeypatch):
 def test_person_uses_separate_cache():
     item_dto(_person(), "srv")
     item_dto_json_bytes(_person(), "srv")
-    stats = dto_cache_stats()
+    stats = _dto_stats()
     assert stats["person_static_size"] == 1
     assert stats["person_json_size"] == 1
     assert stats["static_size"] == 0
@@ -416,7 +439,7 @@ def test_items_list_bytes_and_userdata_isolation(emby):
     # 热请求字节不变且命中片段缓存
     second = fetch(admin_token, admin)
     assert second.content == first.content
-    assert dto_cache_stats()["json_hit"] >= 3
+    assert _dto_stats()["json_hit"] >= 3
 
     # admin 推进进度后 admin 列表更新、viewer 不受影响
     ep_id = int(episode["Id"])

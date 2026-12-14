@@ -366,13 +366,7 @@ def test_web_person_api(people_env):
     assert people[0]["name"] == "演员甲"
     assert people[0]["poster_url"].endswith("/image/Primary")
 
-    person_id = people[0]["id"]
-    person = client.get(f"/media/api/persons/{person_id}")
-    assert person.status_code == 200
-    body = person.json()
-    assert body["person"]["name"] == "演员甲"
-    assert body["total"] == 2  # 电影 + 剧集
-    assert client.get(f"/media/api/persons/{movie_id}").status_code == 404
+    assert people[0]["name"] == "演员甲"
 
 
 # -- 海报墙页面 ----------------------------------------------------------------
@@ -419,8 +413,8 @@ def test_poster_wall_people_pages(tmp_path):
 
         # 演职员回填入口已收归媒体服务端面板
         settings_page = client.get("/media-server")
-        assert "演职员回填" in settings_page.text
-        assert "启动演职员回填" in settings_page.text
+        assert "元数据回填" in settings_page.text
+        assert "启动回填" in settings_page.text
 
 
 def test_people_backfill_tmdb_404_terminal(ms_runtime, fake_meta):

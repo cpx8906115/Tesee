@@ -2,11 +2,9 @@
 
 from app.tesee.engine.episodes import (
     cn_to_int,
-    episode_coverage,
     extract_episodes,
     format_episode_range,
     is_newer_episode,
-    merge_episode_texts,
     missing_episodes,
     parse_episode_range,
     parse_season,
@@ -76,8 +74,6 @@ def test_parse_season():
 
 
 def test_coverage_and_newer():
-    assert episode_coverage("S01E01-E12") == (1, 12, 12)
-    assert episode_coverage("电影") == (0, 0, 0)
     assert is_newer_episode("更新至18集", "更新至12集")
     assert is_newer_episode("S01E13", "S01E01-E12")
     assert not is_newer_episode("S01E05", "S01E01-E12")
@@ -88,10 +84,6 @@ def test_coverage_and_newer():
 
 
 def test_merge_missing_format():
-    merged = merge_episode_texts(["S01E01-E05", "第6-8集", "全集"])
-    assert merged.episodes == set(range(1, 9))
-    assert merged.complete
-    assert merged.season == 1
     assert missing_episodes({1, 2, 4}, 5) == {3, 5}
     assert missing_episodes(set(), 0) == set()
     assert format_episode_range({5}, season=1) == "S01E05"

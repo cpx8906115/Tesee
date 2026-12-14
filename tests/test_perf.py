@@ -171,7 +171,7 @@ def test_system_status_cache_hit_and_expiry(tmp_path, monkeypatch):
     import app.system_status as ss
 
     fake_now = [2000.0]
-    ss.clear_system_status_cache()
+    (ss._system_store.clear(), ss._system_stale_store.clear(), ss._docker_store.clear(), ss._stats_store.clear())
     ss.set_system_status_clock(lambda: fake_now[0])
     calls = {"n": 0}
 
@@ -194,14 +194,14 @@ def test_system_status_cache_hit_and_expiry(tmp_path, monkeypatch):
             assert calls["n"] == 2, "TTL 过期后应重算"
     finally:
         ss.set_system_status_clock(None)
-        ss.clear_system_status_cache()
+        (ss._system_store.clear(), ss._system_stale_store.clear(), ss._docker_store.clear(), ss._stats_store.clear())
 
 
 async def test_docker_inspect_cache():
     import app.system_status as ss
 
     fake_now = [3000.0]
-    ss.clear_system_status_cache()
+    (ss._system_store.clear(), ss._system_stale_store.clear(), ss._docker_store.clear(), ss._stats_store.clear())
     ss.set_system_status_clock(lambda: fake_now[0])
     hits = {"list": 0, "inspect": 0}
 
@@ -230,7 +230,7 @@ async def test_docker_inspect_cache():
     finally:
         await client.aclose()
         ss.set_system_status_clock(None)
-        ss.clear_system_status_cache()
+        (ss._system_store.clear(), ss._system_stale_store.clear(), ss._docker_store.clear(), ss._stats_store.clear())
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +240,7 @@ async def test_docker_inspect_cache():
 def test_static_immutable_cache_and_gzip(tmp_path):
     app = _make_app(tmp_path)
     with TestClient(app, raise_server_exceptions=False) as client:
-        resp = client.get("/static/app.css?v=20261212-4",
+        resp = client.get("/static/app.css?v=20261214-3",
                           headers={"Accept-Encoding": "gzip"})
         assert resp.status_code == 200
         cache_control = resp.headers.get("cache-control", "")

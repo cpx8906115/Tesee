@@ -26,7 +26,7 @@ from app.main import create_app  # noqa: E402
 from app.settings_center import verify_password  # noqa: E402
 
 PASSWORD = "password123"
-STATIC_VERSION = "20261212-4"
+STATIC_VERSION = "20261214-3"
 TICKS = 10_000_000
 
 
@@ -254,7 +254,7 @@ def test_media_library_crud(app, client):
 
 def test_media_user_crud_and_password(app, client):
     resp = client.post(
-        "/settings/media-server/users",
+        "/media-server/users",
         data={"name": "davide", "password": "secret123"},
         follow_redirects=False)
     assert resp.status_code == 303
@@ -271,18 +271,22 @@ def test_media_user_crud_and_password(app, client):
     assert user["password_hash"] not in html  # 页面不回显哈希
 
     resp = client.post(
-        f"/settings/media-server/users/{user['id']}/password",
+        f"/media-server/users/{user['id']}/password",
         data={"password": "newpass456"}, follow_redirects=False)
     assert resp.status_code == 303
     updated = app.state.db.ms_get_user(user["id"])
     assert verify_password("newpass456", updated["password_hash"])
     assert not verify_password("secret123", updated["password_hash"])
 
+    # 面板保护最后一个媒体用户：先建第二个再删第一个
+    client.post("/media-server/users",
+                data={"name": "second", "password": "secret456"},
+                follow_redirects=False)
     resp = client.post(
-        f"/settings/media-server/users/{user['id']}/delete",
+        f"/media-server/users/{user['id']}/delete",
         follow_redirects=False)
     assert resp.status_code == 303
-    assert app.state.db.ms_list_users() == []
+    assert [u["name"] for u in app.state.db.ms_list_users()] == ["second"]
 
 
 def test_media_library_scan_uses_runtime(app, client):
@@ -360,7 +364,7 @@ def test_settings_api_key_lifecycle(app, client):
     assert 'action="/media-server/api-keys"' in html
 
     resp = client.post(
-        "/settings/media-server/api-keys",
+        "/media-server/api-keys",
         data={"name": "下载整理工具"}, follow_redirects=False)
     assert resp.status_code == 303
     keys = app.state.db.ms_list_api_keys()
@@ -382,13 +386,13 @@ def test_settings_api_key_lifecycle(app, client):
 
     # 空名称被拒绝
     resp = client.post(
-        "/settings/media-server/api-keys",
+        "/media-server/api-keys",
         data={"name": ""}, follow_redirects=False)
     assert "err=" in resp.headers["location"]
 
     # 吊销后失效
     resp = client.post(
-        f"/settings/media-server/api-keys/{key_id}/revoke",
+        f"/media-server/api-keys/{key_id}/revoke",
         follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.db.ms_api_key_valid(raw_key) is None
@@ -666,3 +670,28 @@ def test_sidebar_media_entries_and_static_version(client):
     assert f"/static/app.js?v={STATIC_VERSION}" in html
     from app import __version__ as _v
     assert f'data-app-version="{_v}"' in html
+
+
+def test_media_genre_similar_version_ui(app, client, media_data):
+    """第 1 批子任务 B 前端：流派 chips / 相似推荐 / 选版本 / 编码预判。"""
+    lib_html = client.get(f"/media/libraries/{media_data['lib']}").text
+    assert 'id="media-genre-bar"' in lib_html
+    assert "按流派筛选" in lib_html
+    assert "/genres" in lib_html  # facet 接口
+    assert "media-genre-chip" in lib_html
+    assert 'name="genre"' in lib_html  # 搜索时保留流派
+
+    item_html = client.get(f"/media/items/{media_data['movie']}").text
+    assert 'id="media-similar"' in item_html
+    assert "相似推荐" in item_html
+    assert 'id="media-detail-playability"' in item_html
+    assert 'id="media-detail-versions"' in item_html
+    assert "/media/api/items/" in item_html
+
+    play_html = client.get(f"/media/play/{media_data['movie']}").text
+    assert 'id="media-version-bar"' in play_html
+    assert "选择播放版本" in play_html
+    assert 'id="media-playability"' in play_html
+    assert "media_source_id" in play_html or "source" in play_html
+    assert "浏览器不可播" in play_html
+    assert "canPlayType" in play_html

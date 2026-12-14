@@ -130,13 +130,13 @@ def test_images_scan_and_delete_endpoints(client, app):
     images = data_dir / "media-images"
     images.mkdir(parents=True, exist_ok=True)
     (images / "orphan.jpg").write_bytes(b"o" * 128)
-    resp = client.post("/settings/media-server/images/scan",
+    resp = client.post("/media-server/images/scan",
                        follow_redirects=False)
     assert resp.status_code == 303
     assert "/media-server" in resp.headers["location"]
     html = client.get("/media-server").text
     assert "孤儿 1 张" in html
-    resp = client.post("/settings/media-server/images/delete-orphans",
+    resp = client.post("/media-server/images/delete-orphans",
                        follow_redirects=False)
     assert resp.status_code == 303
     assert not (images / "orphan.jpg").exists()

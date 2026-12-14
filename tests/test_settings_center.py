@@ -140,28 +140,16 @@ def test_nav_single_settings_entry(client):
 
 
 # ---------------------------------------------------------------------------
-# 旧路由跳转
+# 旧路由已删除（兼容重定向退役，书签访问 404）
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("path,expected", [
-    ("/accounts", "/settings#pan-accounts"),
-    ("/playback/settings", "/settings#playback"),
-    ("/mp/settings", "/settings#media"),
-    ("/tesee/accounts", "/settings#pan-accounts"),
-    ("/tesee/settings", "/tesee/subs/settings"),
+@pytest.mark.parametrize("path", [
+    "/accounts", "/playback/settings", "/mp/settings",
+    "/tesee/accounts", "/tesee/settings",
 ])
-def test_legacy_settings_routes_redirect(client, path, expected):
+def test_legacy_settings_routes_gone(client, path):
     resp = client.get(path, follow_redirects=False)
-    assert resp.status_code == 303, (path, resp.status_code)
-    location = resp.headers["location"]
-    assert location.endswith(expected), (path, location)
-
-
-def test_legacy_redirect_preserves_msg(client):
-    resp = client.get("/accounts?msg=hello", follow_redirects=False)
-    assert resp.status_code == 303
-    assert "msg=hello" in resp.headers["location"]
-    assert resp.headers["location"].endswith("#pan-accounts")
+    assert resp.status_code == 404, (path, resp.status_code)
 
 
 # ---------------------------------------------------------------------------
@@ -405,23 +393,22 @@ def test_security_change_username_and_password(app, client):
     assert fresh.get("/settings").status_code == 200
 
 
-def test_legacy_settings_endpoints_still_work(app, client):
-    resp = client.post("/settings", data={
+def test_group_settings_endpoints_work(app, client):
+    resp = client.post("/settings/media", data={
         "tmdb_api_key": "LEGACY-SECRET-1", "ai_model": "legacy-model",
-        "poll_interval_sec": "120", "max_files_per_run": "20",
     }, follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.settings.get_secret("tmdb_api_key") == "LEGACY-SECRET-1"
     assert app.state.settings.get("ai_model") == "legacy-model"
 
-    bad = client.post("/settings/password", data={
+    bad = client.post("/settings/security", data={
         "current_password": "nope-nope", "new_password": "newpass456",
         "confirm_password": "newpass456",
     }, follow_redirects=False)
     assert bad.status_code == 303
     assert "err=" in bad.headers["location"]
 
-    ok = client.post("/settings/password", data={
+    ok = client.post("/settings/security", data={
         "current_password": PASSWORD, "new_password": "newpass456",
         "confirm_password": "newpass456",
     }, follow_redirects=False)
@@ -429,24 +416,33 @@ def test_legacy_settings_endpoints_still_work(app, client):
     assert "err=" not in ok.headers["location"]
 
 
-def test_legacy_post_endpoints_still_save(app, client):
-    """旧 POST 保存端点保留兼容（键名与语义不变），保存后落到设置中心。"""
-    resp = client.post("/mp/settings", data={
-        "opensubtitles_api_key": "OS-LEGACY-1", "qb_password": "QB-LEGACY-1",
-        "qb_url": "http://127.0.0.1:9090", "subtitle_provider": "opensubtitles",
-        "subtitle_daily_max": "20", "tg_notify_subtitle": "1",
+def test_group_post_endpoints_save(app, client):
+    """分组保存端点（媒体/下载器/通知/播放/订阅）键名与语义不变。"""
+    resp = client.post("/settings/media", data={
+        "opensubtitles_api_key": "OS-LEGACY-1",
+        "subtitle_provider": "opensubtitles", "subtitle_daily_max": "20",
     }, follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.settings.get_secret("opensubtitles_api_key") == "OS-LEGACY-1"
+    resp = client.post("/settings/downloader", data={
+        "qb_password": "QB-LEGACY-1", "qb_url": "http://127.0.0.1:9090",
+    }, follow_redirects=False)
+    assert resp.status_code == 303
+    assert app.state.settings.get_secret("qb_password") == "QB-LEGACY-1"
+    resp = client.post("/settings/notify", data={
+        "tg_notify_enabled": "1", "tg_notify_subtitle": "1",
+    }, follow_redirects=False)
+    assert resp.status_code == 303
+    assert app.state.settings.get("tg_notify_subtitle") == "1"
 
-    resp = client.post("/playback/settings", data={
+    resp = client.post("/settings/playback", data={
         "url_cache_expire": "700", "ua_strategy": "client",
         "drive_min_interval_sec": "0.4",
     }, follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.settings.get("url_cache_expire") == "700"
 
-    resp = client.post("/tesee/settings", data={
+    resp = client.post("/settings/subs", data={
         "unlock_daily_max": "0", "unlock_max_per_run": "3",
         "subs_interval_minutes": "30", "radar_interval_minutes": "20",
         "checkin_time": "06:13",

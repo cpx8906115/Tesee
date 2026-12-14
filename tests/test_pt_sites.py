@@ -208,7 +208,7 @@ def test_search_and_manual_download(app, client):
     sid = _make_site(app)
     qb = FakeQB()
     app.state.mp_qb = qb
-    page = client.get("/pt/search", params={"q": "大夏守墓人", "media_type": "tv"})
+    page = client.get("/pt/search", params={"q": "大夏守墓人", "media_type": "tv", "sync": "1"})
     assert page.status_code == 200
     assert "大夏守墓人.S01E24" in page.text
     assert "免费" in page.text

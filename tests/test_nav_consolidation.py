@@ -56,7 +56,7 @@ def test_sidebar_five_groups_and_items(client):
     assert _group_labels(sidebar, "archive") == [
         "归档任务", "历史", "下载", "字幕补全", "识别测试"]
     assert _group_labels(sidebar, "playback") == ["播放记录", "直链缓存", "媒体服务端"]
-    assert _group_labels(sidebar, "tools") == ["STRM 同步", "115 秒传", "助手", "全局日志"]
+    assert _group_labels(sidebar, "tools") == ["115 秒传", "助手", "全局日志"]
     # 设置为顶层独立条目：无组头/折叠，位于工具组之后
     assert 'data-nav-group="settings"' not in sidebar
     assert 'id="nav-items-settings"' not in sidebar
@@ -137,4 +137,4 @@ def test_settings_sections_still_reachable(client):
     assert m and "nav-standalone active" in m.group(0)
     crumb = re.search(r'<nav class="breadcrumb".*?</nav>', page.text, re.S)
     assert crumb and "crumb-group" not in crumb.group(0)
-    assert '<span class="crumb-current">设置</span>' in crumb.group(0)
+    assert "crumb-current" not in crumb.group(0)  # 「设置」只出现在 H1

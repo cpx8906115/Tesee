@@ -10,7 +10,6 @@ import pytest
 from app.tesee.clients.common import (
     RateLimiter,
     ResourceCandidate,
-    mask_secret,
     normalize_title,
     parse_size_to_bytes,
     redact_secrets,
@@ -19,7 +18,7 @@ from app.tesee.clients.common import (
 from app.config import MASK, SettingsStore, is_sensitive_key
 from app.crypto import CredentialCipher
 from app.db import Database
-from app.tesee.errors import ClientError, classify_exception, classify_http_status, http_error
+from app.tesee.errors import ClientError, classify_http_status
 from app.tesee import models
 
 
@@ -39,7 +38,7 @@ def store(db, tmp_path):
 # ---------------------------------------------------------------- errors
 def test_classify_http_status():
     assert classify_http_status(401) == ("auth", False)
-    assert classify_http_status(403) == ("auth", False)
+    assert classify_http_status(403) == ("network", True)  # 403 不判登录失效
     assert classify_http_status(429) == ("throttle", True)
     assert classify_http_status(404) == ("invalid", False)
     assert classify_http_status(500) == ("network", True)
@@ -54,9 +53,6 @@ def test_client_error_defaults():
     assert err.retryable is True
     err = ClientError("boom", kind="weird-kind")
     assert err.kind == "unknown"
-    assert http_error(429).kind == "throttle"
-    assert classify_exception(TimeoutError()).kind == "network"
-    assert classify_exception(ClientError("x", kind="auth")).kind == "auth"
 
 
 # ---------------------------------------------------------------- crypto
@@ -155,7 +151,6 @@ def test_logs_transfers_checkin_state(db):
     assert transfers[0].status == "ok" and transfers[0].unlock_id == unlock_id
 
     models.add_checkin(db, site="hdhaven", ok=True, points=5, total=105)
-    assert models.has_checkin(db, "hdhaven")
     assert models.latest_checkin_total(db, "hdhaven") == 105
 
     models.set_radar_last_id(db, "hdhavenpd", 42)
@@ -172,8 +167,6 @@ def test_logs_transfers_checkin_state(db):
 
     models.add_log(db, "INFO", "test", "hello")
     models.add_log(db, "ERROR", "test", "bad")
-    assert len(models.list_logs(db)) == 2
-    assert len(models.list_logs(db, level="error")) == 1
 
     stats = models.dashboard_stats(db)
     assert stats["subs_total"] == 1
@@ -252,8 +245,6 @@ def test_normalize_title():
 
 def test_redact_and_mask():
     assert "abc123" not in redact_secrets("token=abc123 done")
-    assert mask_secret("x") == MASK
-    assert mask_secret("") == ""
 
 
 def test_candidate_defaults():

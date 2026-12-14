@@ -32,10 +32,6 @@ def test_build_status_aggregation(db, settings):
                    title="失败片", created=_iso(1))
     db.add_history(task_id=1, file_name="b.mkv", status="success",
                    title="成功片", created=_iso(2))
-    # 同步：一条 running -> running
-    sync_id = db.create_sync_task(name="同步", media_dir="/tmp/a", strm_dir="/tmp/b",
-                                  enabled=1)
-    db.create_sync_run(sync_id)
     # 秒传：最近运行失败 -> error；115 已过期 -> drives error
     rapid_id = db.create_rapid_task(name="秒传", source_dir="/tmp/s", enabled=1)
     run_id = db.create_rapid_run(rapid_id)
@@ -68,8 +64,7 @@ def test_build_status_aggregation(db, settings):
     assert payload["archive"]["tasks_dry_run"] == 1
     assert payload["archive"]["recent_failed_24h"] == 1
     assert payload["archive"]["level"] == "warn"
-    assert payload["sync"]["running"] == 1
-    assert payload["sync"]["level"] == "running"
+    assert "sync" not in payload  # STRM 同步子系统已退役
     assert payload["rapid"]["last_status"] == "failed"
     assert payload["rapid"]["level"] == "error"
     assert payload["rapid"]["account"]["state"] == "expired"
@@ -100,7 +95,7 @@ def test_api_status_endpoint(tmp_path):
         resp = client.get("/api/status")
         assert resp.status_code == 200
         payload = resp.json()
-        for group in ("archive", "sync", "rapid", "tesee", "playback",
+        for group in ("archive", "rapid", "tesee", "playback",
                       "drives", "pending", "timeline"):
             assert group in payload, group
         assert payload["level"] in ("ok", "running", "warn", "error")

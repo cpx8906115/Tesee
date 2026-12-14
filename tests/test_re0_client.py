@@ -674,8 +674,8 @@ def test_re0_settings_save_test_connection_and_checkin_routes(tmp_path):
         checkins = client.get("/tesee/checkins")
         assert checkins.status_code == 200
         assert "影巢" in checkins.text
-        assert 'action="/tesee/checkins/re0"' in checkins.text
+        assert 'action="/tesee/checkins/site/re0"' in checkins.text
 
-        manual = client.post("/tesee/checkins/re0", follow_redirects=False)
+        manual = client.post("/tesee/checkins/site/re0", follow_redirects=False)
         assert manual.status_code == 303
         assert fake_checkin.calls == [("re0", True)]

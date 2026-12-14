@@ -264,7 +264,7 @@ def test_daily_briefing_build_and_collect():
 
 
 def test_emby_parse_functions():
-    from app.tesee.clients.emby import find_series_by_tmdb, parse_episode_items, parse_series_items
+    from app.tesee.clients.emby import parse_episode_items, parse_series_items
 
     series = parse_series_items({"Items": [{
         "Id": "emby-1", "Name": "沧元图", "ProductionYear": 2023,
@@ -272,7 +272,6 @@ def test_emby_parse_functions():
         "Overview": "少年孟川",
     }, {"Id": "", "Name": "无ID"}]})
     assert len(series) == 1 and series[0]["tmdb_id"] == "229192" and series[0]["year"] == "2023"
-    assert find_series_by_tmdb(series, 229192)["emby_id"] == "emby-1"
     pairs = parse_episode_items({"Items": [
         {"ParentIndexNumber": 1, "IndexNumber": 1},
         {"ParentIndexNumber": 1, "IndexNumber": 2},
@@ -481,7 +480,7 @@ def test_transfer_retry_queue_idempotent_unlock():
             assert result["succeeded"] == 1, result
             assert jying.unlocks == 1, "重试转存不得重复解锁扣分"
             assert guangya.calls == 2
-            row = models.get_transfer(db, transfers[0].id)
+            row = models.list_transfers(db)[0]
             assert row.status == "ok" and row.retry_count == 1 and row.next_retry_at == ""
             assert len(models.list_unlock_logs(db)) == 1
 
@@ -826,7 +825,7 @@ def test_web_emby_one_click_subscribe(app, client):
 def test_web_settings_new_switches_persist(app, client):
     do_setup(client)
     _wire_runtime(app, FakeJying(), FakeGuangya(), [])
-    resp = client.post("/tesee/settings", data={
+    resp = client.post("/settings/subs", data={
         "unlock_daily_max": "0", "unlock_max_per_run": "3",
         "subs_interval_minutes": "30", "radar_interval_minutes": "20",
         "checkin_time": "06:13", "daily_briefing_time": "08:30",
@@ -838,14 +837,18 @@ def test_web_settings_new_switches_persist(app, client):
     }, follow_redirects=False)
     assert resp.status_code == 303, resp.text
     settings = app.state.settings
+    # TG 分事件开关在设置中心通知组保存
+    client.post("/settings/notify", data={
+        "tg_notify_enabled": "1", "tg_notify_new_candidate": "1",
+    }, follow_redirects=False)
     assert settings.get("tg_notify_new_candidate") == "1"
     assert settings.get("tg_notify_daily_briefing") == "0"
     assert settings.get("daily_briefing_time") == "08:30"
     assert settings.get("transfer_retry_max") == "5"
     assert settings.get("candidate_score_weight_resolution") == "50.0"
     assert settings.get("candidate_source_priority") == "jying,hdhaven"
-    page = client.get("/tesee/settings")
-    # 旧页跳转追更设置：简报开关在追更设置页；TG 分事件开关在设置中心通知组
+    page = client.get("/tesee/subs/settings")
+    # 简报开关在追更设置页；TG 分事件开关在设置中心通知组
     assert "每日追更简报" in page.text
     assert "新候选汇总通知" in client.get("/settings").text
 

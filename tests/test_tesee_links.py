@@ -2,7 +2,6 @@
 
 from app.tesee.engine.links import (
     detect_pan,
-    extract_access_code,
     fold_code_into_url,
     make_share_link,
     parse_share_links,
@@ -134,8 +133,6 @@ def test_detect_pan_and_helpers():
     assert detect_pan("https://yun.123pan.com/s/x") == "123"
     assert detect_pan("https://example.com/s/x") is None
     assert detect_pan(MAGNET) == "magnet"
-    assert extract_access_code("密码：ab12") == "ab12"
-    assert extract_access_code("没有码") == ""
     assert make_share_link("https://example.com/about") is None
 
 

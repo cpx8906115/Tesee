@@ -14,7 +14,7 @@ from app.mp import models
 from app.mp.discover import (
     DISCOVER_CACHE_TTL_SEC, DISCOVER_TOTAL_TIMEOUT_SEC, DiscoverError,
     DiscoverItem, DoubanClient, TMDBDiscoverClient, boards_for,
-    discover_cache_view, discover_refresh_due, discover_refresh_targets,
+    discover_cache_view, discover_refresh_targets,
     enrich_items, format_discover_cache_time, normalize_discover_params,
     parse_douban_subjects, parse_tmdb_results, refresh_discover_cache,
     refresh_discover_if_due, resolve_douban_item,
@@ -346,11 +346,9 @@ async def test_refresh_if_due_skips_when_fresh(db):
     settings = {"tmdb_api_key": "fake", "mp_discover_douban_enabled": "1"}
     tmdb = FakeTMDBDiscover(board_items=[discover_item("片", "100")])
     douban = FakeDouban(items=[discover_item("豆片", "", source="douban")])
-    assert discover_refresh_due(db, settings) is True
     assert await refresh_discover_if_due(
         db, settings, tmdb=tmdb, douban=douban) is True
     calls_after_first = len(tmdb.board_calls)
-    assert discover_refresh_due(db, settings) is False
     assert await refresh_discover_if_due(
         db, settings, tmdb=tmdb, douban=douban) is False
     assert len(tmdb.board_calls) == calls_after_first
@@ -361,7 +359,6 @@ async def test_refresh_if_due_skips_when_fresh(db):
         fetched_at="2026-01-01T00:00:00+00:00",
         attempted_at="2026-01-01T00:00:00+00:00",
         expires_at="2026-01-01T00:10:00+00:00")
-    assert discover_refresh_due(db, settings) is True
 
 
 def test_legacy_cache_keys_still_readable(db):

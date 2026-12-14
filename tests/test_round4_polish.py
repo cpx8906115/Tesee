@@ -21,40 +21,6 @@ def _db(tmp_path) -> Database:
 # 批量 enrich：结果与逐个 enrich 等价，且运行记录只查一次
 # ---------------------------------------------------------------------------
 
-def test_batch_sync_enrich_matches_single_and_one_query(tmp_path):
-    db = _db(tmp_path)
-    t1 = db.create_sync_task({"name": "任务一", "media_dir": "/a", "strm_dir": "/b"})
-    t2 = db.create_sync_task({"name": "任务二", "media_dir": "/c", "strm_dir": "/d"})
-    t3 = db.create_sync_task({"name": "未运行", "media_dir": "/e", "strm_dir": "/f"})
-    r1 = db.create_sync_run(t1)
-    db.update_sync_run(r1, {"status": "success", "finished_at": "2026-12-09T01:00:00+00:00"})
-    r2 = db.create_sync_run(t1)  # 更新的一条应成为 latest
-    db.update_sync_run(r2, {"status": "failed", "finished_at": "2026-12-09T02:00:00+00:00"})
-    r3 = db.create_sync_run(t2)  # running
-
-    tasks = web._list_sync_tasks(db)
-
-    calls = {"n": 0}
-    orig = db.query_all
-
-    def counting(sql, params=()):
-        if "sync_runs" in sql:
-            calls["n"] += 1
-        return orig(sql, params)
-
-    db.query_all = counting  # type: ignore[method-assign]
-    try:
-        batch = web._enrich_sync_tasks(db, tasks)
-    finally:
-        db.query_all = orig  # type: ignore[method-assign]
-
-    assert calls["n"] == 1  # 3 个任务只查一次 sync_runs
-    by_id = {t["id"]: t for t in batch}
-    assert by_id[t1]["last_run_id"] == r2
-    assert by_id[t2]["running"] is True and by_id[t2]["last_run_id"] == r3
-    assert by_id[t3]["last_status_label"] == "未运行"
-
-
 def test_batch_rapid_and_clean_enrich_match_single(tmp_path):
     db = _db(tmp_path)
     rt = db.create_rapid_task({"name": "秒传一", "source_dir": "/s", "target_dir": "/t"})
@@ -82,7 +48,7 @@ def test_latest_runs_by_task_rejects_unknown_table(tmp_path):
         pass
     else:
         raise AssertionError("未知表名应被拒绝")
-    assert db.latest_runs_by_task("sync_runs", []) == {}
+    assert db.latest_runs_by_task("rapid_runs", []) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -197,9 +163,11 @@ def test_login_and_license_branding():
     login = (TEMPLATES / "login.html").read_text(encoding="utf-8")
     assert "auth-features" in login
     assert "云盘归档与 STRM 同步" in login
-    lic = (TEMPLATES / "license.html").read_text(encoding="utf-8")
-    assert "license-hero" in lic and "license-points" in lic
-    assert "7 天宽限期" in lic
+    # 授权已合并为设置卡（独立授权页删除，/license 重定向至此）
+    assert not (TEMPLATES / "license.html").exists()
+    lic = (TEMPLATES / "settings_license.html").read_text(encoding="utf-8")
+    assert "社区授权已内置" in lic and "宽限期" in lic
+    assert 'href="/license"' not in lic
 
 
 def test_dashboard_system_card_icons():

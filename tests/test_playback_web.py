@@ -57,10 +57,12 @@ def test_login_guard(client):
 
 
 def test_settings_save_and_tg_test(authed):
-    resp = authed.post("/playback/settings", data={
+    resp = authed.post("/settings/playback", data={
         "url_cache_expire": "900", "ua_strategy": "fixed", "ua_fixed": "FixedUA",
-        "tg_notify_archive": "1", "drive_min_interval_sec": "0.5",
+        "drive_min_interval_sec": "0.5",
     }, follow_redirects=False)
+    authed.post("/settings/notify", data={
+        "tg_notify_archive": "1"}, follow_redirects=False)
     assert resp.status_code == 303
     settings = authed.app.state.settings
     assert settings.get("url_cache_expire") == "900"
@@ -81,12 +83,12 @@ def test_cache_page_and_clear(authed):
 
 
 def test_playback_settings_p115_status(authed):
-    resp = authed.get("/playback/settings")
+    resp = authed.get("/settings")
     assert "115 网盘" in resp.text
     assert "光鸭云盘" in resp.text
     # 115 cookie 经主应用同一设置键保存（/p115 扫码写入同一键）
     authed.app.state.settings.set_secret("p115_cookie", "UID=1; CID=2; SEID=3; KID=4")
-    resp = authed.get("/playback/settings")
+    resp = authed.get("/settings")
     assert "已登录" in resp.text
     # cookie 不回显
     assert "SEID=3" not in resp.text

@@ -421,6 +421,11 @@ def test_landing_page_root_and_web(emby):
         assert runtime.server_name() in resp.text
         assert "媒体服务端运行中" in resp.text
         assert "SenPlayer" in resp.text and "Infuse" in resp.text
+        # 默认按请求 Host 推导（TestClient 无端口 → 同源 /media），不写死个人域名
+        assert "http://testserver/media" in resp.text
+    # 直连媒体端口访问时推导到同主机管理端默认端口
+    resp = client.get("/", headers={"host": "media.example.org:8140"})
+    assert "http://media.example.org:8120/media" in resp.text
     # API 路由不受落地页影响
     assert client.get("/System/Info/Public").status_code == 200
     assert client.get("/emby/System/Info/Public").status_code == 200

@@ -247,13 +247,11 @@ def test_settings_secret_not_echoed(app, client):
     do_setup(client)
     secret = "SECRET-TMDB-KEY-98765"
     resp = client.post(
-        "/settings",
+        "/settings/media",
         data={
             "tmdb_api_key": secret,
             "ai_base_url": "https://example.invalid/v1",
             "ai_model": "fake-model",
-            "poll_interval_sec": "120",
-            "max_files_per_run": "20",
         },
         follow_redirects=False,
     )
@@ -269,15 +267,15 @@ def test_settings_secret_not_echoed(app, client):
 
 def test_settings_secret_blank_keeps_existing(app, client):
     do_setup(client)
-    client.post("/settings", data={"tmdb_api_key": "KEEP-ME-123"}, follow_redirects=False)
-    client.post("/settings", data={"tmdb_api_key": ""}, follow_redirects=False)
+    client.post("/settings/media", data={"tmdb_api_key": "KEEP-ME-123"}, follow_redirects=False)
+    client.post("/settings/media", data={"tmdb_api_key": ""}, follow_redirects=False)
     assert app.state.settings.get_secret("tmdb_api_key") == "KEEP-ME-123"
 
 
 def test_change_password(app, client):
     do_setup(client)
     bad = client.post(
-        "/settings/password",
+        "/settings/security",
         data={"current_password": "nope-nope", "new_password": "newpass456",
               "confirm_password": "newpass456"},
         follow_redirects=False,
@@ -286,7 +284,7 @@ def test_change_password(app, client):
     assert "err=" in bad.headers["location"]
 
     ok = client.post(
-        "/settings/password",
+        "/settings/security",
         data={"current_password": PASSWORD, "new_password": "newpass456",
               "confirm_password": "newpass456"},
         follow_redirects=False,

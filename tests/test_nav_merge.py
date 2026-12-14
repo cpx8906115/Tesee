@@ -98,10 +98,10 @@ def test_records_tabs_present(client):
 def test_crumbs_reflect_merged_structure(client):
     page = client.get("/tesee/rules")
     assert '<span class="crumb-group">订阅</span>' in page.text
-    assert '<span class="crumb-current">规则</span>' in page.text
+    assert "crumb-current" not in page.text
     page = client.get("/logs")
     assert '<span class="crumb-group">工具</span>' in page.text
-    assert '<span class="crumb-current">全局日志</span>' in page.text
+    assert '<h1 class="page-title">全局日志</h1>' in page.text
     resp = client.get("/tesee/logs", follow_redirects=False)
     assert resp.status_code == 303 and resp.headers["location"] == "/logs"
     page = client.get("/pt/subs")

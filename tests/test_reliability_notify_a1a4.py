@@ -51,7 +51,7 @@ def _iso(dt: datetime) -> str:
 async def _run_loop_briefly(runtime, seconds: float = 0.35) -> list[int]:
     calls: list[int] = []
 
-    async def fake_once():
+    async def fake_once(*args, **kwargs):
         calls.append(1)
         return {"libraries": 0, "added": 0, "skipped": ""}
 

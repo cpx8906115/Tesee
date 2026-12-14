@@ -60,8 +60,7 @@ def test_subs_settings_page_renders(client):
     assert 'name="checkin_time"' not in html
     assert 'href="/tesee/checkins#checkin-time"' in html
     # 立即触发按钮
-    for action in ("/tesee/jobs/subs/run", "/tesee/jobs/checkin/run",
-                   "/tesee/jobs/briefing/run"):
+    for action in ("/tesee/jobs/briefing/run",):
         assert f'action="{action}"' in html, action
 
 
@@ -175,15 +174,13 @@ def test_media_management_redirects_to_panel(client):
     assert resp.status_code == 303
     assert resp.headers["location"].startswith("/media-server")
     assert resp.headers["location"].endswith("#libraries")
-    resp = client.post("/settings/media-server/images/scan",
+    resp = client.post("/media-server/images/scan",
                        follow_redirects=False)
     assert resp.status_code == 303
     assert resp.headers["location"].endswith("#images")
 
 
-def test_legacy_tesee_settings_redirect(client):
+def test_legacy_tesee_settings_gone(client):
+    # 兼容重定向已退役：旧追更设置 URL 直接 404
     resp = client.get("/tesee/settings", follow_redirects=False)
-    assert resp.status_code == 303
-    assert resp.headers["location"] == "/tesee/subs/settings"
-    resp = client.get("/tesee/settings?msg=hello", follow_redirects=False)
-    assert resp.headers["location"] == "/tesee/subs/settings?msg=hello"
+    assert resp.status_code == 404

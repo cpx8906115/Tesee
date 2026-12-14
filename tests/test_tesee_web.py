@@ -225,7 +225,7 @@ def create_sub(client: TestClient, title="沧元图", **overrides) -> int:
 def test_tesee_pages_redirect_to_login_when_unauthenticated(app, client):
     do_setup(client)
     fresh = TestClient(app)
-    for path in ("/tesee/subs", "/tesee/rules", "/tesee/settings", "/tesee/accounts",
+    for path in ("/tesee/subs", "/tesee/rules", "/tesee/subs/settings", "/settings",
                  "/oauth/hdhaven/start", "/oauth/hdhaven/callback"):
         resp = fresh.get(path, follow_redirects=False)
         assert resp.status_code == 303, path
@@ -291,10 +291,6 @@ def test_tmdb_search_and_subscribe_from_result(app, client, fake):
     assert "沧元图" in page.text
     assert "229192" in page.text
 
-    api = client.post("/tesee/api/tmdb/search", data={"q": "沧元图", "media_type": "tv"})
-    assert api.status_code == 200
-    assert api.json()["ok"] is True
-    assert api.json()["results"][0]["tmdb_id"] == 229192
 
     sub_id = create_sub(client)
     assert models.get_sub(app.state.db, sub_id).poster_path == ""  # 手动字段未传海报
@@ -353,7 +349,7 @@ def test_rule_crud(app, client, fake):
 def test_gate_settings_persist_auto_unlock_zero(app, client, fake):
     do_setup(client)
     settings = app.state.settings
-    resp = client.post("/tesee/settings", data={
+    resp = client.post("/settings/subs", data={
         "unlock_daily_max": "0", "unlock_max_per_run": "3",
         "unlock_max_points_per_item": "5", "unlock_min_balance_reserve": "20",
         "subs_interval_minutes": "30", "radar_interval_minutes": "20",
@@ -369,14 +365,12 @@ def test_gate_settings_persist_auto_unlock_zero(app, client, fake):
     assert settings.get("unlock_min_balance_reserve") == "20"
     assert settings.get("subs_poll_interval_sec") == "1800"
     assert settings.get("radar_poll_interval_sec") == "1200"
-    assert settings.get("checkin_hour") == "6"
-    assert settings.get("checkin_minute") == "13"
+    assert settings.get("checkin_time") == "06:13"
 
-    page = client.get("/tesee/settings")
+    page = client.get("/tesee/subs/settings")
     assert page.status_code == 200
     assert "暂停" in page.text  # 门控暂停提示
-    # 设置整合后：旧追更设置页跳转 /tesee/subs/settings（追更设置真页面）；
-    # TG token / TMDB key 仍在设置中心页可编辑
+    # TG token / TMDB key 在设置中心页可编辑
     assert "追更设置" in page.text
     settings_page = client.get("/settings")
     assert 'name="tg_bot_token"' in settings_page.text
@@ -384,7 +378,7 @@ def test_gate_settings_persist_auto_unlock_zero(app, client, fake):
     assert "设置" in settings_page.text
     assert "设置中心" not in settings_page.text
 
-    resp = client.post("/tesee/settings", data={
+    resp = client.post("/settings/subs", data={
         "auto_unlock": "1", "unlock_daily_max": "20", "unlock_max_per_run": "3",
         "subs_interval_minutes": "30", "radar_interval_minutes": "20",
         "checkin_time": "06:13",
@@ -419,7 +413,7 @@ def test_manual_jobs_call_run_job_now(client, fake):
 
 def test_accounts_page_reachable_and_links_p115(client, fake):
     do_setup(client)
-    resp = client.get("/tesee/accounts")
+    resp = client.get("/settings")
     assert resp.status_code == 200
     for text in ("光鸭", "115", "123", "HDHaven", "聚影"):
         assert text in resp.text
@@ -429,23 +423,23 @@ def test_accounts_page_reachable_and_links_p115(client, fake):
 def test_accounts_secrets_not_echoed(app, client, fake):
     do_setup(client)
     secret = "SECRET-APP-KEY-12345"
-    resp = client.post("/tesee/accounts/hdhaven/save", data={
+    resp = client.post("/settings/pan/hdhaven/save", data={
         "hdhaven_app_id": "app-1", "hdhaven_app_key": secret,
         "hdhaven_api_base": "https://hdhaven.com/api/openapi/v1",
         "hdhaven_daily_max": "200",
     }, follow_redirects=False)
     assert resp.status_code == 303
     assert app.state.settings.get_secret("hdhaven_app_key") == secret
-    page = client.get("/tesee/accounts")
+    page = client.get("/settings")
     assert secret not in page.text
     assert "已设置" in page.text
 
     jsecret = "JYING-PASS-67890"
-    client.post("/tesee/accounts/jying/save", data={
+    client.post("/settings/pan/jying/save", data={
         "jying_username": "user1", "jying_password": jsecret,
     }, follow_redirects=False)
     assert app.state.settings.get_secret("jying_password") == jsecret
-    assert jsecret not in client.get("/tesee/accounts").text
+    assert jsecret not in client.get("/settings").text
 
 
 def test_guangya_qr_and_sms_login(client, fake):
@@ -476,7 +470,7 @@ def test_p123_password_login_and_qr(app, client, fake):
     assert resp.json()["ok"] is True
     assert fake.clients["p123"].password_logins == [("user@example.com", "p123pass")]
     assert app.state.settings.get("p123_username") == "user@example.com"
-    assert "p123pass" not in client.get("/tesee/accounts").text
+    assert "p123pass" not in client.get("/settings").text
 
     start = client.post("/tesee/accounts/p123/qr/start")
     assert start.json()["ok"] is True
@@ -494,7 +488,8 @@ def test_hdhaven_oauth_start_and_callback(client, fake):
     cb = client.get("/oauth/hdhaven/callback", params={"code": "abc", "state": "xyz"},
                     follow_redirects=False)
     assert cb.status_code == 303
-    assert cb.headers["location"].startswith("/tesee/accounts")
+    assert cb.headers["location"].startswith("/settings?")
+    assert cb.headers["location"].endswith("#pan-accounts")
     assert fake.clients["hdhaven"].oauth_completes == [
         ("abc", "xyz", "http://testserver/oauth/hdhaven/callback")]
 
@@ -506,9 +501,9 @@ def test_hdhaven_oauth_start_and_callback(client, fake):
 
 def test_jying_login(client, fake):
     do_setup(client)
-    client.post("/tesee/accounts/jying/save",
+    client.post("/settings/pan/jying/save",
                 data={"jying_username": "u", "jying_password": "p"}, follow_redirects=False)
-    resp = client.post("/tesee/accounts/jying/login", follow_redirects=False)
+    resp = client.post("/settings/pan/jying/login", follow_redirects=False)
     assert resp.status_code == 303
     assert fake.clients["jying"].logins == 1
 
@@ -592,7 +587,7 @@ def test_unlocks_and_checkins_pages(app, client, fake):
     assert "今日已签到" in page.text
     assert "+1 枫叶" in page.text
     assert "余额 42 枫叶" in page.text
-    assert 'action="/tesee/checkins/p115"' in page.text
+    assert 'action="/tesee/checkins/site/p115"' in page.text
 
     async def _fake_p115_checkin(site, force=False):
         assert site == "p115" and force is True
@@ -600,7 +595,7 @@ def test_unlocks_and_checkins_pages(app, client, fake):
                 "message": "签到成功，连续 4 天", "points": 2, "total": 44}
 
     fake.checkin_engine.checkin_site = _fake_p115_checkin
-    resp = client.post("/tesee/checkins/p115", follow_redirects=False)
+    resp = client.post("/tesee/checkins/site/p115", follow_redirects=False)
     assert resp.status_code in (302, 303)
     assert "checkins" in resp.headers["location"]
 

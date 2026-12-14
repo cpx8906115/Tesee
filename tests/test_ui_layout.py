@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC_VERSION = "20261212-4"
+STATIC_VERSION = "20261214-3"
 
 
 def _iso(hours_ago: float = 0) -> str:
@@ -37,7 +37,7 @@ def _client(tmp_path):
 
 
 def _seed_status_data(app):
-    """播种让各组 level 可区分：归档 error、同步 running、追更 warn、播放 warn。"""
+    """播种让各组 level 可区分：归档 error、追更 warn、播放 warn。"""
     db = app.state.db
     settings = app.state.settings
     db.create_task(name="归档任务", watch_dir="/tmp/w", target_root="/tmp/m",
@@ -45,9 +45,6 @@ def _seed_status_data(app):
     for i in range(3):
         db.add_history(task_id=1, file_name=f"f{i}.mkv", status="failed",
                        title=f"失败片{i}", created=_iso(1))
-    sync_id = db.create_sync_task(name="同步", media_dir="/tmp/a",
-                                  strm_dir="/tmp/b", enabled=1)
-    db.create_sync_run(sync_id)
     db.execute("INSERT INTO tesee_subs (title, enabled, state, created)"
                " VALUES ('追更剧', 1, 'following', ?)", (_iso(5),))
     db.execute("INSERT INTO tesee_transfers (ts, status, share_url, detail)"
@@ -87,9 +84,8 @@ def test_sidebar_groups_and_status_dots(tmp_path):
     assert 'class="nav-standalone"' in html
     for key in ("overall", "tesee", "archive", "playback", "rapid", "drives"):
         assert f'data-status-group="{key}"' in html, key
-    # level -> 点颜色类（归档 3 次失败=error 红；同步 running 蓝；追更待转存=warn 黄）
+    # level -> 点颜色类（归档 3 次失败=error 红；追更待转存=warn 黄）
     assert 'class="dot dot-error" data-status-group="archive"' in html
-    assert 'class="dot dot-running" data-status-group="sync"' in html
     assert 'class="dot dot-warn" data-status-group="tesee"' in html
     assert 'class="dot dot-warn" data-status-group="playback"' in html
     # 品牌区与折叠按钮
@@ -102,7 +98,7 @@ def test_sidebar_all_group_pages_linked(tmp_path):
     _app, client = _client(tmp_path)
     html = client.get("/").text
     for href in ("/", "/mp/discover", "/media", "/tasks", "/history", "/recognize",
-                 "/mp/subtitles", "/mp/downloads", "/sync", "/rapid",
+                 "/mp/subtitles", "/mp/downloads", "/rapid",
                  "/tesee/subs", "/pt/search",
                  "/tesee/transfers", "/tesee/checkins",
                  "/playback/records", "/playback/cache", "/media-server",
@@ -143,9 +139,10 @@ def test_topbar_breadcrumb(tmp_path):
     _app, client = _client(tmp_path)
     html = client.get("/tesee/subs").text
     assert '<span class="crumb-group">追更</span>' in html
-    assert '<span class="crumb-current">订阅</span>' in html
+    assert "crumb-current" not in html  # 页名由 H1 承担，顶栏不重复
+    assert '<h1 class="page-title">追更订阅</h1>' in html
     html = client.get("/mp/library-scan").text
-    assert '<span class="crumb-current">缺集扫描</span>' in html
+    assert '<span class="crumb-group">订阅</span>' in html
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +206,13 @@ def test_mobile_css_rules():
     assert ".menu-btn { display: inline-flex;" in css
     assert ".drawer-status" in css
     assert ".sys-sections { grid-template-columns: 1fr;" in css  # 系统卡分区移动端单列
+    # 系统卡三个主数值（负载/存储/容器）字号收紧，移动端不再放大
+    assert ".sys-row-main .sys-value { font-size: 16px; font-weight: 700; line-height: 1.3;" in css
+    assert ".sys-row-main .sys-value { font-size: 16px; line-height: 1.3; }" in css
+    # 系统卡整体紧凑：分区/行/进度条间距收紧
+    assert ".sys-section { min-width: 0; padding: 9px 14px; }" in css
+    assert ".meter { height: 5px;" in css and "margin: 4px 0 5px;" in css
+    assert "  .sys-section { padding: 8px 2px; }" in css
     assert ".biz-strip { grid-template-columns: repeat(2, 1fr);" in css  # 业务指标条两列
     assert ".sys-section .meter { width: 100%;" in css  # 进度条全宽
     assert "min-height: 44px" in css  # 触控目标
@@ -239,10 +243,11 @@ def test_dashboard_single_system_card_and_biz_strip(tmp_path):
     assert "data-system-overall" in html and "更新于" in html
     assert "data-system-abnormal" in html and "data-system-containers" in html
     assert "全部容器" in html  # 明细收进可展开区
-    # 业务概览：五组紧凑指标条 + 快捷链接 chips
+    # 业务概览：四组紧凑指标条 + 快捷链接 chips
     assert "业务概览" in html
-    assert html.count('class="biz-item"') == 5
-    for title in ("归档", "同步", "115 秒传", "追更", "播放"):
+    # 业务卡 4 张（归档/秒传/追更/播放；STRM 同步卡已随子系统退役）
+    assert html.count('class="biz-item"') == 4
+    for title in ("归档", "115 秒传", "追更", "播放"):
         assert f'<span class="biz-name">{title}</span>' in html, title
     for href in ("/mp/discover", "/mp/subtitles", "/mp/downloads"):
         assert f'href="{href}"' in html, href
@@ -330,7 +335,7 @@ def test_brand_rendered_pages_only_tesee(tmp_path):
     app, client = _client(tmp_path)
     _seed_status_data(app)
     pages = ("/", "/tasks", "/tesee/subs", "/playback/records", "/mp/discover",
-             "/mp/assistant", "/accounts", "/settings", "/rapid/codes")
+             "/mp/assistant", "/settings", "/rapid/codes")
     for page in pages:
         html = client.get(page).text
         title = re.search(r"<title>(.*?)</title>", html, re.S)
@@ -416,7 +421,8 @@ def test_all_template_table_cells_have_data_labels():
     # 2026-12-11 设置整合：媒体库/用户/API Key 表格随管理块迁到媒体面板
     # （库改为卡片表单，不再贡献表格单元格），阈值相应下调
     # 2026-12-12 媒体面板播放活动改紧凑记录卡，不再贡献 5 个表格单元格
-    assert checked >= 76, checked
+    # STRM 同步模板删除后少 10 个表格单元格，阈值相应下调
+    assert checked >= 66, checked
     discover = (templates / "mp_discover.html").read_text(encoding="utf-8")
     assert "<table" not in discover and "data-discover-grid" in discover
 
@@ -439,23 +445,6 @@ def test_mobile_tasks_page_card_structure(tmp_path):
     assert "btn-danger-ghost" in html  # 删除弱化为小号幽灵按钮
     assert 'class="table"' not in html and "badge-ok" not in html
     assert "app.css?v=" + STATIC_VERSION in html
-
-
-def test_sync_tasks_page_compact_card(tmp_path):
-    """STRM 同步任务页：紧凑卡、pill 徽标、未运行无孤立「—」占位、删除弱化。"""
-    app, client = _client(tmp_path)
-    app.state.db.create_sync_task(name="115open", media_dir="/CloudNAS/115open/媒体",
-                                  strm_dir="/media/115open", enabled=1, dry_run=1)
-    html = client.get("/sync").text
-    assert 'class="task-list"' in html and 'class="task-card"' in html
-    assert 'class="pill pill-ok">启用' in html
-    assert 'class="pill pill-warn">演练' in html
-    assert "定时：手动" in html
-    assert "上次运行：未运行" in html
-    assert "上次运行：—" not in html and '<div class="nowrap">—</div>' not in html  # 任务卡内无孤立占位行
-    assert "立即同步" in html and "运行记录" in html
-    assert 'class="task-delete"' in html and "btn-danger-ghost" in html
-    assert 'class="table"' not in html
 
 
 def test_task_card_css_pill_rules():

@@ -1,8 +1,7 @@
-"""合并专项：115/光鸭单会话、迁移幂等与优先级、播放页登录守卫。"""
+"""合并专项：115/光鸭单会话、播放页登录守卫。"""
 
 from __future__ import annotations
 
-import sqlite3
 import time
 
 import httpx
@@ -97,144 +96,6 @@ def test_runtime_reuses_tesee_guangya_client(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 迁移脚本：保留 id 幂等搬运 + 设置优先级
-# ---------------------------------------------------------------------------
-
-_OLD_SCHEMA = """
-CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated TEXT);
-CREATE TABLE servers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, kind TEXT DEFAULT 'emby',
-    backend_url TEXT, listen_port INTEGER, emby_api_key TEXT DEFAULT '',
-    mappings_json TEXT DEFAULT '[]', direct_enabled INTEGER DEFAULT 1,
-    fallback_proxy INTEGER DEFAULT 1, enabled INTEGER DEFAULT 1,
-    created TEXT, updated TEXT);
-CREATE TABLE play_records (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, item_id TEXT,
-    item_name TEXT, user_name TEXT, client TEXT, result TEXT, drive TEXT,
-    cloud_path TEXT, duration_ms INTEGER, error TEXT, created TEXT);
-CREATE TABLE url_cache (
-    cache_key TEXT PRIMARY KEY, drive TEXT, cloud_path TEXT, url TEXT,
-    ua TEXT, created TEXT, expires_at REAL);
-"""
-
-
-def _make_old_db(tmp_path):
-    from app.crypto import CredentialCipher
-
-    old_dir = tmp_path / "old"
-    old_dir.mkdir()
-    old_path = old_dir / "legacy-playback.db"
-    conn = sqlite3.connect(old_path)
-    conn.executescript(_OLD_SCHEMA)
-    cipher = CredentialCipher(old_dir)
-    conn.execute(
-        "INSERT INTO servers (id, name, kind, backend_url, listen_port, emby_api_key,"
-        " mappings_json, direct_enabled, fallback_proxy, enabled, created, updated)"
-        " VALUES (7, 'Emby', 'emby', 'http://127.0.0.1:8096', 8131, 'old-key',"
-        " '[{\"from\": \"/CloudNAS/115open/\", \"to\": \"\", \"drive\": \"115\"}]', 1, 1, 1,"
-        " '2026-12-08T00:00:00+00:00', '2026-12-08T00:00:00+00:00')")
-    conn.execute(
-        "INSERT INTO play_records (id, server_id, item_id, item_name, user_name,"
-        " client, result, drive, cloud_path, duration_ms, error, created)"
-        " VALUES (3, 7, '42', '测试电影', 'user', 'Infuse', 'redirect', '115',"
-        " '媒体/x.mkv', 120, '', '2026-12-08T01:00:00+00:00')")
-    settings_rows = {
-        "p115_cookie": cipher.encrypt_value("UID=old; CID=2; SEID=3; KID=4"),
-        "guangya_access_token": cipher.encrypt_value("gy-at-old"),
-        "guangya_refresh_token": cipher.encrypt_value("gy-rt-old"),
-        "ua_strategy": "fixed",
-        "ua_fixed": "OldUA",
-        "url_cache_expire": "900",
-        "tg_notify_fail_302": "0",
-        "tg_bot_token": cipher.encrypt_value("old-bot-token"),
-        "tg_chat_id": "111",
-        "web_password_hash": "old-hash",
-        "web_username": "oldadmin",
-    }
-    for key, value in settings_rows.items():
-        conn.execute("INSERT INTO settings (key, value, updated) VALUES (?, ?, '')",
-                     (key, value))
-    conn.commit()
-    conn.close()
-    return old_path, old_dir
-
-
-def _run_migrate(tmp_path, old_path, old_dir, dry_run=False):
-    import migrate_legacy_playback as mig
-    from app.config import SettingsStore
-    from app.crypto import CredentialCipher
-    from app.db import Database
-
-    new_dir = tmp_path / "new"
-    new_dir.mkdir(exist_ok=True)
-    db_new = Database(new_dir / "mymedia.db")
-    settings_new = SettingsStore(db_new, CredentialCipher(new_dir))
-    old = sqlite3.connect(f"file:{old_path}?mode=ro", uri=True)
-    counts = mig.migrate_tables(old, db_new, dry_run)
-    keys = mig.migrate_settings(old, CredentialCipher(old_dir), settings_new, dry_run)
-    old.close()
-    return db_new, settings_new, counts, keys
-
-
-def test_migration_idempotent_and_priority(tmp_path):
-    old_path, old_dir = _make_old_db(tmp_path)
-    db_new, settings_new, counts, keys = _run_migrate(tmp_path, old_path, old_dir)
-    assert counts == {"play_records": 1, "url_cache": 0}
-    records = db_new.list_play_records()
-    assert records[0]["id"] == 3 and records[0]["item_name"] == "测试电影"
-    # 设置：登录态迁入（重加密后可读）、播放设置覆盖、TG 机器人不迁、登录不迁
-    assert settings_new.get_secret("p115_cookie") == "UID=old; CID=2; SEID=3; KID=4"
-    assert settings_new.get_secret("guangya_access_token") == "gy-at-old"
-    assert settings_new.get_secret("guangya_token") == "gy-at-old"  # 镜像键同步
-    assert settings_new.get("ua_strategy") == "fixed"
-    assert settings_new.get("url_cache_expire") == "900"
-    assert "tg_notify_fail_302" not in keys  # 已失效键不再迁移
-    assert settings_new.get_secret("tg_bot_token") == ""
-    assert settings_new.get("tg_chat_id") == ""
-    assert settings_new.get("web_username") == "admin"
-    assert "tg_bot_token" not in keys and "web_password_hash" not in keys
-    # 幂等：重跑行数不变、无重复行
-    db_new2, _s2, counts2, _k2 = _run_migrate(tmp_path, old_path, old_dir)
-    assert counts2 == counts
-    assert len(db_new2.list_play_records()) == 1
-
-
-def test_migration_keeps_new_login_state(tmp_path):
-    old_path, old_dir = _make_old_db(tmp_path)
-    # 新库已有 115 登录态时不被旧值覆盖
-    import migrate_legacy_playback as mig
-    from app.config import SettingsStore
-    from app.crypto import CredentialCipher
-    from app.db import Database
-
-    new_dir = tmp_path / "new"
-    new_dir.mkdir()
-    db_new = Database(new_dir / "mymedia.db")
-    settings_new = SettingsStore(db_new, CredentialCipher(new_dir))
-    settings_new.set_secret("p115_cookie", "UID=new; CID=2; SEID=3; KID=4")
-    settings_new.set("tg_chat_id", "999")
-    old = sqlite3.connect(f"file:{old_path}?mode=ro", uri=True)
-    mig.migrate_tables(old, db_new, False)
-    keys = mig.migrate_settings(old, CredentialCipher(old_dir), settings_new, False)
-    old.close()
-    assert settings_new.get_secret("p115_cookie") == "UID=new; CID=2; SEID=3; KID=4"
-    assert "p115_cookie" not in keys
-    assert settings_new.get("tg_chat_id") == "999"
-    # 光鸭新库为空仍迁入
-    assert settings_new.get_secret("guangya_access_token") == "gy-at-old"
-
-
-def test_migration_dry_run_writes_nothing(tmp_path):
-    old_path, old_dir = _make_old_db(tmp_path)
-    db_new, settings_new, counts, keys = _run_migrate(
-        tmp_path, old_path, old_dir, dry_run=True)
-    assert counts["play_records"] == 1
-    assert "p115_cookie" in keys
-    assert db_new.query_all("SELECT * FROM play_records") == []
-    assert settings_new.get_secret("p115_cookie") == ""
-
-
-# ---------------------------------------------------------------------------
 # 播放页登录守卫
 # ---------------------------------------------------------------------------
 
@@ -245,7 +106,7 @@ def test_playback_pages_login_guard(tmp_path):
                                     "confirm": "password123"}, follow_redirects=False)
         client.post("/logout", follow_redirects=False)
         for path in ("/playback", "/playback/records", "/playback/cache",
-                     "/playback/settings", "/accounts", "/api/status"):
+                     "/settings", "/api/status"):
             resp = client.get(path, follow_redirects=False)
             assert resp.status_code == 303, path
             assert resp.headers["location"].startswith("/login"), path
@@ -253,4 +114,4 @@ def test_playback_pages_login_guard(tmp_path):
         client.post("/login", data={"username": "admin", "password": "password123"},
                     follow_redirects=False)
         assert client.get("/api/status").status_code == 200
-        assert client.get("/playback/settings").status_code == 200
+        assert client.get("/settings").status_code == 200
