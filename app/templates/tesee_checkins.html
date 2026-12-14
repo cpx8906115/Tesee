@@ -43,7 +43,6 @@
       <input type="time" name="checkin_time" value="{{ checkin_time }}" required aria-label="云盘签到时间">
       <button class="btn btn-sm btn-primary" type="submit">保存</button>
     </form>
-    <p class="hint">聚影 / HDHaven / 影巢 / 115 共用此时间；保存后约 30 秒内生效，改到今日已过时刻则次日签到，当日已签到的不会重复签。</p>
   </div>
 </div>
 
@@ -78,7 +77,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无 PT 站点", "在设置添加 PT 站点后，这里会显示每站的签到状态。", icon="check", small=true) }}
+  {{ empty_state("暂无 PT 站点", icon="check", small=true) }}
   {% endif %}
   <div class="checkin-auto" id="pt-checkin-time">
     <div class="task-card-head">
@@ -90,7 +89,6 @@
       <input type="time" name="pt_checkin_time" value="{{ pt_checkin_time }}" required aria-label="PT 签到时间">
       <button class="btn btn-sm btn-primary" type="submit">保存</button>
     </form>
-    <p class="hint">保存后约 30 秒内生效，改到今日已过时刻则次日签到，当日已签到的不会重复签。站点管理在<a href="/pt/settings">PT 站点设置</a>。</p>
   </div>
 </div>
 

@@ -12,8 +12,9 @@ from __future__ import annotations
 # 错误类别全集：
 #   auth            登录态失效 / 凭据错误，需要重新登录
 #   throttle        被限流（429 等），应停手并记录，不要立即重试
-#   invalid         请求或资源本身无效（链接失效、参数错误、资源不存在）
-#   network         网络层失败（超时、连接错误、5xx），可稍后重试
+#   invalid         明确无效（链接失效、资源不存在、明确参数错误码）
+#   network         网络/暂时性失败（超时、连接错误、5xx、403、非 JSON
+#                   响应、未知业务码），非终态，可退避重试
 #   manual          需要人工介入（验证码、扫码、风控验证）
 #   not_configured  尚未配置（缺账号/token 等），功能不可用
 #   not_implemented 接口尚未实现（桩）
@@ -32,7 +33,8 @@ ERROR_KINDS = frozenset(
 )
 
 # 默认可重试的类别（调用方仍可显式覆盖 retryable）。
-_RETRYABLE_KINDS = frozenset({"network", "throttle"})
+# unknown 未证明终态，默认可重试（退避/上限由调用方重试机制控制）。
+_RETRYABLE_KINDS = frozenset({"network", "throttle", "unknown"})
 
 
 class ClientError(Exception):
@@ -136,52 +138,22 @@ def classify_http_status(status_code: int | None, body: str = "") -> tuple[str, 
         # 限流：理论上可重试，但调用方应先停手并记录（retryable=True 表示
         # “等一轮调度再试”，不是立即重试）。
         return "throttle", True
-    if status_code in (401, 403) or any(hint in text for hint in _AUTH_HINTS):
+    if status_code == 401 or any(hint in text for hint in _AUTH_HINTS):
+        # 只有 401 / 正文明确登录失效才判 auth（走重登）；403 多为
+        # WAF/风控/权限不明，不判登录失效、更不判链接失效。
         return "auth", False
-    if status_code in (400, 404, 405, 409, 410, 422):
+    if status_code in (404, 410):
         return "invalid", False
     if status_code is None or status_code == 0:
         return "network", True
-    if status_code == 408 or status_code >= 500:
+    if status_code == 408 or status_code >= 400:
+        # 403/400/409/422 等无明确业务码时一律暂时性失败：非终态、
+        # 退避重试（沿用调用方重试上限），不永久放弃。
         return "network", True
     if 200 <= status_code < 300:
-        # 2xx 却走到错误分类，多半是业务层错误。
-        return "unknown", False
-    return "unknown", False
-
-
-def http_error(
-    status_code: int | None,
-    message: str = "",
-    body: str = "",
-    provider: str = "",
-    provider_code: str | int | None = None,
-) -> ClientError:
-    """按 HTTP 状态码构造 :class:`ClientError`。"""
-    kind, retryable = classify_http_status(status_code, body)
-    if not message:
-        message = f"HTTP {status_code}" if status_code else "网络请求失败"
-    return ClientError(
-        message,
-        kind=kind,
-        retryable=retryable,
-        status_code=status_code,
-        provider_code=provider_code,
-        provider=provider,
-    )
-
-
-def classify_exception(exc: BaseException) -> ClientError:
-    """把任意异常归一成 :class:`ClientError`（已是 ClientError 则原样返回）。"""
-    if isinstance(exc, ClientError):
-        return exc
-    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
-        return ClientError(f"网络错误：{exc.__class__.__name__}", kind="network", retryable=True)
-    if isinstance(exc, NotImplementedError):
-        return ClientError("接口尚未实现", kind="not_implemented", retryable=False)
-    if isinstance(exc, (ValueError, KeyError, TypeError)):
-        return ClientError(f"数据解析失败：{exc.__class__.__name__}", kind="invalid", retryable=False)
-    return ClientError(f"未知错误：{exc.__class__.__name__}", kind="unknown", retryable=False)
+        # 2xx 却走到错误分类，多半是未知业务错误：非终态可重试。
+        return "unknown", True
+    return "unknown", True
 
 
 def not_configured(what: str, provider: str = "") -> ClientError:
@@ -195,7 +167,10 @@ def not_implemented(what: str, provider: str = "") -> ClientError:
 
 
 def make_error(kind: str, message: str) -> ClientError:
-    """构造 ClientError（核心签名：ClientError(message, kind=...)）。"""
+    """构造 ClientError（核心签名：ClientError(message, kind=...)）。
+
+    纯构造无副作用，TypeError 回退不会重复执行外部操作，保留。
+    """
     try:
         return ClientError(message, kind=kind)
     except TypeError:  # pragma: no cover - 签名不兼容时的兜底
@@ -209,7 +184,10 @@ def make_error(kind: str, message: str) -> ClientError:
 
 def client_error(kind: str, message: str, provider: str = "",
                  **kw: object) -> ClientError:
-    """带 provider 的 ClientError 构造（各客户端 _err 的统一实现）。"""
+    """带 provider 的 ClientError 构造（各客户端 _err 的统一实现）。
+
+    纯构造无副作用，TypeError 回退保留（同 make_error）。
+    """
     try:
         return ClientError(message, kind=kind, provider=provider, **kw)  # type: ignore[arg-type]
     except TypeError:

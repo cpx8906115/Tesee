@@ -249,14 +249,6 @@ def extract_episodes(text: str | None) -> set[int]:
     return set(parse_episode_range(text).episodes)
 
 
-def episode_coverage(text: str | None) -> tuple[int, int, int]:
-    """返回 ``(min, max, count)``；无集数信息时返回 ``(0, 0, 0)``。"""
-    parsed = parse_episode_range(text)
-    if not parsed.episodes:
-        return (0, 0, 0)
-    return (parsed.min_episode, parsed.max_episode, parsed.count)
-
-
 def is_newer_episode(candidate_text: str | None, seen_text: str | None) -> bool:
     """候选是否比已见记录更新：最大集号更大，或由连载升级为全集。
 
@@ -279,27 +271,6 @@ def is_newer_episode(candidate_text: str | None, seen_text: str | None) -> bool:
     ):
         return True
     return False
-
-
-def merge_episode_texts(texts: list[str] | tuple[str, ...]) -> EpisodeRange:
-    """合并多段集数文本（如多条已见记录）：集数取并集。
-
-    ``complete`` 仅当任一段标记全集且并集恰好覆盖 1..max 时为真。
-    """
-    episodes: set[int] = set()
-    seasons: list[int] = []
-    any_complete = False
-    for text in texts or []:
-        parsed = parse_episode_range(text)
-        episodes |= parsed.episodes
-        if parsed.season is not None:
-            seasons.append(parsed.season)
-        any_complete = any_complete or parsed.complete
-    season = seasons[0] if seasons else None
-    complete = bool(
-        any_complete and episodes and episodes == set(range(1, max(episodes) + 1))
-    )
-    return _build(episodes, season, complete, " | ".join(str(t) for t in (texts or [])))
 
 
 def missing_episodes(have: set[int] | list[int], total: int) -> set[int]:

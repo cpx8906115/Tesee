@@ -67,9 +67,10 @@ def test_settings_times_local_and_bundled_license(app, client):
     # bundled 社区授权：绿色徽标，无未激活/复验/解绑
     assert "社区授权已内置 · 永久 · 全功能" in html
     assert "立即复验" not in html and "解绑本机" not in html
-    lic = client.get("/license").text
-    assert "社区授权已内置" in lic
-    assert "立即复验" not in lic and "解绑本机" not in lic
+    # 授权页已合并进设置卡：旧 URL 重定向，设置页即唯一入口
+    resp = client.get("/license", follow_redirects=False)
+    assert resp.status_code == 303 and resp.headers["location"] == "/settings#license"
+    assert 'href="/license"' not in html
 
 
 def test_error_toast_longer_and_closable():
@@ -94,13 +95,16 @@ def test_pt_search_empty_states_and_no_duplicate_cta(client):
     html = client.get("/pt/search").text
     assert "尚无可用 PT 站点" in html  # 无站点 + 未搜索不再是空白卡
     assert "站点管理" not in html  # 页签已有「站点设置」，不重复 CTA
+    # 渐进搜索：页面秒回外壳，结果走 NDJSON 流；sync=1 为整页回退
     html = client.get("/pt/search", params={"q": "不存在的片"}).text
+    assert "没有可用的 PT 站点" in html  # 无站点时不进流式，直接报错
+    html = client.get("/pt/search", params={"q": "不存在的片", "sync": "1"}).text
     assert "搜索未返回结果" in html
 
 
 def test_no_duplicate_new_cta_on_empty_lists(client):
     for path, href in (("/tasks", "/tasks/new"), ("/rapid", "/rapid/new"),
-                       ("/clean", "/clean/new"), ("/sync", "/sync/new"),
+                       ("/clean", "/clean/new"),
                        ("/tesee/subs", "/tesee/subs/new")):
         html = client.get(path).text
         assert html.count(f'href="{href}"') == 1, (path, href)
@@ -128,9 +132,9 @@ def test_english_internal_words_localized(app, client):
 
 def test_static_version_bumped():
     for rel in ("app/templates/base.html", "app/static/app.js", "app/static/sw.js"):
-        assert "20261212-4" in (ROOT / rel).read_text(encoding="utf-8"), rel
+        assert "20261214-3" in (ROOT / rel).read_text(encoding="utf-8"), rel
     for rel in ("tests/test_ui_layout.py", "tests/test_mediaserver_ui.py",
                 "tests/test_frontend_round3.py", "tests/test_ui_round2.py",
                 "tests/test_perf.py"):
-        assert "20261212-4" in (ROOT / rel).read_text(encoding="utf-8"), rel
+        assert "20261214-3" in (ROOT / rel).read_text(encoding="utf-8"), rel
         assert "20261212-3" not in (ROOT / rel).read_text(encoding="utf-8"), rel

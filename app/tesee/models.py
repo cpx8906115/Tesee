@@ -1058,11 +1058,6 @@ def update_transfer(db: Database, transfer_id: int, **fields: Any) -> int:
     return _update(db, "tesee_transfers", transfer_id, fields, _TRANSFER_COLUMNS)
 
 
-def get_transfer(db: Database, transfer_id: int) -> TransferRecord | None:
-    row = db.query_one("SELECT * FROM tesee_transfers WHERE id=?", (transfer_id,))
-    return TransferRecord.from_row(row) if row else None
-
-
 def list_retry_queue(db: Database, max_retries: int, limit: int = 100) -> list[TransferRecord]:
     """重试队列：失败且未达重试上限、已排定下次重试时间的转存记录。"""
     rows = db.query_all(
@@ -1169,14 +1164,6 @@ def add_checkin(
     )
 
 
-def has_checkin(db: Database, site: str, day: str | None = None) -> bool:
-    row = db.query_one(
-        "SELECT id FROM tesee_checkin_log WHERE site=? AND day=? AND ok=1",
-        (site, day or local_today_str()),
-    )
-    return row is not None
-
-
 def list_checkins(db: Database, limit: int = 100, site: str | None = None) -> list[CheckinLog]:
     if site:
         rows = db.query_all(
@@ -1280,25 +1267,6 @@ def add_log(db: Database, level: str = "INFO", source: str = "", message: str = 
             "message": redact_text(message or ""),
         },
     )
-
-
-def list_logs(
-    db: Database,
-    limit: int = 200,
-    level: str | None = None,
-    source: str | None = None,
-) -> list[AppLog]:
-    sql = "SELECT * FROM tesee_app_logs WHERE 1=1"
-    params: list[Any] = []
-    if level:
-        sql += " AND level=?"
-        params.append(level.upper())
-    if source:
-        sql += " AND source=?"
-        params.append(source)
-    sql += " ORDER BY id DESC LIMIT ?"
-    params.append(int(limit))
-    return [AppLog.from_row(r) for r in db.query_all(sql, params)]
 
 
 def count_logs(db: Database) -> int:

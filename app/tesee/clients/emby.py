@@ -78,16 +78,6 @@ def parse_episode_items(payload: Any) -> set[tuple[int, int]]:
     return out
 
 
-def find_series_by_tmdb(series: list[dict[str, Any]], tmdb_id: Any) -> dict[str, Any] | None:
-    wanted = str(tmdb_id or "").strip()
-    if not wanted:
-        return None
-    for item in series or []:
-        if str(item.get("tmdb_id") or "") == wanted:
-            return item
-    return None
-
-
 # ----------------------------------------------------------------------
 # 客户端
 # ----------------------------------------------------------------------
@@ -134,8 +124,10 @@ class EmbyClient:
             raise _err("network", "Emby 请求超时")
         except httpx.HTTPError:
             raise _err("network", "Emby 网络请求失败")
-        if response.status_code in (401, 403):
-            raise _err("auth", "Emby API Key 无效", status_code=response.status_code)
+        if response.status_code == 401:
+            raise _err("auth", "Emby API Key 无效", status_code=401)
+        if response.status_code == 403:
+            raise _err("network", "Emby 返回 403（暂时无法确认）", status_code=403)
         if response.status_code == 404:
             raise _err("invalid", "Emby 未找到该条目", status_code=404)
         if response.status_code >= 400:
@@ -144,7 +136,7 @@ class EmbyClient:
         try:
             body = response.json()
         except ValueError:
-            raise _err("invalid", "Emby 返回了非 JSON 响应")
+            raise _err("network", "Emby 返回了非 JSON 响应（暂时无法确认）", status_code=response.status_code)
         return body if isinstance(body, dict) else {"Items": body}
 
     async def list_series(self, limit: int = 200) -> list[dict[str, Any]]:

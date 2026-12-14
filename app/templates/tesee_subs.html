@@ -11,8 +11,6 @@
 <div class="card">
   <div class="btn-row" style="margin-top:0">
     <form method="post" action="/tesee/jobs/subs/run" class="js-scan"><button class="btn btn-sm" type="submit">立即轮询订阅</button></form>
-    <form method="post" action="/tesee/jobs/radar/run" class="js-scan"><button class="btn btn-sm" type="submit">立即雷达扫描</button></form>
-    <form method="post" action="/tesee/jobs/checkin/run" class="js-scan"><button class="btn btn-sm" type="submit">立即签到</button></form>
   </div>
   {% if subs %}
   <div class="record-list">
@@ -48,8 +46,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("还没有订阅", "点右上角「添加订阅」用 TMDB 搜索添加电影或剧集，Tesee 会自动追更匹配新资源。", icon="film") }}
+  {{ empty_state("还没有订阅", icon="film") }}
   {% endif %}
-  <p class="hint">订阅轮询会按规则在资源站与雷达频道中匹配新资源；自动解锁受<a href="/tesee/subs/settings">追更设置</a>中的门控约束（关闭自动解锁或上限为 0 时只通知不花积分）。</p>
 </div>
 {% endblock %}

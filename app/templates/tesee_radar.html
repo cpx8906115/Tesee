@@ -10,7 +10,6 @@
 
 <div class="card">
   <h2>添加频道</h2>
-  <p class="hint">雷达只能扫描有公开预览的频道（浏览器打开 t.me/s/&lt;频道名&gt; 能看到帖子列表）。私密频道或关闭公开预览的频道不可用，扫描会被跳过并在下方标明。</p>
   <form method="post" action="/tesee/radar/channels" class="form">
     <div class="form-grid">
       <label>频道名<input name="name" placeholder="如 hdhavenpd（或粘贴 t.me 链接）" required></label>
@@ -51,7 +50,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无频道", "在上方添加频道（如 HDHaven 频道 hdhavenpd），雷达会扫描新资源。", icon="bolt", small=true) }}
+  {{ empty_state("暂无频道", icon="bolt", small=true) }}
   {% endif %}
 </div>
 {% endblock %}

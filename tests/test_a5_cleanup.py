@@ -1,5 +1,5 @@
 """A5 清理针对性测试：log_level 接线、导出排除、qB 重试上限、
-sync_runs 启动标记、共享实现一致性。"""
+共享实现一致性。"""
 from __future__ import annotations
 
 import logging
@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import SettingsStore
 from app.crypto import CredentialCipher
-from app.db import Database, create_sync_run, create_sync_task, get_sync_run
+from app.db import Database
 
 
 @pytest.fixture()
@@ -48,19 +48,6 @@ def test_export_excludes_runtime_and_machine_keys(env):
     doc = build_export(settings)
     assert not (set(doc["settings"]) & _EXPORT_EXCLUDED)
     assert len(_EXPORT_EXCLUDED) == 23  # 原 4 + 新增 19
-
-
-def test_mark_interrupted_sync_runs(env):
-    from app.syncer import mark_interrupted_sync_runs
-
-    db, _settings = env
-    task_id = create_sync_task(db, name="t", media_dir="/m", strm_dir="/s")
-    run_id = create_sync_run(db, task_id)
-    assert mark_interrupted_sync_runs(db) == 1
-    row = get_sync_run(db, run_id)
-    assert row["status"] == "interrupted"
-    assert row["finished_at"] and "中断" in row["error"]
-    assert mark_interrupted_sync_runs(db) == 0
 
 
 async def test_qb_archive_retry_cap_and_alert(env, tmp_path, monkeypatch):

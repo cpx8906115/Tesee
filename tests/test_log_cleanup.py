@@ -136,3 +136,65 @@ def test_maintenance_daily(ms_db, ms_settings, tmp_path):
     log.write_bytes(b"x" * 50)
     maintenance_daily(ms_db, tmp_path, ms_settings, now=NOW)
     assert log.stat().st_size == 50
+
+
+def test_retention_tables_cleanup(ms_db, ms_settings, tmp_path):
+    """sync_runs/settings_audit/settings_snapshots/tesee_tasks 90 天保留期。"""
+    db = ms_db
+    # sync_runs：旧删（含卡死 running）、新留
+    db.execute("INSERT INTO sync_runs(task_id, started_at, status) "
+               "VALUES (1, ?, 'running')", (_iso(100),))
+    db.execute("INSERT INTO sync_runs(task_id, started_at, status) "
+               "VALUES (1, ?, 'done')", (_iso(10),))
+    # settings_audit：旧删、新留、心跳键存量（新）也删
+    db.execute("INSERT INTO settings_audit(ts, key) VALUES (?, 'ai_model')",
+               (_iso(100),))
+    db.execute("INSERT INTO settings_audit(ts, key) VALUES (?, 'ai_model')",
+               (_iso(10),))
+    db.execute("INSERT INTO settings_audit(ts, key) "
+               "VALUES (?, 'tg_link_bot_last_poll_at')", (_iso(1),))
+    # settings_snapshots：旧删，但最新一份即使旧也保留（回滚入口）
+    db.execute("INSERT INTO settings_snapshots(ts, source) VALUES (?, 'a')",
+               (_iso(120),))
+    db.execute("INSERT INTO settings_snapshots(ts, source) VALUES (?, 'b')",
+               (_iso(110),))
+    # tesee_tasks：last/next 均旧删；next 在未来留
+    db.execute("INSERT INTO tesee_tasks(name, last_run, next_run) "
+               "VALUES ('old_job', ?, ?)", (_iso(100), _iso(99)))
+    db.execute("INSERT INTO tesee_tasks(name, last_run, next_run) "
+               "VALUES ('live_job', ?, ?)", (_iso(100), _iso(-1)))
+
+    items = {i["key"]: i for i in cleanup_inventory(
+        db, tmp_path, ms_settings, now=NOW)}
+    assert items["sync_runs"]["count"] == 1
+    assert items["settings_audit"]["count"] == 2
+    assert items["settings_snapshots"]["count"] == 1
+    assert items["tesee_tasks"]["count"] == 1
+
+    results = run_cleanup(db, tmp_path, ms_settings, now=NOW)
+    assert results["sync_runs"]["deleted"] == 1
+    assert results["settings_audit"]["deleted"] == 2
+    assert results["settings_snapshots"]["deleted"] == 1
+    assert results["tesee_tasks"]["deleted"] == 1
+    assert [r["source"] for r in db.query_all(
+        "SELECT source FROM settings_snapshots")] == ["b"]
+    assert [r["name"] for r in db.query_all(
+        "SELECT name FROM tesee_tasks")] == ["live_job"]
+    assert db.query_all("SELECT COUNT(*) c FROM settings_audit")[0]["c"] == 1
+
+
+def test_retention_zero_only_clears_heartbeat_audit(ms_db, ms_settings,
+                                                   tmp_path):
+    ms_settings.set("log_retention_days", "0")
+    ms_db.execute("INSERT INTO settings_audit(ts, key) "
+                  "VALUES (?, 'maintenance_last_run')", (_iso(1),))
+    ms_db.execute("INSERT INTO settings_audit(ts, key) "
+                  "VALUES (?, 'ai_model')", (_iso(100),))
+    ms_db.execute("INSERT INTO sync_runs(task_id, started_at, status) "
+                  "VALUES (1, ?, 'done')", (_iso(100),))
+    results = run_cleanup(ms_db, tmp_path, ms_settings, now=NOW)
+    assert results["settings_audit"]["deleted"] == 1
+    assert "sync_runs" not in results
+    left = {r["key"] for r in ms_db.query_all(
+        "SELECT key FROM settings_audit")}
+    assert "maintenance_last_run" not in left and "ai_model" in left

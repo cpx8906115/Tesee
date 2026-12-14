@@ -1,6 +1,6 @@
 """Tesee 融入运行时：装配客户端/引擎/调度，并以独立线程跑 asyncio 循环。
 
-MyMedia 主进程是同步线程模型（watcher/sync/rapid 调度线程），Tesee 引擎
+MyMedia 主进程是同步线程模型（watcher/rapid 调度线程），Tesee 引擎
 是 asyncio 风格。本模块起一个专属线程跑事件循环：
 
 - ``TeseeRuntime(db, settings)`` 构造全部客户端与引擎；
@@ -156,13 +156,56 @@ class TeseeRuntime:
 
     # -- 同步桥 -----------------------------------------------------------
     def run_coro(self, coro: Any, timeout: float = 120.0) -> Any:
-        """在调度线程的事件循环里跑协程并等结果（Web 层用）。"""
+        """在调度线程的事件循环里跑协程并等结果（Web 层用）。
+
+        超时必须真正取消协程并等待取消清理完成才抛 TimeoutError：
+        只放弃等待会让原任务继续在后台搜索/解锁/转存，UI 报失败后
+        用户重试便与原任务重叠。取消完成后才返回，重试是干净的。"""
         loop = self._loop
         if loop is None or not loop.is_running():
-            # 调度未启动时用临时循环执行（测试/手动触发兜底）
-            return asyncio.run(coro)
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
-        return future.result(timeout=timeout)
+            # 调度未启动时用临时循环执行（测试/手动触发兜底）；
+            # wait_for 同样在超时后取消协程并等清理完成。
+            if timeout is None:
+                return asyncio.run(coro)
+            return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+        # 包装一层记录真实完成时刻：run_coroutine_threadsafe 的
+        # concurrent future 一旦 cancel() 成功，result() 立即抛
+        # CancelledError，并不等内层任务清理完——不能拿它当
+        # 「取消完成」的证据。done 事件在协程 finally 后才置位。
+        done = threading.Event()
+        holder: dict[str, Any] = {}
+
+        async def _runner():
+            try:
+                holder["result"] = await coro
+                return holder["result"]
+            except BaseException as exc:  # noqa: BLE001 - 记录后原样上抛
+                holder["error"] = exc
+                raise
+            finally:
+                done.set()
+
+        future = asyncio.run_coroutine_threadsafe(_runner(), loop)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            if future.done() and done.is_set():
+                raise  # 协程自身抛的 TimeoutError，原样上抛
+            future.cancel()
+            # 等取消真正完成（finally 清理跑完）再报超时；循环已停
+            # 则取消无从完成，不无限等。
+            while not done.wait(timeout=0.05):
+                if not loop.is_running():
+                    break
+            if "result" in holder:
+                # 协程吞掉取消并正常完成，如实给结果
+                return holder["result"]
+            error = holder.get("error")
+            if error is not None and not isinstance(
+                    error, asyncio.CancelledError):
+                raise error
+            raise TimeoutError(
+                f"操作超时（{timeout} 秒），已取消") from None
 
     def run_job_now(self, name: str, timeout: float = 300.0) -> Any:
         return self.run_coro(self.scheduler.run_job_now(name), timeout=timeout)

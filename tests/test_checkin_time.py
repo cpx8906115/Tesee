@@ -106,8 +106,9 @@ def test_checkin_time_save_roundtrip_and_validation(app, client):
     assert resp.status_code == 303
     assert resp.headers["location"].split("?")[0] == "/tesee/checkins"
     assert settings.get("checkin_time") == "07:30"
-    assert settings.get("checkin_hour") == "7"
-    assert settings.get("checkin_minute") == "30"
+    # 历史键不再双写
+    assert settings.get("checkin_hour") == ""
+    assert settings.get("checkin_minute") == ""
     assert effective_checkin_hhmm(settings) == (7, 30)
 
     page = client.get("/tesee/checkins")
@@ -151,24 +152,23 @@ def test_checkin_time_save_roundtrip_and_validation(app, client):
     assert settings.get("checkin_time") == "06:13"
 
 
-def test_checkin_time_import_syncs_trio(app):
+def test_checkin_time_import_legacy_keys(app):
     from app.settings_center import apply_import, build_export
 
     settings = app.state.settings
-    # 只导入历史键 → checkin_time 同步
+    # 只导入历史键 → 合并为 canonical checkin_time
     result = apply_import(settings, app.state.db,
                           {"checkin_hour": "9", "checkin_minute": "15"})
     assert result["counts"]["failed"] == 0
     assert settings.get("checkin_time") == "09:15"
-    # 只导入 checkin_time → 历史键同步
+    # 导入 checkin_time → 历史键不回写
     apply_import(settings, app.state.db, {"checkin_time": "05:40"})
-    assert settings.get("checkin_hour") == "5"
-    assert settings.get("checkin_minute") == "40"
-    # 导出三键一致
+    assert settings.get("checkin_time") == "05:40"
+    # 导出只有 canonical 单键
     doc = build_export(settings)
     assert doc["settings"]["checkin_time"] == "05:40"
-    assert doc["settings"]["checkin_hour"] == "5"
-    assert doc["settings"]["checkin_minute"] == "40"
+    assert "checkin_hour" not in doc["settings"]
+    assert "checkin_minute" not in doc["settings"]
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +432,8 @@ def test_pt_checkin_time_save_on_checkin_page_and_pt_settings(app, client):
     page = client.get("/tesee/checkins")
     assert 'value="08:20"' in page.text
     pt_page = client.get("/pt/settings")
-    assert 'value="08:20"' in pt_page.text  # PT 设置同键回显
+    assert 'value="08:20"' not in pt_page.text  # PT 设置不再只读回显
+    assert 'href="/tesee/checkins#pt-checkin-time"' in pt_page.text
 
     # 非法拒绝不改值
     resp = client.post("/tesee/checkins/pt-checkin-time",

@@ -11,7 +11,8 @@
   get_share_page_files_list -> restore_share；restore_share 不返回新 fid，
   靠「转存前快照 -> 转存 -> diff」确认落盘。
 - 全部请求全局串行 + 0.35 秒间隔；仅连接错误（ConnectError）指数退避重试，
-  429 立即抛 throttle 并携带 Retry-After 信息；401/403 刷新后重试一次。
+  429 立即抛 throttle 并携带 Retry-After 信息；仅 401 刷新后重试一次，
+  403/非 JSON/未知业务码为可重试 network，不判登录/链接失效。
 - 凭据只经 SettingsStore 加密存取，永不打印、永不进错误消息。
 """
 
@@ -453,7 +454,6 @@ class GuangyaClient:
     def _persist_tokens(self, access_token: str, refresh_token: str = "", expires_in: Any = None) -> None:
         if access_token:
             _sset(self.settings, "guangya_access_token", access_token, secret=True)
-            _sset(self.settings, "guangya_token", access_token, secret=True)
         if refresh_token:
             _sset(self.settings, "guangya_refresh_token", refresh_token, secret=True)
         ttl = _as_int(expires_in, 7200) or 7200
@@ -517,34 +517,53 @@ class GuangyaClient:
         if response.status_code == 429:
             raise _err("throttle", f"光鸭请求过于频繁（429）{self._retry_after(response)}",
                        status_code=429)
-        if response.status_code in (401, 403) and auth and not anonymous and retry_auth:
-            await self.refresh_token(priority)
-            return await self._api_post(path, body, auth=auth, anonymous=anonymous,
-                                        allow_codes=allow_codes, retry_auth=False,
-                                        priority=priority)
         if response.status_code >= 500:
             raise _err("network", f"光鸭服务异常（HTTP {response.status_code}）",
                        status_code=response.status_code)
         try:
             payload = response.json()
         except ValueError:
-            raise _err("invalid", "光鸭返回了非 JSON 响应", status_code=response.status_code)
+            # 非 JSON 多为 WAF/网关页：可重试，不判登录/链接失效。
+            # 401 例外：状态本身已明确鉴权失败，走重登。
+            if response.status_code == 401 and auth and not anonymous and retry_auth:
+                await self.refresh_token(priority)
+                return await self._api_post(path, body, auth=auth, anonymous=anonymous,
+                                            allow_codes=allow_codes, retry_auth=False,
+                                            priority=priority)
+            if response.status_code == 401:
+                raise _err("auth", "光鸭登录已失效，请重新扫码登录",
+                           status_code=401)
+            raise _err("network", "光鸭返回了非 JSON 响应（暂时无法确认）",
+                       status_code=response.status_code)
         if not isinstance(payload, dict):
             payload = {"data": payload}
         code = payload.get("code")
         code_int = _as_int(code, -999) if code is not None else None
         if allow_codes and code_int in allow_codes:
             return payload
-        if response.status_code in (401, 403):
-            raise _err("auth", "光鸭登录已失效，请重新扫码登录", status_code=response.status_code)
-        if not _biz_ok(payload):
-            message = _biz_message(payload) or f"HTTP {response.status_code}"
-            if any(h in message for h in ("登录", "令牌", "token", "未授权", "unauthorized")):
-                raise _err("auth", "光鸭登录已失效，请重新扫码登录",
-                           status_code=response.status_code, provider_code=code)
+        if _biz_ok(payload) and response.status_code < 400:
+            return payload
+        message = _biz_message(payload) or f"HTTP {response.status_code}"
+        # 只有 401 / 明确登录失效文案才刷新重登；403 不刷新不判失效。
+        if response.status_code == 401 or any(
+                h in message for h in ("登录已失效", "登录失效", "未登录",
+                                       "请先登录", "令牌已失效", "token expired",
+                                       "invalid token", "unauthorized")):
+            if auth and not anonymous and retry_auth:
+                await self.refresh_token(priority)
+                return await self._api_post(path, body, auth=auth, anonymous=anonymous,
+                                            allow_codes=allow_codes, retry_auth=False,
+                                            priority=priority)
+            raise _err("auth", "光鸭登录已失效，请重新扫码登录",
+                       status_code=response.status_code, provider_code=code)
+        if any(h in message for h in ("分享不存在", "分享已失效", "链接已失效",
+                                      "链接失效", "文件不存在", "已删除",
+                                      "提取码错误", "访问码错误")):
             raise _err("invalid", f"光鸭接口错误：{message}",
                        status_code=response.status_code, provider_code=code)
-        return payload
+        # 未知业务码 / 403 等：非终态可重试（退避/上限由上层控制）。
+        raise _err("network", f"光鸭接口错误（暂时无法确认）：{message}",
+                   status_code=response.status_code, provider_code=code)
 
     async def _account_post(self, path: str, body: dict, sdk_version: str = "9.1.3",
                             extra_headers: dict | None = None,
@@ -749,13 +768,14 @@ class GuangyaClient:
         return await self.refresh_token(priority)
 
     # -- 分享（匿名） -------------------------------------------------------
-    async def _share_summary(self, share_id: str) -> bool:
+    async def _share_summary(self, share_id: str) -> bool | None:
+        """True=存在，False=明确失效，None=暂时无法确认（非终态）。"""
         try:
             await self._api_post("/nd.bizuserres.s/v1/get_share_summary", {"shareId": share_id},
                                  auth=False, anonymous=True)
             return True
-        except ClientError:
-            return False
+        except ClientError as exc:
+            return False if exc.kind == "invalid" else None
 
     async def _share_access_token(self, share_id: str, code: str) -> str:
         payload = await self._api_post("/nd.bizuserres.s/v1/get_share_access_token",
@@ -778,6 +798,9 @@ class GuangyaClient:
         exists = await self._share_summary(share_id)
         if not exists and "_" in share_id:
             exists = await self._share_summary(share_id.split("_", 1)[0])
+        if exists is None:
+            return {"ok": False, "needs_code": False,
+                    "message": "暂时无法确认链接状态，请稍后重试"}
         if not exists:
             return {"ok": False, "needs_code": False, "message": "分享不存在或已失效"}
         try:
@@ -869,7 +892,7 @@ class GuangyaClient:
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         url = str(_first(data, "signedURL", "downloadURL", "url", default="") or "")
         if not url.startswith(("http://", "https://")):
-            raise _err("invalid", "光鸭直链响应缺少下载地址")
+            raise _err("network", "光鸭直链响应缺少下载地址（暂时无法确认）")
         duration = _as_int(_first(data, "urlDuration", "duration", default=0), 0)
         ttl = float(duration - 300) if duration > 300 else None
         return url, ttl
@@ -910,7 +933,7 @@ class GuangyaClient:
                     current_id = entry.id
                     break
             if current is None or current.name != segment:
-                raise _err("invalid", f"光鸭目录「{segment}」创建后未能确认")
+                raise _err("network", f"光鸭目录「{segment}」创建后未能确认（可重试）")
         assert current is not None
         return current
 
@@ -1026,7 +1049,7 @@ class GuangyaClient:
             timeout = _sget_float(self.settings, "guangya_task_timeout_sec", 60.0)
             task_state = await self._poll_task(task_id, timeout_sec=timeout)
             if task_state == "failed":
-                raise _err("invalid", "光鸭转存任务失败")
+                raise _err("network", "光鸭转存任务失败（可重试）")
         # diff 确认落盘：1 秒间隔重试 15 次
         diff_interval = _sget_float(self.settings, "guangya_diff_interval_sec", 1.0)
         diff_retries = int(_sget_float(self.settings, "guangya_diff_retries", 15))
@@ -1047,8 +1070,8 @@ class GuangyaClient:
                                   error="转存未完全落盘", target_dir=target_text,
                                   landed_names=landed)
         if task_state == "timeout":
-            raise _err("invalid", "光鸭转存任务超时且未确认落盘")
-        raise _err("invalid", "光鸭转存后未在目标目录找到文件")
+            raise _err("network", "光鸭转存任务超时且未确认落盘（可重试）")
+        raise _err("network", "光鸭转存后未在目标目录找到文件（可重试）")
 
     # -- 云添加 -------------------------------------------------------------
     async def cloud_add(self, url: str, target_dir: str = "来自：云添加") -> dict:

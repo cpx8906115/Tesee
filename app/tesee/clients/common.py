@@ -439,6 +439,3 @@ def redact_secrets(text: str | None) -> str:
     return out
 
 
-def mask_secret(value: str | None) -> str:
-    """有值返回 ``********``，无值返回 ``""``（展示“是否已配置”用）。"""
-    return "********" if value else ""

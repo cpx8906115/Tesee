@@ -223,14 +223,6 @@ def fold_code_into_url(link: ShareLink) -> str:
 # ----------------------------------------------------------------------
 # 提取码配对
 # ----------------------------------------------------------------------
-def extract_access_code(text: str | None) -> str:
-    """取文本中第一个“提取码/访问码/密码/code”后的码，无则 ``""``。"""
-    if not text:
-        return ""
-    match = _CODE_TEXT_RE.search(str(text))
-    return match.group(1) if match else ""
-
-
 def _pair_code(
     text: str,
     span: tuple[int, int],

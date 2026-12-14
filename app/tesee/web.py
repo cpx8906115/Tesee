@@ -89,14 +89,9 @@ def _truthy(v: Any) -> bool:
     return truthy(v, true_values=TRUTHY_OK_Y, other_as_str=True)
 
 
-def _redirect(path: str, msg: str | None = None, err: str | None = None) -> RedirectResponse:
-    return redirect_to(path, msg, err)
-
-
-def _redirect_settings_anchor(request: Request, anchor: str) -> RedirectResponse:
-    """旧设置/账号页跳转到设置中心对应分组（保留 msg/err）。"""
-    return redirect_to("/settings", request.query_params.get("msg") or None,
-                       request.query_params.get("err") or None, anchor=anchor)
+def _redirect(path: str, msg: str | None = None, err: str | None = None,
+              anchor: str | None = None) -> RedirectResponse:
+    return redirect_to(path, msg, err, anchor=anchor)
 
 
 async def _payload(request: Request) -> dict[str, Any]:
@@ -538,15 +533,6 @@ async def subs_new_page(request: Request):
     )
 
 
-@router.get("/api/emby/series")
-async def emby_series_api(request: Request):
-    try:
-        series = await _emby_series_with_counts(request)
-        return JSONResponse({"ok": True, "results": series})
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=503)
-
-
 @router.post("/subs/from-emby")
 async def subs_from_emby(
     request: Request,
@@ -619,20 +605,6 @@ async def subs_from_emby(
     _log_event(request, "INFO", f"从 Emby 新建订阅：{title}（已入库 {len(season_pairs)} 集）")
     return _redirect(f"/tesee/subs/{sub_id}",
                      msg=f"订阅「{title}」已添加，已入库 {len(season_pairs)} 集")
-
-
-@router.post("/api/tmdb/search")
-async def tmdb_search_api(request: Request):
-    data = await _payload(request)
-    q = str(data.get("q") or data.get("query") or "").strip()
-    media_type = str(data.get("media_type") or "tv").lower()
-    if not q:
-        return JSONResponse({"ok": False, "error": "请输入搜索关键词"}, status_code=400)
-    try:
-        results = await _tmdb_search(request, q, media_type)
-        return JSONResponse({"ok": True, "results": results})
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": str(exc)[:300]}, status_code=503)
 
 
 @router.post("/subs")
@@ -1335,9 +1307,7 @@ async def checkins_page(request: Request):
             badge, badge_cls = "登录失效", "pill-err"
         elif row:
             badge, badge_cls = "签到失败", "pill-err"
-        run_action = {"p115": "/tesee/checkins/p115",
-                      "re0": "/tesee/checkins/re0"}.get(
-                          site_key, f"/tesee/checkins/site/{site_key}")
+        run_action = f"/tesee/checkins/site/{site_key}"
         cloud_sites.append({
             "site": site_key, "label": label, "today": row,
             "badge": badge, "badge_cls": badge_cls,
@@ -1384,8 +1354,6 @@ async def checkins_save_checkin_time(request: Request):
     if parsed is None:
         return _redirect("/tesee/checkins", err="签到时间格式应为 HH:MM（00:00–23:59）")
     hh, mm = parsed
-    _sset(settings, "checkin_hour", str(hh))
-    _sset(settings, "checkin_minute", str(mm))
     _sset(settings, "checkin_time", f"{hh:02d}:{mm:02d}")
     _log_event(request, "INFO", f"每日签到时间已改为 {hh:02d}:{mm:02d}")
     return _redirect("/tesee/checkins",
@@ -1407,63 +1375,31 @@ async def checkins_save_pt_checkin_time(request: Request):
                      msg=f"PT 签到时间已保存：{hh:02d}:{mm:02d}（约 30 秒内生效）")
 
 
-@router.post("/checkins/p115")
-async def checkins_p115(request: Request):
-    try:
-        outcome = await _runtime(request).checkin_engine.checkin_site("p115", force=True)
-    except Exception as exc:
-        return _redirect("/tesee/checkins", err=f"115 签到失败：{str(exc)[:200]}")
-    if outcome.get("skipped") and not outcome.get("ok"):
-        return _redirect("/tesee/checkins", err="115 自动签到未开启（设置中心可开启）")
-    if outcome.get("ok"):
-        extra = ""
-        if outcome.get("points") is not None:
-            extra += f"，获得 {outcome['points']} 枫叶"
-        if outcome.get("total") is not None:
-            extra += f"，余额 {outcome['total']}"
-        return _redirect("/tesee/checkins", msg=f"115 {outcome.get('message') or '签到成功'}{extra}")
-    return _redirect(
-        "/tesee/checkins",
-        err=f"115 签到失败：{str(outcome.get('message') or '')[:200]}")
-
-
-@router.post("/checkins/re0")
-async def checkins_re0(request: Request):
-    try:
-        outcome = await _runtime(request).checkin_engine.checkin_site("re0", force=True)
-    except Exception as exc:
-        return _redirect("/tesee/checkins", err=f"影巢签到失败：{str(exc)[:200]}")
-    if outcome.get("skipped") and not outcome.get("ok"):
-        return _redirect("/tesee/checkins", err=str(outcome.get("message") or "影巢自动签到未开启"))
-    if outcome.get("ok"):
-        extra = ""
-        if outcome.get("points") is not None:
-            extra += f"，获得 {outcome['points']} 积分"
-        if outcome.get("total") is not None:
-            extra += f"，总积分 {outcome['total']}"
-        return _redirect("/tesee/checkins", msg=f"影巢 {outcome.get('message') or '签到成功'}{extra}")
-    return _redirect(
-        "/tesee/checkins",
-        err=f"影巢签到失败：{str(outcome.get('message') or '')[:200]}")
-
-
 @router.post("/checkins/site/{site}")
 async def checkins_site(request: Request, site: str):
-    """聚影 / HDHaven 单站立即签到（状态卡按钮；当日幂等由引擎闸门保证）。"""
-    labels = {"jying": "聚影", "hdhaven": "HDHaven"}
+    """单站立即签到统一端点（状态卡按钮；当日幂等由引擎闸门保证）。"""
+    labels = {"jying": "聚影", "hdhaven": "HDHaven",
+              "re0": "影巢", "p115": "115"}
     if site not in labels:
         return _redirect("/tesee/checkins", err="未知签到站点")
     label = labels[site]
+    unit = "枫叶" if site == "p115" else "积分"
     try:
         outcome = await _runtime(request).checkin_engine.checkin_site(site, force=True)
     except Exception as exc:
         return _redirect("/tesee/checkins", err=f"{label}签到失败：{str(exc)[:200]}")
+    if outcome.get("skipped") and not outcome.get("ok"):
+        return _redirect(
+            "/tesee/checkins",
+            err=str(outcome.get("message")
+                    or f"{label}自动签到未开启（设置中心可开启）"))
     if outcome.get("ok"):
         extra = ""
         if outcome.get("points") is not None:
-            extra += f"，获得 {outcome['points']} 积分"
+            extra += f"，获得 {outcome['points']} {unit}"
         if outcome.get("total") is not None:
-            extra += f"，总积分 {outcome['total']}"
+            extra += (f"，余额 {outcome['total']}" if site == "p115"
+                      else f"，总积分 {outcome['total']}")
         return _redirect("/tesee/checkins",
                          msg=f"{label} {outcome.get('message') or '签到成功'}{extra}")
     return _redirect(
@@ -1793,16 +1729,6 @@ async def _sms_login(request: Request, pan: str) -> JSONResponse:
     return JSONResponse({"ok": ok, "message": msg})
 
 
-@router.get("/accounts")
-async def accounts_page(request: Request):
-    """旧账号绑定页：已统一归置到设置中心网盘分组，303 跳转。
-
-    登录动作端点（/tesee/accounts/{pan}/qr/*、/sms/*、/test、保存与登录）
-    保留不变，设置中心直接复用；旧 POST 的重定向仍指向本路径并经此跳转。
-    """
-    return _redirect_settings_anchor(request, "pan-accounts")
-
-
 @router.post("/accounts/{service}/test")
 async def accounts_test(request: Request, service: str):
     service = PAN_ALIASES.get(service.lower(), service.lower())
@@ -1841,17 +1767,6 @@ async def guangya_sms_login(request: Request):
     return await _sms_login(request, "guangya")
 
 
-@router.post("/accounts/guangya/token")
-async def guangya_token_save(request: Request, guangya_refresh_token: str = Form(""),
-                             guangya_access_token: str = Form("")):
-    settings = _settings(request)
-    if guangya_refresh_token.strip():
-        _sset_secret(settings, "guangya_refresh_token", guangya_refresh_token.strip())
-    if guangya_access_token.strip():
-        _sset_secret(settings, "guangya_token", guangya_access_token.strip())
-    return _redirect("/tesee/accounts", msg="光鸭令牌已保存，可点「测试连接」确认")
-
-
 @router.post("/accounts/p123/qr/start")
 async def p123_qr_start(request: Request):
     return await _qr_start(request, "p123")
@@ -1870,18 +1785,6 @@ async def p123_sms_send(request: Request):
 @router.post("/accounts/p123/sms/login")
 async def p123_sms_login(request: Request):
     return await _sms_login(request, "p123")
-
-
-@router.post("/accounts/p123/save")
-async def p123_save(request: Request, p123_username: str = Form(""),
-                    p123_password: str = Form(""), p123_token: str = Form("")):
-    settings = _settings(request)
-    _sset(settings, "p123_username", (p123_username or "").strip())
-    if p123_password:
-        _sset_secret(settings, "p123_password", p123_password)
-    if p123_token.strip():
-        _sset_secret(settings, "p123_token", p123_token.strip())
-    return _redirect("/tesee/accounts", msg="123 账号已保存")
 
 
 @router.post("/accounts/p123/password-login")
@@ -1909,49 +1812,6 @@ async def p123_password_login(request: Request):
     return JSONResponse({"ok": True, "message": "123 账号登录成功"})
 
 
-@router.post("/accounts/hdhaven/save")
-async def hdhaven_save(request: Request, hdhaven_app_id: str = Form(""),
-                       hdhaven_app_key: str = Form(""), hdhaven_access_token: str = Form(""),
-                       hdhaven_api_base: str = Form(""), hdhaven_daily_max: str = Form("")):
-    settings = _settings(request)
-    _sset(settings, "hdhaven_app_id", (hdhaven_app_id or "").strip())
-    if hdhaven_api_base.strip():
-        _sset(settings, "hdhaven_api_base", hdhaven_api_base.strip())
-    daily = _to_int(hdhaven_daily_max)
-    if daily is not None and daily > 0:
-        _sset(settings, "hdhaven_daily_max", str(daily))
-    if hdhaven_app_key.strip():
-        _sset_secret(settings, "hdhaven_app_key", hdhaven_app_key.strip())
-    if hdhaven_access_token.strip():
-        _sset_secret(settings, "hdhaven_access_token", hdhaven_access_token.strip())
-    return _redirect("/tesee/accounts", msg="HDHaven 应用设置已保存")
-
-
-@router.post("/accounts/jying/save")
-async def jying_save(request: Request, jying_username: str = Form(""),
-                     jying_password: str = Form(""), jying_token: str = Form("")):
-    settings = _settings(request)
-    _sset(settings, "jying_username", (jying_username or "").strip())
-    if jying_password:
-        _sset_secret(settings, "jying_password", jying_password)
-    if jying_token.strip():
-        _sset_secret(settings, "jying_token", jying_token.strip())
-    return _redirect("/tesee/accounts", msg="聚影账号已保存")
-
-
-@router.post("/accounts/jying/login")
-async def jying_login(request: Request):
-    client = _client(request, "jying")
-    if client is None or not callable(getattr(client, "login", None)):
-        return _redirect("/tesee/accounts", err="聚影客户端未就绪")
-    try:
-        await _call(request, client.login(), timeout=30.0)
-    except Exception as exc:
-        return _redirect("/tesee/accounts", err=f"聚影登录失败：{str(exc)[:200]}")
-    _log_event(request, "INFO", "聚影登录成功")
-    return _redirect("/tesee/accounts", msg="聚影登录成功")
-
-
 # ---------------------------------------------------------------------------
 # HDHaven OAuth（根路径回调）
 # ---------------------------------------------------------------------------
@@ -1960,14 +1820,14 @@ async def jying_login(request: Request):
 async def hdhaven_oauth_start(request: Request):
     client = _client(request, "hdhaven")
     if client is None or not callable(getattr(client, "start_oauth", None)):
-        return _redirect("/tesee/accounts", err="HDHaven 客户端不可用")
+        return _redirect("/settings", anchor="pan-accounts", err="HDHaven 客户端不可用")
     redirect_uri = str(request.base_url).rstrip("/") + "/oauth/hdhaven/callback"
     try:
         url = client.start_oauth(redirect_uri)
         if inspect.isawaitable(url):
             url = await url
     except Exception as exc:
-        return _redirect("/tesee/accounts", err=str(exc)[:200])
+        return _redirect("/settings", anchor="pan-accounts", err=str(exc)[:200])
     return RedirectResponse(str(url), status_code=303)
 
 
@@ -1975,20 +1835,20 @@ async def hdhaven_oauth_start(request: Request):
 async def hdhaven_oauth_callback(request: Request, code: str = "", state: str = "",
                                  error: str = ""):
     if error:
-        return _redirect("/tesee/accounts", err=f"HDHaven 授权被拒绝：{error[:120]}")
+        return _redirect("/settings", anchor="pan-accounts", err=f"HDHaven 授权被拒绝：{error[:120]}")
     client = _client(request, "hdhaven")
     if client is None or not callable(getattr(client, "complete_oauth", None)):
-        return _redirect("/tesee/accounts", err="HDHaven 客户端不可用")
+        return _redirect("/settings", anchor="pan-accounts", err="HDHaven 客户端不可用")
     redirect_uri = str(request.base_url).rstrip("/") + "/oauth/hdhaven/callback"
     try:
         prof = await _call(request, client.complete_oauth(code, state, redirect_uri), timeout=30.0)
     except Exception as exc:
-        return _redirect("/tesee/accounts", err=f"HDHaven 绑定失败：{str(exc)[:200]}")
+        return _redirect("/settings", anchor="pan-accounts", err=f"HDHaven 绑定失败：{str(exc)[:200]}")
     _log_event(request, "INFO", "HDHaven 已绑定")
     name = ""
     if isinstance(prof, dict):
         name = str(prof.get("nickname") or prof.get("id") or "")
-    return _redirect("/tesee/accounts", msg=f"HDHaven 绑定成功{('（' + name + '）') if name else ''}")
+    return _redirect("/settings", anchor="pan-accounts", msg=f"HDHaven 绑定成功{('（' + name + '）') if name else ''}")
 
 
 # ---------------------------------------------------------------------------
@@ -2042,42 +1902,3 @@ def _settings_view(request: Request) -> dict[str, Any]:
     s["unlock_paused"] = (not s["auto_unlock"] or s["unlock_daily_max"] <= 0
                           or s["unlock_max_per_run"] <= 0)
     return s
-
-
-@router.get("/settings")
-async def settings_page(request: Request):
-    """旧追更设置页：已迁到追更「追更设置」页，303 跳转（保留 msg/err）。
-
-    POST /tesee/settings 保存端点保留兼容（门控语义不变），保存后经此跳转。
-    """
-    return _redirect("/tesee/subs/settings",
-                     msg=request.query_params.get("msg") or None,
-                     err=request.query_params.get("err") or None)
-
-
-@router.post("/settings")
-async def settings_save(request: Request):
-    from ..subs_settings import save_subs_settings
-
-    form = await request.form()
-    err = save_subs_settings(
-        form, _settings(request),
-        extra_text_keys=("tg_allowed_user_ids",),
-        extra_checkboxes=("tg_notify_enabled", "tg_notify_new_candidate"),
-        scheduler_checkbox=True)
-    if err:
-        return _redirect("/tesee/subs/settings", err=err)
-    _log_event(request, "INFO", "追更设置已保存")
-    return _redirect("/tesee/subs/settings", msg="追更设置已保存")
-
-
-@router.post("/settings/tg-test")
-async def settings_tg_test(request: Request):
-    client = _client(request, "tg")
-    if client is None or not callable(getattr(client, "send_message", None)):
-        return _redirect("/tesee/subs/settings", err="Telegram 客户端未就绪")
-    try:
-        await _call(request, client.send_message("Tesee 测试消息：追更通知通道正常。"), timeout=15.0)
-    except Exception as exc:
-        return _redirect("/tesee/subs/settings", err=f"TG 测试发送失败：{str(exc)[:200]}")
-    return _redirect("/tesee/subs/settings", msg="TG 测试消息已发送")

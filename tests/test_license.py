@@ -436,7 +436,7 @@ def test_web_gating_unlicensed_then_activate(tmp_path, server, signer, clock, mo
         # 功能页被挡 → 跳转激活页
         resp = client.get("/tasks", follow_redirects=False)
         assert resp.status_code == 303
-        assert resp.headers["location"].startswith("/license")
+        assert resp.headers["location"].startswith("/settings")
         resp = client.get("/tesee/subs", follow_redirects=False)
         assert resp.status_code == 303
         # API 风格请求回 403 JSON
@@ -446,8 +446,9 @@ def test_web_gating_unlicensed_then_activate(tmp_path, server, signer, clock, mo
         # 设置与激活页放行
         assert client.get("/settings").status_code == 200
         assert "授权" in client.get("/settings").text
-        resp = client.get("/license")
-        assert resp.status_code == 200 and "授权状态" in resp.text
+        resp = client.get("/license", follow_redirects=False)
+        assert resp.status_code == 303
+        assert resp.headers["location"] == "/settings#license"
         status = client.get("/api/license/status").json()
         assert status["state"] == "unlicensed"
         # 错误 key 给中文提示
@@ -471,7 +472,7 @@ def test_web_gating_features_subset(tmp_path, server, signer, clock, monkeypatch
         assert client.get("/tasks").status_code == 200
         resp = client.get("/tesee/subs", follow_redirects=False)
         assert resp.status_code == 303
-        assert resp.headers["location"].startswith("/license")
+        assert resp.headers["location"].startswith("/settings")
 
 
 def test_web_gating_media_feature(tmp_path, server, signer, clock, monkeypatch):
@@ -485,10 +486,10 @@ def test_web_gating_media_feature(tmp_path, server, signer, clock, monkeypatch):
         # HTML 请求：跳转激活页
         resp = client.get("/media", follow_redirects=False)
         assert resp.status_code == 303
-        assert resp.headers["location"].startswith("/license")
+        assert resp.headers["location"].startswith("/settings")
         resp = client.get("/settings/media-server", follow_redirects=False)
         assert resp.status_code == 303
-        assert resp.headers["location"].startswith("/license")
+        assert resp.headers["location"].startswith("/settings")
         # API 风格请求：403 JSON 且标明 media
         resp = client.get("/media", headers={"accept": "application/json"})
         assert resp.status_code == 403
@@ -503,12 +504,12 @@ def test_web_gating_media_feature(tmp_path, server, signer, clock, monkeypatch):
         assert manager.feature_allowed("media") is True
         resp = client.get("/media", follow_redirects=False)
         assert not (resp.status_code == 303
-                    and resp.headers.get("location", "").startswith("/license"))
+                    and resp.headers.get("location", "").startswith("/settings"))
         resp = client.get("/media", headers={"accept": "application/json"})
         assert resp.status_code != 403 or resp.json().get("error") != "license_required"
         resp = client.get("/settings/media-server", follow_redirects=False)
         assert not (resp.status_code == 303
-                    and resp.headers.get("location", "").startswith("/license"))
+                    and resp.headers.get("location", "").startswith("/settings"))
 
 
 def test_web_grace_banner(tmp_path, server, signer, clock, monkeypatch):
@@ -553,29 +554,6 @@ def test_tesee_scheduler_gated(tmp_path, server, signer, clock):
     manager.activate(GOOD_KEY)
     asyncio.run(scheduler.run_job_now("tesee_subs"))
     assert calls == ["subs"]
-
-
-def test_sync_scheduler_gated(tmp_path, server, signer, clock):
-    from app.db import Database
-    from app.syncer import scheduler_loop
-
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    db = Database(data_dir / "mymedia.db")
-    task_id = db.create_sync_task({
-        "name": "同步", "media_dir": str(tmp_path / "media"),
-        "strm_dir": str(tmp_path / "strm"), "enabled": 1, "interval_minutes": 5,
-    })
-    manager = make_manager(tmp_path, server, signer, clock)
-    stop = threading.Event()
-    thread = threading.Thread(
-        target=scheduler_loop, args=(db, stop),
-        kwargs={"tick_sec": 0.05, "license_manager": manager}, daemon=True)
-    thread.start()
-    time.sleep(0.3)
-    stop.set()
-    thread.join(timeout=5)
-    assert db.list_sync_runs(task_id) == []
 
 
 def test_engines_gated(tmp_path, server, signer, clock):

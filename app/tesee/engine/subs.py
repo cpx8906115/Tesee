@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 from ...settings_util import (SETTING_METHODS_SECRET_LAST, await_maybe as _await_maybe,
                              get_field as _g, setting_bool, setting_int, setting_int_any)
-from ...settings_util import setting_raw, setting_value
+from ...settings_util import accepts_call, pick_call_args, setting_raw, setting_value
 from ...settings_util import sset as _sset_util
 from ...settings_util import TRUTHY_CN_NO_Y, truthy
 from ..errors import make_error as make_client_error
@@ -708,20 +708,22 @@ class SubsEngine:
         # 解锁事件开关（未单独设置时回落 tg_notify_enabled 总开关）
         if not self._tg_enabled("unlock"):
             return
+        # 签名预检选最富形态后只发一次：已推送后抛 TypeError 再换
+        # 签名重发会重复推送，内部异常只记日志。
         attempts = []
         if buttons is not None:
+            attempts.append(((text,), {"buttons": buttons,
+                                       "pending_links": pending_links}))
             attempts.append(((text,), {"buttons": buttons}))
-            attempts.append(((text,), {"buttons": buttons, "pending_links": pending_links}))
         attempts.append(((text,), {}))
-        for args, kwargs in attempts:
-            try:
-                await _await_maybe(self.notify(*args, **kwargs))
-                return
-            except TypeError:
-                continue
-            except Exception:
-                log.exception("订阅通知发送失败")
-                return
+        picked = pick_call_args(self.notify, attempts)
+        if picked is None:
+            log.warning("订阅通知签名不兼容，跳过发送")
+            return
+        try:
+            await _await_maybe(self.notify(*picked[0], **picked[1]))
+        except Exception:
+            log.exception("订阅通知发送失败")
 
     async def _notify_event(self, event: str, text: str):
         """按分事件开关发送 TG（new_candidate / daily_briefing 等）。"""
@@ -1697,12 +1699,13 @@ class SubsEngine:
         search_candidates = getattr(client, "search_candidates", None)
         if callable(search_candidates):
             tmdb_id = str(_g(sub, "tmdb_id", "tmdbId", default="") or "")
-            try:
+            # 预检：签名可绑定则只调一次（内部 TypeError 上抛，不再
+            # 退 search 重复发请求）；不可绑定才走下方 search 形态。
+            if accepts_call(search_candidates, tmdb_id=tmdb_id,
+                            media_type=media_type, title=title):
                 result = await _await_maybe(search_candidates(
                     tmdb_id=tmdb_id, media_type=media_type, title=title))
                 return list(result or [])
-            except TypeError:
-                pass
         fn = getattr(client, "search", None)
         if not callable(fn):
             return []
@@ -1711,15 +1714,11 @@ class SubsEngine:
             ((title, media_type), {}),
             ((title,), {}),
         ]
-        last_type_err: Exception | None = None
-        for args, kwargs in attempts:
-            try:
-                result = await _await_maybe(fn(*args, **kwargs))
-                return list(result or [])
-            except TypeError as exc:
-                last_type_err = exc
-                continue
-        raise make_client_error("unknown", f"{name}.search 签名不兼容：{last_type_err}")
+        picked = pick_call_args(fn, attempts)
+        if picked is None:
+            raise make_client_error("unknown", f"{name}.search 签名不兼容")
+        result = await _await_maybe(fn(*picked[0], **picked[1]))
+        return list(result or [])
 
     async def _profile_points(self, client: Any) -> int | None:
         fn = getattr(client, "profile", None)
@@ -1746,14 +1745,12 @@ class SubsEngine:
             ((), {"slug": slug}),
             ((str(slug),), {}),
         ]
-        last_type_err: Exception | None = None
-        for args, kwargs in attempts:
-            try:
-                return await _await_maybe(fn(*args, **kwargs))
-            except TypeError as exc:
-                last_type_err = exc
-                continue
-        raise make_client_error("unknown", f"unlock 签名不兼容：{last_type_err}")
+        # 预检选签名后只调用一次：解锁已扣分后抛 TypeError 不得换
+        # 签名重试（会重复扣分），内部异常原样上抛由上层分类。
+        picked = pick_call_args(fn, attempts)
+        if picked is None:
+            raise make_client_error("unknown", "unlock 签名不兼容")
+        return await _await_maybe(fn(*picked[0], **picked[1]))
 
 
     # -- 单候选处理 --
@@ -1983,24 +1980,17 @@ class SubsEngine:
                 # notify=False：抑制转存引擎自己的「✅ 已转存」通知，
                 # 本引擎在全部链接处理完后合并发一条更新通知
                 # （一集更新只发一条，不再两引擎各发一条）。
-                try:
-                    transfer_result = await self.transfer_engine.transfer_link(
-                        one_link,
-                        target_pan=one_pan,
-                        sub=sub,
-                        source=source,
-                        unlock_id=unlock_id,
-                        notify=False,
-                    )
-                except TypeError:
-                    # 旧签名转存引擎（无 notify 参数）兜底
-                    transfer_result = await self.transfer_engine.transfer_link(
-                        one_link,
-                        target_pan=one_pan,
-                        sub=sub,
-                        source=source,
-                        unlock_id=unlock_id,
-                    )
+                # 签名预检决定是否带 notify（旧引擎无此参），只调用
+                # 一次：转存已执行后抛 TypeError 不得重试重复转存。
+                transfer_kwargs: dict[str, Any] = {
+                    "target_pan": one_pan, "sub": sub, "source": source,
+                    "unlock_id": unlock_id,
+                }
+                if accepts_call(self.transfer_engine.transfer_link, one_link,
+                                notify=False, **transfer_kwargs):
+                    transfer_kwargs["notify"] = False
+                transfer_result = await self.transfer_engine.transfer_link(
+                    one_link, **transfer_kwargs)
             except Exception as exc:
                 self._log("error", f"转存调用异常 《{title}》：{exc}")
                 outcome.update(action="transfer_failed", reason=str(exc)[:200])
@@ -2285,18 +2275,53 @@ class SubsEngine:
             (candidate_id,),
         ))
 
-    async def send_daily_briefing(self) -> dict:
-        """组装并发送每日追更简报（开关 tg_notify_daily_briefing）。"""
+    async def send_daily_briefing(self, force: bool = False) -> dict:
+        """组装并发送每日追更简报（开关 tg_notify_daily_briefing）。
+
+        仿签到简报去重：settings 键 daily_briefing_sent_date 记录
+        已发日期（本地日），发送成功才标记。定时/重启补跑
+        （force=False）当日已发直接跳过；手动 force=True 照常
+        重发并刷新标记。开关关/未配通知通道不发送也不标记
+        （打开后当日仍可补发）；发送失败抛错如实报失败、
+        不标记，下次补跑/手动可重试——不再失败报成功。"""
         from .briefing import build_daily_briefing, collect_briefing_stats
 
+        try:
+            from ...db import local_today_str
+
+            today = local_today_str()
+        except Exception:
+            today = datetime.now().astimezone().date().isoformat()
+        already_sent = str(
+            _setting(self.settings, "daily_briefing_sent_date", "") or ""
+        ) == today
+        if already_sent and not force:
+            return {"text": "", "stats": {}, "sent": False,
+                    "skipped": "already_sent", "already_sent": True,
+                    "message": "今日简报已发送，跳过"}
         points = None
         client = self._client("hdhaven")
         if client is not None:
             points = await self._profile_points(client)
         stats = collect_briefing_stats(self.db, points=points)
         text = build_daily_briefing(stats)
-        await self._notify_event("daily_briefing", text)
-        return {"text": text, "stats": stats, "sent": self._tg_enabled("daily_briefing")}
+        if self.notify is None or not self._tg_enabled("daily_briefing"):
+            return {"text": text, "stats": stats, "sent": False,
+                    "skipped": "disabled",
+                    "message": "跳过（简报通知未开启）"}
+        try:
+            await _await_maybe(self.notify(text))
+        except Exception as exc:
+            if getattr(exc, "kind", "") == "not_configured":
+                # TG 未配置等同未开启：跳过不标记，配置好后当日可补发
+                return {"text": text, "stats": stats, "sent": False,
+                        "skipped": "disabled",
+                        "message": "跳过（TG 未配置）"}
+            log.exception("每日追更简报发送失败")
+            raise RuntimeError(f"每日追更简报发送失败：{exc}") from exc
+        _sset_util(self.settings, "daily_briefing_sent_date", today,
+                   on_error="log")
+        return {"text": text, "stats": stats, "sent": True}
 
     # -- 订阅轮询 --
     async def _send_new_candidate_summary(self):

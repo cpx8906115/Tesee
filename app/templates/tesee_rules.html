@@ -4,7 +4,6 @@
 {% block content %}
 <h1 class="page-title">订阅规则</h1>
 {% include "subs_tabs.html" %}
-<p class="muted">规则内的自动解锁开关与<a href="/tesee/subs/settings">追更设置</a>的全局门控同时生效。</p>
 
 {% macro rule_form(r) %}
 <form method="post" action="/tesee/rules" class="form">
@@ -78,6 +77,6 @@
   </details>
 </div>
 {% else %}
-{{ empty_state("暂无规则", "先在上方创建一条（例如「剧集规则」「电影规则」），订阅会按规则匹配与解锁。", icon="list", small=true) }}
+{{ empty_state("暂无规则", icon="list", small=true) }}
 {% endfor %}
 {% endblock %}

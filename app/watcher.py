@@ -20,7 +20,6 @@ from .db import Database, add_history, get_file_state, list_tasks, mark_file_pro
 from .notify import emby_refresh, tg_event_enabled, tg_send, tg_send_photo
 from .parser import extract_tmdb_hint
 from .recognize import Recognition, recognize
-from .syncer import trigger_sync_for_path
 from .tmdb import TMDBClient
 
 
@@ -444,11 +443,6 @@ async def process_task(
                     "strm_path": result.get("strm_path") or "",
                     "target_path": result.get("target_path") or "",
                 })
-            # 归档联动：触发覆盖目标文件的 STRM 同步任务（后台运行，失败不影响归档）
-            try:
-                trigger_sync_for_path(db, result["target_path"])
-            except Exception:
-                pass
 
         results.append(
             {

@@ -240,7 +240,6 @@ EXPECTED_INDEXES = {
     "idx_tesee_subs_tmdb": ("tesee_subs", ("tmdb_id", "media_type")),
     "idx_tesee_checkin_site_ok": ("tesee_checkin_log", ("site", "ok")),
     "idx_tesee_app_logs_level_ts": ("tesee_app_logs", ("level", "ts")),
-    "idx_sync_runs_task_status": ("sync_runs", ("task_id", "status")),
     "idx_rapid_runs_task_status": ("rapid_runs", ("task_id", "status")),
     "idx_rapid_history_task_status": ("rapid_history", ("task_id", "status")),
     "idx_rapid_history_status_created": ("rapid_history", ("status", "created_at")),
@@ -251,7 +250,6 @@ EXPECTED_INDEXES = {
     "idx_mp_download_status_created": ("mp_download_archive_log", ("status", "created")),
     # 复核前已存在、本次保留的索引
     "idx_history_created": ("history", ("created",)),
-    "idx_play_records_created": ("play_records", ("created",)),
     "idx_tesee_unlock_ts": ("tesee_unlock_log", ("ts",)),
     "idx_tesee_transfers_ts": ("tesee_transfers", ("ts",)),
 }

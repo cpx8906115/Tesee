@@ -17,7 +17,6 @@
     </div>
     <div class="btn-row"><button class="btn btn-primary" type="submit">转存</button></div>
   </form>
-  <p class="hint">转存会先核对目标目录，避免重复文件；失败原因（需重登 / 需验证码 / 链接失效）会显示在列表中。115 登录请到<a href="/p115">115 账号页</a>扫码。HDHaven / 影巢链接会自动解锁并转存到对应网盘（光鸭落「来自：分享」、115 落 sylink），积分超过设置上限时会先请你确认。</p>
   {% if hdhaven_confirm %}
   <div class="record-card" id="hdhaven-confirm">
     <div class="task-card-head">
@@ -42,7 +41,6 @@
 
 <div class="card">
   <h2>转存重试队列</h2>
-  <p class="hint">转存失败（网络/限流）按指数退避自动重试，上限 {{ retry_max }} 次（追更设置可调）；需重新登录/验证码/链接失效不自动重试。解锁成功但转存失败时凭解锁记录重试，不重复扣分。</p>
   <div class="btn-row"><form method="post" action="/tesee/transfers/retry-queue/run" class="js-scan"><button class="btn btn-sm" type="submit">立即处理到期重试</button></form></div>
   {% if retry_queue %}
   <div class="record-list">
@@ -67,7 +65,7 @@
     </article>
     {% endfor %}
   </div>
-  {% else %}{{ empty_state("队列为空", "暂无待重试的转存。", icon="check", small=true) }}{% endif %}
+  {% else %}{{ empty_state("队列为空", icon="check", small=true) }}{% endif %}
 </div>
 
 <div class="card">
@@ -132,7 +130,7 @@
     {% endfor %}
   </div>
   {% else %}
-  {{ empty_state("暂无转存记录", "订阅解锁并转存到网盘后，这里会显示每次转存的结果。", icon="inbox") }}
+  {{ empty_state("暂无转存记录", icon="inbox") }}
   {% endif %}
 </div>
 {% endblock %}

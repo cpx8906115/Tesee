@@ -148,10 +148,20 @@ def test_html_no_cache_and_static_immutable(tmp_path):
         page = client.get("/")
         assert page.status_code == 200
         assert page.headers.get("cache-control") == "no-cache"
-        static = client.get("/static/app.css")
+        # 带版本号的静态引用才 immutable 长缓存
+        static = client.get("/static/app.css?v=20261214-3")
         assert static.status_code == 200
         assert "immutable" in static.headers.get("cache-control", "")
         assert "31536000" in static.headers.get("cache-control", "")
+        # 无版本引用只给短缓存，坏内容不被 immutable 毒缓存一年
+        unversioned = client.get("/static/app.css")
+        assert unversioned.status_code == 200
+        assert "immutable" not in unversioned.headers.get("cache-control", "")
+        # favicon 无版本号：no-cache，坏图标不被长期缓存；且为真 PNG
+        favicon = client.get("/favicon.ico")
+        assert favicon.status_code == 200
+        assert favicon.headers.get("cache-control") == "no-cache"
+        assert favicon.content.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 # ---------------------------------------------------------------------------

@@ -287,14 +287,21 @@ class HDHavenClient:
         if status_code == 429:
             raise ClientError(message or "积分资源站请求过于频繁", kind="throttle", retryable=True,
                               status_code=status_code, provider_code=code, provider=PROVIDER)
+        if status_code in (404, 410):
+            raise ClientError(message or "积分资源站资源不存在或已下架", kind="invalid",
+                              retryable=False, status_code=status_code,
+                              provider_code=code or "RESOURCE_NOT_FOUND",
+                              provider=PROVIDER)
         if status_code >= 400:
-            kind = "invalid" if status_code in (400, 404, 422) else "network"
-            raise ClientError(message or f"积分资源站请求失败（HTTP {status_code}）", kind=kind,
-                              retryable=status_code >= 500, status_code=status_code,
+            # 403/400/422 等无明确业务码：非终态可重试，不判失效。
+            raise ClientError(message or f"积分资源站请求失败（HTTP {status_code}）",
+                              kind="network", retryable=True,
+                              status_code=status_code,
                               provider_code=code, provider=PROVIDER)
         if code and code not in ("0", "200", "OK", "SUCCESS"):
-            raise ClientError(message or f"积分资源站返回错误（{code}）", kind="invalid",
-                              retryable=False, status_code=status_code,
+            # 未知业务码默认可重试，只有上方明确码表才终态。
+            raise ClientError(message or f"积分资源站返回错误（{code}）", kind="network",
+                              retryable=True, status_code=status_code,
                               provider_code=code, provider=PROVIDER)
 
     async def _raw_request(self, method: str, url: str, *, params: dict | None = None,
@@ -320,12 +327,23 @@ class HDHavenClient:
                                   retryable=True, provider=PROVIDER)
             try:
                 payload = resp.json()
+                json_ok = True
             except Exception:
-                payload = {}
+                payload, json_ok = {}, False
             if resp.status_code == 429 and attempt < 2:
                 retry_after = resp.headers.get("retry-after", "")
                 await asyncio.sleep(min(30.0, _to_int(retry_after, 2) or 2))
                 continue
+            if not json_ok:
+                # 非 JSON 多为 WAF/网关页：可重试，不判令牌/链接失效；
+                # 401 状态本身明确鉴权失败，才判 auth。
+                if resp.status_code == 401:
+                    raise ClientError("积分资源站令牌已失效，请重新绑定积分资源站",
+                                      kind="auth", retryable=False,
+                                      status_code=401, provider=PROVIDER)
+                raise ClientError("积分资源站返回了非 JSON 响应（暂时无法确认）",
+                                  kind="network", retryable=True,
+                                  status_code=resp.status_code, provider=PROVIDER)
             self._raise_for_payload(resp.status_code, payload)
             return payload
         raise ClientError(f"积分资源站网络错误：{type(last_exc).__name__ if last_exc else 'unknown'}",
@@ -503,7 +521,9 @@ class HDHavenClient:
         code = str(_first(data, "access_code", "code"))
         already = bool(data.get("already_owned"))
         if not url:
-            raise ClientError("积分资源站解锁响应未返回链接", kind="invalid", retryable=False,
+            # 响应形态未知（可能已扣分）：非终态，下轮凭 already_owned 复核。
+            raise ClientError("积分资源站解锁响应未返回链接（暂时无法确认）", kind="network",
+                              retryable=True,
                               provider=PROVIDER)
         lines = [ln.strip() for ln in url.splitlines() if ln.strip()]
         pan = normalize_pan(getattr(candidate, "pan_type", ""), lines[0] if lines else url)

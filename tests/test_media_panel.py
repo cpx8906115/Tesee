@@ -114,7 +114,8 @@ def test_panel_renders(app, client):
     resp = client.get("/media-server")
     assert resp.status_code == 200, resp.text
     assert "媒体服务端" in resp.text
-    assert "测试电影" not in resp.text  # 面板不列条目
+    assert "待确认" in resp.text  # 第2批：面板列待确认条目
+    assert "测试电影" in resp.text
     assert "电影" in resp.text
     assert "davide" in resp.text
     assert "/settings#media-server" in resp.text
