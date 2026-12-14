@@ -226,6 +226,60 @@ async def test_list_guangya_library_failure_aborts(tmp_path):
         await list_guangya_library(client2, library, prefix)
 
 
+async def test_list_guangya_transient_timeout_retries(tmp_path, monkeypatch):
+    """单个子目录瞬时超时重试成功，不中止整根（国产剧根停滞回归）。"""
+    import app.mediaserver.guangya_scan as gy_scan
+
+    async def _no_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(gy_scan.asyncio, "sleep", _no_sleep)
+    prefix = str(tmp_path / "media" / "光鸭云盘")
+    library = {"id": 1, "name": "光鸭电影", "path": f"{prefix}/电影"}
+    client = FakeGuangyaClient(movie_spec())
+    movie_dir_id = client.dirs[""][0].id
+    orig_list = client.list_dir
+    attempts = {"n": 0}
+
+    class _TimeoutErr(RuntimeError):
+        kind = "network"
+
+    async def flaky(parent_id=""):
+        if (parent_id or "") == movie_dir_id and attempts["n"] < 2:
+            attempts["n"] += 1
+            raise _TimeoutErr("光鸭请求超时")
+        return await orig_list(parent_id)
+
+    client.list_dir = flaky
+    listing = await list_guangya_library(client, library, prefix)
+    assert attempts["n"] == 2
+    assert len(listing.media_files) == 2
+
+
+async def test_list_guangya_throttle_no_retry(tmp_path):
+    """限流不重试（防风控），直接中止本根。"""
+    prefix = str(tmp_path / "media" / "光鸭云盘")
+    library = {"id": 1, "name": "光鸭电影", "path": f"{prefix}/电影"}
+    client = FakeGuangyaClient(movie_spec())
+    movie_dir_id = client.dirs[""][0].id
+    orig_list = client.list_dir
+    attempts = {"n": 0}
+
+    class _ThrottleErr(RuntimeError):
+        kind = "throttle"
+
+    async def throttled(parent_id=""):
+        if (parent_id or "") == movie_dir_id:
+            attempts["n"] += 1
+            raise _ThrottleErr("光鸭请求过于频繁（429）")
+        return await orig_list(parent_id)
+
+    client.list_dir = throttled
+    with pytest.raises(GuangyaScanError):
+        await list_guangya_library(client, library, prefix)
+    assert attempts["n"] == 1
+
+
 def test_detect_guangya_prefix(gy_settings):
     assert detect_guangya_prefix(
         "/media/光鸭云盘/电影", gy_settings) == "/media/光鸭云盘"

@@ -393,19 +393,26 @@ class P115ApiListing:
             return source
         pickcode = str(meta.get("pickcode") or "")
         if not pickcode or self._client is None:
-            raise P115ScanError(f"115 云 STRM 缺少 pickcode：{path}")
+            logger.warning("115 云 STRM 缺少 pickcode：%s", path)
+            return ""
         try:
             text = await self._client.download_text(pickcode)
-        except Exception as exc:
+        except Exception:
+            # 单文件取源失败不中止整根/整库（曾使同库光鸭根
+            # 多轮从未扫到）：清所在目录快照，条目先入库待
+            # 下轮补源，与光鸭 fetch_source 口径一致。
+            logger.warning(
+                "115 云 STRM 下载失败，下轮补源：%s", path,
+                exc_info=True)
             self._invalidate_dir_of(path)
-            raise P115ScanError(
-                f"115 云 STRM 下载失败（{path}）：{exc}") from exc
+            return ""
         for line in str(text or "").splitlines():
             line = line.strip()
             if line:
                 return line
         self._invalidate_dir_of(path)
-        raise P115ScanError(f"115 云 STRM 内容为空：{path}")
+        logger.warning("115 云 STRM 内容为空，下轮补源：%s", path)
+        return ""
 
     def _invalidate_dir_of(self, path: str) -> None:
         store = self._snapshot_store

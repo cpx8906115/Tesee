@@ -456,7 +456,7 @@ def test_re0_title_only_search_degrades_on_resources_500():
 def test_re0_login_wrong_password_and_proof_failure():
     async def _run():
         server = MockRe0Server()
-        client = server.client(_settings(re0_password="wrong-password"))
+        client = server.client(_settings(re0_password="example-password"))
         with pytest.raises(ClientError) as exc:
             await client.login()
         assert exc.value.kind == "auth"

@@ -1076,21 +1076,37 @@ class MediaServerRuntime:
                 await _checkpoint()
                 if _should_cancel():
                     raise scanner_mod.ScanCancelledError("扫描已取消")
-                result = await scanner_mod.scan_root_async(
-                    self.db, library, self.data_dir, root,
-                    listing=listing,
-                    tmdb_client=self.meta_client(),
-                    download_images=self.download_images(),
-                    image_downloader=self.image_downloader,
-                    image_size_mode=self.image_size_mode(),
-                    image_webp=self.image_webp(),
-                    meta_cache=meta_cache,
-                    existing_index=existing_index,
-                    on_progress=_progress,
-                    force_full=bool(force_full),
-                    should_cancel=_should_cancel,
-                    subtree=subtree,
-                    pause_checkpoint=_checkpoint)
+                try:
+                    result = await scanner_mod.scan_root_async(
+                        self.db, library, self.data_dir, root,
+                        listing=listing,
+                        tmdb_client=self.meta_client(),
+                        download_images=self.download_images(),
+                        image_downloader=self.image_downloader,
+                        image_size_mode=self.image_size_mode(),
+                        image_webp=self.image_webp(),
+                        meta_cache=meta_cache,
+                        existing_index=existing_index,
+                        on_progress=_progress,
+                        force_full=bool(force_full),
+                        should_cancel=_should_cancel,
+                        subtree=subtree,
+                        pause_checkpoint=_checkpoint)
+                except scanner_mod.ScanCancelledError:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # 单根扫描异常隔离：不中止整库，后续根照常扫
+                    # （115 根单文件取源失败曾使光鸭根多轮未扫）。
+                    # 该根不进 seen/scopes，删除判定不作用于它。
+                    logger.exception(
+                        "根扫描失败，本轮跳过该根：%s", root)
+                    report["roots_skipped"].append(root)
+                    report["errors"].append(
+                        f"根扫描失败已跳过（该根条目保留）：{root}"
+                        f"（{type(exc).__name__}: {exc}）")
+                    continue
                 if result.get("status") == "skipped":
                     report["roots_skipped"].append(root)
                     report["errors"].append(str(result.get("error") or root))

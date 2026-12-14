@@ -36,6 +36,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -329,7 +330,15 @@ DEFAULT_API_BASES: dict[str, str] = {
 
 
 class GuangyaScanError(RuntimeError):
-    """光鸭 API 列表失败：本轮扫描应中止且不删除存量条目。"""
+    """光鸭 API 列表失败：本轮扫描应中止且不删除存量条目。
+
+    kind 沿用客户端错误分类（network/throttle/auth/invalid），
+    供上层区分瞬时失败与定位失效。
+    """
+
+    def __init__(self, message: str, kind: str = "") -> None:
+        super().__init__(message)
+        self.kind = str(kind or "")
 
 
 @dataclass
@@ -478,15 +487,32 @@ async def _list_dir_cached(
         if cached is not None:
             stats.cache_hits += 1
             return cached
-    try:
-        entries = await client.list_dir(dir_id)
-    except GuangyaScanError:
-        raise
-    except Exception as exc:
-        if store is not None:
-            store.invalidate(dir_id)
-        raise GuangyaScanError(
-            f"光鸭目录列举失败（dir={dir_id or '根'}）：{exc}") from exc
+    # 瞬时失败（超时/网络）有限重试：单个子目录一次超时曾中止
+    # 整根扫描、国产剧根多轮无推进。退避拉长且次数封顶，客户端
+    # 0.35 秒节流不变；限流/鉴权/失效不重试（防风控）。
+    entries = None
+    for attempt, backoff in enumerate((0.0, 2.0, 5.0)):
+        if backoff:
+            await asyncio.sleep(backoff)
+        try:
+            entries = await client.list_dir(dir_id)
+            break
+        except GuangyaScanError:
+            raise
+        except Exception as exc:
+            kind = str(getattr(exc, "kind", "") or "")
+            if kind == "network" and attempt < 2:
+                logger.warning(
+                    "光鸭目录列举瞬时失败，重试 %d/2（dir=%s）：%s",
+                    attempt + 1, dir_id or "根", exc)
+                continue
+            # 瞬时/限流失败保留旧快照（TTL 到期自然重列），只在
+            # 确认失效时清，避免根快照被一次超时抹掉后无从推进。
+            if store is not None and kind in ("invalid", "auth"):
+                store.invalidate(dir_id)
+            raise GuangyaScanError(
+                f"光鸭目录列举失败（dir={dir_id or '根'}）：{exc}",
+                kind=kind) from exc
     stats.requests += 1
     entries = list(entries or [])
     if store is not None:
@@ -595,6 +621,11 @@ async def list_guangya_library(
     try:
         cached_resolve = store.get_resolve(resolve_key, now=now) \
             if store is not None else None
+        if cached_resolve is not None and \
+                not str(cached_resolve.get("root_sig") or ""):
+            # 旧定位缓存无根签名：逐段重定位一次补齐，之后根
+            # 快照带 sig（无版本信号复用判定依赖它）。
+            cached_resolve = None
         if cached_resolve is not None:
             root_id = str(cached_resolve.get("root_id") or "")
             root_utime = float(cached_resolve.get("root_utime") or 0.0)
@@ -603,7 +634,11 @@ async def list_guangya_library(
                 root_entries = await _list_dir_cached(
                     client, root_id, root_utime, store, stats,
                     now=now, force_fresh=True, dir_sig=root_sig)
-            except GuangyaScanError:
+            except GuangyaScanError as exc:
+                if exc.kind not in ("invalid", "auth"):
+                    # 瞬时失败：保留定位缓存与根快照，本轮中止，
+                    # 下轮按原定位重试（不额外逐段列举）。
+                    raise
                 # 定位缓存失效（根被删/移动/鉴权变化）：清缓存后
                 # 走逐段定位，定位失败按原语义抛错中止本根。
                 store.invalidate_resolve(resolve_key)

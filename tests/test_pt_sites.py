@@ -106,7 +106,7 @@ def _make_site(app, fake=None, **kw):
     sid = pt_models.save_site(
         app.state.db, app.state.settings,
         name=kw.get("name", "测试站"), base_url="https://pt.example.com",
-        cookie="c_secure_uid=1; c_secure_pass=abc", enabled=True, priority=10)
+        cookie="UID=example; CID=example", enabled=True, priority=10)
     app.state.pt_site_clients = {sid: fake or FakeSiteClient()}
     return sid
 

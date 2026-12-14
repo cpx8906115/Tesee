@@ -121,7 +121,7 @@ class _FakeCheckinClient:
 def test_checkins_page_pt_section_and_actions(app, client):
     sid = pt_models.save_site(
         app.state.db, app.state.settings,
-        name="测试站", base_url="https://example.com", cookie="c_secure_uid=1")
+        name="测试站", base_url="https://example.com", cookie="UID=example; CID=example")
     fake = _FakeCheckinClient()
     app.state.pt_site_clients = {sid: fake}
 

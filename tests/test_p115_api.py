@@ -429,6 +429,12 @@ async def test_cloud_strm_and_collision(tmp_path):
     strm_path = "/media/115open/电影/片X {tmdb-201}/片X {tmdb-201}.strm"
     assert await listing.fetch_source(strm_path) == \
         "/CloudNAS/115open/媒体/电影/片X {tmdb-201}/片X.mkv"
+    # 单文件取源失败回空串不抛错（曾中止整库、光鸭根多轮未扫）
+    async def _boom(pickcode):
+        raise RuntimeError("115 下载地址获取失败")
+
+    client.download_text = _boom
+    assert await listing.fetch_source(strm_path) == ""
 
 
 

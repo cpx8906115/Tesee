@@ -36,7 +36,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote
 
 from fastapi import APIRouter, FastAPI, Form, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.gzip import GZipMiddleware
@@ -1793,10 +1793,18 @@ async def api_prefs_theme_set(request: Request) -> JSONResponse:
 
 
 @router.get("/favicon.ico")
-async def favicon() -> FileResponse:
+async def favicon() -> Response:
     # favicon URL 无版本号，不下发长缓存，避免坏图标被浏览器长期缓存
-    return FileResponse(STATIC_DIR / "icon-180.png",
-                        headers={"Cache-Control": "no-cache"})
+    data = (STATIC_DIR / "icon-180.png").read_bytes()
+    if not data.startswith(b"\x89PNG"):
+        # 某些分发渠道会把图标存成 base64 文本，解码还原为真 PNG
+        import base64
+        try:
+            data = base64.b64decode(data)
+        except Exception:
+            pass
+    return Response(data, media_type="image/png",
+                    headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/sw.js")
