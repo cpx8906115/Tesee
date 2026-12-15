@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/auth"
 )
 
 func def(name, desc, params string) toolDef {

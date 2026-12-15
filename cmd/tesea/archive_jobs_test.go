@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/scheduler"
 )
 
 func TestRegisterArchiveJobsGates(t *testing.T) {

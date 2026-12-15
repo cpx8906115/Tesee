@@ -1,9 +1,8 @@
-module tesea
+module github.com/cpx8906115/Tesee
 
 go 1.23.4
 
 require (
-	github.com/cpx8906115/teseecore v0.1.0
 	github.com/jackc/pgx/v5 v5.7.2
 	golang.org/x/crypto v0.31.0
 )

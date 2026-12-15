@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/checkin"
-	"tesea/internal/mediaserver"
-	"tesea/internal/pt"
-	"tesea/internal/radar"
-	"tesea/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/checkin"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/pt"
+	"github.com/cpx8906115/Tesee/internal/radar"
+	"github.com/cpx8906115/Tesee/internal/scheduler"
 )
 
 // registerJobs registers every scheduler job on a.sched.

@@ -30,7 +30,7 @@ import (
 	"sync"
 	"time"
 
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Setting keys (ai_api_key is stored as a secret).

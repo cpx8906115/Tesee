@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"tesea/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 // RegisterAdmin mounts /api/ai* on mux behind requireAuth.

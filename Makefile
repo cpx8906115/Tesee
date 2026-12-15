@@ -1,10 +1,10 @@
 GO ?= go
-VERSION ?= 0.7.21-dev
+VERSION ?= 0.7.22-dev
 
 .PHONY: build test test-pg vet run docker test-race bench fuzz
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath \
-		-ldflags="-s -w -X tesea/internal/server.Version=$(VERSION)" \
+		-ldflags="-s -w -X github.com/cpx8906115/Tesee/internal/server.Version=$(VERSION)" \
 		-o bin/tesea ./cmd/tesea
 
 # Unit tests; DB-backed tests skip without TESEA_TEST_DATABASE_URL.
@@ -33,10 +33,10 @@ test-race:
 bench:
 	$(GO) test -run '^$$' -bench . -benchmem ./...
 
-# Short fuzz smoke over the fuzz targets in teseecore (titlesim/
+# Short fuzz smoke over the fuzz targets in core (titlesim/
 # episodemark/logx/mediaparse); longer runs: go test -fuzz=FuzzX -fuzztime=5m
 fuzz:
-	cd ../teseecore && $(GO) test -run '^$$' -fuzz FuzzSimilarityBounds -fuzztime=15s ./titlesim/
-	cd ../teseecore && $(GO) test -run '^$$' -fuzz FuzzParseNoPanic -fuzztime=15s ./episodemark/
-	cd ../teseecore && $(GO) test -run '^$$' -fuzz FuzzRedact -fuzztime=15s ./logx/
-	cd ../teseecore && $(GO) test -run '^$$' -fuzz FuzzParseName -fuzztime=15s ./mediaparse/
+	cd . && $(GO) test -run '^$$' -fuzz FuzzSimilarityBounds -fuzztime=15s ./core/titlesim/
+	cd . && $(GO) test -run '^$$' -fuzz FuzzParseNoPanic -fuzztime=15s ./core/episodemark/
+	cd . && $(GO) test -run '^$$' -fuzz FuzzRedact -fuzztime=15s ./core/logx/
+	cd . && $(GO) test -run '^$$' -fuzz FuzzParseName -fuzztime=15s ./core/mediaparse/

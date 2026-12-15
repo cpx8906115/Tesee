@@ -1,0 +1,232 @@
+// Package people holds the pure (non-Service) people / probed
+// stream / external subtitle types and DTO assembly shared by
+// Tesea and Teseo. Extracted 2026-12-15 (stage 2) from the two
+// repos' mediaserver/people.go. The Service-coupled batch loaders
+// and Persons endpoints stay in each repo (they query through
+// each app's pool and Item type).
+//
+// Person ids live in their own namespace: Emby DTOs expose
+// "person-{id}" (like library views' "lib-{id}") so they can
+// never collide with item ids.
+package people
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// PersonCredit is one item_people link joined with its person.
+// The JSON shape is the web item-detail people[] contract.
+type PersonCredit struct {
+	PersonID   int64     `json:"id"`
+	TmdbID     int64     `json:"tmdb_id,omitempty"`
+	Name       string    `json:"name"`
+	Role       string    `json:"role"`
+	Kind       string    `json:"kind"`
+	PosterPath string    `json:"-"`
+	PosterURL  string    `json:"poster_url"`
+	SortOrder  int       `json:"-"`
+	UpdatedAt  time.Time `json:"-"`
+}
+
+// MediaStreamInfo is one media_streams row (probed stream array).
+type MediaStreamInfo struct {
+	Streams   []map[string]any
+	SizeBytes int64
+	Container string
+	Bitrate   int64
+	Source    string
+}
+
+// ExternalSubtitle is one item_subtitles row.
+type ExternalSubtitle struct {
+	ID       int64
+	Path     string
+	Language string
+	Codec    string
+	IndexNo  int
+}
+
+// ViewID is the Emby DTO id for a person ("person-{id}").
+func ViewID(id int64) string { return fmt.Sprintf("person-%d", id) }
+
+// ParseViewID reverses ViewID.
+func ParseViewID(v string) (int64, bool) {
+	if strings.HasPrefix(v, "person-") {
+		n, err := strconv.ParseInt(strings.TrimPrefix(v, "person-"), 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+// DTO renders credits as Emby People entries.
+func DTO(credits []PersonCredit) []any {
+	out := make([]any, 0, len(credits))
+	for _, c := range credits {
+		kind := c.Kind
+		if kind == "" {
+			kind = "Actor"
+		}
+		entry := map[string]any{
+			"Name": c.Name, "Id": ViewID(c.PersonID),
+			"Role": c.Role, "Type": kind,
+		}
+		if c.PosterPath != "" {
+			entry["PrimaryImageTag"] = Tag(c.PosterPath, c.UpdatedAt)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// CombinedStreams assembles the Emby MediaStreams array: probed
+// streams when present (normalised like Tesee: type filter, codec
+// lower-cased, unique indexes, default flags), otherwise the
+// h264 placeholder; external subtitles merge in — reusing the
+// probed external-subtitle stream of the same path when there is
+// one — each with a DeliveryUrl the subtitle endpoint serves.
+// The returned map resolves a stream Index back to its subtitle
+// row for that endpoint.
+func CombinedStreams(itemID int64, info *MediaStreamInfo, subs []ExternalSubtitle, token string) ([]any, map[int]ExternalSubtitle) {
+	var streams []map[string]any
+	if info != nil {
+		streams = NormalizeStreams(info.Streams)
+	}
+	if len(streams) == 0 {
+		streams = []map[string]any{{
+			"Index": 0, "Type": "Video", "Codec": "h264",
+			"IsDefault": true, "IsForced": false, "IsExternal": false,
+		}}
+	}
+	byPath := map[string]map[string]any{}
+	nextIndex := -1
+	for _, st := range streams {
+		idx, _ := st["Index"].(int)
+		if idx > nextIndex {
+			nextIndex = idx
+		}
+		if st["Type"] == "Subtitle" && st["IsExternal"] == true {
+			if path, _ := st["Path"].(string); path != "" {
+				byPath[path] = st
+			}
+		}
+	}
+	nextIndex++
+	mapping := map[int]ExternalSubtitle{}
+	for _, sub := range subs {
+		ext := strings.ToLower(strings.TrimPrefix(sub.Codec, "."))
+		if ext == "" {
+			ext = "srt"
+		}
+		delivery := func(index int) string {
+			u := fmt.Sprintf("/Videos/%d/%d/Subtitles/%d/Stream.%s",
+				itemID, itemID, index, ext)
+			if token != "" {
+				u += "?api_key=" + token
+			}
+			return u
+		}
+		if existing, ok := byPath[sub.Path]; ok {
+			idx, _ := existing["Index"].(int)
+			existing["DeliveryMethod"] = "External"
+			existing["DeliveryUrl"] = delivery(idx)
+			if lang, _ := existing["Language"].(string); lang == "" && sub.Language != "" {
+				existing["Language"] = sub.Language
+			}
+			mapping[idx] = sub
+			continue
+		}
+		idx := nextIndex
+		nextIndex++
+		streams = append(streams, map[string]any{
+			"Type": "Subtitle", "Codec": ext, "Index": idx,
+			"Language": sub.Language, "IsDefault": false,
+			"IsForced": false, "IsExternal": true,
+			"DeliveryMethod": "External", "DeliveryUrl": delivery(idx),
+			"Path": sub.Path,
+		})
+		mapping[idx] = sub
+	}
+	sort.Slice(streams, func(i, j int) bool {
+		a, _ := streams[i]["Index"].(int)
+		b, _ := streams[j]["Index"].(int)
+		return a < b
+	})
+	out := make([]any, len(streams))
+	for i, st := range streams {
+		out[i] = st
+	}
+	return out, mapping
+}
+
+// NormalizeStreams filters/normalises probed streams (see
+// CombinedStreams).
+func NormalizeStreams(raw []map[string]any) []map[string]any {
+	out := []map[string]any{}
+	used := map[int]bool{}
+	for _, r := range raw {
+		typ, _ := r["Type"].(string)
+		if typ != "Video" && typ != "Audio" && typ != "Subtitle" {
+			continue
+		}
+		st := make(map[string]any, len(r))
+		for k, v := range r {
+			st[k] = v
+		}
+		codec, _ := st["Codec"].(string)
+		st["Codec"] = strings.ToLower(codec)
+		idx := len(out)
+		switch v := st["Index"].(type) {
+		case float64:
+			idx = int(v)
+		case int:
+			idx = v
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				idx = int(n)
+			}
+		}
+		for used[idx] {
+			idx++
+		}
+		used[idx] = true
+		st["Index"] = idx
+		for _, flag := range []string{"IsDefault", "IsForced", "IsExternal"} {
+			b, _ := st[flag].(bool)
+			st[flag] = b
+		}
+		out = append(out, st)
+	}
+	if len(out) > 0 {
+		hasDefault := false
+		for _, st := range out {
+			if st["IsDefault"] == true {
+				hasDefault = true
+			}
+		}
+		if !hasDefault {
+			for _, st := range out {
+				if st["Type"] == "Video" || st["Type"] == "Audio" {
+					st["IsDefault"] = true
+					break
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i]["Index"].(int) < out[j]["Index"].(int)
+	})
+	return out
+}
+
+// Tag is the Emby PrimaryImageTag for a stored image path
+// (mtime-based, so a replaced poster invalidates client caches).
+// Was mediaserver.imageTag in both repos, byte-identical.
+func Tag(path string, updated time.Time) string {
+	return fmt.Sprintf("%x", updated.UnixNano()) + "-" +
+		strconv.Itoa(len(path))
+}

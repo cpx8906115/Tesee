@@ -1,9 +1,5 @@
 # Tesea
 
-> 本仓库原为 Python 版 Tesee，现由 Go 重写版 Tesea 取代
-> （supersede）。旧版代码与发布保留在 v1.8.5 及更早的
-> tag / Release 中，可随时回溯。
-
 Go 媒体自动化服务：Emby 兼容媒体服务端 + 云盘直连播放 + 订阅追更 +
 PT 站点 + 签到 + Telegram 机器人 + AI 助手。单静态二进制
 （CGO_ENABLED=0），PostgreSQL 17 存储（pgx 纯 Go 驱动），
@@ -50,7 +46,7 @@ docker compose -f docker-compose.example.yml up -d --build
 ```yaml
 services:
   tesea:
-    image: ghcr.io/cpx8906115/tesea:latest
+    image: ghcr.io/<owner>/tesea:latest
     restart: unless-stopped
     ports:
       - "8220:8220"

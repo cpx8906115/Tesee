@@ -1,0 +1,632 @@
+// Package imagex serves poster/backdrop/person images with
+// thumbnail variants, shared by Tesea and Teseo. Extracted
+// 2026-12-15 (stage 2) from the two repos' mediaserver/image.go
+// plus ResolvePath from playback.go. The two copies had
+// diverged in three small ways, unified here: Tesea resolved
+// symlinks into the thumbnail cache key, Teseo cached the
+// cache-dir resolution per env value; both behaviours are
+// kept. Env vars accept either app prefix (TESEA_*/TESEO_*,
+// same convention as core/testdb): each deployment sets
+// only its own.
+package imagex
+
+// Poster/backdrop/person image serving with thumbnail variants.
+//
+// Contract (admin poster endpoint, Emby Images endpoint, person
+// images — all funnel through ServeFile):
+//
+//   - Size parameters: w / width / maxWidth and h / height /
+//     maxHeight (Emby clients send maxWidth/maxHeight), plus
+//     quality (40–95, default 82) and format=jpg|png. A w-only or
+//     h-only request snaps UP to the next tier
+//     (92/154/185/342/500/780/1280) so arbitrary client sizes share
+//     cache entries; a w+h box fits exactly inside the box.
+//     Aspect is always preserved and images are never upscaled —
+//     a request at/above the original size serves the original.
+//   - No size parameter: the original file, as before (detail
+//     views), now with an ETag for revalidation.
+//   - TMDB-relative paths redirect to the matching TMDB size
+//     segment (w92…w780, original above that) instead of always
+//     w500. Absolute http(s) poster URLs redirect unchanged —
+//     remote bytes are never proxied or fetched (SSRF/cache
+//     poisoning), so they cannot be resized here.
+//   - Local files are downscaled (area-average) and re-encoded as
+//     JPEG (PNG when format=png, e.g. for transparency) into a
+//     disk cache keyed by sha256(source path+size+mtime+target+
+//     format+quality); the cache filename carries no user input.
+//     WebP encoding is not in the stdlib and no new dependency is
+//     taken for it: format=webp / Accept: image/webp therefore
+//     still returns JPEG, which every client that asks for WebP
+//     also accepts. A source the stdlib cannot decode (e.g. a
+//     WebP original) falls back to serving the original bytes.
+//   - Responses carry Cache-Control (1d original, 7d thumbnail)
+//     and a strong ETag; If-None-Match revalidates to 304 via
+//     http.ServeContent.
+//   - Traversal hardening: relative stored paths containing ".."
+//     are refused, the extension must be an image type, and the
+//     sniffed content type must be image/* (a symlink named
+//     poster.jpg pointing at a text file is not served). Decode
+//     is capped (file size, dimensions, pixels) against bombs.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	_ "image/gif" // register GIF decoder for image.Decode
+	"image/jpeg"
+	"image/png"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SizeReq is one parsed size request; zero W/H = unconstrained.
+type SizeReq struct {
+	W, H    int
+	Quality int
+	Format  string // "jpg" (default) or "png"
+}
+
+func (r SizeReq) Active() bool { return r.W > 0 || r.H > 0 }
+
+var imageTiers = []int{92, 154, 185, 342, 500, 780, 1280}
+
+const (
+	// MaxThumbDim caps any requested thumbnail dimension.
+	MaxThumbDim      = 2048
+	maxImageBytes    = 32 << 20 // decode cap; originals stream uncapped
+	maxImagePixels   = 40_000_000
+	maxImageSide     = 12000
+	defaultQuality   = 82
+	thumbCacheMaxAge = 7 * 24 * time.Hour
+)
+
+// ParseSize reads the size parameters. Invalid values are
+// ignored (treated as unconstrained) rather than erroring: image
+// URLs come from many clients and a bad parameter must not blank
+// the poster wall.
+func ParseSize(r *http.Request) SizeReq {
+	q := r.URL.Query()
+	get := func(names ...string) int {
+		for _, name := range names {
+			if v := q.Get(name); v != "" {
+				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+					if n > MaxThumbDim {
+						n = MaxThumbDim
+					}
+					return n
+				}
+			}
+		}
+		return 0
+	}
+	req := SizeReq{
+		W:       get("w", "width", "maxWidth", "MaxWidth", "maxwidth"),
+		H:       get("h", "height", "maxHeight", "MaxHeight", "maxheight"),
+		Quality: defaultQuality,
+		Format:  "jpg",
+	}
+	if v := q.Get("quality"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			req.Quality = min(max(n, 40), 95)
+		}
+	}
+	switch strings.ToLower(q.Get("format")) {
+	case "png":
+		req.Format = "png"
+	}
+	// Snap single-dimension requests up to a shared tier.
+	if req.W > 0 && req.H == 0 {
+		req.W = snapTier(req.W)
+	}
+	if req.H > 0 && req.W == 0 {
+		req.H = snapTier(req.H)
+	}
+	return req
+}
+
+func snapTier(n int) int {
+	for _, tier := range imageTiers {
+		if n <= tier {
+			return tier
+		}
+	}
+	return n
+}
+
+// tmdbSizeSegment picks the TMDB image size for a request.
+func tmdbSizeSegment(req SizeReq) string {
+	if !req.Active() {
+		return "w500"
+	}
+	// TMDB sizes are width-based; a height-only request maps to the
+	// same tier list (poster aspect makes this close enough, and
+	// the client scales to fit anyway).
+	want := req.W
+	if want == 0 {
+		want = req.H
+	}
+	for _, tier := range []int{92, 154, 185, 342, 500, 780} {
+		if want <= tier {
+			return fmt.Sprintf("w%d", tier)
+		}
+	}
+	return "original"
+}
+
+// RedirectURLFor resolves a stored poster/backdrop path to a
+// redirect target sized per req, or "" for a local file.
+func RedirectURLFor(path string, req SizeReq) string {
+	switch {
+	case path == "":
+		return ""
+	case strings.HasPrefix(path, "http://"), strings.HasPrefix(path, "https://"):
+		return path
+	case strings.HasPrefix(path, "/"):
+		// TMDB relative path ("/abc.jpg") vs local absolute path:
+		// TMDB paths have no directory depth beyond the file.
+		if !strings.Contains(strings.TrimPrefix(path, "/"), "/") {
+			return "https://image.tmdb.org/t/p/" + tmdbSizeSegment(req) + path
+		}
+	}
+	return ""
+}
+
+// RedirectURL is the unsized form (w500), kept for callers
+// that do not carry a request.
+func RedirectURL(path string) string {
+	return RedirectURLFor(path, SizeReq{})
+}
+
+var imageExts = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
+	".gif": true, ".bmp": true, ".avif": true, ".heic": true,
+	".heif": true,
+}
+
+// ServeFile serves one stored image path (item poster/backdrop,
+// person poster, sidecar file) honouring the request's size params.
+// log may be nil (thumbnail failures then go unlogged).
+func ServeFile(w http.ResponseWriter, r *http.Request, storedPath string, log *slog.Logger) {
+	req := ParseSize(r)
+	if u := RedirectURLFor(storedPath, req); u != "" {
+		http.Redirect(w, r, u, http.StatusFound)
+		return
+	}
+	// Relative traversal in a stored path is never legitimate:
+	// imported rows are "media-images/<file>" or absolute.
+	if !filepath.IsAbs(storedPath) {
+		clean := filepath.Clean(storedPath)
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			http.Error(w, "no image", http.StatusNotFound)
+			return
+		}
+	}
+	path := ResolvePath(storedPath)
+	if !imageExts[strings.ToLower(filepath.Ext(path))] {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	// Sniff: extension alone does not make it an image (symlink to
+	// a text file). AVIF/HEIC sniff as octet-stream in stdlib;
+	// those extensions are allowed through to the original serve.
+	head := make([]byte, 512)
+	n, _ := f.ReadAt(head, 0)
+	ct := http.DetectContentType(head[:n])
+	ext := strings.ToLower(filepath.Ext(path))
+	if !strings.HasPrefix(ct, "image/") &&
+		ext != ".avif" && ext != ".heic" && ext != ".heif" {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	if req.Active() && fi.Size() <= maxImageBytes {
+		if thumb, etag, ok := thumbnail(path, fi, req, log); ok {
+			serveThumb(w, r, thumb, etag, req.Format)
+			return
+		}
+		// Undecodable / already small enough: original below.
+	}
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("ETag", imageETag(path, fi))
+	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
+}
+
+func imageETag(path string, fi os.FileInfo) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d",
+		path, fi.Size(), fi.ModTime().UnixNano())))
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func serveThumb(w http.ResponseWriter, r *http.Request, thumbPath, etag, format string) {
+	f, err := os.Open(thumbPath)
+	if err != nil {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	name := "poster.jpg"
+	if format == "png" {
+		name = "poster.png"
+	}
+	w.Header().Set("Cache-Control",
+		fmt.Sprintf("public, max-age=%d", int(thumbCacheMaxAge/time.Second)))
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Vary", "Accept")
+	http.ServeContent(w, r, name, fi.ModTime(), f)
+}
+
+// thumbLocks stripes thumbnail generation so a poster-wall burst
+// for the same image generates once, without serializing distinct
+// images behind one global lock.
+var thumbLocks [64]sync.Mutex
+
+// thumbnail returns the cached thumbnail path for (source, req),
+// generating it on first use. ok=false means "serve the original"
+// (already fits, undecodable, or cache unavailable).
+func thumbnail(srcPath string, fi os.FileInfo, req SizeReq, log *slog.Logger) (string, string, bool) {
+	// Dimensions first (header only) for the no-upscale check and
+	// the target size; this also rejects decode bombs early.
+	cfgFile, err := os.Open(srcPath)
+	if err != nil {
+		return "", "", false
+	}
+	cfg, _, err := image.DecodeConfig(cfgFile)
+	cfgFile.Close()
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxImageSide || cfg.Height > maxImageSide ||
+		int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return "", "", false
+	}
+	tw, th := TargetDims(cfg.Width, cfg.Height, req)
+	if tw >= cfg.Width && th >= cfg.Height {
+		return "", "", false // never upscale; original is smaller/equal
+	}
+	abs := srcPath
+	if resolved, err := filepath.EvalSymlinks(srcPath); err == nil {
+		abs = resolved
+	}
+	key := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%dx%d|%s|%d",
+		abs, fi.Size(), fi.ModTime().UnixNano(), tw, th, req.Format, req.Quality)))
+	keyHex := hex.EncodeToString(key[:])
+	etag := `"` + keyHex[:32] + `"`
+	dir := imageCacheDir()
+	if dir == "" {
+		return "", "", false
+	}
+	ext := ".jpg"
+	if req.Format == "png" {
+		ext = ".png"
+	}
+	thumbPath := filepath.Join(dir, keyHex+ext)
+	if _, err := os.Stat(thumbPath); err == nil {
+		return thumbPath, etag, true
+	}
+	lock := &thumbLocks[key[0]%64]
+	lock.Lock()
+	defer lock.Unlock()
+	if _, err := os.Stat(thumbPath); err == nil {
+		return thumbPath, etag, true
+	}
+	if err := generateThumb(srcPath, thumbPath, tw, th, req); err != nil {
+		if log != nil {
+			log.Debug("thumbnail generation failed, serving original",
+				"path", srcPath, "err", err)
+		}
+		return "", "", false
+	}
+	maybePruneThumbCache(dir)
+	return thumbPath, etag, true
+}
+
+// TargetDims fits (w,h) inside the request box, preserving aspect,
+// never upscaling.
+func TargetDims(w, h int, req SizeReq) (int, int) {
+	scale := 1.0
+	if req.W > 0 && float64(req.W)/float64(w) < scale {
+		scale = float64(req.W) / float64(w)
+	}
+	if req.H > 0 && float64(req.H)/float64(h) < scale {
+		scale = float64(req.H) / float64(h)
+	}
+	tw := max(1, int(float64(w)*scale+0.5))
+	th := max(1, int(float64(h)*scale+0.5))
+	return tw, th
+}
+
+// imageCacheDir resolves (and creates) the thumbnail cache dir:
+// $TESEA_IMAGE_CACHE_DIR / $TESEO_IMAGE_CACHE_DIR, else
+// $TESEA_DATA_DIR / $TESEO_DATA_DIR + /image-cache, else
+// ./data/image-cache, else a temp dir. "" when nothing is writable.
+// Resolution is cached per env value (was MkdirAll per request);
+// the env key keeps tests that repoint the dir working.
+var imageCacheDirCache struct {
+	sync.Mutex
+	env string
+	dir string
+}
+
+func imageCacheDir() string {
+	env := envFirst("IMAGE_CACHE_DIR") + "\x00" + envFirst("DATA_DIR")
+	imageCacheDirCache.Lock()
+	defer imageCacheDirCache.Unlock()
+	if imageCacheDirCache.env == env && imageCacheDirCache.dir != "" {
+		return imageCacheDirCache.dir
+	}
+	dir := resolveImageCacheDir()
+	imageCacheDirCache.env, imageCacheDirCache.dir = env, dir
+	return dir
+}
+
+func resolveImageCacheDir() string {
+	candidates := []string{envFirst("IMAGE_CACHE_DIR")}
+	if d := envFirst("DATA_DIR"); d != "" {
+		candidates = append(candidates, filepath.Join(d, "image-cache"))
+	}
+	candidates = append(candidates,
+		filepath.Join("data", "image-cache"),
+		filepath.Join(os.TempDir(), "tesea-image-cache"))
+	for _, dir := range candidates {
+		if dir == "" {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
+
+var pruneState struct {
+	sync.Mutex
+	last time.Time
+}
+
+// maybePruneThumbCache bounds the thumbnail cache in the
+// background, at most once per pruneInterval: thumbnails
+// untouched for 90 days go first (cache keys embed the source
+// mtime, so replaced posters orphan their old thumbnails), then
+// oldest-first until the cache fits the size cap
+// (TESEA_/TESEO_IMAGE_CACHE_MAX_MB, default 512, 0 = no cap).
+// Was sync.Once per process: a months-long container generated
+// thumbnails unboundedly between restarts.
+const pruneInterval = 24 * time.Hour
+
+func maybePruneThumbCache(dir string) {
+	pruneState.Lock()
+	if time.Since(pruneState.last) < pruneInterval {
+		pruneState.Unlock()
+		return
+	}
+	pruneState.last = time.Now()
+	pruneState.Unlock()
+	go pruneThumbCache(dir, thumbCacheMaxBytes())
+}
+
+func thumbCacheMaxBytes() int64 {
+	if v := envFirst("IMAGE_CACHE_MAX_MB"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			return n << 20
+		}
+	}
+	return 512 << 20
+}
+
+func pruneThumbCache(dir string, maxBytes int64) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type file struct {
+		name string
+		size int64
+		mod  time.Time
+	}
+	cutoff := time.Now().Add(-90 * 24 * time.Hour)
+	var files []file
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+			continue
+		}
+		files = append(files, file{e.Name(), info.Size(), info.ModTime()})
+		total += info.Size()
+	}
+	if maxBytes <= 0 || total <= maxBytes {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	for _, f := range files {
+		if total <= maxBytes {
+			break
+		}
+		if os.Remove(filepath.Join(dir, f.name)) == nil {
+			total -= f.size
+		}
+	}
+}
+
+// generateThumb decodes src, downscales to tw×th and encodes to
+// dst atomically (temp file + rename in the cache dir).
+func generateThumb(srcPath, dstPath string, tw, th int, req SizeReq) error {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(io.LimitReader(f, maxImageBytes))
+	if err != nil {
+		return err
+	}
+	scaled := downscale(img, tw, th)
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".thumb-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after rename
+	if req.Format == "png" {
+		err = png.Encode(tmp, scaled)
+	} else {
+		err = jpeg.Encode(tmp, flattenOnWhite(scaled),
+			&jpeg.Options{Quality: req.Quality})
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o644)
+	return os.Rename(tmpName, dstPath)
+}
+
+// downscale area-averages src into tw×th (both <= source dims).
+// Each destination pixel averages the source rectangle it covers,
+// which stays clean at large ratios where point sampling aliases.
+// The source is converted to NRGBA once and read via Pix directly:
+// per-pixel interface conversion was seconds-slow on a 1000×1500
+// poster under the container CPU cap.
+func downscale(src image.Image, tw, th int) *image.NRGBA {
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	nrgba, ok := src.(*image.NRGBA)
+	if !ok {
+		nrgba = image.NewNRGBA(image.Rect(0, 0, sw, sh))
+		draw.Draw(nrgba, nrgba.Bounds(), src, b.Min, draw.Src)
+	} else if b.Min != (image.Point{}) {
+		shifted := image.NewNRGBA(image.Rect(0, 0, sw, sh))
+		draw.Draw(shifted, shifted.Bounds(), src, b.Min, draw.Src)
+		nrgba = shifted
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, tw, th))
+	for y := 0; y < th; y++ {
+		y0 := y * sh / th
+		y1 := (y + 1) * sh / th
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for x := 0; x < tw; x++ {
+			x0 := x * sw / tw
+			x1 := (x + 1) * sw / tw
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var rSum, gSum, bSum, aSum, count uint64
+			for sy := y0; sy < y1; sy++ {
+				row := nrgba.Pix[sy*nrgba.Stride:]
+				for sx := x0; sx < x1; sx++ {
+					p := row[sx*4:]
+					rSum += uint64(p[0])
+					gSum += uint64(p[1])
+					bSum += uint64(p[2])
+					aSum += uint64(p[3])
+					count++
+				}
+			}
+			off := dst.PixOffset(x, y)
+			dst.Pix[off] = uint8(rSum / count)
+			dst.Pix[off+1] = uint8(gSum / count)
+			dst.Pix[off+2] = uint8(bSum / count)
+			dst.Pix[off+3] = uint8(aSum / count)
+		}
+	}
+	return dst
+}
+
+// flattenOnWhite composites alpha over white for JPEG (posters are
+// opaque in practice; transparent PNGs would otherwise go black).
+func flattenOnWhite(src *image.NRGBA) image.Image {
+	b := src.Bounds()
+	dst := image.NewRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := src.NRGBAAt(x, y)
+			a := uint32(c.A)
+			dst.SetRGBA(x, y, color.RGBA{
+				R: uint8((uint32(c.R)*a + 255*(255-a)) / 255),
+				G: uint8((uint32(c.G)*a + 255*(255-a)) / 255),
+				B: uint8((uint32(c.B)*a + 255*(255-a)) / 255),
+				A: 255,
+			})
+		}
+	}
+	return dst
+}
+
+// envFirst reads <PREFIX>_<suffix> for either app prefix
+// (TESEA_ first). Each deployment sets only its own prefix; the
+// other simply reads empty.
+func envFirst(suffix string) string {
+	if v := os.Getenv("TESEA_" + suffix); v != "" {
+		return v
+	}
+	return os.Getenv("TESEO_" + suffix)
+}
+
+// ResolvePath maps a stored relative image path (imported
+// Tesee rows carry "media-images/<file>") to an on-disk file.
+// Candidates: $TESEA_IMAGE_DIR / $TESEO_IMAGE_DIR, /data,
+// $TESEA_DATA_DIR / $TESEO_DATA_DIR, /data/app,
+// then the path as-is. The Tesee image tree is mounted read-only
+// at /data/media-images in the single-container deployment.
+func ResolvePath(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	clean := filepath.Clean(path)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return path
+	}
+	for _, base := range []string{envFirst("IMAGE_DIR"), "/data",
+		envFirst("DATA_DIR"), "/data/app"} {
+		if base == "" {
+			continue
+		}
+		cand := filepath.Join(base, clean)
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+		// IMAGE_DIR may point at the media-images dir itself.
+		if filepath.Base(clean) != clean {
+			cand = filepath.Join(base, filepath.Base(clean))
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+		}
+	}
+	return path
+}

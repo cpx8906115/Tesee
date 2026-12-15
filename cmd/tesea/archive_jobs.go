@@ -27,11 +27,11 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/archive"
-	"tesea/internal/archiveexec"
-	"tesea/internal/boolx"
-	"tesea/internal/scheduler"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/archiveexec"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Job names (job_runs / sched_next_* settings keys).

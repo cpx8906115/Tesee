@@ -4,16 +4,14 @@
 FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-# git: module proxy may not have indexed teseecore yet; direct fallback needs it
-RUN apk add --no-cache git
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
 RUN for f in internal/web/static/icons/*.png.b64; do base64 -d "$f" > "${f%.b64}"; rm "$f"; done
-ARG VERSION=0.7.17-dev
+ARG VERSION=0.7.22-dev
 ARG TARGETOS TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w -X tesea/internal/server.Version=$VERSION" \
+    go build -trimpath -ldflags="-s -w -X github.com/cpx8906115/Tesee/internal/server.Version=$VERSION" \
     -o /out/tesea ./cmd/tesea
 
 # Image trim (2026-12-15): PG JIT is off in entrypoint.sh and the

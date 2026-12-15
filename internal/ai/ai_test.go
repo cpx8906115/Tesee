@@ -11,10 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"tesea/internal/ai"
-	"tesea/internal/auth"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/ai"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // fakeUpstream scripts model responses: first call asks for a read
