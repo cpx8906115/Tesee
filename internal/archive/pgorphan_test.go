@@ -66,11 +66,11 @@ func TestOrphanIntentLifecycle(t *testing.T) {
 	}
 	id := rows[0].ID
 	if _, err := pg.ResolveOrphan(ctx, id, OrphanStatusRepaired,
-		"davide", "archive_orphan_repair", "fixed"); err != nil {
+		"admin", "archive_orphan_repair", "fixed"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pg.ResolveOrphan(ctx, id, OrphanStatusDismissed,
-		"davide", "archive_orphan_dismiss", ""); !errors.Is(err, ErrOrphanResolved) {
+		"admin", "archive_orphan_dismiss", ""); !errors.Is(err, ErrOrphanResolved) {
 		t.Fatalf("second resolve err = %v, want ErrOrphanResolved", err)
 	}
 	var audits int

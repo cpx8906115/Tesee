@@ -102,6 +102,32 @@ let settingsPromise=null;
 const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings').catch(()=>[]));
 const invalidateSettings=()=>{settingsPromise=null};
 
+/* 媒体库 = Teseo (2026-12-15「直接把媒体库换成
+   teseo」): every media-library entry — sidebar, dashboard,
+   search, /media bookmarks — jumps to Teseo same-page with a
+   one-time SSO token (60s, single-use; in-app webviews swallow
+   window.open('_blank')). teseo_url setting overrides the
+   same-host :8320 default; any failure falls back to the plain
+   link. Tesea keeps no poster wall of its own: collections /
+   recommendations / resume live in Teseo, so a local wall
+   could only show empty placeholders. */
+const teseoBase=()=>`${location.protocol}//${location.hostname}:8320`;
+async function gotoTeseo(target){
+ let base=(target||'').replace(/\/+$/,'');
+ if(!base){
+  base=teseoBase();
+  try{const entries=await Promise.race([loadSettings(),
+    new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),1500))]);
+   const tu=(entries||[]).find(e=>e.key==='teseo_url');
+   if(tu&&tu.value)base=String(tu.value).replace(/\/+$/,'')}catch(_){}}
+ let url=base+'/';
+ try{const r=await Promise.race([
+   api('/api/auth/sso-token',{method:'POST'}),
+   new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),3000))]);
+  if(r&&r.token)url=`${base}/sso?token=${encodeURIComponent(r.token)}`}catch(_){}
+ location.assign(url);
+}
+
 async function shell(title,opts={}){
  const me=await api('/api/auth/me').catch(()=>null);
  if(!me){location.href='/login';return null}
@@ -133,30 +159,16 @@ async function shell(title,opts={}){
    const a=el('a',navActive(p)?'active':'',
     `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`);
    if(href==='teseo:'){
-    /* Teseo web UI on the same host, port 8320 (derived, not a
-       hard-coded domain, so LAN/IP access works too). A plain
-       click mints a one-time SSO token (60s, single-use) so the
-       jump needs no second login; middle/cmd-click and any SSO
-       failure fall back to the plain link. Same-page navigation:
-       in-app webviews (Feiniu app) silently swallow
-       window.open('_blank'), which made the entry look dead. */
-    const base=`${location.protocol}//${location.hostname}:8320`;
-    a.href=base+'/';
+    a.href=teseoBase()+'/';
     a.dataset.teseoLink=''; /* teseo_url setting may override href */
     a.title='打开媒体库（Teseo，免登录）';
-    a.onclick=async e=>{
+    a.onclick=e=>{
      if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
      e.preventDefault();
      if(a.dataset.busy)return;a.dataset.busy='1';
      const label=a.querySelector('.nav-label');
      if(label)label.textContent='打开中…';
-     const target=(a.href||base+'/').replace(/\/+$/,'');
-     let url=target+'/';
-     try{const r=await Promise.race([
-       api('/api/auth/sso-token',{method:'POST'}),
-       new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),3000))]);
-      if(r&&r.token)url=`${target}/sso?token=${encodeURIComponent(r.token)}`}catch(_){}
-     location.assign(url)};
+     gotoTeseo(a.href)};
    }else{a.href=href;a.title=label}
    list.append(a)}
   block.append(toggle,list);nav.append(block)}

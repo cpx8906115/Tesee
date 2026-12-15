@@ -66,7 +66,7 @@ func TestOrphanRepairCloudMovedUnverified(t *testing.T) {
 		SourcePath: "/CloudNAS/115open/sylink/示例电影 (2023).mkv",
 		TargetPath: target, StrmPath: strm, FileID: fileID, Size: 500,
 	})
-	msg, err := s.act(ctx, id, "repair", "davide", "")
+	msg, err := s.act(ctx, id, "repair", "admin", "")
 	if err != nil {
 		t.Fatalf("repair: %v", err)
 	}
@@ -91,7 +91,7 @@ SELECT count(*) FROM archive_records
 WHERE source='orphan-repair' AND status='success'`).Scan(&records); err != nil || records != 1 {
 		t.Fatalf("repair records = %d err=%v", records, err)
 	}
-	if _, err := s.act(ctx, id, "repair", "davide", ""); err == nil {
+	if _, err := s.act(ctx, id, "repair", "admin", ""); err == nil {
 		t.Fatal("second repair should conflict (already resolved)")
 	}
 }
@@ -114,7 +114,7 @@ func TestOrphanRepairCloudStillInSource(t *testing.T) {
 		TargetPath: "/CloudNAS/115open/媒体/电影/示例电影(2023).mkv",
 		StrmPath:   strm, FileID: fileID, Size: 500,
 	})
-	if _, err := s.act(context.Background(), id, "repair", "davide", ""); err != nil {
+	if _, err := s.act(context.Background(), id, "repair", "admin", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(strm); !os.IsNotExist(err) {
@@ -145,7 +145,7 @@ func TestOrphanRepairAndCleanupLocal(t *testing.T) {
 		SourcePath: filepath.Join(dir, "watch", "a.mkv"),
 		TargetPath: target, StrmPath: strm,
 	})
-	if _, err := s.act(ctx, id, "repair", "davide", ""); err != nil {
+	if _, err := s.act(ctx, id, "repair", "admin", ""); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(strm)
@@ -164,7 +164,7 @@ func TestOrphanRepairAndCleanupLocal(t *testing.T) {
 		SourcePath: source, TargetPath: targetB,
 		StrmPath: filepath.Join(dir, "strm", "b.strm"),
 	})
-	if _, err := s.act(ctx, id, "cleanup", "davide", ""); err != nil {
+	if _, err := s.act(ctx, id, "cleanup", "admin", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(source); !os.IsNotExist(err) {

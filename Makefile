@@ -1,5 +1,5 @@
 GO ?= go
-VERSION ?= 0.7.20-dev
+VERSION ?= 0.7.21-dev
 
 .PHONY: build test test-pg vet run docker test-race bench fuzz
 build:

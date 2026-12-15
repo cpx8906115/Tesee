@@ -121,6 +121,23 @@ func TestPagesAndStatic(t *testing.T) {
 		strings.Contains(string(core), "'media','媒体库','/media'") {
 		t.Errorf("app-core.js still has the old media/Teseo nav entries")
 	}
+	// /media itself jumps to Teseo (媒体库换 Teseo): no local
+	// wall with empty 今日推荐/合集/继续观看 placeholders —
+	// collections/resume data lives in Teseo only.
+	resp3, err := client.Get(srv.URL + "/static/app-media.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaJS, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if !strings.Contains(string(mediaJS), "gotoTeseo()") {
+		t.Errorf("app-media.js mediaPage does not jump to Teseo")
+	}
+	for _, gone := range []string{"暂无合集", "暂无推荐", "暂无继续观看"} {
+		if strings.Contains(string(mediaJS), gone) {
+			t.Errorf("app-media.js still has empty placeholder %q", gone)
+		}
+	}
 	// Unauthenticated API access is refused.
 	resp, err := http.Get(srv.URL + "/api/system-status")
 	if err != nil {
@@ -368,7 +385,8 @@ func TestUIParityAssets(t *testing.T) {
 		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传码", "清理任务", "115 账号",
 		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存", "转存重试队列",
 		"添加下载", "任务列表", "服务状态", "待确认", "元数据回填", "播放活动",
-		"今日推荐", "继续观看", "补全记录", "一、规则解析结果", "三、TMDB 匹配结果",
+		"gotoTeseo", "正在打开媒体库（Teseo）",
+		"补全记录", "一、规则解析结果", "三、TMDB 匹配结果",
 		// settings centre form parity
 		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘", "123 云盘",
 		"扫码登录", "短信登录", "测试连接", "已登录", "保存", "TMDB API Key",

@@ -3,62 +3,25 @@
    Split from app.js (2026-12-15): classic scripts loaded in
    order (core first, router last), sharing one global scope;
    concatenation in load order equals the old app.js. */
-/* ---------- media wall ---------- */
+/* ---------- media library entry ---------- */
+/* 媒体库已换成 Teseo: /media (dashboard/search/bookmark links)
+   jumps there same-page via SSO instead of rendering a local
+   wall — Tesea has no collections/recommendations of its own,
+   so the old wall's 今日推荐/合集/继续观看 were empty
+   placeholders while Teseo holds the real data. */
 async function mediaPage(){
- const body=await shell('媒体库');if(!body)return;
- const libs=await api('/api/libraries').catch(()=>[]);
- let libFilter='';
- if(libs.length){
-  const cards=el('div','media-lib-cards');cards.setAttribute('aria-label','媒体库列表');
-  libs.forEach(lib=>{
-   const c=el('button','media-lib-card',
-    `<span class="media-lib-name">${esc(lib.name)}</span>
-     <span class="media-lib-meta"><span class="badge badge-muted">${esc({movies:'电影',tvshows:'剧集',homevideos:'家庭视频',mixed:'混合'}[lib.type]||lib.type)}</span>${lib.item_count||0} 个条目</span>`);
-   c.onclick=()=>{libFilter=libFilter===String(lib.id)?'':String(lib.id);
-    [...cards.children].forEach(x=>x.classList.toggle('is-active',x===c&&!!libFilter));
-    const sel=$('#lib');if(sel)sel.value=libFilter;load(true)};
-   cards.append(c)});
-  body.append(cards)}
- const bar=el('div','toolbar');
- bar.innerHTML=`<input type="search" id="q" placeholder="搜索">
-  <select id="lib" aria-label="媒体库"><option value="">全部库</option>${libs.map(l=>`<option value="${l.id}">${esc(l.name)}</option>`).join('')}</select>
-  <select id="sort" aria-label="排序"><option value="added_desc">最近添加</option><option value="name">名称</option>
-  <option value="year_desc">年份</option><option value="rating_desc">评分</option></select>`;
- body.append(bar);
- const section=el('section','card media-section');
- section.innerHTML='<h2>最近添加</h2>';
- const reco=sectionCard('今日推荐');
- reco.append(el('div','',emptyState('暂无推荐',true)));
- const collections=sectionCard('合集');
- collections.append(el('div','',emptyState('暂无合集',true)));
- const resume=sectionCard('继续观看');
- resume.append(el('div','',emptyState('暂无继续观看',true)));
- body.append(reco,collections,resume);
- const grid=el('div','media-grid');section.append(grid);
- const status=el('div','media-load-status');status.setAttribute('role','status');
- const sentinel=el('div');sentinel.style.height='1px';
- section.append(status,sentinel);body.append(section);
- let offset=0,total=0,loading=false,cursor='';
- const load=async reset=>{if(loading&&!reset)return;loading=true;
-  if(reset){offset=0;cursor='';grid.innerHTML=''}
-  const p=new URLSearchParams({limit:72,sort:$('#sort').value});if(cursor)p.set('cursor',cursor);
-  if($('#q').value.trim())p.set('search',$('#q').value.trim());
-  if(libFilter)p.set('library_id',libFilter);
-  status.textContent='正在加载…';
-  try{const d=await api('/api/media/items?'+p);total=d.total;
-   d.items.forEach(it=>grid.append(posterCard(it)));offset+=d.items.length;cursor=d.next_cursor||'';
-   if(!offset)grid.innerHTML=emptyState('暂无条目',true);
-   status.textContent=total?`已加载 ${Math.min(offset,total)} / 共 ${total} 个条目`:'';
-  }catch(e){status.innerHTML='';status.append(el('span','','加载失败'));
-   const b=el('button','btn btn-sm','重试');b.onclick=()=>load(reset);status.append(b)}
-  loading=false};
- bar.append(badgeBtn(()=>load(true)));
- let deb;$('#q').addEventListener('input',()=>{clearTimeout(deb);deb=setTimeout(()=>load(true),300)});
- $('#lib').onchange=e=>{libFilter=e.target.value;load(true)};
- $('#sort').onchange=()=>load(true);
- const io=new IntersectionObserver(es=>{if(es[0].isIntersecting&&offset<total)load(false)},{rootMargin:'600px'});
- io.observe(sentinel);
- load(true);
+ const me=await api('/api/auth/me').catch(()=>null);
+ if(!me){location.href='/login';return}
+ const app=$('#app');
+ app.innerHTML='';
+ const card=el('div','card');
+ card.innerHTML='<h2>媒体库</h2>';
+ const note=el('p','muted','正在打开媒体库（Teseo）…');
+ const manual=el('a','btn btn-primary','打开媒体库');
+ manual.href=teseoBase()+'/';
+ manual.onclick=e=>{e.preventDefault();gotoTeseo(manual.href)};
+ card.append(note,manual);app.append(card);
+ gotoTeseo();
 }
 
 /* ---------- item detail ---------- */

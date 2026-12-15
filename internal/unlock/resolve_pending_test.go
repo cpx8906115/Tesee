@@ -55,7 +55,7 @@ func TestResolvePendingNotChargedReleases(t *testing.T) {
 		t.Fatalf("ListPending = %+v err=%v", pending, err)
 	}
 	got, err := l.ResolvePending(ctx, e.ID, ResolveNotCharged,
-		"davide", "", "", -1, "站点余额未变")
+		"admin", "", "", -1, "站点余额未变")
 	if err != nil || got.Status != StatusFailed {
 		t.Fatalf("resolve = %+v err=%v", got, err)
 	}
@@ -71,11 +71,11 @@ func TestResolvePendingNotChargedReleases(t *testing.T) {
 	// Double resolve of the (again pending) row is fine, but a
 	// settled row refuses.
 	if _, err := l.ResolvePending(ctx, e.ID, ResolveCharged,
-		"davide", "https://115.com/s/xyz", "", 8, ""); err != nil {
+		"admin", "https://115.com/s/xyz", "", 8, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := l.ResolvePending(ctx, e.ID, ResolveNotCharged,
-		"davide", "", "", -1, ""); !errors.Is(err, ErrNotResolvable) {
+		"admin", "", "", -1, ""); !errors.Is(err, ErrNotResolvable) {
 		t.Fatalf("resolve settled row err = %v, want ErrNotResolvable", err)
 	}
 }
@@ -90,7 +90,7 @@ func TestResolvePendingChargedNoLinkBlocks(t *testing.T) {
 	e := claimPending(t, l, "slug-b")
 
 	got, err := l.ResolvePending(ctx, e.ID, ResolveCharged,
-		"davide", "", "", 8, "余额少了8分，无链接")
+		"admin", "", "", 8, "余额少了8分，无链接")
 	if err != nil || got.Status != StatusChargedNoLink {
 		t.Fatalf("resolve = %+v err=%v", got, err)
 	}
@@ -101,7 +101,7 @@ func TestResolvePendingChargedNoLinkBlocks(t *testing.T) {
 			claimed, existing, err)
 	}
 	if _, err := l.ResolvePending(ctx, e.ID, ResolveNotCharged,
-		"davide", "", "", -1, ""); !errors.Is(err, ErrNotResolvable) {
+		"admin", "", "", -1, ""); !errors.Is(err, ErrNotResolvable) {
 		t.Fatalf("release charged row err = %v", err)
 	}
 	// Still listed for recovery.
@@ -111,7 +111,7 @@ func TestResolvePendingChargedNoLinkBlocks(t *testing.T) {
 	}
 	// Supply the link: completes, later rounds reuse.
 	got, err = l.ResolvePending(ctx, e.ID, ResolveCharged,
-		"davide", "https://115.com/s/abc", "", -1, "")
+		"admin", "https://115.com/s/abc", "", -1, "")
 	if err != nil || got.Status != StatusUnlocked || got.Link == "" {
 		t.Fatalf("complete with link = %+v err=%v", got, err)
 	}
@@ -139,7 +139,7 @@ func TestResolvePendingConcurrentSingleWinner(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, err := l.ResolvePending(ctx, e.ID, ResolveNotCharged,
-				"davide", "", "", -1, "")
+				"admin", "", "", -1, "")
 			results <- err
 		}()
 	}
