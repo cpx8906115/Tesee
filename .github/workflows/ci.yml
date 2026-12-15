@@ -21,7 +21,7 @@ jobs:
           --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       TESEA_TEST_DATABASE_URL: postgres://tesea:tesea@127.0.0.1:5432/postgres?sslmode=disable
-      TESECORE_REQUIRE_TEST_DB: "1"
+      TESEO_CORE_REQUIRE_TEST_DB: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -31,4 +31,7 @@ jobs:
       - run: python3 internal/migrate/testdata/make_fixture.py
       - run: for f in internal/web/static/icons/*.png.b64; do base64 -d "$f" > "${f%.b64}"; done
       - run: go vet ./...
+      - run: |
+          go test -run '^$' -fuzz FuzzSimilarityBounds -fuzztime=15s ./core/titlesim/
+          go test -run '^$' -fuzz FuzzParseNoPanic -fuzztime=15s ./core/episodemark/
       - run: go test ./... -count=1
