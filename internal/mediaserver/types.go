@@ -1,0 +1,828 @@
+// Package mediaserver is Tesea's media core (batch 2): libraries and
+// roots, incremental local/STRM scanning with file-index snapshots,
+// TMDB scraping, the poster-wall API, an Emby-compatible API subset
+// for SenPlayer/Infuse-class clients, 302 direct playback (local
+// Range / STRM redirect — media bytes are never proxied), and play
+// states/records.
+//
+// Cloud-drive direct-link resolution for stock STRMs
+// (/CloudNAS/... mount paths) lives in internal/playback and is
+// hooked into serveStream (batch 6 wiring). Deliberately not here:
+// transcoding (never — no GPU).
+package mediaserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/cpx8906115/teseecore/loginlimit"
+
+	"tesea/internal/playback"
+	"tesea/internal/store"
+)
+
+// Library types (Emby CollectionType names).
+const (
+	LibraryMovies     = "movies"
+	LibraryTVShows    = "tvshows"
+	LibraryHomeVideos = "homevideos"
+	LibraryMixed      = "mixed"
+)
+
+// Item types.
+const (
+	ItemMovie   = "movie"
+	ItemSeries  = "series"
+	ItemSeason  = "season"
+	ItemEpisode = "episode"
+	ItemVideo   = "video"
+	ItemFolder  = "folder"
+)
+
+type Library struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	Type      string    `json:"type"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	ItemCount int       `json:"item_count"`
+	Roots     []Root    `json:"roots,omitempty"`
+}
+
+type Root struct {
+	ID         int64           `json:"id"`
+	LibraryID  int64           `json:"library_id"`
+	Path       string          `json:"path"`
+	Enabled    bool            `json:"enabled"`
+	Snapshot   json.RawMessage `json:"snapshot,omitempty"`
+	LastScanAt *time.Time      `json:"last_scan_at,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+type Item struct {
+	ID              int64    `json:"id"`
+	LibraryID       int64    `json:"library_id"`
+	RootID          int64    `json:"root_id,omitempty"`
+	ParentID        int64    `json:"parent_id,omitempty"`
+	SeriesID        int64    `json:"series_id,omitempty"`
+	Type            string   `json:"type"`
+	Name            string   `json:"name"`
+	SortName        string   `json:"sort_name,omitempty"`
+	Overview        string   `json:"overview,omitempty"`
+	Year            int      `json:"year,omitempty"`
+	TmdbID          int64    `json:"tmdb_id,omitempty"`
+	TmdbHint        int64    `json:"tmdb_hint,omitempty"`
+	SeasonNo        int      `json:"season_no,omitempty"`
+	EpisodeNo       int      `json:"episode_no,omitempty"`
+	Path            string   `json:"path"`
+	SourcePath      string   `json:"source_path,omitempty"`
+	IsStrm          bool     `json:"is_strm"`
+	FileSize        int64    `json:"file_size,omitempty"`
+	RuntimeTicks    int64    `json:"runtime_ticks,omitempty"`
+	CommunityRating float64  `json:"community_rating,omitempty"`
+	Genres          []string `json:"genres,omitempty"`
+	PosterPath      string   `json:"poster_path,omitempty"`
+	BackdropPath    string   `json:"backdrop_path,omitempty"`
+	MatchConfidence *float64 `json:"match_confidence,omitempty"`
+	LockedFields    []string `json:"locked_fields,omitempty"`
+	ScrapeStatus    string   `json:"scrape_status,omitempty"`
+	MissingRounds   int      `json:"missing_rounds,omitempty"`
+	ChildCount      int      `json:"child_count,omitempty"`
+	// EpisodeCount/UnplayedCount drive the poster badge (series).
+	EpisodeCount  int       `json:"episode_count,omitempty"`
+	UnplayedCount int       `json:"unplayed_count,omitempty"`
+	AddedAt       time.Time `json:"added_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	// Play state for the requesting user (zero when none/anonymous).
+	PositionTicks int64      `json:"position_ticks,omitempty"`
+	Played        bool       `json:"played,omitempty"`
+	PlayCount     int        `json:"play_count,omitempty"`
+	Favorite      bool       `json:"favorite,omitempty"`
+	LastPlayedAt  *time.Time `json:"last_played_at,omitempty"`
+	// SeriesName is denormalized for episode DTOs.
+	SeriesName string `json:"series_name,omitempty"`
+	// PosterURL is filled by the admin API for the poster wall.
+	PosterURL string `json:"poster_url,omitempty"`
+	// People/StreamInfo/Subtitles are batch-loaded for Emby DTOs
+	// (schema v9) only when requested; never persisted on Item.
+	People     []PersonCredit     `json:"-"`
+	StreamInfo *MediaStreamInfo   `json:"-"`
+	Subtitles  []ExternalSubtitle `json:"-"`
+}
+
+func (it *Item) Playable() bool {
+	return it.Type == ItemMovie || it.Type == ItemEpisode || it.Type == ItemVideo
+}
+func (it *Item) IsFolder() bool {
+	return it.Type == ItemSeries || it.Type == ItemSeason || it.Type == ItemFolder
+}
+
+type ScanRun struct {
+	ID         int64      `json:"id"`
+	LibraryID  int64      `json:"library_id"`
+	RootID     int64      `json:"root_id,omitempty"`
+	Status     string     `json:"status"`
+	Seen       int        `json:"seen"`
+	Added      int        `json:"added"`
+	Updated    int        `json:"updated"`
+	Unchanged  int        `json:"unchanged"`
+	Removed    int        `json:"removed"`
+	Missing    int        `json:"missing"`
+	Scraped    int        `json:"scraped"`
+	Error      string     `json:"error,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+// execLog runs a best-effort write whose failure must not fail
+// the caller (play records, scrape status, guard state...) but
+// must not vanish either: failures log at Warn with the
+// statement's first words. Replaces the scattered
+// `s.execLog(...)` swallow pattern.
+func (s *Service) execLog(ctx context.Context, sql string, args ...any) {
+	s.execLogOn(ctx, s.pool, sql, args...)
+}
+
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Service) execLogOn(ctx context.Context, ex execer, sql string, args ...any) {
+	if _, err := ex.Exec(ctx, sql, args...); err != nil {
+		stmt := strings.Join(strings.Fields(sql), " ")
+		if len(stmt) > 80 {
+			stmt = stmt[:80]
+		}
+		s.log.Warn("best-effort db exec failed", "stmt", stmt, "err", err)
+	}
+}
+
+// logRowsClose closes rows and logs a mid-iteration error
+// (rows.Err) that the old `defer rows.Close()` pattern hid:
+// truncated result sets looked like complete ones.
+func (s *Service) logRowsClose(what string, rows pgx.Rows) {
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		s.log.Warn("rows iteration incomplete", "what", what, "err", err)
+	}
+}
+
+// Service bundles the media core dependencies.
+type Service struct {
+	pool     *pgxpool.Pool
+	store    *store.Store
+	settings *store.Settings
+	log      *slog.Logger
+	// tmdbOverride lets tests inject a fake TMDB endpoint.
+	tmdbOverride *TMDBClient
+	// playback resolves stock cloud STRMs (/CloudNAS/...) to signed
+	// 115/光鸭 direct URLs for 302 playback. Settings-backed; login
+	// state is read from secrets at resolve time, read-only.
+	playback *playback.Resolver
+	// Version is stamped into Emby System/Info.
+	Version string
+	// LoginLimiter is the shared failed-login limiter (same
+	// instance as web login, wired in main). Nil lazily creates
+	// a private one (tests / unwired embeddings).
+	LoginLimiter *loginlimit.Limiter
+	loginMu      sync.Mutex
+	// scanMu serializes scans per root: concurrent passes over the
+	// same root would corrupt missing accounting. Each root lock is
+	// a 1-slot channel so a waiter can abandon on context cancel
+	// (post-archive scans queue behind a running daily scan).
+	scanMu    sync.Mutex
+	scanLocks map[int64]chan struct{}
+	// warmWG tracks background scan-time Guangya cache warming
+	// (WaitScanWarm for shutdown/tests).
+	warmWG sync.WaitGroup
+	// progressMu guards progressWrites: last play_states write per
+	// (user,item) for 'progress' throttling (see UpdateProgress).
+	progressMu     sync.Mutex
+	progressWrites map[[2]int64]time.Time
+}
+
+// acquireRootLock takes the per-root scan lock. With wait=false it
+// fails fast when another pass holds it; with wait=true it blocks
+// until the lock frees or ctx ends.
+func (s *Service) acquireRootLock(ctx context.Context, rootID int64, wait bool) (func(), error) {
+	s.scanMu.Lock()
+	if s.scanLocks == nil {
+		s.scanLocks = map[int64]chan struct{}{}
+	}
+	ch, ok := s.scanLocks[rootID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.scanLocks[rootID] = ch
+	}
+	s.scanMu.Unlock()
+	if wait {
+		select {
+		case ch <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		select {
+		case ch <- struct{}{}:
+		default:
+			return nil, fmt.Errorf("root %d is already scanning", rootID)
+		}
+	}
+	return func() { <-ch }, nil
+}
+
+func New(st *store.Store, settings *store.Settings, log *slog.Logger) *Service {
+	if log == nil {
+		log = slog.Default()
+	}
+	s := &Service{pool: st.Pool(), store: st, settings: settings, log: log}
+	if settings != nil {
+		// Pool enables the persistent Guangya path cache so a
+		// restart's first play does not re-walk huge directories.
+		s.playback = playback.NewWithOptions(playback.Options{
+			Settings: settings, Logger: log, Pool: st.Pool(),
+		})
+	}
+	return s
+}
+
+// SetPlaybackResolver overrides the direct-link resolver (tests
+// inject mock drives; nil disables cloud STRM resolution, leaving
+// local-file serving only).
+func (s *Service) SetPlaybackResolver(r *playback.Resolver) { s.playback = r }
+
+// PlaybackResolver exposes the resolver for diagnostics.
+func (s *Service) PlaybackResolver() *playback.Resolver { return s.playback }
+
+var ErrNotFound = errors.New("not found")
+
+// --- libraries & roots ---------------------------------------------------
+
+func validLibraryType(t string) bool {
+	switch t {
+	case LibraryMovies, LibraryTVShows, LibraryHomeVideos, LibraryMixed:
+		return true
+	}
+	return false
+}
+
+func (s *Service) CreateLibrary(ctx context.Context, name, typ string) (*Library, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("library name required")
+	}
+	if typ == "" {
+		typ = LibraryMovies
+	}
+	if !validLibraryType(typ) {
+		return nil, fmt.Errorf("invalid library type %q", typ)
+	}
+	var lib Library
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO libraries(name,type) VALUES($1,$2)
+		 RETURNING id,name,type,created_at,updated_at`, name, typ).
+		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt)
+	return &lib, err
+}
+
+func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT l.id,l.name,l.type,l.created_at,l.updated_at,
+       COALESCE(c.n,0)
+FROM libraries l
+LEFT JOIN (SELECT library_id, COUNT(*) AS n FROM items
+           WHERE type IN ('movie','series','video')
+           GROUP BY library_id) c ON c.library_id=l.id
+ORDER BY l.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var libs []Library
+	for rows.Next() {
+		var lib Library
+		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type,
+			&lib.CreatedAt, &lib.UpdatedAt, &lib.ItemCount); err != nil {
+			return nil, err
+		}
+		libs = append(libs, lib)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// All roots in one query (was one ListRoots per library).
+	if len(libs) > 0 {
+		byID := map[int64]int{}
+		for i := range libs {
+			byID[libs[i].ID] = i
+			libs[i].Roots = []Root{}
+		}
+		rrows, err := s.pool.Query(ctx, `
+SELECT id, library_id, path, enabled, last_scan_at, created_at
+FROM library_roots ORDER BY library_id, id`)
+		if err != nil {
+			return nil, err
+		}
+		defer rrows.Close()
+		for rrows.Next() {
+			var root Root
+			if err := rrows.Scan(&root.ID, &root.LibraryID, &root.Path,
+				&root.Enabled, &root.LastScanAt, &root.CreatedAt); err != nil {
+				return nil, err
+			}
+			if i, ok := byID[root.LibraryID]; ok {
+				libs[i].Roots = append(libs[i].Roots, root)
+			}
+		}
+		if err := rrows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if libs == nil {
+		libs = []Library{}
+	}
+	return libs, nil
+}
+
+func (s *Service) GetLibrary(ctx context.Context, id int64) (*Library, error) {
+	var lib Library
+	err := s.pool.QueryRow(ctx,
+		`SELECT id,name,type,created_at,updated_at FROM libraries WHERE id=$1`, id).
+		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	lib.Roots, err = s.ListRoots(ctx, id)
+	return &lib, err
+}
+
+func (s *Service) DeleteLibrary(ctx context.Context, id int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM libraries WHERE id=$1`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Service) AddRoot(ctx context.Context, libraryID int64, path string) (*Root, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, fmt.Errorf("root path required")
+	}
+	var root Root
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO library_roots(library_id,path) VALUES($1,$2)
+		 ON CONFLICT(library_id,path) DO UPDATE SET enabled=TRUE
+		 RETURNING id,library_id,path,enabled,snapshot,last_scan_at,created_at`,
+		libraryID, path).
+		Scan(&root.ID, &root.LibraryID, &root.Path, &root.Enabled,
+			&root.Snapshot, &root.LastScanAt, &root.CreatedAt)
+	return &root, err
+}
+
+func (s *Service) ListRoots(ctx context.Context, libraryID int64) ([]Root, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id,library_id,path,enabled,snapshot,last_scan_at,created_at
+		 FROM library_roots WHERE library_id=$1 ORDER BY id`, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	roots := []Root{}
+	for rows.Next() {
+		var r Root
+		if err := rows.Scan(&r.ID, &r.LibraryID, &r.Path, &r.Enabled,
+			&r.Snapshot, &r.LastScanAt, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		roots = append(roots, r)
+	}
+	return roots, rows.Err()
+}
+
+func (s *Service) DeleteRoot(ctx context.Context, rootID int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM library_roots WHERE id=$1`, rootID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// --- items ---------------------------------------------------------------
+
+// Unplayed count is episode_count - played_count (one aggregate
+// join per series row). The previous NOT EXISTS form seq-scanned
+// the tiny play_states table once per episode — ~30k seq scans in
+// two hours of poster-wall browsing (pg_stat_user_tables).
+const itemColsBase = `
+i.id,i.library_id,COALESCE(i.root_id,0),COALESCE(i.parent_id,0),
+COALESCE(i.series_id,0),i.type,i.name,i.sort_name,i.overview,i.year,
+i.tmdb_id,i.tmdb_hint,i.season_no,i.episode_no,i.path,i.source_path,
+i.is_strm,i.file_size,i.runtime_ticks,i.community_rating,i.genres,
+i.poster_path,i.backdrop_path,i.match_confidence,i.locked_fields,
+i.scrape_status,i.missing_rounds,i.added_at,i.updated_at,
+CASE WHEN i.type IN ('series','season','folder')
+  THEN (SELECT COUNT(*) FROM items c WHERE c.parent_id=i.id) ELSE 0 END,
+CASE WHEN i.type='series'
+  THEN (SELECT COUNT(*) FROM items e WHERE e.series_id=i.id AND e.type='episode')
+  ELSE 0 END,
+CASE WHEN i.type='series'
+  THEN (SELECT COUNT(*) FROM items e WHERE e.series_id=i.id AND e.type='episode')
+     - (SELECT COUNT(*) FROM items e
+        JOIN play_states p ON p.item_id=e.id
+         AND p.user_id=$USER AND p.played
+        WHERE e.series_id=i.id AND e.type='episode') ELSE 0 END,
+COALESCE(ps.position_ticks,0),COALESCE(ps.played,FALSE),
+COALESCE(ps.play_count,0),COALESCE(ps.favorite,FALSE),ps.last_played_at,
+COALESCE(sr.name,'')`
+
+// itemCols returns the select list; skipEpisodeCounts replaces the
+// two series episode-count subqueries with constants.
+func itemCols(skipEpisodeCounts bool) string {
+	if !skipEpisodeCounts {
+		return itemColsBase
+	}
+	cols := itemColsBase
+	start := strings.Index(cols, "CASE WHEN i.type='series'")
+	end := strings.Index(cols, "COALESCE(ps.position_ticks,0)")
+	if start < 0 || end < 0 || end <= start {
+		return cols
+	}
+	return cols[:start] + "0,0,\n" + cols[end:]
+}
+
+const itemJoins = `
+FROM items i
+LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$USER
+LEFT JOIN items sr ON sr.id=i.series_id`
+
+func scanItem(rows pgx.Rows) (*Item, error) {
+	var it Item
+	var genres, locked []byte
+	err := rows.Scan(&it.ID, &it.LibraryID, &it.RootID, &it.ParentID,
+		&it.SeriesID, &it.Type, &it.Name, &it.SortName, &it.Overview,
+		&it.Year, &it.TmdbID, &it.TmdbHint, &it.SeasonNo, &it.EpisodeNo,
+		&it.Path, &it.SourcePath, &it.IsStrm, &it.FileSize,
+		&it.RuntimeTicks, &it.CommunityRating, &genres, &it.PosterPath,
+		&it.BackdropPath, &it.MatchConfidence, &locked, &it.ScrapeStatus,
+		&it.MissingRounds, &it.AddedAt, &it.UpdatedAt, &it.ChildCount,
+		&it.EpisodeCount, &it.UnplayedCount,
+		&it.PositionTicks, &it.Played, &it.PlayCount, &it.Favorite,
+		&it.LastPlayedAt, &it.SeriesName)
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(genres, &it.Genres)
+	_ = json.Unmarshal(locked, &it.LockedFields)
+	return &it, nil
+}
+
+// ItemFilter drives list queries (poster wall + Emby Items).
+type ItemFilter struct {
+	LibraryID int64
+	ParentID  *int64 // nil = any; 0 = top level of the library
+	SeriesID  int64
+	// SeasonNo filters episodes by season when SeasonSet
+	// (season 0 = specials is a real filter, distinct from
+	// unset). Pushed into SQL so Emby Episodes?Season=N
+	// pages/counts the filtered set instead of post-filtering
+	// a bounded fetch in memory.
+	SeasonNo  int
+	SeasonSet bool
+	Types     []string
+	Search    string
+	UserID    int64
+	Sort      string // added_desc|added_asc|name|year_desc|rating_desc|played_desc|episode
+	Limit     int
+	Offset    int
+	// Cursor, when set, keyset-pages strictly after the cursor
+	// row (see cursor.go) and Offset is ignored. Total still
+	// counts the whole filtered set.
+	Cursor   string
+	Resume   bool // in progress, not played
+	Played   *bool
+	Favorite bool
+	Genre    string
+	// SkipTotal skips the COUNT(*) (Latest/cover/search callers
+	// discard total); returned total is then len(items).
+	SkipTotal bool
+	// SkipEpisodeCounts zeroes episode/unplayed counts (Emby DTO
+	// does not expose them; admin poster badge does).
+	SkipEpisodeCounts bool
+}
+
+// listOrder maps a sort name to its ORDER BY. Every order ends in
+// a unique tiebreaker (i.id, direction matching the primary key
+// where the backing index carries it) so OFFSET pages are
+// deterministic: without it, rows tied on year/rating/last-played
+// could repeat or vanish between pages, and the deferred-join
+// outer re-sort could disagree with the inner page selection.
+func listOrder(sort string) string {
+	switch sort {
+	case "added_asc":
+		return "i.added_at ASC, i.id ASC"
+	case "name":
+		return "lower(i.name) ASC, i.id ASC"
+	case "year_desc":
+		return "i.year DESC, lower(i.name) ASC, i.id ASC"
+	case "rating_desc":
+		return "i.community_rating DESC, i.added_at DESC, i.id DESC"
+	case "played_desc":
+		return "ps.last_played_at DESC NULLS LAST, i.added_at DESC, i.id DESC"
+	case "episode":
+		return "i.season_no ASC, i.episode_no ASC, i.id ASC"
+	default: // added_desc
+		return "i.added_at DESC, i.id DESC"
+	}
+}
+
+// buildListQueries renders the COUNT and page queries for f plus
+// their arguments: countArgs is the shared filter prefix,
+// pageArgs adds keyset-cursor args (if any) and LIMIT/OFFSET.
+// Split out of ListItems so the pagination structure is unit
+// testable without a database.
+//
+// Pagination is a deferred join (late materialization): the inner
+// query selects only i.id under WHERE/ORDER BY/LIMIT/OFFSET, so
+// deep OFFSET pages discard narrow index entries instead of wide
+// rows, and the correlated child/episode/unplayed-count
+// subqueries plus the play-state and series-name joins run only
+// for the <=1000 rows on the returned page. The outer query
+// re-sorts that page by the same ORDER BY (cheap, and exact
+// because every order ends in the unique i.id tiebreaker).
+// StartIndex/OFFSET semantics are unchanged for Emby callers;
+// web sequential paging may pass ItemFilter.Cursor for keyset
+// seeking instead of deep OFFSET (see cursor.go).
+func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageArgs []any, err error) {
+	// Empty series shells (dual-root duplicates whose episodes
+	// hang under the sibling series) never surface in lists.
+	where := []string{"(i.type <> 'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode'))"}
+	args := []any{f.UserID} // $1 is the play-state user
+	add := func(cond string, v any) {
+		args = append(args, v)
+		where = append(where, fmt.Sprintf(cond, len(args)))
+	}
+	if f.LibraryID > 0 {
+		add("i.library_id=$%d", f.LibraryID)
+	}
+	if f.ParentID != nil {
+		if *f.ParentID == 0 {
+			where = append(where, "i.parent_id IS NULL")
+		} else {
+			add("i.parent_id=$%d", *f.ParentID)
+		}
+	}
+	if f.SeriesID > 0 {
+		add("i.series_id=$%d", f.SeriesID)
+	}
+	if f.SeasonSet {
+		add("i.season_no=$%d", f.SeasonNo)
+	}
+	if len(f.Types) > 0 {
+		add("i.type = ANY($%d)", f.Types)
+	}
+	if f.Search != "" {
+		// Escape LIKE wildcards so %/_ in titles search literally;
+		// match sort_name too (pinyin/alias titles).
+		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Search)
+		args = append(args, esc)
+		where = append(where, fmt.Sprintf(
+			"(i.name ILIKE '%%' || $%d || '%%' ESCAPE '\\' OR i.sort_name ILIKE '%%' || $%d || '%%' ESCAPE '\\')",
+			len(args), len(args)))
+		// Non-ASCII (CJK) terms: trigram index cannot help below 3
+		// chars; pre-filter by per-character GIN containment.
+		if chars, ok := cjkChars(f.Search); ok {
+			add("i.name_chars @> string_to_array($%d, ',')",
+				strings.Join(chars, ","))
+		}
+	}
+	if f.Genre != "" {
+		add("i.genres @> to_jsonb($%d::text)", f.Genre)
+	}
+	// Play-state filters as EXISTS so the partial indexes
+	// (favorite/played/resume) drive the plan; COALESCE(ps.x)
+	// over a LEFT JOIN scanned every item (74-102ms on NAS).
+	if f.Resume {
+		where = append(where,
+			"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
+				" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
+	}
+	if f.Played != nil {
+		if *f.Played {
+			where = append(where,
+				"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
+					" AND psf.user_id=$1 AND psf.played)")
+		} else {
+			where = append(where,
+				"NOT EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
+					" AND psf.user_id=$1 AND psf.played)")
+		}
+	}
+	if f.Favorite {
+		where = append(where,
+			"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
+				" AND psf.user_id=$1 AND psf.favorite)")
+	}
+	whereSQL := strings.Join(where, " AND ")
+	order := listOrder(f.Sort)
+	countArgs = append([]any{}, args...)
+
+	// Count without any join: the play-state/series joins cannot
+	// change cardinality but cost a probe per row. The keyset
+	// predicate is page-only: total counts the whole set.
+	countWhere := whereSQL
+	if !f.Resume && f.Played == nil && !f.Favorite {
+		// $1 (user id) is otherwise unreferenced; PG cannot infer
+		// its type from the remaining parameters.
+		countWhere += " AND $1::bigint >= 0"
+	}
+	countSQL = "SELECT COUNT(*) FROM items i WHERE " + countWhere
+
+	pageWhere := whereSQL
+	offset := f.Offset
+	if f.Cursor != "" {
+		cur, cerr := decodeCursor(f.Cursor, f.Sort)
+		if cerr != nil {
+			return "", "", nil, nil, cerr
+		}
+		addArg := func(v any) string {
+			args = append(args, v)
+			return fmt.Sprintf("$%d", len(args))
+		}
+		pageWhere += " AND " + cur.keysetCond(f.Sort, addArg)
+		offset = 0
+	}
+
+	// Inner page selection joins play_states only when the order
+	// needs it (played_desc); every other sort pages over items
+	// alone, index-only where a covering index matches.
+	innerJoin := ""
+	if normalizeSort(f.Sort) == "played_desc" {
+		innerJoin = " LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1"
+	}
+	args = append(args, f.Limit, offset)
+	pageSQL = fmt.Sprintf(
+		"SELECT %s FROM (SELECT i.id FROM items i%s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d) pg"+
+			" JOIN items i ON i.id=pg.id"+
+			" LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1"+
+			" LEFT JOIN items sr ON sr.id=i.series_id"+
+			" ORDER BY %s",
+		strings.Replace(itemCols(f.SkipEpisodeCounts), "$USER", "$1", 1),
+		innerJoin, pageWhere, order, len(args)-1, len(args), order)
+	return countSQL, pageSQL, countArgs, args, nil
+}
+
+func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, error) {
+	if f.Limit <= 0 {
+		f.Limit = 100
+	}
+	if f.Limit > 1000 {
+		f.Limit = 1000
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	countSQL, pageSQL, countArgs, pageArgs, err := buildListQueries(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if !f.SkipTotal {
+		if err := s.pool.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+	rows, err := s.pool.Query(ctx, pageSQL, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := []Item{}
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, *it)
+	}
+	if f.SkipTotal {
+		total = len(items)
+	}
+	return items, total, rows.Err()
+}
+
+// GetItemsByIDs fetches many items in one query, preserving input
+// order and skipping missing ids (Emby Ids / NextUp batches).
+func (s *Service) GetItemsByIDs(ctx context.Context, ids []int64, userID int64) ([]Item, error) {
+	if len(ids) == 0 {
+		return []Item{}, nil
+	}
+	if len(ids) > 1000 {
+		ids = ids[:1000]
+	}
+	joins := strings.Replace(itemJoins, "$USER", "$2", 1)
+	rows, err := s.pool.Query(ctx,
+		"SELECT "+strings.Replace(itemCols(true), "$USER", "$2", 1)+" "+joins+
+			" WHERE i.id = ANY($1)", ids, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byID := map[int64]Item{}
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		byID[it.ID] = *it
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]Item, 0, len(ids))
+	for _, id := range ids {
+		if it, ok := byID[id]; ok {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+// cjkChars returns the distinct non-ASCII runes of a search term,
+// or ok=false when the term is pure ASCII (trigram index covers it)
+// or mixed (character containment would be case-sensitive).
+func cjkChars(search string) ([]string, bool) {
+	seen := map[rune]bool{}
+	var chars []string
+	for _, r := range search {
+		if r < 128 {
+			return nil, false
+		}
+		if !seen[r] {
+			seen[r] = true
+			chars = append(chars, string(r))
+		}
+	}
+	return chars, len(chars) > 0
+}
+
+func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) {
+	joins := strings.Replace(itemJoins, "$USER", "$2", 1)
+	rows, err := s.pool.Query(ctx,
+		"SELECT "+strings.Replace(itemCols(false), "$USER", "$2", 1)+" "+joins+" WHERE i.id=$1", id, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	return scanItem(rows)
+}
+
+// Stats returns item counts by type.
+func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT type, COUNT(*) FROM items GROUP BY type`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var t string
+		var n int
+		if err := rows.Scan(&t, &n); err != nil {
+			return nil, err
+		}
+		out[t] = n
+	}
+	return out, rows.Err()
+}
+
+// ServerID is the stable Emby server identity, persisted in settings.
+func (s *Service) ServerID(ctx context.Context) string {
+	id, err := s.settings.Get(ctx, "server_id", "")
+	if err == nil && id != "" {
+		return id
+	}
+	id = fmt.Sprintf("tesea-%d", time.Now().UnixNano())
+	_ = s.settings.Set(ctx, "server_id", id)
+	return id
+}

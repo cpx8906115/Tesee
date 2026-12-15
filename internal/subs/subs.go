@@ -1,0 +1,1167 @@
+// Package subs is Tesea's subscription engine: TMDB pick -> follow ->
+// missing-episode judgement -> candidate search/scoring with hard
+// vetoes -> best-candidate hand-off, with retry backoff and a
+// once-a-day brief.
+//
+// The engine only judges, scores and advances state. It never unlocks,
+// transfers or archives anything itself: execution happens in the
+// injected OnCandidate callback (nil by default = record only), and
+// the wiring layer keeps that callback gated behind
+// cloud_write_enabled during parallel running with Tesee, so no points
+// can be spent twice. Likewise TMDB search, candidate sources and the
+// library-episode lookup are injected; this package owns only the
+// subscriptions / sub_candidates tables (migration v4).
+package subs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"tesea/internal/store"
+)
+
+// Subscription statuses.
+const (
+	StatusFollowing = "following"
+	StatusDone      = "done"
+	StatusPaused    = "paused"
+)
+
+// Candidate statuses.
+const (
+	CandidatePending  = "pending"
+	CandidateAccepted = "accepted" // handed to OnCandidate successfully
+	CandidateRejected = "rejected"
+	CandidateDone     = "done"
+)
+
+// Media types.
+const (
+	MediaMovie = "movie"
+	MediaTV    = "tv"
+)
+
+// SettingBriefSentDate records the local date (YYYY-MM-DD) the daily
+// brief was last sent successfully; it is the brief's dedup key.
+const SettingBriefSentDate = "subs_brief_sent_date"
+
+var (
+	ErrNotFound       = errors.New("subscription not found")
+	ErrInvalid        = errors.New("invalid subscription")
+	ErrAlreadyRunning = errors.New("subscription check already running")
+	ErrNoSearcher     = errors.New("tmdb searcher not configured")
+	ErrNoBriefSender  = errors.New("brief sender not configured")
+	// ErrCandidateDeferred is returned by OnCandidate when execution
+	// is currently gated off (cloud_write_enabled=0, unlock gate
+	// paused, budget exhausted, confirmation needed, source not
+	// configured). The candidate stays pending and the subscription
+	// does NOT back off as a failure: nothing went wrong, execution
+	// is simply not allowed yet (parallel-running record-only mode).
+	ErrCandidateDeferred = errors.New("candidate execution deferred by gate")
+)
+
+// Subscription is one followed movie or TV season.
+type Subscription struct {
+	ID            int64      `json:"id"`
+	Title         string     `json:"title"`
+	TmdbID        int64      `json:"tmdb_id"`
+	MediaType     string     `json:"media_type"` // movie|tv
+	Year          int        `json:"year"`
+	Season        int        `json:"season"` // tv only; 0 for movies
+	TotalEpisodes int        `json:"total_episodes"`
+	Status        string     `json:"status"` // following|done|paused
+	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
+	NextCheckAt   *time.Time `json:"next_check_at,omitempty"`
+	FailStreak    int        `json:"fail_streak"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// Candidate is one scored resource found for a subscription. Vetoed
+// candidates are persisted (so the judgement is auditable and the
+// resource is not re-scored every run) but never ranked or offered.
+type Candidate struct {
+	ID          int64           `json:"id"`
+	SubID       int64           `json:"sub_id"`
+	Source      string          `json:"source"`
+	ResourceKey string          `json:"resource_key"`
+	Title       string          `json:"title"`
+	Year        int             `json:"year"`
+	Season      int             `json:"season"`
+	EpisodeFrom int             `json:"episode_from"`
+	EpisodeTo   int             `json:"episode_to"`
+	Score       float64         `json:"score"`
+	Vetoed      bool            `json:"vetoed"`
+	VetoReason  string          `json:"veto_reason,omitempty"`
+	Status      string          `json:"status"` // pending|accepted|rejected|done
+	Points      int             `json:"points"`
+	Detail      json.RawMessage `json:"detail,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+// CandidateInput is what a CandidateSource returns: the raw resource,
+// before scoring. EpisodeFrom/EpisodeTo may be 0 when unknown; the
+// engine then tries to parse a range out of the title (E05, 第5集,
+// 全12集, ...). Detail is opaque source data (slug, link, size, ...)
+// carried through to OnCandidate.
+type CandidateInput struct {
+	Source      string          `json:"source"`
+	ResourceKey string          `json:"resource_key"`
+	Title       string          `json:"title"`
+	Year        int             `json:"year"`
+	Season      int             `json:"season"`
+	EpisodeFrom int             `json:"episode_from"`
+	EpisodeTo   int             `json:"episode_to"`
+	Points      int             `json:"points"`
+	Detail      json.RawMessage `json:"detail,omitempty"`
+}
+
+// TMDBResult is one TMDB search hit, normalized by the injected
+// Searcher. Season/TotalEpisodes are filled when the searcher knows
+// them (e.g. a details lookup); zero means unknown.
+type TMDBResult struct {
+	ID            int64  `json:"id"`
+	Title         string `json:"title"`
+	Year          int    `json:"year"`
+	MediaType     string `json:"media_type"` // movie|tv
+	TotalEpisodes int    `json:"total_episodes"`
+	Season        int    `json:"season"`
+}
+
+// Searcher is the injected TMDB search (wiring adapts
+// mediaserver.TMDBClient). mediaType is movie|tv, or "" for both.
+type Searcher interface {
+	SearchTMDB(ctx context.Context, query, mediaType string) ([]TMDBResult, error)
+}
+
+// SearcherFunc adapts a plain func to Searcher.
+type SearcherFunc func(ctx context.Context, query, mediaType string) ([]TMDBResult, error)
+
+func (f SearcherFunc) SearchTMDB(ctx context.Context, query, mediaType string) ([]TMDBResult, error) {
+	return f(ctx, query, mediaType)
+}
+
+// CandidateSource searches one or more resource sources (HDHaven,
+// RE0, 聚影, PT, ...) for a subscription's missing episodes. It only
+// searches; unlocking is OnCandidate's job.
+type CandidateSource interface {
+	SearchCandidates(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error)
+}
+
+// CandidateSourceFunc adapts a plain func to CandidateSource.
+type CandidateSourceFunc func(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error)
+
+func (f CandidateSourceFunc) SearchCandidates(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error) {
+	return f(ctx, sub, missing)
+}
+
+// LibraryEpisodesFunc reports which episodes of (tmdbID, season) are
+// already in the library. Wiring adapts the items table. For movies
+// season is 0 and any positive episode number means "present"
+// (conventionally []int{1}).
+type LibraryEpisodesFunc func(ctx context.Context, tmdbID int64, season int) ([]int, error)
+
+// OnCandidateFunc receives the best usable candidate. It is the only
+// execution path (unlock/transfer); nil means record-only. Returning
+// an error leaves the candidate pending and backs the subscription
+// off as a failure. On success the candidate is marked accepted and
+// is not offered again.
+type OnCandidateFunc func(ctx context.Context, sub Subscription, cand Candidate) error
+
+// BriefSender delivers the daily brief text (e.g. via Telegram).
+type BriefSenderFunc func(ctx context.Context, text string) error
+
+// ShareTransferFunc executes one direct-link candidate (source
+// "radar": the share/resource link is already visible, no unlock
+// search needed). panType is the link kind (115/guangya/123 share,
+// or hdhaven/re0/jying resource page). It is only called behind
+// the cloud_write_enabled gate; implementations must still honour
+// the direct points caps for resource pages (confirmed=false
+// semantics) and return ErrCandidateDeferred when execution needs
+// confirmation or is not configured, so the candidate stays
+// pending without counting a subscription failure. Nil means
+// radar candidates are record-only.
+type ShareTransferFunc func(ctx context.Context, title, link, panType, accessCode string) error
+
+// Options bundles the injected dependencies. Every field is optional;
+// a zero Options engine can CRUD and judge missing episodes against
+// an empty library, but cannot search TMDB or resources.
+type Options struct {
+	Searcher        Searcher
+	Source          CandidateSource
+	LibraryEpisodes LibraryEpisodesFunc
+	OnCandidate     OnCandidateFunc
+	BriefSender     BriefSenderFunc
+	// ShareTransfer executes radar direct-link candidates through
+	// the self-wired OnCandidate. Ignored when OnCandidate is
+	// injected explicitly.
+	ShareTransfer ShareTransferFunc
+
+	// SourceWeights overrides/adds per-source score bonuses
+	// (clamped to [-10, 15]). See DefaultSourceWeights.
+	SourceWeights map[string]float64
+	// MinScore is the score a candidate needs before it is offered
+	// to OnCandidate. 0 uses the default (60); negative disables
+	// the threshold. Candidates below it are still recorded.
+	MinScore float64
+	// CheckInterval is the recheck delay after a successful check
+	// that found usable candidates. 0 uses 6h.
+	CheckInterval time.Duration
+	// BatchLimit caps subscriptions processed per RunOnce. 0 uses 100.
+	BatchLimit int
+
+	// Now overrides the clock (tests).
+	Now func() time.Time
+	// Jitter transforms a backoff delay before it is applied
+	// (tests inject identity). Default adds up to +10% random.
+	Jitter func(time.Duration) time.Duration
+	// Location is the timezone for the brief's local date.
+	// Default Asia/Shanghai, falling back to time.Local.
+	Location *time.Location
+}
+
+const (
+	defaultMinScore      = 60.0
+	defaultCheckInterval = 6 * time.Hour
+	defaultBatchLimit    = 100
+
+	// Backoff bounds: first retry after 30m, doubling, capped 24h.
+	backoffBase = 30 * time.Minute
+	backoffMax  = 24 * time.Hour
+)
+
+// Engine is the subscription engine. Safe for concurrent use;
+// RunOnce and SendDailyBrief are additionally mutually exclusive
+// with themselves (a second concurrent RunOnce gets
+// ErrAlreadyRunning instead of double-checking, mirroring the
+// scheduler rule that restarts/redeploys must not duplicate work).
+type Engine struct {
+	pool     *pgxpool.Pool
+	settings *store.Settings
+	opts     Options
+	wiring   *cloudWiring // batch-6 default source/unlock wiring, if used
+
+	runMu   sync.Mutex
+	briefMu sync.Mutex
+}
+
+// Service is an alias matching the other packages' naming.
+type Service = Engine
+
+// New builds an engine over the store pool. settings may be nil only
+// if the daily brief is never used.
+//
+// Batch-6 wiring: when settings is present and the caller did not
+// inject Source/OnCandidate, the engine self-wires the production
+// candidate sources (HDHaven/RE0/聚影 search from settings secrets)
+// and the gated unlock hand-off (cloud_write_enabled + unlock gate,
+// both default off/paused, so parallel running stays record-only).
+// Explicitly injected Source/OnCandidate always win (tests).
+func New(st *store.Store, settings *store.Settings, opts Options) *Engine {
+	e := &Engine{pool: st.Pool(), settings: settings, opts: opts}
+	if settings != nil && (opts.Source == nil || opts.OnCandidate == nil) {
+		e.wiring = newCloudWiring(st.Pool(), settings)
+		e.wiring.shareTransfer = opts.ShareTransfer
+		if e.opts.Source == nil {
+			e.opts.Source = e.wiring
+		}
+		if e.opts.OnCandidate == nil {
+			e.opts.OnCandidate = e.wiring.OnCandidate
+		}
+	}
+	return e
+}
+
+func (e *Engine) now() time.Time {
+	if e.opts.Now != nil {
+		return e.opts.Now()
+	}
+	return time.Now()
+}
+
+func (e *Engine) jitter(d time.Duration) time.Duration {
+	if e.opts.Jitter != nil {
+		if j := e.opts.Jitter(d); j > 0 {
+			return j
+		}
+		return d
+	}
+	// Up to +10%, so many subscriptions failing together (source
+	// down) do not all retry in the same minute.
+	return d + time.Duration(rand.Float64()*float64(d)/10)
+}
+
+func (e *Engine) location() *time.Location {
+	if e.opts.Location != nil {
+		return e.opts.Location
+	}
+	if loc, err := time.LoadLocation("Asia/Shanghai"); err == nil {
+		return loc
+	}
+	return time.Local
+}
+
+func (e *Engine) minScore() float64 {
+	if e.opts.MinScore == 0 {
+		return defaultMinScore
+	}
+	return e.opts.MinScore
+}
+
+func (e *Engine) checkInterval() time.Duration {
+	if e.opts.CheckInterval > 0 {
+		return e.opts.CheckInterval
+	}
+	return defaultCheckInterval
+}
+
+// BackoffDelay is the retry delay for a failure streak (streak >= 1):
+// 30m, 1h, 2h, 4h, 8h, 16h, then capped at 24h. Pure; jitter is
+// applied by the engine on top.
+func BackoffDelay(streak int) time.Duration {
+	if streak < 1 {
+		streak = 1
+	}
+	d := backoffBase
+	for i := 1; i < streak && d < backoffMax; i++ {
+		d *= 2
+	}
+	if d > backoffMax {
+		d = backoffMax
+	}
+	return d
+}
+
+// --- validation / normalization -------------------------------------------
+
+func normalizeSub(s *Subscription) error {
+	s.Title = strings.TrimSpace(s.Title)
+	if s.Title == "" {
+		return fmt.Errorf("%w: title is required", ErrInvalid)
+	}
+	if s.MediaType == "" {
+		if s.Season > 0 || s.TotalEpisodes > 1 {
+			s.MediaType = MediaTV
+		} else {
+			s.MediaType = MediaMovie
+		}
+	}
+	if s.MediaType != MediaMovie && s.MediaType != MediaTV {
+		return fmt.Errorf("%w: media_type must be movie|tv", ErrInvalid)
+	}
+	if s.Status == "" {
+		s.Status = StatusFollowing
+	}
+	switch s.Status {
+	case StatusFollowing, StatusDone, StatusPaused:
+	default:
+		return fmt.Errorf("%w: status must be following|done|paused", ErrInvalid)
+	}
+	if s.MediaType == MediaTV && s.Season <= 0 {
+		s.Season = 1
+	}
+	if s.MediaType == MediaMovie {
+		s.Season = 0
+		if s.TotalEpisodes <= 0 {
+			s.TotalEpisodes = 1
+		}
+	}
+	if s.Year < 0 || s.TotalEpisodes < 0 || s.TmdbID < 0 {
+		return fmt.Errorf("%w: negative year/total_episodes/tmdb_id", ErrInvalid)
+	}
+	return nil
+}
+
+// --- CRUD -------------------------------------------------------------------
+
+const subCols = `id, title, tmdb_id, media_type, year, season, total_episodes,
+	status, last_checked_at, next_check_at, fail_streak, created_at, updated_at`
+
+func scanSub(row pgx.Row) (Subscription, error) {
+	var s Subscription
+	err := row.Scan(&s.ID, &s.Title, &s.TmdbID, &s.MediaType, &s.Year,
+		&s.Season, &s.TotalEpisodes, &s.Status, &s.LastCheckedAt,
+		&s.NextCheckAt, &s.FailStreak, &s.CreatedAt, &s.UpdatedAt)
+	return s, err
+}
+
+// Create inserts a subscription directly. A following subscription is
+// due immediately (next_check_at = now) unless the caller set one.
+func (e *Engine) Create(ctx context.Context, s Subscription) (Subscription, error) {
+	if err := normalizeSub(&s); err != nil {
+		return Subscription{}, err
+	}
+	var next any
+	if s.NextCheckAt != nil {
+		next = *s.NextCheckAt
+	} else if s.Status == StatusFollowing {
+		next = e.now()
+	}
+	return scanSub(e.pool.QueryRow(ctx, `
+INSERT INTO subscriptions(title, tmdb_id, media_type, year, season,
+	total_episodes, status, next_check_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+RETURNING `+subCols,
+		s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
+		s.TotalEpisodes, s.Status, next))
+}
+
+// CreateFromTMDB builds a subscription from a TMDB search hit the
+// user picked. Season defaults to 1 for TV when the hit carries none.
+func (e *Engine) CreateFromTMDB(ctx context.Context, r TMDBResult) (Subscription, error) {
+	return e.Create(ctx, Subscription{
+		Title: r.Title, TmdbID: r.ID, MediaType: r.MediaType,
+		Year: r.Year, Season: r.Season, TotalEpisodes: r.TotalEpisodes,
+		Status: StatusFollowing,
+	})
+}
+
+// SearchTMDB passes through to the injected searcher (选片).
+func (e *Engine) SearchTMDB(ctx context.Context, query, mediaType string) ([]TMDBResult, error) {
+	if e.opts.Searcher == nil {
+		return nil, ErrNoSearcher
+	}
+	out, err := e.opts.Searcher.SearchTMDB(ctx, query, mediaType)
+	if out == nil {
+		out = []TMDBResult{}
+	}
+	return out, err
+}
+
+// Get returns one subscription or ErrNotFound.
+func (e *Engine) Get(ctx context.Context, id int64) (Subscription, error) {
+	s, err := scanSub(e.pool.QueryRow(ctx,
+		`SELECT `+subCols+` FROM subscriptions WHERE id=$1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Subscription{}, ErrNotFound
+	}
+	return s, err
+}
+
+// List returns subscriptions, optionally filtered by status ("" =
+// all), newest first.
+func (e *Engine) List(ctx context.Context, status string) ([]Subscription, error) {
+	rows, err := e.pool.Query(ctx, `
+SELECT `+subCols+` FROM subscriptions
+WHERE ($1='' OR status=$1) ORDER BY created_at DESC, id DESC`, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Subscription{}
+	for rows.Next() {
+		s, err := scanSub(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// Update rewrites the editable fields of a subscription. Check
+// bookkeeping (last/next/fail_streak) is engine-owned and untouched,
+// except that resuming a paused/done subscription to following makes
+// it due immediately when no next check is scheduled.
+func (e *Engine) Update(ctx context.Context, s Subscription) (Subscription, error) {
+	if s.ID <= 0 {
+		return Subscription{}, fmt.Errorf("%w: id is required", ErrInvalid)
+	}
+	if err := normalizeSub(&s); err != nil {
+		return Subscription{}, err
+	}
+	out, err := scanSub(e.pool.QueryRow(ctx, `
+UPDATE subscriptions SET title=$2, tmdb_id=$3, media_type=$4, year=$5,
+	season=$6, total_episodes=$7, status=$8,
+	next_check_at=CASE WHEN $8='following' AND next_check_at IS NULL
+		THEN $9 ELSE next_check_at END,
+	updated_at=now()
+WHERE id=$1 RETURNING `+subCols,
+		s.ID, s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
+		s.TotalEpisodes, s.Status, e.now()))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Subscription{}, ErrNotFound
+	}
+	return out, err
+}
+
+// SetStatus pauses/resumes/completes a subscription. Resuming to
+// following clears the failure streak and makes it due now.
+func (e *Engine) SetStatus(ctx context.Context, id int64, status string) (Subscription, error) {
+	switch status {
+	case StatusFollowing, StatusDone, StatusPaused:
+	default:
+		return Subscription{}, fmt.Errorf("%w: status must be following|done|paused", ErrInvalid)
+	}
+	out, err := scanSub(e.pool.QueryRow(ctx, `
+UPDATE subscriptions SET status=$2,
+	fail_streak=CASE WHEN $2='following' THEN 0 ELSE fail_streak END,
+	next_check_at=CASE WHEN $2='following' THEN $3
+		WHEN $2='done' THEN NULL ELSE next_check_at END,
+	updated_at=now()
+WHERE id=$1 RETURNING `+subCols, id, status, e.now()))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Subscription{}, ErrNotFound
+	}
+	return out, err
+}
+
+// Delete removes a subscription and (via FK cascade) its candidates.
+func (e *Engine) Delete(ctx context.Context, id int64) error {
+	tag, err := e.pool.Exec(ctx, `DELETE FROM subscriptions WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- candidates -------------------------------------------------------------
+
+const candCols = `id, sub_id, source, resource_key, title, year, season,
+	episode_from, episode_to, score, vetoed, veto_reason, status, points,
+	detail, created_at, updated_at`
+
+func scanCand(row pgx.Row) (Candidate, error) {
+	var c Candidate
+	var detail []byte
+	err := row.Scan(&c.ID, &c.SubID, &c.Source, &c.ResourceKey, &c.Title,
+		&c.Year, &c.Season, &c.EpisodeFrom, &c.EpisodeTo, &c.Score,
+		&c.Vetoed, &c.VetoReason, &c.Status, &c.Points, &detail,
+		&c.CreatedAt, &c.UpdatedAt)
+	if len(detail) > 0 {
+		c.Detail = json.RawMessage(detail)
+	}
+	return c, err
+}
+
+// ListCandidates returns a subscription's candidates best-first.
+// Vetoed candidates sort last and are omitted unless includeVetoed.
+func (e *Engine) ListCandidates(ctx context.Context, subID int64, includeVetoed bool) ([]Candidate, error) {
+	rows, err := e.pool.Query(ctx, `
+SELECT `+candCols+` FROM sub_candidates
+WHERE sub_id=$1 AND ($2 OR NOT vetoed)
+ORDER BY vetoed ASC, score DESC, points ASC, id ASC`, subID, includeVetoed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Candidate{}
+	for rows.Next() {
+		c, err := scanCand(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// SetCandidateStatus moves a candidate between
+// pending|accepted|rejected|done (e.g. wiring marks done after
+// archive, or the user rejects a wrong resource so it is never
+// offered again).
+func (e *Engine) SetCandidateStatus(ctx context.Context, id int64, status string) (Candidate, error) {
+	switch status {
+	case CandidatePending, CandidateAccepted, CandidateRejected, CandidateDone:
+	default:
+		return Candidate{}, fmt.Errorf("%w: candidate status must be pending|accepted|rejected|done", ErrInvalid)
+	}
+	c, err := scanCand(e.pool.QueryRow(ctx, `
+UPDATE sub_candidates SET status=$2, updated_at=now()
+WHERE id=$1 RETURNING `+candCols, id, status))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Candidate{}, ErrNotFound
+	}
+	return c, err
+}
+
+// UpsertCandidates scores inputs against the subscription's missing
+// episodes and persists them, deduplicated on
+// (sub_id, source, resource_key): re-finding a resource refreshes its
+// score/veto/points/detail but preserves its status, so a rejected or
+// already-accepted resource is never resurrected to pending. Inputs
+// without source/resource_key are skipped. Returns the persisted
+// rows in input order.
+func (e *Engine) UpsertCandidates(ctx context.Context, sub Subscription, missing []int, inputs []CandidateInput) ([]Candidate, error) {
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	out := []Candidate{}
+	seen := map[string]int{} // source\x00key -> index in out
+	for _, in := range inputs {
+		in.Source = strings.TrimSpace(in.Source)
+		in.ResourceKey = strings.TrimSpace(in.ResourceKey)
+		if in.Source == "" || in.ResourceKey == "" {
+			continue
+		}
+		in = fillFromTitle(in)
+		score, vetoed, reason := e.Score(sub, in, missing)
+		detail := in.Detail
+		if len(detail) == 0 {
+			detail = json.RawMessage(`{}`)
+		}
+		c, err := scanCand(tx.QueryRow(ctx, `
+INSERT INTO sub_candidates(sub_id, source, resource_key, title, year,
+	season, episode_from, episode_to, score, vetoed, veto_reason,
+	status, points, detail)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending',$12,$13::jsonb)
+ON CONFLICT(sub_id, source, resource_key) DO UPDATE SET
+	title=EXCLUDED.title, year=EXCLUDED.year, season=EXCLUDED.season,
+	episode_from=EXCLUDED.episode_from, episode_to=EXCLUDED.episode_to,
+	score=EXCLUDED.score, vetoed=EXCLUDED.vetoed,
+	veto_reason=EXCLUDED.veto_reason, points=EXCLUDED.points,
+	detail=EXCLUDED.detail, updated_at=now()
+WHERE (sub_candidates.title, sub_candidates.year,
+	sub_candidates.season, sub_candidates.episode_from,
+	sub_candidates.episode_to, sub_candidates.score,
+	sub_candidates.vetoed, sub_candidates.veto_reason,
+	sub_candidates.points, sub_candidates.detail)
+	IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.year,
+	EXCLUDED.season, EXCLUDED.episode_from, EXCLUDED.episode_to,
+	EXCLUDED.score, EXCLUDED.vetoed, EXCLUDED.veto_reason,
+	EXCLUDED.points, EXCLUDED.detail)
+RETURNING `+candCols,
+			sub.ID, in.Source, in.ResourceKey, in.Title, in.Year, in.Season,
+			in.EpisodeFrom, in.EpisodeTo, score, vetoed, reason,
+			in.Points, string(detail)))
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Unchanged candidate: no write happened (updated_at
+			// preserved); read the existing row back.
+			c, err = scanCand(tx.QueryRow(ctx, `
+SELECT `+candCols+` FROM sub_candidates
+WHERE sub_id=$1 AND source=$2 AND resource_key=$3`,
+				sub.ID, in.Source, in.ResourceKey))
+		}
+		if err != nil {
+			return nil, err
+		}
+		key := in.Source + "\x00" + in.ResourceKey
+		if i, dup := seen[key]; dup {
+			out[i] = c
+		} else {
+			seen[key] = len(out)
+			out = append(out, c)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// --- missing episodes -------------------------------------------------------
+
+// MissingEpisodes is the pure judgement: which of 1..total are not in
+// have. Movies need episode 1 (any positive counts as present). A TV
+// subscription with unknown total (still airing, total not yet known)
+// returns nil — unknown is not "complete" and not "all missing".
+func MissingEpisodes(sub Subscription, have []int) []int {
+	present := map[int]bool{}
+	for _, ep := range have {
+		if ep > 0 {
+			present[ep] = true
+		}
+	}
+	if sub.MediaType == MediaMovie {
+		if len(present) > 0 {
+			return []int{}
+		}
+		return []int{1}
+	}
+	if sub.TotalEpisodes <= 0 {
+		return nil
+	}
+	missing := []int{}
+	for ep := 1; ep <= sub.TotalEpisodes; ep++ {
+		if !present[ep] {
+			missing = append(missing, ep)
+		}
+	}
+	return missing
+}
+
+// complete reports whether missing judgement proves the subscription
+// is finished (unknown TV total never does).
+func complete(sub Subscription, missing []int) bool {
+	if sub.MediaType == MediaTV && sub.TotalEpisodes <= 0 {
+		return false
+	}
+	return len(missing) == 0
+}
+
+// Missing asks the injected library lookup what is already入库 and
+// returns the missing episodes. Without a lookup the library counts
+// as empty.
+func (e *Engine) Missing(ctx context.Context, sub Subscription) ([]int, error) {
+	var have []int
+	if e.opts.LibraryEpisodes != nil {
+		var err error
+		have, err = e.opts.LibraryEpisodes(ctx, sub.TmdbID, sub.Season)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return MissingEpisodes(sub, have), nil
+}
+
+// --- run --------------------------------------------------------------------
+
+// RunResult summarizes one RunOnce pass. Errors holds per-subscription
+// failures (isolated: one bad subscription never stops the rest).
+type RunResult struct {
+	Checked    int              `json:"checked"`
+	Done       int              `json:"done"`
+	Waiting    int              `json:"waiting"`    // no usable candidate yet （等待资源）
+	Candidates int              `json:"candidates"` // candidate rows persisted this run
+	Offered    int              `json:"offered"`    // handed to OnCandidate
+	Deferred   int              `json:"deferred"`   // best candidate gated off (record-only)
+	Failed     int              `json:"failed"`
+	Errors     map[int64]string `json:"errors,omitempty"`
+}
+
+// RunOnce checks every due following subscription once: judge missing
+// episodes (complete -> done), otherwise search candidates via the
+// injected source, score/persist them (vetoed included), and offer
+// the best usable one to OnCandidate if configured. Failures back
+// off exponentially; "no resource yet" backs off too but does not
+// count as a failure and never marks the subscription done.
+func (e *Engine) RunOnce(ctx context.Context) (RunResult, error) {
+	if !e.runMu.TryLock() {
+		return RunResult{}, ErrAlreadyRunning
+	}
+	defer e.runMu.Unlock()
+	// Let the wiring reset its per-run unlock budget counter.
+	if e.wiring != nil {
+		e.wiring.beginRun()
+	}
+
+	limit := e.opts.BatchLimit
+	if limit <= 0 {
+		limit = defaultBatchLimit
+	}
+	rows, err := e.pool.Query(ctx, `
+SELECT `+subCols+` FROM subscriptions
+WHERE status='following' AND (next_check_at IS NULL OR next_check_at <= $1)
+ORDER BY next_check_at ASC NULLS FIRST, id ASC LIMIT $2`, e.now(), limit)
+	if err != nil {
+		return RunResult{}, err
+	}
+	var due []Subscription
+	for rows.Next() {
+		s, err := scanSub(rows)
+		if err != nil {
+			rows.Close()
+			return RunResult{}, err
+		}
+		due = append(due, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return RunResult{}, err
+	}
+
+	res := RunResult{Errors: map[int64]string{}}
+	for _, sub := range due {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		res.Checked++
+		outcome, nCand, err := e.checkOne(ctx, sub)
+		res.Candidates += nCand
+		if err != nil {
+			res.Failed++
+			res.Errors[sub.ID] = err.Error()
+			continue
+		}
+		switch outcome {
+		case outcomeDone:
+			res.Done++
+		case outcomeWaiting:
+			res.Waiting++
+		case outcomeOffered:
+			res.Offered++
+		case outcomeDeferred:
+			res.Deferred++
+		}
+	}
+	if len(res.Errors) == 0 {
+		res.Errors = nil
+	}
+	return res, nil
+}
+
+// CheckOne forces a check of one subscription regardless of its
+// schedule (admin "立即检查"): it bypasses next_check_at / the
+// fail-streak backoff entirely, but nothing else — the same
+// candidate sources (HDHaven/RE0/聚影， restricted sources skipped
+// by their search cooldown), the same unlock gate
+// (auto_unlock + daily/per-run budgets, direct points caps with
+// paid-above-cap needing confirmation) and the same
+// cloud_write_enabled write gate apply. It takes the same run
+// mutex as RunOnce (a concurrent scheduled round yields
+// ErrAlreadyRunning instead of a double offer) and resets the
+// per-run unlock budget, so a manual round gets its own
+// unlock_max_per_run allowance instead of inheriting whatever a
+// previous scheduled round consumed. Paused/done subscriptions
+// are refused.
+func (e *Engine) CheckOne(ctx context.Context, id int64) (Subscription, error) {
+	sub, err := e.Get(ctx, id)
+	if err != nil {
+		return Subscription{}, err
+	}
+	if sub.Status != StatusFollowing {
+		return sub, fmt.Errorf("%w: subscription is %s", ErrInvalid, sub.Status)
+	}
+	if !e.runMu.TryLock() {
+		return sub, ErrAlreadyRunning
+	}
+	defer e.runMu.Unlock()
+	if e.wiring != nil {
+		e.wiring.beginRun()
+	}
+	if _, _, err := e.checkOne(ctx, sub); err != nil {
+		return sub, err
+	}
+	return e.Get(ctx, id)
+}
+
+// WakeSub clears a following subscription's search backoff
+// (fail_streak=0, due now). The radar calls it when a usable
+// candidate lands out-of-band, so the next subs round offers it
+// promptly instead of after the 等待资源 wait delay (Tesee parity:
+// a radar hit cleared search_backoff_streak/next_search_at).
+func (e *Engine) WakeSub(ctx context.Context, id int64) error {
+	_, err := e.pool.Exec(ctx, `
+UPDATE subscriptions SET fail_streak=0, next_check_at=$2, updated_at=now()
+WHERE id=$1 AND status='following'`, id, e.now())
+	return err
+}
+
+type outcome int
+
+const (
+	outcomeChecked outcome = iota // usable candidates recorded, none offered
+	outcomeDone
+	outcomeWaiting
+	outcomeOffered
+	outcomeDeferred // best candidate exists but execution is gated off
+)
+
+// checkOne runs the per-subscription pipeline and advances its state.
+// On error the failure backoff has already been recorded (best
+// effort) and the error is returned for the caller's summary.
+func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, error) {
+	now := e.now()
+	missing, err := e.Missing(ctx, sub)
+	if err != nil {
+		e.recordFailure(ctx, sub, now)
+		return outcomeChecked, 0, fmt.Errorf("library episodes: %w", err)
+	}
+	if complete(sub, missing) {
+		err := e.advance(ctx, sub.ID, now, nil, 0, StatusDone)
+		return outcomeDone, 0, err
+	}
+	var cands []Candidate
+	if e.opts.Source != nil {
+		inputs, err := e.opts.Source.SearchCandidates(ctx, sub, missing)
+		if err != nil {
+			e.recordFailure(ctx, sub, now)
+			return outcomeChecked, 0, fmt.Errorf("candidate search: %w", err)
+		}
+		cands, err = e.UpsertCandidates(ctx, sub, missing, inputs)
+		if err != nil {
+			e.recordFailure(ctx, sub, now)
+			return outcomeChecked, 0, fmt.Errorf("persist candidates: %w", err)
+		}
+	}
+
+	usable := 0
+	for _, c := range cands {
+		if !c.Vetoed {
+			usable++
+		}
+	}
+	// The offer pool is the DB, not just this round's search:
+	// candidates can land out-of-band (radar) while every search
+	// source returns nothing usable, and they must still be
+	// offered instead of the subscription waiting forever.
+	best, offerable, err := e.bestOfferable(ctx, sub, missing)
+	if err != nil {
+		return outcomeChecked, len(cands), err
+	}
+	if usable == 0 && !offerable {
+		// 等待资源： the check itself succeeded, so the failure
+		// streak clears; the wait still backs off (see
+		// recordWaiting) and the subscription stays following.
+		return outcomeWaiting, len(cands), e.recordWaiting(ctx, sub, now)
+	}
+
+	// Successful check: clear streak, schedule the normal recheck.
+	next := now.Add(e.checkInterval())
+	if err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing); err != nil {
+		return outcomeChecked, len(cands), err
+	}
+
+	if !offerable || e.opts.OnCandidate == nil {
+		return outcomeChecked, len(cands), nil
+	}
+	if err := e.opts.OnCandidate(ctx, sub, best); err != nil {
+		if errors.Is(err, ErrCandidateDeferred) {
+			// Execution gated off (parallel running / gate paused):
+			// candidate stays pending for a later run, no failure
+			// backoff — the normal recheck schedule already stands.
+			return outcomeDeferred, len(cands), nil
+		}
+		// Hand-off failed (e.g. unlock refused): candidate stays
+		// pending, subscription backs off as a failure so the
+		// retry is not immediate.
+		e.recordFailure(ctx, sub, now)
+		return outcomeChecked, len(cands), fmt.Errorf("on candidate: %w", err)
+	}
+	if _, err := e.SetCandidateStatus(ctx, best.ID, CandidateAccepted); err != nil {
+		return outcomeChecked, len(cands), err
+	}
+	return outcomeOffered, len(cands), nil
+}
+
+// bestOfferable picks the highest-scored pending, non-vetoed
+// candidate at/above MinScore that covers at least one missing
+// episode not already covered by an accepted/done candidate (so a
+// partial pack already handed off does not trigger a second unlock
+// for the same episodes, while the still-missing tail can).
+func (e *Engine) bestOfferable(ctx context.Context, sub Subscription, missing []int) (Candidate, bool, error) {
+	all, err := e.ListCandidates(ctx, sub.ID, false)
+	if err != nil {
+		return Candidate{}, false, err
+	}
+	uncovered := map[int]bool{}
+	for _, ep := range missing {
+		uncovered[ep] = true
+	}
+	for _, c := range all {
+		if c.Status == CandidateAccepted || c.Status == CandidateDone {
+			if sub.MediaType == MediaMovie {
+				return Candidate{}, false, nil // film already handed off
+			}
+			for ep := c.EpisodeFrom; ep >= 1 && ep <= c.EpisodeTo; ep++ {
+				delete(uncovered, ep)
+			}
+		}
+	}
+	for _, c := range all { // already score-desc, points-asc
+		if c.Status != CandidatePending || c.Score < e.minScore() {
+			continue
+		}
+		if sub.MediaType == MediaMovie || len(missing) == 0 {
+			return c, true, nil // movie, or unknown total: best wins
+		}
+		if c.EpisodeFrom <= 0 {
+			return c, true, nil // unknown range: assume it may cover
+		}
+		for ep := c.EpisodeFrom; ep <= c.EpisodeTo; ep++ {
+			if uncovered[ep] {
+				return c, true, nil
+			}
+		}
+	}
+	return Candidate{}, false, nil
+}
+
+// advance writes check bookkeeping. next=nil clears the schedule.
+func (e *Engine) advance(ctx context.Context, id int64, checkedAt time.Time, next *time.Time, failStreak int, status string) error {
+	var nextArg any
+	if next != nil {
+		nextArg = *next
+	}
+	_, err := e.pool.Exec(ctx, `
+UPDATE subscriptions SET last_checked_at=$2, next_check_at=$3,
+	fail_streak=$4, status=$5, updated_at=now() WHERE id=$1`,
+		id, checkedAt, nextArg, failStreak, status)
+	return err
+}
+
+// recordFailure bumps the streak and schedules the exponential retry.
+func (e *Engine) recordFailure(ctx context.Context, sub Subscription, now time.Time) {
+	streak := sub.FailStreak + 1
+	next := now.Add(e.jitter(BackoffDelay(streak)))
+	// Best effort: the original error is what the caller reports.
+	_ = e.advance(ctx, sub.ID, now, &next, streak, StatusFollowing)
+}
+
+// recordWaiting schedules the 等待资源 retry. Waiting is not a
+// failure: fail_streak clears (the check succeeded) and the status
+// stays following. The delay escalates 30m -> 1h -> ... -> 24h across
+// consecutive waits, derived from the previous scheduled interval
+// (there is no wait-streak column), so an unreleased film is not
+// searched every half hour forever.
+func (e *Engine) recordWaiting(ctx context.Context, sub Subscription, now time.Time) error {
+	delay := backoffBase
+	if sub.FailStreak == 0 && sub.LastCheckedAt != nil && sub.NextCheckAt != nil {
+		if prev := sub.NextCheckAt.Sub(*sub.LastCheckedAt); prev >= backoffBase {
+			delay = prev * 2
+			if delay > backoffMax {
+				delay = backoffMax
+			}
+		}
+	}
+	next := now.Add(e.jitter(delay))
+	return e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
+}
+
+// --- daily brief --------------------------------------------------------------
+
+// BuildBrief renders the daily summary text: following count, missing
+// episodes per subscription, and candidates first seen in the last
+// 24h. It does not send or mark anything.
+func (e *Engine) BuildBrief(ctx context.Context) (string, error) {
+	now := e.now()
+	subs, err := e.List(ctx, StatusFollowing)
+	if err != nil {
+		return "", err
+	}
+	// New (pending, non-vetoed) candidates per subscription, 24h.
+	type fresh struct {
+		count int
+		best  Candidate
+	}
+	freshBySub := map[int64]*fresh{}
+	rows, err := e.pool.Query(ctx, `
+SELECT `+candCols+` FROM sub_candidates
+WHERE status='pending' AND NOT vetoed AND created_at >= $1
+ORDER BY score DESC, points ASC`, now.Add(-24*time.Hour))
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		c, err := scanCand(rows)
+		if err != nil {
+			rows.Close()
+			return "", err
+		}
+		f := freshBySub[c.SubID]
+		if f == nil {
+			f = &fresh{best: c}
+			freshBySub[c.SubID] = f
+		}
+		f.count++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "📺 订阅简报 %s\n", now.In(e.location()).Format("2006-01-02"))
+	if len(subs) == 0 {
+		b.WriteString("暂无跟进中的订阅。")
+		return b.String(), nil
+	}
+	totalMissing, totalFresh := 0, 0
+	lines := make([]string, 0, len(subs))
+	// Oldest first reads better in a brief than List's newest-first.
+	sort.Slice(subs, func(i, j int) bool { return subs[i].ID < subs[j].ID })
+	for _, sub := range subs {
+		var sb strings.Builder
+		sb.WriteString("• 《" + sub.Title + "》")
+		if sub.MediaType == MediaTV {
+			fmt.Fprintf(&sb, " S%02d", sub.Season)
+		}
+		missing, err := e.Missing(ctx, sub)
+		switch {
+		case err != nil:
+			sb.WriteString(" 缺集未知")
+		case sub.MediaType == MediaMovie:
+			if len(missing) == 0 {
+				sb.WriteString(" 已入库")
+			} else {
+				sb.WriteString(" 等待资源")
+				totalMissing++
+			}
+		case sub.TotalEpisodes <= 0:
+			sb.WriteString(" 跟更中（总集数未知）")
+		case len(missing) == 0:
+			sb.WriteString(" 已齐")
+		default:
+			totalMissing += len(missing)
+			fmt.Fprintf(&sb, " 缺 %d 集（%s）", len(missing), episodeList(missing))
+		}
+		if f := freshBySub[sub.ID]; f != nil {
+			totalFresh += f.count
+			fmt.Fprintf(&sb, " · 新候选 %d 个（最佳 %.0f 分，%s，%d 积分）",
+				f.count, f.best.Score, f.best.Source, f.best.Points)
+		}
+		lines = append(lines, sb.String())
+	}
+	fmt.Fprintf(&b, "跟进中 %d 部，缺集共 %d，新候选 %d 个\n",
+		len(subs), totalMissing, totalFresh)
+	b.WriteString(strings.Join(lines, "\n"))
+	return b.String(), nil
+}
+
+func episodeList(missing []int) string {
+	if len(missing) <= 8 {
+		parts := make([]string, len(missing))
+		for i, ep := range missing {
+			parts[i] = fmt.Sprintf("E%d", ep)
+		}
+		return strings.Join(parts, "、")
+	}
+	return fmt.Sprintf("E%d–E%d 等", missing[0], missing[len(missing)-1])
+}
+
+// SendDailyBrief sends today's brief at most once: the
+// subs_brief_sent_date setting is marked only after the sender
+// succeeds, so a failed send retries on the next call and a restart
+// never resends a delivered brief. force=true resends regardless.
+// Returns (sent, text, err); when already sent today it returns
+// (false, "", nil) without building or sending.
+func (e *Engine) SendDailyBrief(ctx context.Context, force bool) (bool, string, error) {
+	if e.settings == nil {
+		return false, "", errors.New("subs: settings not configured")
+	}
+	e.briefMu.Lock()
+	defer e.briefMu.Unlock()
+
+	today := e.now().In(e.location()).Format("2006-01-02")
+	if !force {
+		sent, err := e.settings.Get(ctx, SettingBriefSentDate, "")
+		if err != nil {
+			return false, "", err
+		}
+		if sent == today {
+			return false, "", nil
+		}
+	}
+	if e.opts.BriefSender == nil {
+		return false, "", ErrNoBriefSender
+	}
+	text, err := e.BuildBrief(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	if err := e.opts.BriefSender(ctx, text); err != nil {
+		return false, text, err // not marked: retry next call
+	}
+	if err := e.settings.Set(ctx, SettingBriefSentDate, today); err != nil {
+		// Delivered but unmarked: a later call may resend. Report
+		// both facts rather than pretending it did not send.
+		return true, text, fmt.Errorf("mark brief sent: %w", err)
+	}
+	return true, text, nil
+}

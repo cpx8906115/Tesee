@@ -1,0 +1,661 @@
+package tgbot
+
+// Batch-6 wiring: TG link handling against the unlock engine and
+// the cloud-drive transfer clients.
+//
+//   - HDHaven / RE0 resource links resolve to a candidate, then go
+//     through unlock.Service (gate + direct points cap + PG ledger
+//     anti-double-spend). Price above the direct cap stashes a
+//     pending confirmation (settings tg_pending_unlock, 10-minute
+//     expiry) and asks the admin to reply 确认/取消 — the Tesee
+//     flow. 聚影 links have no detail endpoint in the client yet,
+//     so they get an honest unsupported reply (聚影 unlocks flow
+//     through subscription search instead).
+//   - 115 / 光鸭 / 123 share links transfer into the configured
+//     target dir (p115_target_dir=sylink, guangya_target_dir=
+//     来自：分享， p123_target_dir=MyHaven defaults, as in Tesee),
+//     and an unlocked share link is transferred the same way.
+//   - Every write path requires cloud_write_enabled=1 in addition
+//     to tg_poll_enabled (polling default off, 409 protection):
+//     during parallel running the bot, even if polled, only
+//     identifies links and explains the gate — Tesee executes.
+//
+// The same chain backs the admin manual-transfer endpoint
+// (LinkService.Handle, P2): identical gate/cap/ledger/transfer
+// code, structured LinkResult instead of a chat reply, and the
+// points confirmation is an explicit confirmed=true retry of the
+// same link rather than the TG pending stash (the two channels
+// never consume each other's confirmation; the unlock ledger is
+// the anti-double-spend anchor either way).
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"tesea/internal/drives"
+	"tesea/internal/store"
+	"tesea/internal/subs"
+	"tesea/internal/unlock"
+)
+
+// KeyPendingUnlock holds the pending-confirmation JSON.
+const KeyPendingUnlock = "tg_pending_unlock"
+
+const pendingTTL = 10 * time.Minute
+
+// LinkResult statuses (manual-transfer API contract; TG renders
+// Message only).
+const (
+	StatusTransferred    = "transferred"     // share link transferred
+	StatusUnlocked       = "unlocked"        // resource unlocked (transfer may follow)
+	StatusNeedsConfirm   = "needs_confirm"   // price above direct cap, nothing spent
+	StatusGateClosed     = "gate_closed"     // cloud_write_enabled=0
+	StatusGatePaused     = "gate_paused"     // unlock gate config/budget closed
+	StatusPending        = "pending"         // ledger pending, upstream not re-called
+	StatusNotConfigured  = "not_configured"  // site login state missing
+	StatusUnsupported    = "unsupported"     // e.g. 聚影 direct link
+	StatusInvalidLink    = "invalid_link"    // proven dead link
+	StatusParseFailed    = "parse_failed"    // resolve failed, not proven dead
+	StatusUnlockFailed   = "unlock_failed"   // upstream unlock error
+	StatusTransferFailed = "transfer_failed" // share transfer did not complete
+)
+
+// LinkResult is the structured outcome of handling one link.
+// Message is the human text (identical to the TG reply, modulo
+// the confirm wording); the other fields let the Web UI render
+// confirm dialogs and result detail without parsing prose.
+type LinkResult struct {
+	OK             bool     `json:"ok"`
+	Status         string   `json:"status"`
+	Kind           string   `json:"kind"`
+	Title          string   `json:"title,omitempty"`
+	Message        string   `json:"message"`
+	Points         int      `json:"points,omitempty"`      // price awaiting confirmation
+	Cap            int      `json:"cap,omitempty"`         // direct points cap
+	PointsCost     int      `json:"points_cost,omitempty"` // actually spent
+	Reused         bool     `json:"reused,omitempty"`      // ledger reuse, no spend
+	AlreadyOwned   bool     `json:"already_owned,omitempty"`
+	Link           string   `json:"link,omitempty"` // unlocked share link
+	Pan            string   `json:"pan,omitempty"`
+	TargetDir      string   `json:"target_dir,omitempty"`
+	LandedNames    []string `json:"landed_names,omitempty"`
+	TransferStatus string   `json:"transfer_status,omitempty"` // ok / failed / ""
+}
+
+// LinkService exposes the TG link chain to non-TG callers (the
+// admin manual-transfer endpoint). Construct via Bot.LinkService
+// so both channels share one wiring instance.
+type LinkService struct{ w *linkWiring }
+
+// Handle processes one link exactly as the TG bot would, except
+// the points confirmation: confirmed=false never spends above
+// the direct cap (StatusNeedsConfirm, no pending stash);
+// confirmed=true is the admin's explicit confirmation and may
+// spend the full price. The unlock ledger prevents any double
+// spend across channels/retries.
+func (s *LinkService) Handle(ctx context.Context, link Link, confirmed bool) (LinkResult, error) {
+	if s == nil || s.w == nil {
+		return LinkResult{Status: StatusNotConfigured, Kind: link.Kind,
+			Message: "转存链未配置"}, nil
+	}
+	return s.w.handleLink(ctx, link, handleOptions{
+		confirmed: confirmed, stashPending: false, recordSource: "manual",
+	})
+}
+
+type handleOptions struct {
+	confirmed    bool
+	stashPending bool   // TG: stash candidate for 确认/取消 reply
+	recordSource string // transfer_records.source: "tg" / "manual"
+}
+
+func isConfirmText(text string) bool {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "确认", "取消", "confirm", "cancel", "yes", "no":
+		return true
+	}
+	return false
+}
+
+func isCancelText(text string) bool {
+	switch strings.ToLower(strings.TrimSpace(text)) {
+	case "取消", "cancel", "no":
+		return true
+	}
+	return false
+}
+
+type linkWiring struct {
+	store    *store.Store
+	settings *store.Settings
+	log      *slog.Logger
+	now      func() time.Time
+	// Test overrides.
+	clientsOverride *subs.UnlockClients
+	transferFunc    func(ctx context.Context, pan, link string) (drives.TransferResult, error)
+}
+
+func newLinkWiring(st *store.Store, settings *store.Settings) *linkWiring {
+	return &linkWiring{store: st, settings: settings, log: slog.Default(), now: time.Now}
+}
+
+func (w *linkWiring) clients(ctx context.Context) *subs.UnlockClients {
+	if w.clientsOverride != nil {
+		return w.clientsOverride
+	}
+	return subs.NewUnlockClients(ctx, w.settings)
+}
+
+func (w *linkWiring) writeGateReply(kind string) string {
+	return fmt.Sprintf("已识别链接（%s），但云盘写路径未开启（cloud_write_enabled=0，并行期由 Tesee 执行），未做任何处理。", kind)
+}
+
+func (w *linkWiring) gateClosed(kind string) LinkResult {
+	return LinkResult{Status: StatusGateClosed, Kind: kind,
+		Message: w.writeGateReply(kind)}
+}
+
+// HandleLink is the default TG LinkHandler.
+func (w *linkWiring) HandleLink(ctx context.Context, link Link) (string, error) {
+	res, err := w.handleLink(ctx, link, handleOptions{
+		stashPending: true, recordSource: "tg",
+	})
+	return res.Message, err
+}
+
+func (w *linkWiring) handleLink(ctx context.Context, link Link, opts handleOptions) (LinkResult, error) {
+	switch link.Kind {
+	case KindHDHaven, KindRE0:
+		return w.handleResourceLink(ctx, link, opts)
+	case KindJying:
+		return LinkResult{Status: StatusUnsupported, Kind: link.Kind,
+			Message: "已识别聚影链接，但聚影暂不支持发链接直接解锁（无详情接口）；聚影资源经订阅搜索解锁。"}, nil
+	case Kind115, KindGuangya, Kind123:
+		if !subs.WriteEnabled(ctx, w.settings) {
+			return w.gateClosed(link.Kind), nil
+		}
+		share := link.URL
+		if link.Code != "" {
+			share = unlock.FoldAccessCode(share, link.Code, link.Kind)
+		}
+		return w.transfer(ctx, link.Kind, share, "", opts.recordSource)
+	default:
+		return LinkResult{Status: StatusUnsupported, Kind: link.Kind,
+			Message: "无法识别的链接类型：" + link.Kind}, nil
+	}
+}
+
+func (w *linkWiring) handleResourceLink(ctx context.Context, link Link, opts handleOptions) (LinkResult, error) {
+	if !subs.WriteEnabled(ctx, w.settings) {
+		return w.gateClosed(link.Kind), nil
+	}
+	clients := w.clients(ctx)
+	if !clients.Configured(link.Kind) {
+		return LinkResult{Status: StatusNotConfigured, Kind: link.Kind,
+			Message: fmt.Sprintf("未配置 %s 登录态，无法解锁。请先在设置中绑定。", link.Kind)}, nil
+	}
+	var cand unlock.Candidate
+	var err error
+	switch link.Kind {
+	case KindHDHaven:
+		// ResolveSlug verifies equivalent slug forms before any
+		// "link dead" verdict (2026-12-12 lesson).
+		cand, err = clients.HDHaven.ResolveSlug(ctx, link.ID)
+	case KindRE0:
+		cand, err = clients.RE0.ResourceDetail(ctx, link.ID)
+	}
+	if err != nil {
+		if unlock.IsInvalidLink(err) {
+			return LinkResult{Status: StatusInvalidLink, Kind: link.Kind,
+				Message: "链接已失效：" + err.Error()}, nil
+		}
+		return LinkResult{Status: StatusParseFailed, Kind: link.Kind,
+			Message: "链接解析失败（未确认失效，可稍后重发）：" + err.Error()}, nil
+	}
+	if cand.Source == "" {
+		cand.Source = link.Kind
+	}
+	return w.unlockDirect(ctx, cand, opts)
+}
+
+// unlockDirect runs one direct unlock (manual, direct cap +
+// confirm flow) and transfers the resulting share link when it
+// is a supported pan.
+func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, opts handleOptions) (LinkResult, error) {
+	base := LinkResult{Kind: cand.Source, Title: cand.Title}
+	clients := w.clients(ctx)
+	client := clients.Client(cand.Source)
+	if client == nil || !clients.Configured(cand.Source) {
+		base.Status = StatusNotConfigured
+		base.Message = fmt.Sprintf("未配置 %s 登录态，无法解锁。", cand.Source)
+		return base, nil
+	}
+	ledger := &unlock.PGLedger{Pool: w.store.Pool()}
+	usage, err := subs.UnlockUsage(ctx, ledger, nil, 0)
+	if err != nil {
+		return base, fmt.Errorf("unlock usage: %w", err)
+	}
+	svc := &unlock.Service{Ledger: ledger, Gate: subs.GateConfigFromSettings(ctx, w.settings)}
+	res, err := svc.Unlock(ctx, client, cand, unlock.Options{
+		Manual: true, Direct: true, Confirmed: opts.confirmed, Usage: usage,
+	})
+	ledgerWarn := ""
+	if err != nil && res.Link != "" {
+		// Points spent and link in hand; only the ledger write
+		// failed. Never discard the link as "unlock failed".
+		ledgerWarn = "（台账记录失败，链接有效）"
+		err = nil
+	}
+	if err != nil {
+		var confirmErr *unlock.NeedsConfirmError
+		if errors.As(err, &confirmErr) {
+			base.Status = StatusNeedsConfirm
+			base.Points, base.Cap = confirmErr.Points, confirmErr.Cap
+			if opts.stashPending {
+				if serr := w.stashPending(ctx, cand); serr != nil {
+					return base, serr
+				}
+				base.Message = fmt.Sprintf("《%s》解锁需 %d 积分（自动上限 %d）。回复「确认」解锁，回复「取消」放弃（10 分钟内有效）。",
+					titleOr(cand), confirmErr.Points, confirmErr.Cap)
+			} else {
+				base.Message = fmt.Sprintf("《%s》解锁需 %d 积分（自动上限 %d），确认后解锁。",
+					titleOr(cand), confirmErr.Points, confirmErr.Cap)
+			}
+			return base, nil
+		}
+		var gateErr *unlock.GateError
+		if errors.As(err, &gateErr) {
+			base.Status = StatusGatePaused
+			base.Message = "解锁门控未开启：" + gateErr.Decision.Reason + "。未扣分。"
+			return base, nil
+		}
+		if errors.Is(err, unlock.ErrUnlockPending) {
+			base.Status = StatusPending
+			base.Message = "该资源已有解锁进行中（台账 pending），为防重复扣分未再次调用上游。稍后再发一次查看结果。"
+			return base, nil
+		}
+		base.Status = StatusUnlockFailed
+		base.Message = "解锁失败：" + err.Error()
+		return base, nil
+	}
+
+	base.OK = true
+	base.Status = StatusUnlocked
+	base.PointsCost = res.PointsCost
+	base.Reused = res.Reused
+	base.AlreadyOwned = res.Status == "already_owned"
+	base.Link = res.Link
+	var b strings.Builder
+	fmt.Fprintf(&b, "✅ 已解锁《%s》", titleOr(cand))
+	if res.PointsCost > 0 {
+		fmt.Fprintf(&b, "（-%d 积分）", res.PointsCost)
+	} else if res.Reused {
+		b.WriteString("（台账复用，未扣分）")
+	} else if res.Status == "already_owned" {
+		b.WriteString("（已拥有，未扣分）")
+	}
+	b.WriteString("\n" + res.Link)
+	// Transfer the share link right away, Tesee-style. Only the
+	// first line if the unlock returned several.
+	pan := unlock.NormalizePan(res.PanType, res.Link)
+	base.Pan = pan
+	first := strings.TrimSpace(strings.Split(res.Link, "\n")[0])
+	if pan == Kind115 || pan == KindGuangya || pan == Kind123 {
+		tres, terr := w.transfer(ctx, pan, first, cand.Title, opts.recordSource)
+		base.TargetDir = tres.TargetDir
+		base.LandedNames = tres.LandedNames
+		if terr != nil {
+			base.TransferStatus = "failed"
+			if opts.stashPending {
+				b.WriteString("\n转存失败：" + terr.Error() + "（可把上面链接发我重试）")
+			} else {
+				b.WriteString("\n转存失败：" + terr.Error() + "（可重试转存，不会重复扣分）")
+			}
+		} else {
+			base.TransferStatus = tres.TransferStatus
+			b.WriteString("\n" + tres.Message)
+		}
+	}
+	base.Message = b.String() + ledgerWarn
+	return base, nil
+}
+
+func titleOr(cand unlock.Candidate) string {
+	if strings.TrimSpace(cand.Title) != "" {
+		return cand.Title
+	}
+	return cand.ResourceKey()
+}
+
+// --- pending confirmation -----------------------------------------------------
+
+type pendingUnlock struct {
+	Candidate unlock.Candidate `json:"candidate"`
+	ExpiresAt int64            `json:"expires_at"`
+}
+
+func (w *linkWiring) stashPending(ctx context.Context, cand unlock.Candidate) error {
+	raw, err := json.Marshal(pendingUnlock{
+		Candidate: cand, ExpiresAt: w.now().Add(pendingTTL).Unix(),
+	})
+	if err != nil {
+		return err
+	}
+	return w.settings.Set(ctx, KeyPendingUnlock, string(raw))
+}
+
+func (w *linkWiring) takePending(ctx context.Context) (unlock.Candidate, bool) {
+	raw, _ := w.settings.Get(ctx, KeyPendingUnlock, "")
+	if strings.TrimSpace(raw) == "" {
+		return unlock.Candidate{}, false
+	}
+	// Clear first: a confirmation is consumed exactly once, even
+	// if the unlock then fails (re-send the link to retry).
+	_ = w.settings.Set(ctx, KeyPendingUnlock, "")
+	var p pendingUnlock
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return unlock.Candidate{}, false
+	}
+	if w.now().Unix() > p.ExpiresAt {
+		return unlock.Candidate{}, false
+	}
+	return p.Candidate, true
+}
+
+// HandleConfirm processes TG 确认/取消 replies.
+func (w *linkWiring) HandleConfirm(ctx context.Context, chatID int64, text string) (string, error) {
+	cand, ok := w.takePending(ctx)
+	if !ok {
+		return "没有待确认的解锁（或已过期）。把资源链接再发一次即可。", nil
+	}
+	if isCancelText(text) {
+		return fmt.Sprintf("已取消《%s》的解锁，未扣分。", titleOr(cand)), nil
+	}
+	if !subs.WriteEnabled(ctx, w.settings) {
+		return w.writeGateReply(cand.Source), nil
+	}
+	res, err := w.unlockDirect(ctx, cand, handleOptions{
+		confirmed: true, stashPending: true, recordSource: "tg",
+	})
+	return res.Message, err
+}
+
+// --- share transfer -----------------------------------------------------------
+
+func (w *linkWiring) targetDir(ctx context.Context, pan string) string {
+	key, def := "", ""
+	switch pan {
+	case Kind115:
+		key, def = "p115_target_dir", "sylink"
+	case KindGuangya:
+		key, def = "guangya_target_dir", "来自：分享"
+	case Kind123:
+		key, def = "p123_target_dir", "MyHaven"
+	}
+	if v, _ := w.settings.Get(ctx, key, ""); strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
+func (w *linkWiring) secret(ctx context.Context, key string) string {
+	v, _ := w.settings.Get(ctx, key, "")
+	return strings.TrimSpace(v)
+}
+
+// transferShare executes one share transfer with login state from
+// settings secrets. Callers gate on cloud_write_enabled.
+func (w *linkWiring) transferShare(ctx context.Context, pan, link string) (drives.TransferResult, error) {
+	if w.transferFunc != nil {
+		return w.transferFunc(ctx, pan, link)
+	}
+	target := w.targetDir(ctx, pan)
+	switch pan {
+	case Kind115:
+		cookie := w.secret(ctx, "p115_cookie")
+		if cookie == "" {
+			return drives.TransferResult{}, fmt.Errorf("115 未登录")
+		}
+		return drives.NewP115(drives.P115Config{Cookie: cookie}).TransferShare(ctx, link, target)
+	case KindGuangya:
+		access := w.secret(ctx, "guangya_access_token")
+		refresh := w.secret(ctx, "guangya_refresh_token")
+		if access == "" && refresh == "" {
+			return drives.TransferResult{}, fmt.Errorf("光鸭未登录")
+		}
+		return drives.NewGuangya(drives.GuangyaConfig{
+			AccessToken: access, RefreshToken: refresh,
+		}).TransferShare(ctx, link, target)
+	case Kind123:
+		token := w.secret(ctx, "p123_token")
+		if token == "" {
+			return drives.TransferResult{}, fmt.Errorf("123 未登录")
+		}
+		return drives.NewP123(drives.P123Config{Token: token}).TransferShare(ctx, link, target)
+	}
+	return drives.TransferResult{}, fmt.Errorf("不支持的网盘 %q", pan)
+}
+
+// transferIdemKey is the share-transfer idempotency anchor:
+// pan + share key when extractable (the same share submitted via
+// TG, manual transfer, or a subscription unlock — with or
+// without extraction code / tracking params — is one transfer),
+// else a hash of the normalized URL without code parameters.
+func transferIdemKey(pan, link string) string {
+	if id := extractID(pan, link); id != "" {
+		return pan + ":" + id
+	}
+	normalized := strings.TrimSpace(link)
+	if u, err := url.Parse(normalized); err == nil && u.Host != "" {
+		q := u.Query()
+		for name := range q {
+			lower := strings.ToLower(name)
+			if codeParamNames[lower] || strings.HasPrefix(lower, "utm_") {
+				q.Del(name)
+			}
+		}
+		keys := make([]string, 0, len(q))
+		for k := range q {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		b.WriteString(strings.ToLower(u.Scheme) + "://" +
+			strings.ToLower(u.Host) + u.Path)
+		for _, k := range keys {
+			for _, v := range q[k] {
+				b.WriteString("&" + k + "=" + v)
+			}
+		}
+		normalized = b.String()
+	}
+	sum := sha256.Sum256([]byte(normalized))
+	return pan + ":sha256:" + hex.EncodeToString(sum[:])
+}
+
+type transferClaim struct {
+	id      int64
+	claimed bool
+	status  string
+	target  string
+	title   string
+	landed  []string
+	detail  string
+}
+
+// claimTransfer atomically claims the idempotency row before any
+// upstream transfer call (same contract as the unlock ledger):
+// a fresh or previously-failed row is claimed (pending); an ok
+// row returns the existing result for reuse; a pending row
+// means another channel is transferring right now — the caller
+// must not execute again.
+func (w *linkWiring) claimTransfer(ctx context.Context,
+	pan, link, title, recordSource string) (transferClaim, error) {
+	key := transferIdemKey(pan, link)
+	var c transferClaim
+	err := w.store.Pool().QueryRow(ctx, `
+INSERT INTO transfer_records(source, drive, resource_key, title,
+                             target_path, status, detail, idem_key)
+VALUES($1,$2,$3,$4,'','pending','{}'::jsonb,$5)
+ON CONFLICT(idem_key) WHERE idem_key <> '' DO UPDATE SET
+  status='pending', source=EXCLUDED.source, hidden=FALSE,
+  title=CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title
+             ELSE transfer_records.title END,
+  updated_at=now()
+WHERE transfer_records.status='failed'
+RETURNING id`, recordSource, pan, link, title, key).Scan(&c.id)
+	if err == nil {
+		c.claimed = true
+		return c, nil
+	}
+	if err != pgx.ErrNoRows {
+		return c, err
+	}
+	var raw []byte
+	err = w.store.Pool().QueryRow(ctx, `
+SELECT id, status, target_path, title, detail FROM transfer_records
+WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw)
+	if err != nil {
+		return c, err
+	}
+	var d struct {
+		Detail string   `json:"detail"`
+		Landed []string `json:"landed"`
+	}
+	_ = json.Unmarshal(raw, &d)
+	c.detail, c.landed = d.Detail, d.Landed
+	return c, nil
+}
+
+// finishTransfer finalizes a claimed row with bounded retries on
+// a detached context: the transfer already happened upstream, so
+// a cancelled request must not leave the row pending (which
+// would block legitimate retries as "in progress" forever).
+func (w *linkWiring) finishTransfer(ctx context.Context, id int64,
+	target, status, detail string, landed []string) {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_, err = w.store.Pool().Exec(bg, `
+UPDATE transfer_records SET status=$2, target_path=$3, detail=$4::jsonb,
+  updated_at=now() WHERE id=$1`, id, status, target,
+			mustJSON(map[string]any{"detail": detail, "landed": landed}))
+		cancel()
+		if err == nil {
+			return
+		}
+	}
+	w.log.Warn("transfer record finalize failed; row stays pending",
+		"id", id, "err", err)
+}
+
+// transfer executes one share transfer exactly once per share
+// (idempotency claim first; duplicates return the existing
+// result) and records it in transfer_records under recordSource
+// ("tg" / "manual"). A transport/login failure is returned as
+// error (recorded as failed, so a later retry may re-claim); an
+// upstream refusal is StatusTransferFailed.
+func (w *linkWiring) transfer(ctx context.Context, pan, link, title, recordSource string) (LinkResult, error) {
+	var claim *transferClaim
+	if w.store != nil {
+		c, err := w.claimTransfer(ctx, pan, link, title, recordSource)
+		if err != nil {
+			// No ledger, no transfer: executing unrecorded
+			// risks a duplicate transfer on the next submit.
+			out := LinkResult{Kind: pan, Title: title, Pan: pan,
+				Status: StatusTransferFailed, TransferStatus: "failed",
+				Message: "转存台账不可用，未执行转存：" + err.Error()}
+			return out, err
+		}
+		if !c.claimed {
+			return w.existingTransferResult(ctx, pan, title, c), nil
+		}
+		claim = &c
+	}
+	res, err := w.transferShare(ctx, pan, link)
+	status := "ok"
+	detail := res.Detail
+	if err != nil {
+		status, detail = "failed", err.Error()
+	} else if !res.OK {
+		status = "failed"
+		if detail == "" {
+			detail = res.Status
+		}
+	}
+	if claim != nil {
+		w.finishTransfer(ctx, claim.id, res.TargetDir, status, detail,
+			res.LandedNames)
+	}
+	out := LinkResult{Kind: pan, Title: title, Pan: pan,
+		TargetDir: res.TargetDir, LandedNames: res.LandedNames,
+		TransferStatus: status}
+	if err != nil {
+		out.Status = StatusTransferFailed
+		out.Message = err.Error()
+		return out, err
+	}
+	if !res.OK {
+		out.Status = StatusTransferFailed
+		out.Message = fmt.Sprintf("转存未完成（%s）：%s", pan, detail)
+		return out, nil
+	}
+	out.OK = true
+	out.Status = StatusTransferred
+	out.Message = fmt.Sprintf("✅ 已转存到 %s", firstNonEmpty(res.TargetDir, w.targetDir(ctx, pan)))
+	if len(res.LandedNames) > 0 {
+		out.Message += "：" + strings.Join(res.LandedNames, "、")
+	}
+	return out, nil
+}
+
+// existingTransferResult shapes the duplicate-submit reply from
+// the ledger row: ok => reuse the recorded landing, pending =>
+// another channel is on it, anything else => in-progress wording
+// (never execute a second transfer from here).
+func (w *linkWiring) existingTransferResult(ctx context.Context,
+	pan, title string, c transferClaim) LinkResult {
+	out := LinkResult{Kind: pan, Title: firstNonEmpty(title, c.title),
+		Pan: pan, TargetDir: c.target, LandedNames: c.landed, Reused: true}
+	if c.status == "ok" {
+		out.OK = true
+		out.Status = StatusTransferred
+		out.TransferStatus = "ok"
+		out.Message = fmt.Sprintf("✅ 已转存到 %s（此前已转存，未重复执行）",
+			firstNonEmpty(c.target, w.targetDir(ctx, pan)))
+		if len(c.landed) > 0 {
+			out.Message += "：" + strings.Join(c.landed, "、")
+		}
+		return out
+	}
+	out.Status = StatusPending
+	out.TransferStatus = "pending"
+	out.Message = "该链接已有转存进行中（台账 pending），未重复执行。稍后再发一次查看结果。"
+	return out
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func mustJSON(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}

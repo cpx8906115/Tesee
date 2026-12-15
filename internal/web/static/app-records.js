@@ -1,0 +1,132 @@
+'use strict';
+/* Tesea Web UI — 下载/记录/全局日志页。
+   Split from app.js (2026-12-15): classic scripts loaded in
+   order (core first, router last), sharing one global scope;
+   concatenation in load order equals the old app.js. */
+/* ---------- downloads / records / logs ---------- */
+async function downloadsPage(){
+ const body=await shell('下载');if(!body)return;
+ const add=sectionCard('添加下载');
+ add.innerHTML+='<div class="toolbar" style="margin:0"><input id="magnet" placeholder="磁力 / 种子链接" style="flex:1;min-width:180px"><button class="btn btn-primary" id="add">添加（分类 tesee）</button></div>';
+ body.append(add);
+ add.querySelector('#add').onclick=async()=>{const url=add.querySelector('#magnet').value.trim();if(!url)return;
+  try{const r=await api('/api/downloads/add',{method:'POST',body:JSON.stringify({url})});
+   toast(r.message||'已添加');setTimeout(()=>location.reload(),600)}catch(e){toast(e.message)}};
+ const statusTabs=el('div','btn-row subnav');
+ ['全部','下载中','已完成','失败'].forEach((label,i)=>{
+  const b=el('button','btn btn-sm'+(i===0?' btn-primary':''),label);
+  b.onclick=()=>{[...statusTabs.children].forEach(x=>x.classList.toggle('btn-primary',x===b));
+   [...list.children].forEach(c=>{c.style.display=(i===0||c.textContent.includes(label))?'':'none'})};
+  statusTabs.append(b)});
+ body.append(statusTabs);
+ const listCard=sectionCard('任务列表');body.append(listCard);
+ const rows=await api('/api/downloads').catch(()=>[]);
+ const list=el('div','list');listCard.append(list);
+ rows.forEach(r=>list.append(recCard(r.name||r.hash,
+  `${statusTag(r.status)}<span>尝试 ${r.attempts}</span><span>${fmtTime(r.updated_at)}</span>`)));
+ if(!rows.length)list.innerHTML=emptyState('暂无下载归档记录');
+}
+async function recordsPage(){
+ const kind=qs.get('kind')||'transfer';
+ const title=kind==='archive'?'归档历史':kind==='play'?'播放记录':kind==='unlock'?'解锁记录':'转存记录';
+ const body=await shell(title);if(!body)return;
+ if(kind==='transfer'||kind==='unlock')subnav(body,RECORDS_TABS,kind);
+ if(kind==='transfer'){const c=sectionCard('手动转存');
+  c.innerHTML+='<div class="toolbar" style="margin:0"><input id="link" placeholder="分享链接" style="flex:1;min-width:180px"><button class="btn btn-primary" id="go">转存</button></div>';
+  body.append(c);c.querySelector('#go').onclick=async()=>{const link=c.querySelector('#link').value.trim();if(!link)return;
+   const send=confirmFlag=>api('/api/cloud/transfer',{method:'POST',body:JSON.stringify({link,confirm:confirmFlag})});
+   try{let r=await send(false);
+    if(r.status==='needs_confirm'){if(!confirm(r.message))return;r=await send(true)}
+    toast(r.message||'转存完成');setTimeout(()=>location.reload(),800)}catch(e){toast(e.message)}};
+  body.append(sectionCard('转存重试队列'))}
+ if(kind==='unlock'){const c=sectionCard('待回收解锁（pending）');body.append(c);
+  const pend=await api('/api/unlock/pending').catch(()=>[]);
+  if(!pend.length)c.append(el('div','',emptyState('暂无待回收解锁',true)));
+  pend.forEach(r=>{const ops=[
+   opBtn('已扣·补链接完成',async()=>{const link=prompt('粘贴从站点历史找回的分享链接（留空=已扣但无链接，继续拦截重扣）','');if(link===null)return;
+    try{const x=await api(`/api/unlock/pending/${r.id}/resolve`,{method:'POST',body:JSON.stringify({action:'charged',link})});
+     toast(x.status==='unlocked'?'已完成，链接已入台账':'已标记已扣无链接');setTimeout(()=>location.reload(),600)}catch(e){toast(e.message)}}),
+   opBtn('确认未扣·释放',async()=>{if(!confirm('确认已在站点核查未扣积分？释放后可重新解锁。'))return;
+    try{await api(`/api/unlock/pending/${r.id}/resolve`,{method:'POST',body:JSON.stringify({action:'not_charged'})});
+     toast('已释放');setTimeout(()=>location.reload(),600)}catch(e){toast(e.message)}},'btn-danger')];
+   c.append(recCard(r.title||r.resource_key,
+    `${statusTag(r.status)}<span>${esc(r.source)} ${r.points}分</span><span>${fmtTime(r.updated_at)}</span>`,ops,r.resource_key))})}
+ if(kind==='archive'){const c=sectionCard('归档孤儿对账');body.append(c);
+  const orphans=await api('/api/archive/orphans').catch(()=>[]);
+  if(!orphans.length)c.append(el('div','',emptyState('暂无归档孤儿',true)));
+  const act=(r,a,label,confirmText)=>opBtn(label,async()=>{if(confirmText&&!confirm(confirmText))return;
+   try{const x=await api(`/api/archive/orphans/${r.id}/${a}`,{method:'POST',body:'{}'});
+    toast(x.message||'完成');setTimeout(()=>location.reload(),600)}catch(e){toast(e.message)}});
+  orphans.forEach(r=>c.append(recCard(r.target_path||r.source_path,
+   `${statusTag(r.status)}<span>${esc(r.kind)}</span><span>${esc(r.drive||'')}</span><span>${fmtTime(r.updated_at)}</span>`,
+   [act(r,'repair','修复'),act(r,'cleanup','清理','清理只删本地 STRM/副本，云端文件不删。确认？'),act(r,'dismiss','关闭')],
+   r.source_path+(r.detail?' · '+r.detail:''))))}
+ if(kind==='archive'||kind==='play'){const bar=el('div','btn-row subnav');
+  bar.append(opBtn('一键清空',async()=>{
+   try{const pre=await api(`/api/records/clear?kind=${kind}&dry_run=1`,{method:'POST'});
+    if(!pre.count){toast('暂无记录');return}
+    if(!confirm(`确定清空全部 ${pre.count} 条${title}吗？`+
+     (kind==='play'?'只删记录，不影响播放进度。':'记录将隐藏，归档台账保留。')))return;
+    const r=await api(`/api/records/clear?kind=${kind}`,{method:'POST'});
+    toast(`已清空 ${r.cleared} 条`);load(kind);
+   }catch(e){toast(e.message)}},'btn-danger'));body.append(bar)}
+ const list=el('div','list');
+ const load=async k=>{const rows=await api('/api/records'+(k?'?kind='+k:'')).catch(()=>[]);
+  list.innerHTML='';
+  rows.forEach(r=>list.append(recCard(r.title||'—',
+   `<span>${esc({transfer:'转存',unlock:'解锁',archive:'归档',play:'播放'}[r.kind]||r.kind)}</span>${statusTag(r.status)}<span>${fmtTime(r.created_at)}</span>`,
+   null,r.detail||'')));
+  if(!rows.length)list.innerHTML=emptyState('暂无记录',true)};
+ if(kind==='play'){const bar=el('div','btn-row subnav');
+  [['','全部'],['direct','302 直链'],['proxy','代理转发'],['fallback','直链失败回退'],['error','错误']]
+  .forEach(([v,label],i)=>{const b=el('button','btn btn-sm'+(i===0?' btn-primary':''),label);
+   b.onclick=()=>{[...bar.children].forEach(x=>x.classList.toggle('btn-primary',x===b));
+    [...list.children].forEach(c=>{c.style.display=(!v||c.textContent.toLowerCase().includes(v)||c.textContent.includes(label))?'':'none'})};
+   bar.append(b)});body.append(bar)}
+ body.append(list);load(kind);
+}
+const JOB_LABEL={'subs-run':'订阅检查','radar':'雷达','subs-brief':'订阅简报',
+ 'pt-subs':'PT 订阅','checkin':'签到','checkin-retry':'签到重试','pt-checkin':'PT 签到',
+ 'media-scan':'媒体扫描','housekeeping':'每日清理','archive-poll':'归档轮询',
+ 'qb-archive':'qB 归档'};
+async function logsPage(){
+ const body=await shell('全局日志');if(!body)return;
+ const schedCard=sectionCard('调度状态');body.append(schedCard);
+ const schedList=el('div','list');schedCard.append(schedList);
+ api('/api/scheduler').then(jobs=>{
+  (jobs||[]).forEach(j=>{
+   const cadence=j.daily_at?`每日 ${j.daily_at}`:(j.interval_sec>=3600?`每 ${Math.round(j.interval_sec/3600)} 小时`:`每 ${Math.max(1,Math.round((j.interval_sec||0)/60))} 分钟`);
+   schedList.append(recCard(JOB_LABEL[j.name]||j.name,
+    `${j.running?'<span class="tag warn">运行中</span>':statusTag(j.last_status||'—')}`+
+    `<span>${cadence}</span>`+
+    `<span>上次成功 ${j.last_success?fmtTime(j.last_success):'—'}</span>`+
+    `<span>下次 ${j.next_run?fmtTime(j.next_run):'—'}</span>`+
+    `${j.last_error?`<span>${esc(j.last_error)}</span>`:''}`))});
+  if(!(jobs||[]).length)schedList.innerHTML=emptyState('暂无调度任务',true);
+ }).catch(()=>{schedList.innerHTML=emptyState('调度状态加载失败',true)});
+ const filterBar=el('div','btn-row subnav');
+ const list=el('div','list');
+ ['全部','系统','订阅','归档','签到','播放','慢请求'].forEach((label,i)=>{
+  const b=el('button','btn btn-sm'+(i===0?' btn-primary':''),label);
+  b.onclick=()=>{[...filterBar.children].forEach(x=>x.classList.toggle('btn-primary',x===b));
+   [...list.children].forEach(c=>{c.style.display=(i===0||c.textContent.includes(label))?'':'none'})};
+  filterBar.append(b)});
+ const slowLabel=el('label','small muted',' 显示慢请求');
+ const slow=el('input');slow.type='checkbox';slowLabel.prepend(slow);filterBar.append(slowLabel);
+ const routineLabel=el('label','small muted',' 显示例行任务');
+ const routine=el('input');routine.type='checkbox';routineLabel.prepend(routine);filterBar.append(routineLabel);
+ const clearBtn=el('button','btn btn-sm','一键清理');
+ clearBtn.onclick=async()=>{if(!confirm('清理任务/扫描日志？签到与播放记录保留。'))return;
+  const r=await api('/api/logs/clear',{method:'POST'}).catch(()=>null);
+  toast(r?`已清理 ${(r.job_runs||0)+(r.scan_runs||0)} 条`:'清理失败');load()};
+ filterBar.append(clearBtn);
+ body.append(filterBar);body.append(list);
+ const load=async()=>{list.innerHTML='';
+  const rows=await api('/api/logs'+(routine.checked?'?include_routine=1':'')).catch(()=>[]);
+  rows.forEach(r=>list.append(recCard(`${r.kind} · ${r.title||''}`,
+   `${statusTag(r.status)}<span>${esc(r.detail||'')}</span><span>${fmtTime(r.created_at)}</span>`)));
+  if(!rows.length)list.innerHTML=emptyState('暂无日志')};
+ routine.onchange=load;
+ await load();
+}
+

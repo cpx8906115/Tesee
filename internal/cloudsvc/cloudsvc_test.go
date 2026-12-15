@@ -1,0 +1,67 @@
+package cloudsvc
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"tesea/internal/store"
+	"tesea/internal/testdb"
+	"tesea/internal/unlock"
+)
+
+func TestGatesDefaultPausedAndLedgerDedup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.DSN(t), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	settings, err := store.NewSettings(st, "", filepath.Join(t.TempDir(), "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(st, settings)
+	// Parallel running: write paths off by default, unlock paused.
+	if svc.WriteEnabled(ctx) {
+		t.Fatal("write paths must default off")
+	}
+	if g := svc.Gates(ctx); !g.Paused {
+		t.Fatalf("gates must default paused: %+v", g)
+	}
+	// 0 = paused, never unlimited, even with writes+auto on.
+	_ = settings.Set(ctx, KeyWriteEnabled, "1")
+	_ = settings.Set(ctx, KeyAutoUnlock, "1")
+	if g := svc.Gates(ctx); !g.Paused || g.DailyMax != 0 {
+		t.Fatalf("daily max 0 must pause: %+v", g)
+	}
+	_ = settings.Set(ctx, KeyUnlockDailyMax, "2")
+	_ = settings.Set(ctx, KeyUnlockMaxPerRun, "1")
+	if g := svc.Gates(ctx); g.Paused {
+		t.Fatalf("1/2/1 gates must open: %+v", g)
+	}
+	// Ledger claim dedup: second claim of same resource refused.
+	ledger := &unlock.PGLedger{Pool: st.Pool()}
+	ok, _, err := ledger.Claim(ctx, unlock.Entry{Source: "hdhaven", ResourceKey: "slug-1", Title: "t"})
+	if err != nil || !ok {
+		t.Fatalf("first claim: %v %v", ok, err)
+	}
+	ok, _, err = ledger.Claim(ctx, unlock.Entry{Source: "hdhaven", ResourceKey: "slug-1", Title: "t"})
+	if err != nil || ok {
+		t.Fatalf("duplicate claim must be refused: %v %v", ok, err)
+	}
+	if err := ledger.Complete(ctx, "hdhaven", "slug-1", unlock.Result{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := svc.UnlocksToday(ctx); err != nil || n != 1 {
+		t.Fatalf("unlocks today=%d err=%v", n, err)
+	}
+	// Secret login state encrypted at rest, presence only.
+	_ = settings.SetSecret(ctx, "p115_cookie", "UID=fake")
+	entries, _ := settings.List(ctx)
+	for _, e := range entries {
+		if e.Key == "p115_cookie" && (e.Value != "" || !e.HasValue) {
+			t.Fatalf("secret leaked in list: %+v", e)
+		}
+	}
+}

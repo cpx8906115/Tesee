@@ -1,0 +1,442 @@
+// Package archiveexec is the archive executor wiring: it turns
+// archive_tasks rows (schema v10, imported from Tesee tasks) into
+// the WatchSources the poll monitor drives and the per-file
+// CloudFirst archiver the qB monitor drives. The orchestration
+// invariants (stability gate, idempotency ledgers, failure
+// throttle, retry caps, write gates) live in internal/archive;
+// this package supplies recognition (mediaserver filename parsing
+// + rate-limited TMDB search, confidence threshold), cloud listing
+// / move / rename via internal/drives, STRM write-out, and the
+// 115 rapid-upload uploader/verifier for qB downloads.
+//
+// Modes per task, mirroring Tesee:
+//   - watch_dir under a 115 mount prefix (/CloudNAS/115open,
+//     /media/115open) and archive_api_115 on: 115 API mode. The
+//     API root has no 115open folder: /CloudNAS/115open is the
+//     root (sylink at root level), /media/115open is 媒体/.
+//   - watch_dir under a 光鸭 mount prefix (/CloudNAS/光鸭云盘,
+//     /media/光鸭云盘) and archive_api_guangya on: 光鸭 API mode
+//     (/media/光鸭云盘 = API media/, /CloudNAS/光鸭云盘 = root;
+//     transfers land in 来自：分享 at the root).
+//   - anything else: local filesystem mode (move + STRM).
+//
+// Prefix/base mappings come from the same settings Tesee used
+// (media_p115_mount_prefix, media_p115_api_bases,
+// media_guangya_mount_prefix, media_guangya_api_bases), so an
+// imported settings table keeps its meaning. Logical paths in
+// plans, STRM contents and stability state keys are the task's
+// mount-form paths, exactly as Tesee wrote them, so existing
+// STRMs and playback mappings keep resolving.
+//
+// Successful archives emit a post-archive event (postarchive.go):
+// a debounced scan of the owning library plus the rich TG notice,
+// merged per title/season, never blocking the archiver.
+//
+// Safety: executors are constructed per run from live settings;
+// the scheduler jobs stay gated on cloud_write_enabled (qB also
+// qb_archive_enabled), tasks land disabled from the importer, and
+// a task's dry_run produces plans with zero cloud/local writes.
+// Conflicts never overwrite. Cloud archive order is Tesee's:
+// ensure target dir -> conflict check -> write STRM -> move ->
+// rename -> list-verify landing; any failure removes the STRM
+// just written and leaves the source in the watch dir for the
+// monitor's throttled retry.
+package archiveexec
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"tesea/internal/archive"
+	"tesea/internal/boolx"
+	"tesea/internal/mediaserver"
+	"tesea/internal/store"
+)
+
+// Drive kinds for a task's execution mode.
+const (
+	DriveP115    = "p115"
+	DriveGuangya = "guangya"
+	DriveLocal   = "local"
+)
+
+// Task is one archive_tasks row.
+type Task struct {
+	ID             int64
+	Name           string
+	Drive          string
+	WatchDir       string
+	TargetRoot     string
+	StrmRoot       string
+	CategoryRules  []archive.CategoryRule
+	Enabled        bool
+	UseAI          bool
+	DryRun         bool
+	DeleteEmptyDir bool
+	IntervalMin    int
+}
+
+// archiveTask converts to the planner's task shape.
+func (t Task) archiveTask() archive.Task {
+	return archive.Task{
+		WatchDir: t.WatchDir, TargetRoot: t.TargetRoot,
+		StrmRoot: t.StrmRoot, DryRun: t.DryRun,
+		DeleteEmptyDir: t.DeleteEmptyDir,
+	}
+}
+
+func (t Task) planner() archive.Planner {
+	if len(t.CategoryRules) == 0 {
+		return archive.Planner{}
+	}
+	return archive.Planner{
+		Categorizer: archive.RuleCategorizer{Rules: t.CategoryRules},
+	}
+}
+
+func (t Task) label() string {
+	if t.Name != "" {
+		return t.Name
+	}
+	return fmt.Sprintf("task-%d", t.ID)
+}
+
+// loadTasks reads archive_tasks (enabledOnly for poll sources;
+// qB task selection considers disabled tasks too, as Tesee did).
+func loadTasks(ctx context.Context, pool *pgxpool.Pool, enabledOnly bool) ([]Task, error) {
+	q := `SELECT id, name, drive, watch_dir, target_root, strm_root,
+       category_rules, enabled, use_ai, dry_run, delete_empty_dir,
+       interval_minutes
+FROM archive_tasks`
+	if enabledOnly {
+		q += ` WHERE enabled`
+	}
+	q += ` ORDER BY id`
+	rows, err := pool.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("archiveexec: load archive_tasks: %w", err)
+	}
+	defer rows.Close()
+	var tasks []Task
+	for rows.Next() {
+		var t Task
+		var rulesRaw []byte
+		if err := rows.Scan(&t.ID, &t.Name, &t.Drive, &t.WatchDir,
+			&t.TargetRoot, &t.StrmRoot, &rulesRaw, &t.Enabled,
+			&t.UseAI, &t.DryRun, &t.DeleteEmptyDir,
+			&t.IntervalMin); err != nil {
+			return nil, err
+		}
+		t.CategoryRules = parseCategoryRules(rulesRaw)
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
+// parseCategoryRules decodes the Tesee category_rules JSON shape
+// ([{media_type, genre_id, origin, origin_not, subdir}]); invalid
+// or empty means default rules. origin/origin_not accept a string
+// or a list, as in Python.
+func parseCategoryRules(raw []byte) []archive.CategoryRule {
+	var items []struct {
+		MediaType string          `json:"media_type"`
+		GenreID   int             `json:"genre_id"`
+		Origin    json.RawMessage `json:"origin"`
+		OriginNot json.RawMessage `json:"origin_not"`
+		Subdir    string          `json:"subdir"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &items) != nil {
+		return nil
+	}
+	var rules []archive.CategoryRule
+	for _, it := range items {
+		if strings.TrimSpace(it.Subdir) == "" {
+			continue
+		}
+		rules = append(rules, archive.CategoryRule{
+			MediaType: it.MediaType, GenreID: it.GenreID,
+			Origin:    stringList(it.Origin),
+			OriginNot: stringList(it.OriginNot),
+			Subdir:    it.Subdir,
+		})
+	}
+	return rules
+}
+
+func stringList(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list
+	}
+	var single string
+	if json.Unmarshal(raw, &single) == nil && single != "" {
+		return []string{single}
+	}
+	return nil
+}
+
+// config is the per-run settings snapshot.
+type config struct {
+	settings *store.Settings
+
+	archiveAPI115    bool
+	archiveAPIGuangy bool
+	p115Prefixes     []string
+	p115Bases        map[string]string
+	gyPrefixes       []string
+	gyBases          map[string]string
+
+	p115Cookie string
+	gyAccess   string
+	gyRefresh  string
+
+	tmdb       *mediaserver.TMDBClient
+	threshold  float64
+	qbTaskID   int64
+	qbDownload string
+
+	// pool backs the archive orphan/intent ledger; nil in unit
+	// tests that construct config directly (legacy behaviour).
+	pool *pgxpool.Pool
+	// drive overrides for tests (mock cloud drives by kind).
+	drives map[string]cloudDrive
+	// recognizer override for tests.
+	recognizer *Recognizer
+	// hook receives post-archive events (scan + TG notice
+	// coordinator); nil disables follow-up. Snapshotted from the
+	// process-wide hook at run construction.
+	hook   PostArchiveHook
+	logger *slog.Logger
+	// verifyDelay between landing checks (tests shrink it).
+	verifyDelay time.Duration
+}
+
+func loadConfig(ctx context.Context, settings *store.Settings) *config {
+	get := func(key, def string) string {
+		v, _ := settings.Get(ctx, key, def)
+		return strings.TrimSpace(v)
+	}
+	c := &config{settings: settings, threshold: DefaultThreshold}
+	c.archiveAPI115 = boolx.Parse(get("archive_api_115", "1"), true)
+	c.archiveAPIGuangy = boolx.Parse(get("archive_api_guangya", "1"), true)
+	c.p115Prefixes = mountPrefixes(get("media_p115_mount_prefix", "/media/115open"),
+		"/media/115open", "/CloudNAS/115open")
+	c.p115Bases = apiBases(get("media_p115_api_bases", ""), map[string]string{
+		"/media/115open": "媒体", "/CloudNAS/115open": "",
+	})
+	c.gyPrefixes = mountPrefixes(get("media_guangya_mount_prefix", "/media/光鸭云盘"),
+		"/media/光鸭云盘", "/CloudNAS/光鸭云盘")
+	c.gyBases = apiBases(get("media_guangya_api_bases", ""), map[string]string{
+		"/media/光鸭云盘": "media", "/CloudNAS/光鸭云盘": "",
+	})
+	c.p115Cookie = get("p115_cookie", "")
+	c.gyAccess = get("guangya_access_token", "")
+	c.gyRefresh = get("guangya_refresh_token", "")
+	if c.gyAccess == "" && c.gyRefresh == "" {
+		c.gyAccess, c.gyRefresh = parseGuangyaSession(get("guangya_session", ""))
+	}
+	c.tmdb = mediaserver.TMDBFromSettings(ctx, settings)
+	if v := get("archive_confidence_threshold", ""); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+			c.threshold = f
+		}
+	}
+	if n, err := strconv.ParseInt(get("qb_archive_task_id", "0"), 10, 64); err == nil {
+		c.qbTaskID = n
+	}
+	c.qbDownload = get("qb_download_dir", "")
+	return c
+}
+
+func parseGuangyaSession(raw string) (access, refresh string) {
+	var s struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &s) != nil {
+		// Legacy form: the bare refresh token.
+		if raw != "" && !strings.HasPrefix(raw, "{") {
+			return "", raw
+		}
+		return "", ""
+	}
+	return strings.TrimSpace(s.AccessToken), strings.TrimSpace(s.RefreshToken)
+}
+
+// mountPrefixes normalises configured + built-in prefixes
+// (longest-match wins at lookup time).
+func mountPrefixes(configured string, builtins ...string) []string {
+	var out []string
+	for _, p := range append([]string{configured}, builtins...) {
+		p = normalizePrefix(p)
+		if p == "" {
+			continue
+		}
+		seen := false
+		for _, q := range out {
+			if q == p {
+				seen = true
+			}
+		}
+		if !seen {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func normalizePrefix(p string) string {
+	p = "/" + strings.Trim(strings.TrimSpace(p), "/")
+	if p == "/" {
+		return ""
+	}
+	return p
+}
+
+// apiBases merges the settings JSON object over the defaults.
+func apiBases(raw string, defaults map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range defaults {
+		out[k] = v
+	}
+	if raw == "" {
+		return out
+	}
+	var parsed map[string]string
+	if json.Unmarshal([]byte(raw), &parsed) != nil {
+		return out
+	}
+	for k, v := range parsed {
+		if p := normalizePrefix(k); p != "" {
+			out[p] = strings.Trim(strings.TrimSpace(v), "/")
+		}
+	}
+	return out
+}
+
+// matchPrefix returns the longest prefix containing path, or "".
+func matchPrefix(path string, prefixes []string) string {
+	path = "/" + strings.Trim(strings.TrimSpace(path), "/")
+	best := ""
+	for _, p := range prefixes {
+		if (path == p || strings.HasPrefix(path, p+"/")) && len(p) > len(best) {
+			best = p
+		}
+	}
+	return best
+}
+
+// mode classifies a task: cloud API mode when its watch_dir sits
+// under the drive's mount prefix and the archive_api_* switch is
+// on (光鸭 checked first, as in Tesee's watcher); local otherwise.
+func (c *config) mode(t Task) (kind, prefix string) {
+	if c.archiveAPIGuangy {
+		if p := matchPrefix(t.WatchDir, c.gyPrefixes); p != "" {
+			return DriveGuangya, p
+		}
+	}
+	if c.archiveAPI115 {
+		if p := matchPrefix(t.WatchDir, c.p115Prefixes); p != "" {
+			return DriveP115, p
+		}
+	}
+	return DriveLocal, ""
+}
+
+// apiPath maps a logical (mount-form) path to the cloud API path:
+// strip the mount prefix, prepend the API base, de-duplicating a
+// base segment the relative path already carries (Tesee
+// _api_path / guangya target resolution). The prefix is detected
+// from the path itself, not assumed to be the watch prefix: a
+// task may watch /CloudNAS/光鸭云盘/来自：分享 while its target
+// root is the /media/光鸭云盘 form of the same tree.
+func (c *config) apiPath(kind, prefix, logical string) string {
+	prefixes, bases := c.p115Prefixes, c.p115Bases
+	if kind == DriveGuangya {
+		prefixes, bases = c.gyPrefixes, c.gyBases
+	}
+	if detected := matchPrefix(logical, prefixes); detected != "" {
+		prefix = detected
+	}
+	base := bases[prefix]
+	rel := cloudRelPath(logical, prefix)
+	baseSegs := splitSegs(base)
+	relSegs := splitSegs(rel)
+	if len(baseSegs) > 0 && len(relSegs) >= len(baseSegs) &&
+		strings.Join(relSegs[:len(baseSegs)], "/") == strings.Join(baseSegs, "/") {
+		relSegs = relSegs[len(baseSegs):]
+	}
+	return strings.Join(append(baseSegs, relSegs...), "/")
+}
+
+// apiBaseFor returns the API base that applies to a logical path
+// (detected from the path's own mount prefix).
+func (c *config) apiBaseFor(kind, prefix, logical string) string {
+	prefixes, bases := c.p115Prefixes, c.p115Bases
+	if kind == DriveGuangya {
+		prefixes, bases = c.gyPrefixes, c.gyBases
+	}
+	if detected := matchPrefix(logical, prefixes); detected != "" {
+		prefix = detected
+	}
+	return bases[prefix]
+}
+
+// cloudRelPath strips the mount prefix from a logical path.
+func cloudRelPath(logical, prefix string) string {
+	path := "/" + strings.Trim(strings.TrimSpace(logical), "/")
+	p := normalizePrefix(prefix)
+	if p == "" {
+		return strings.Trim(path, "/")
+	}
+	if path == p {
+		return ""
+	}
+	if strings.HasPrefix(path, p+"/") {
+		return path[len(p)+1:]
+	}
+	return strings.Trim(path, "/")
+}
+
+func splitSegs(p string) []string {
+	var out []string
+	for _, s := range strings.Split(p, "/") {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// recognizerFor returns the run's recognizer (shared cache across
+// tasks/files of one run: episodes of one series search TMDB once).
+func (c *config) recognizerFor() *Recognizer {
+	if c.recognizer != nil {
+		return c.recognizer
+	}
+	var searcher tmdbSearcher
+	if c.tmdb != nil {
+		searcher = c.tmdb
+	}
+	c.recognizer = NewRecognizer(searcher, c.threshold)
+	return c.recognizer
+}
+
+// orphanSink returns the intent/orphan ledger, or nil when no
+// pool is wired (unit tests). Production paths always set pool.
+func (c *config) orphanSink() archive.OrphanSink {
+	if c.pool == nil {
+		return nil
+	}
+	return &archive.PGStore{Pool: c.pool}
+}

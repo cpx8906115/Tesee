@@ -1,0 +1,319 @@
+// Command tesea is the Tesea server: a single static binary serving
+// the admin/web UI and the Emby-compatible media API.
+//
+// Usage:
+//
+//	tesea              run the servers
+//	tesea import-tesee preview/import a Tesee SQLite db (see internal/migrate)
+//	tesea healthcheck  probe the local admin /healthz (for Docker HEALTHCHECK)
+//	tesea version      print version
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"tesea/internal/archiveexec"
+	"tesea/internal/auth"
+	"tesea/internal/boolx"
+	"tesea/internal/checkin"
+	"tesea/internal/cloudsvc"
+	"tesea/internal/config"
+	"tesea/internal/logx"
+	"tesea/internal/mediaserver"
+	"tesea/internal/migrate"
+	"tesea/internal/pt"
+	"tesea/internal/radar"
+	"tesea/internal/scheduler"
+	"tesea/internal/server"
+	"tesea/internal/store"
+	"tesea/internal/subs"
+	"tesea/internal/tgbot"
+)
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version":
+			fmt.Println("Tesea", server.Version)
+			return
+		case "healthcheck":
+			os.Exit(healthcheck())
+		case "import-tesee":
+			os.Exit(migrate.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+		}
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "tesea:", err)
+		os.Exit(1)
+	}
+}
+
+// app bundles the wired services run() builds; jobs.go registers
+// the scheduler jobs against it.
+type app struct {
+	st       *store.Store
+	settings *store.Settings
+	log      *slog.Logger
+	sched    *scheduler.Scheduler
+	media    *mediaserver.Service
+	cloud    *cloudsvc.Service
+	subs     *subs.Engine
+	radar    *radar.Service
+	pt       *pt.Service
+	checkin  *checkin.Engine
+}
+
+func addJob(sched *scheduler.Scheduler, log *slog.Logger, job scheduler.Job) {
+	if err := sched.Add(job); err != nil {
+		log.Error("scheduler job register failed", "job", job.Name, "err", err)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	log := logx.New(cfg.LogLevel)
+	// Packages without an injected logger use slog.Default();
+	// point it at the redacting handler so err attributes
+	// there are scrubbed too.
+	slog.SetDefault(log)
+
+	// PostgreSQL may still be initializing beside us (compose first
+	// boot); give it up to a minute before giving up.
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), time.Minute)
+	st, err := store.Open(dbCtx, cfg.DatabaseURL, cfg.DBMaxConns)
+	dbCancel()
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	defer st.Close()
+	log.Info("database connected", "dsn", cfg.RedactedDatabaseURL())
+
+	settings, err := store.NewSettings(st, cfg.SecretKeyB64, cfg.SecretKeyPath())
+	if err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+
+	mediaSvc := mediaserver.New(st, settings, log)
+	mediaSvc.Version = server.Version
+	cloudSvc := cloudsvc.New(st, settings)
+	bot := tgbot.New(st, settings)
+	// Post-archive follow-up: debounced local scan of the owning
+	// library + rich TG notice (poster photo, text fallback),
+	// merged per title/season. Enqueue is non-blocking; the
+	// coordinator scans/notifies on its own goroutine. Notices
+	// honour tg_notify_enabled (default on, Tesee parity) and
+	// degrade to a log line when TG is not configured.
+	postArchive := &archiveexec.PostArchive{
+		Scanner:  mediaSvc,
+		Notifier: bot,
+		Logger:   log,
+		NotifyEnabled: func(ctx context.Context) bool {
+			v, _ := settings.Get(ctx, "tg_notify_enabled", "1")
+			return boolx.Parse(v, true)
+		},
+	}
+	archiveexec.SetPostArchiveHook(postArchive.Enqueue)
+	defer postArchive.Close()
+	brief := func(ctx context.Context, text string) error {
+		cfgTG, err := bot.Config(ctx)
+		if err != nil || len(cfgTG.AdminIDs) == 0 {
+			return fmt.Errorf("tg not configured")
+		}
+		return bot.SendMessage(ctx, cfgTG.AdminIDs[0], text)
+	}
+	libraryEpisodes := func(ctx context.Context, tmdbID int64, season int) ([]int, error) {
+		rows, err := st.Pool().Query(ctx,
+			`SELECT episode_no FROM items WHERE tmdb_id=$1 AND season_no=$2 AND type='episode'`, tmdbID, season)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var eps []int
+		for rows.Next() {
+			var ep int
+			if err := rows.Scan(&ep); err != nil {
+				return nil, err
+			}
+			eps = append(eps, ep)
+		}
+		if len(eps) == 0 && season == 0 {
+			var n int
+			_ = st.Pool().QueryRow(ctx,
+				`SELECT count(*) FROM items WHERE tmdb_id=$1 AND type='movie'`, tmdbID).Scan(&n)
+			if n > 0 {
+				eps = []int{1}
+			}
+		}
+		return eps, rows.Err()
+	}
+	subsEngine := subs.New(st, settings, subs.Options{
+		LibraryEpisodes: libraryEpisodes,
+		BriefSender:     brief,
+		// Radar direct-link candidates execute through the same
+		// TG/manual link chain (gate + direct points caps +
+		// ledger + transfer records), confirmed=false: a paid
+		// HDHaven resource above cap 0 defers for confirmation
+		// instead of spending. The cloud_write_enabled gate is
+		// checked by the subs wiring before this is called.
+		ShareTransfer: func(ctx context.Context, title, link, panType, accessCode string) error {
+			res, err := bot.LinkService().Handle(ctx, tgbot.Link{
+				Kind: panType, URL: link, Code: accessCode,
+			}, false)
+			if err != nil {
+				return err
+			}
+			switch res.Status {
+			case tgbot.StatusTransferred, tgbot.StatusUnlocked, "":
+				return nil
+			case tgbot.StatusNeedsConfirm, tgbot.StatusGateClosed,
+				tgbot.StatusGatePaused, tgbot.StatusPending,
+				tgbot.StatusNotConfigured, tgbot.StatusUnsupported:
+				return fmt.Errorf("%w: %s", subs.ErrCandidateDeferred, res.Message)
+			default:
+				return fmt.Errorf("radar transfer: %s", res.Message)
+			}
+		},
+		// OnCandidate nil: self-wired gated unlock hand-off.
+	})
+	// TG public-channel radar (t.me/s/ preview scrape): matched
+	// posts enter the subs candidate flow; unmatched posts are
+	// aggregated into one TG notice per round. Channels without
+	// a public preview report unavailable with the reason and
+	// are skipped for the rest of the day (no fake health).
+	radarSvc := radar.New(radar.Options{
+		Settings: settings, Subs: subsEngine, Notify: brief, Logger: log,
+	})
+	// Unify legacy radar_* keys into the canonical spellings once
+	// at startup (idempotent; housekeeping re-checks daily).
+	if _, err := radarSvc.CleanupLegacyKeys(context.Background()); err != nil {
+		log.Warn("radar legacy key cleanup", "err", err)
+	}
+	ptSvc := pt.New(st, settings)
+	// qB push/download-add: fresh client from qb_* settings per
+	// call (was unwired — Push always failed 未配置).
+	ptSvc.QB = &pt.SettingsQBAdder{Settings: settings}
+	// PT subscription missing-episode accounting (was unwired: due
+	// subs errored every 30m without advancing next_check_at).
+	ptSvc.Missing = func(ctx context.Context, sub pt.PTSub) ([]int, error) {
+		have, err := libraryEpisodes(ctx, sub.TMDBID, sub.Season)
+		if err != nil {
+			return nil, err
+		}
+		present := map[int]bool{}
+		for _, ep := range have {
+			if ep > 0 {
+				present[ep] = true
+			}
+		}
+		if sub.TotalEpisodes <= 0 {
+			if len(present) > 0 {
+				return []int{}, nil
+			}
+			return []int{1}, nil
+		}
+		missing := []int{}
+		for ep := 1; ep <= sub.TotalEpisodes; ep++ {
+			if !present[ep] {
+				missing = append(missing, ep)
+			}
+		}
+		return missing, nil
+	}
+	checkinEngine := checkin.New(checkin.Options{
+		Pool: st.Pool(), Settings: settings, Logger: log,
+		Enabled:   cloudSvc.WriteEnabled,
+		SendBrief: brief,
+	})
+	// Scheduler is created before the HTTP deps so the logs page
+	// can show per-job last-success/next-run; jobs register below.
+	sched := scheduler.New(scheduler.Options{Pool: st.Pool(), Settings: settings, Logger: log})
+	authSvc := auth.New(st, cfg.CookieSecure).WithSSO(cfg.SSOSecret, "tesea", "teseo", "/login?sso=failed")
+	// One failed-login budget across web + Emby login surfaces.
+	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
+	deps := server.Deps{
+		Store:     st,
+		Settings:  settings,
+		Auth:      authSvc,
+		Media:     mediaSvc,
+		Cloud:     cloudSvc,
+		Subs:      subsEngine,
+		Radar:     radarSvc,
+		PT:        ptSvc,
+		Checkin:   checkinEngine,
+		Scheduler: sched,
+		Links:     bot.LinkService(),
+		Log:       log,
+	}
+	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
+	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
+
+	errCh := make(chan error, 2)
+	go func() {
+		log.Info("admin listening", "addr", cfg.AdminAddr, "version", server.Version)
+		errCh <- admin.ListenAndServe()
+	}()
+	go func() {
+		log.Info("media listening", "addr", cfg.MediaAddr)
+		errCh <- media.ListenAndServe()
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	a := &app{st: st, settings: settings, log: log, sched: sched,
+		media: mediaSvc, cloud: cloudSvc, subs: subsEngine,
+		radar: radarSvc, pt: ptSvc, checkin: checkinEngine}
+	a.registerJobs()
+	if err := sched.Start(ctx); err != nil {
+		log.Warn("scheduler start", "err", err)
+	}
+	defer sched.Stop()
+	// Supervised: starting with tg_poll_enabled=0 (or a lock
+	// conflict) must not kill polling until restart.
+	go bot.PollSupervised(ctx)
+
+	select {
+	case <-ctx.Done():
+		log.Info("shutting down")
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = admin.Shutdown(shutdownCtx)
+	_ = media.Shutdown(shutdownCtx)
+	return nil
+}
+
+func healthcheck() int {
+	addr := os.Getenv("TESEA_ADMIN_ADDR")
+	if addr == "" {
+		addr = config.Default().AdminAddr
+	}
+	port := addr[strings.LastIndex(addr, ":")+1:]
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}

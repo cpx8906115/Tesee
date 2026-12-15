@@ -1,139 +1,149 @@
-# Tesee
+# Tesea
 
-> 中文说明：[README.zh-CN.md](README.zh-CN.md) · Design doc: [DESIGN.md](DESIGN.md) · Changelog: [CHANGELOG.md](CHANGELOG.md)
+> 本仓库原为 Python 版 Tesee，现由 Go 重写版 Tesea 取代
+> （supersede）。旧版代码与发布保留在 v1.8.5 及更早的
+> tag / Release 中，可随时回溯。
 
-Tesee is a self-hosted personal media automation tool. A single container runs the whole pipeline: discover charts → subscriptions / PT downloads → cloud-drive transfer → archive & rename + STRM generation → built-in media server (Emby protocol) with direct-link playback. Current version: **v1.8.5**.
+Go 媒体自动化服务：Emby 兼容媒体服务端 + 云盘直连播放 + 订阅追更 +
+PT 站点 + 签到 + Telegram 机器人 + AI 助手。单静态二进制
+（CGO_ENABLED=0），PostgreSQL 17 存储（pgx 纯 Go 驱动），
+Web UI 内嵌（无构建步骤），支持 PWA 安装。
 
-**License**: a built-in community license — an offline Ed25519-signed token ships with the program. It is permanent, full-featured, and not bound to any machine. No activation, and Tesee never contacts a license server. The Settings → License section only shows the built-in license status.
+## 功能
 
-## Features
+- **媒体库**：本地目录与 STRM 增量扫描（文件索引快照、单根故障隔离）、
+  TMDB 刮削（限速、置信度、失败不覆盖好元数据、字段锁定）、海报墙、
+  详情/多版本/合集/标签、播放记录与续播、网页播放器
+  （选版本、音轨、字幕偏移、章节、自动连播）。
+- **Emby 兼容 API**：登录/库/条目/季集/图片/播放信息子集，
+  SenPlayer、Infuse 等客户端直连；媒体字节走 302 直连，不转码、不代理。
+- **云盘与归档**：115 / 光鸭 / 123 客户端、秒传、分享转存、归档流水线、
+  资源站直达解锁（积分门控：每日/单次上限、0 表示暂停）、
+  qBittorrent 下载完成先上云再归档。写路径默认关闭
+  （`cloud_write_enabled=0`），确认无误后在设置里开启。
+- **订阅与 PT**：TMDB 选片订阅、缺集判定、候选评分与硬否决、退避重试；
+  NexusPHP PT 站点管理、多站搜索、PT 订阅、自动签到、qB 推送。
+- **签到与通知**：云盘 + PT 每日签到（已签即成功、本地日界、重启不重发）、
+  Telegram 链接机器人与归档通知（轮询默认关闭）。
+- **AI 助手**：OpenAI 兼容接口（云端或本地模型均可），只读工具白名单
+  （库统计/搜索/订阅/签到/最近记录）；写操作只生成确认卡，
+  管理员在界面确认后才执行。
+- **备份恢复**：`pg_dump` 逻辑备份（无 pg_dump 时内置导出同格式）、
+  保留份数、恢复前差异预览（新增/覆盖/相同/仅当前清单），
+  确认后按合并或覆盖模式恢复；覆盖恢复前自动先备份一份。
+- **PWA**：manifest + service worker + 图标，可安装到主屏幕；
+  API 与媒体流永不缓存。
 
-- **Discover**: TMDB charts plus Douban hot/new/top-rated boards, annotated with in-library / already-subscribed state, one-click subscription.
-- **Subscriptions**: four sources polled in priority order (HDHaven, RE0, JYing, Telegram channel radar), candidates matched against missing episodes and ranked by score. Point unlocks are gated (see below); after unlocking, transfers run automatically — 115 transfers always land in the root-level `sylink` folder, Guangya transfers feed into the archive pipeline. Includes rules, missing-episode scan, transfer retries, a daily briefing, and Telegram notifications / forwarded-link transfers.
-- **PT**: NexusPHP site management (cookies stored encrypted), multi-site search (free-first ranking), one-click push to qBittorrent, PT subscriptions (greedy missing-episode coverage, free-leech bonus, minimum seeders), and daily auto check-in.
-- **Daily check-in**: cloud-drive sources and PT sites have separate schedules, both customizable on the check-in page itself (defaults 06:13 for cloud sources, 07:30 for PT; changes take effect within ~30 seconds, no restart). "Already checked in" replies count as success; a site that succeeded today is not retried, and genuine failures retry at most 3 times a day. One status card per site.
-- **Archive**: watch folder → filename recognition (SxxExx / EPxx / episode markers / year, TMDB matching, AI assist on low confidence) → rename into the library and generate STRM files → refresh notification + Telegram push. Category rules, dry-run preview, history with retry, and a recognition test page (rule / AI / TMDB side by side). Both 115 and Guangya support API-mode archiving.
-- **STRM sync**: recursive mirroring into STRM files, metadata copy (nfo/images/subtitles), orphan STRM cleanup. Existing STRM files that already point at the same source are reused untouched; orphan detection is based on whether the source a STRM points to still exists. Manual runs, interval scheduling, and auto-trigger after successful archiving.
-- **115 rapid transfer (秒传)**: QR-code login (WeChat mini-program slot, does not kick other sessions; cookie stored encrypted); rapid tasks (streaming SHA1/preid hit check, optional chunked upload on miss, incremental skip, dry-run hit-rate only); rapid-code export/import (`filename|size|sha1|preid` or `115://` form); cleanup tasks (recycle-bin emptying + empty-folder cleanup, preview counts first, per-run delete cap, re-check before deleting). Four in-page tabs: tasks / codes / cleanup / 115 account.
-- **Downloads**: qBittorrent tasks filtered by status category; tasks added by Tesee carry the `tesee` category. One-click cleanup of completed tasks (removes the qB task record only, files are kept). Completed downloads can be archived automatically.
-- **Subtitle completion**: scans for missing subtitles and fills them via OpenSubtitles with exact tmdb_id + season/episode matching (your own Api-Key required; downloads need an account). Optional daily auto-completion.
-- **Built-in media server**: Emby-protocol compatible, listens on port 8140, playback via 115/Guangya direct links (302), no transcoding. Multi-version merging (the same episode/movie from two sources appears once, with all versions listed as MediaSources); real media-stream info (imported / ffprobe-probed, filename parsing as fallback); responsive WebP poster tiers (`?w=185|342|780`) and orphan-image governance; web library browsing with an HTML5 player (resume, subtitles); Emby data migration supported (see below).
-- **Play records / direct-link cache**: play records note cache hits; direct-link cache TTL is capped at 24 h, and next-episode prefetch keeps links alive during binge playback.
-- **Assistant**: AI chat (OpenAI-compatible API) with a hard-coded tool whitelist — read-only tools run directly, write tools produce a confirmation card and only run after you confirm on the page. Falls back to keyword routing when no AI is configured.
-- **UI & security**: single-user login (argon2) with 30-day "remember me"; secrets encrypted at rest and never echoed in pages or logs (a log-redaction filter is the safety net); dark/light themes, global search, keyboard shortcuts, mobile drawer navigation, PWA offline page; a global-log page aggregating every subsystem's records with one-click application-log cleanup plus retention-based auto-cleanup, and backup/restore (daily auto-backups, 7 kept, optional passphrase encryption).
+明确不做：弹幕、转码、家长控制、邀请码、STRM 代理媒体字节。
 
-### Unlock gate semantics
+## 快速开始
 
-- Main gate: if `auto_unlock` is off, or either `unlock_daily_max` / `unlock_max_per_run` is 0, unlocking is paused (0 means paused, never unlimited). Manual unlocks obey the same gate. It is off by default — set a point budget before enabling.
-- Direct unlock (one-tap unlock-and-transfer from Telegram/web): HDHaven and RE0 each have a per-item point cap (`hdhaven_direct_max_points` / `re0_direct_max_points`). The default 0 means only free candidates unlock automatically; anything above the cap needs manual confirmation.
-
-## Navigation
-
-Five sidebar groups plus a standalone Settings entry:
-
-| Group | Pages |
-|---|---|
-| Overview | Dashboard / Discover / Library |
-| Tracking | Subscriptions / PT / Check-in / Records |
-| Archive | Archive tasks / History / Downloads / Subtitles / Recognition test |
-| Playback | Play records / Direct-link cache / Media server |
-| Tools | STRM sync / 115 rapid / Global logs / Assistant |
-| (standalone) | Settings |
-
-In-page tabs: 115 rapid (tasks / codes / cleanup / 115 account); Subscriptions (subscriptions / rules / missing-episode scan / radar / tracking settings); PT (search / subscriptions / site settings); Records (transfers / unlock log); global logs live under Tools → Global Logs (`/logs`), aggregating app, tracking, archive, download, check-in, PT, rapid/sync, subtitle, playback and system/slow-request records (one-click clear only clears application logs). The sidebar collapses to an icon rail on desktop and becomes a drawer on mobile (≤860px). The top bar shows live status badges (points, today's plays and direct-link hit rate, pending count, drive login state), refreshed every 30 seconds.
-
-## Settings
-
-The main settings page `/settings` is grouped by anchors: Common (drive accounts, media server) / Notifications / Media server (TMDB, AI, playback) / Drives & transfer (archive triggers, staging, downloader) / System & maintenance (account & security, license, system). Subscription settings live in the Subscriptions tab (`/tesee/subs/settings`), PT site settings in the PT tab (`/pt/settings`), and check-in times on the check-in page. Legacy settings URLs redirect, so old bookmarks keep working.
-
-Secret fields (API keys, bot tokens, drive cookies/tokens, passwords) are always stored encrypted, shown only as "set", and left unchanged when submitted empty. Each secret is stored once and shared across archive / tracking / playback (TMDB, Telegram, the 115 session, …).
-
-## Run locally
+Docker 单容器（内嵌 PostgreSQL 17，5432 仅容器内监听）：
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-MYMEDIA_DATA_DIR=./data .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8120
+docker compose -f docker-compose.example.yml up -d --build
+# 管理端 http://localhost:8220   媒体端 http://localhost:8240
 ```
 
-Open http://127.0.0.1:8120 — first visit goes to /setup to set the admin password, then fill in the TMDB API key (required), AI gateway (optional), and Telegram (optional) in Settings. The media server listens on 8140 by default.
-
-## Docker
-
-```bash
-docker compose up -d --build
-```
-
-Default ports: 8120 (admin) + 8140 (media server); data lives in ./data. On a NAS, mount your media paths into the container, e.g.:
-
-```yaml
-volumes:
-  - ./data:/data
-  - /path/to/cloudnas:/CloudNAS
-  - /path/to/media:/media
-```
-
-Task directories (watch / target / STRM) are container-internal paths.
-
-## 镜像拉取 (Image pull)
-
-Release images are published to GitHub Container Registry (GHCR) for `linux/amd64` and `linux/arm64`, built automatically on `v*` tags:
-
-```bash
-docker pull ghcr.io/cpx8906115/tesee:latest
-# or a pinned version
-docker pull ghcr.io/cpx8906115/tesee:v1.8.5
-```
-
-In compose, replace `build: .` with the image reference; ports, volumes, and environment stay the same:
+或使用 GHCR 预构建镜像（amd64 / arm64）：
 
 ```yaml
 services:
-  mymedia:
-    image: ghcr.io/cpx8906115/tesee:latest
-    container_name: Tesee
+  tesea:
+    image: ghcr.io/cpx8906115/tesea:latest
     restart: unless-stopped
     ports:
-      - "8120:8120"
-      - "8140:8140"
+      - "8220:8220"
+      - "8240:8240"
     volumes:
       - ./data:/data
-      - /path/to/cloudnas:/CloudNAS
-      - /path/to/media:/media
+      - ./media:/media:ro
 ```
 
-## Workflow
+首次访问管理端创建管理员账号，然后在「库管理」建库、加根目录、扫描。
+可选：在设置里填 `tmdb_api_key` 开启刮削。
+播放器（SenPlayer / Infuse）连接媒体端 8240、HTTPS 关闭，
+用同一管理员账号登录。
 
-1. In Settings, fill in the TMDB API key; add the AI gateway if you want AI assist / the assistant; bind drive and source accounts (115 QR login, Guangya, HDHaven/JYing/RE0, PT site cookies).
-2. Archive: create a task with watch/target/STRM folders (new tasks start disabled + dry-run), run "scan now" and check the preview on the History page, then turn dry-run off and enable. Use the recognition test page for misidentified names; failed records can be retried from History.
-3. STRM sync: create a sync task with media and STRM folders, rehearse first and check the stats (reused/created/updated/orphans), then enable for real. Interval is in minutes (0 = manual only); successful archiving auto-triggers covering sync tasks.
-4. Subscriptions: one-click from Discover, or search TMDB on the Subscriptions page. The unlock gate is off by default — set your point budget in tracking settings before enabling `auto_unlock` with per-run/daily caps. Check-in times are set on the check-in page.
-5. PT: add sites (URL + cookie) in PT site settings, search across sites and push to qB, or create PT subscriptions to fill missing episodes automatically.
-6. 115 rapid: log in via QR on the account tab; run a new rapid task in dry-run first to see the hit rate, then switch to real runs. Export/import rapid codes on the codes tab; preview cleanup counts before enabling daily cleanup.
-7. Media server: add a library pointing at your STRM tree in Settings and scan it, create a media user, then point your player (SenPlayer, Infuse, or any Emby-protocol client) at `http://<host>:8140` and log in as the media user — or just play from the web Library page.
-
-### Migrating from Emby
-
-1. Stop Emby (or at least make sure its database is not being written), copy Emby's `config/data/library.db` to `emby-import/library.db` in the Tesee data directory (`/data/emby-import/library.db` in the container). For artwork, also copy Emby's `metadata` folder to `emby-import/metadata` (or mount it read-only and enter the real path in the form).
-2. In Settings → Media server → Emby migration, run "preflight (dry-run)" first and review the report (items per library, play states, image hit rate, unmapped list, warnings). Preflight writes nothing.
-3. Run the real import (background job, progress refreshes on the page). Imported users have no password — set one under Media users. For items missing artwork, run one library scan to backfill TMDB images.
-4. Point players at port 8140; once verified, retire the old Emby.
-
-## Themes, global search, shortcuts
-
-- **Themes**: toggle dark (default) / light from the top bar; the preference is stored in `localStorage` (`tesee-theme`) and mirrored to a cookie, read before first paint to avoid flashing.
-- **Global search**: typing in the top bar debounces 250 ms, then queries `GET /api/search?q=`; results are grouped (subscriptions / archive / tasks / settings / playback) in a dropdown — `↑`/`↓` to select, `Enter` to jump, `Esc` to close; collapses to an icon on mobile. Library search also matches pinyin initials (e.g. `dxsmr`).
-- **Shortcuts**: `g` then `d` dashboard, `g` then `s` settings, `g` then `p` play records, `/` focus search, `?` shortcut help. Shortcuts do not fire while typing in inputs/textareas.
-
-## Tests & CI
+本机二进制（需自备 PostgreSQL，先建库 `tesea`）：
 
 ```bash
-.venv/bin/python -m pytest -q
+make build
+TESEA_DATABASE_URL='postgres://tesea:change-me@127.0.0.1:5432/tesea?sslmode=disable' \
+TESEA_DATA_DIR=./data ./bin/tesea
 ```
 
-Tests are fully mocked — no network, no real credentials. GitHub Actions: push/PR runs CI (full pytest on Python 3.12 + workflow YAML check); `v*` tags build multi-arch images and push them to GHCR.
+## 配置
 
-## Notes
+进程级配置走环境变量：
 
-- Never run two archiving tools against the same folder at the same time (they will fight over files); preview new tasks with dry-run before enabling.
-- The data directory contains `secret.key` — keep it with your backups (losing it means re-entering stored secrets). Backup packages without a passphrase are plaintext snapshots and are labeled as such in Settings.
-- The media server does no transcoding: your player must direct-play the source codecs. Direct links come from 115/Guangya, so drive throttling can affect startup (mitigated by the direct-link cache and next-episode prefetch).
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `TESEA_DATABASE_URL` | `postgres://tesea:tesea@127.0.0.1:5432/tesea?sslmode=disable` | PostgreSQL DSN（含密码，日志只打脱敏版） |
+| `TESEA_DB_MAX_CONNS` | `10` | pgx 连接池上限 |
+| `TESEA_DATA_DIR` | `./data` | 密钥、缓存与备份目录（数据库不在这里） |
+| `TESEA_ADMIN_ADDR` | `:8220` | 管理端监听 |
+| `TESEA_MEDIA_ADDR` | `:8240` | 媒体端监听 |
+| `TESEA_LOG_LEVEL` | `info` | debug/info/warn/error |
+| `TESEA_SECRET_KEY` | 空 | 设置加密密钥（base64 32 字节）；空则自动生成 `data/secret.key` |
+| `TESEA_COOKIE_SECURE` | `false` | HTTPS 后开启 |
+| `TESEA_PG_DUMP` | 空 | 指定 pg_dump 路径；空则自动查找，找不到用内置导出 |
+
+业务设置存在数据库的设置存储里，在 Web UI「设置」页维护；
+secret 类（云盘登录态、TMDB key、TG token、AI key 等）
+AES-256-GCM 加密落库，接口只报有无、不回明文。常用键：
+
+| 键 | 说明 |
+|---|---|
+| `tmdb_api_key`（secret） | TMDB 刮削 |
+| `cloud_write_enabled` | 云盘写路径总开关，默认 `0`（关） |
+| `auto_unlock` / `unlock_daily_max` / `unlock_max_per_run` | 解锁门控（0 = 暂停） |
+| `tg_bot_token`（secret）/ `tg_poll_enabled` | Telegram 机器人（轮询默认关） |
+| `ai_base_url` / `ai_model` / `ai_api_key`（secret） | AI 助手，如 `https://api.openai.com/v1` 或本地 `http://host:11434/v1`（本地无 key 可留空） |
+| `backup_keep` | 备份保留份数，默认 `7`，`0` = 不清理 |
+
+## 备份与恢复
+
+「备份」页创建备份，文件落在 `$TESEA_DATA_DIR/backups/`
+（`.sql` + 同名 `.json` 清单，含行数与 SHA-256）。
+备份是明文逻辑转储：设置里的 secret 仍是密文，
+恢复它们需要同一把密钥（`data/secret.key` 或 `TESEA_SECRET_KEY`），
+密钥本身不进备份，请单独保管。登录会话与直链缓存不进备份。
+
+恢复分两步：先选合并/覆盖生成差异预览（逐表新增/覆盖/相同/仅当前），
+确认后才执行，预览令牌单次有效且绑定文件哈希。
+合并 = 按主键 upsert、保留仅当前行；覆盖 = 清空备份涉及的表后导入
+（会清空登录会话、需重新登录），执行前自动生成一份恢复前备份。
+整库灾难恢复也可以把 `.sql` 直接喂给 `psql`。
+
+## 开发
+
+```bash
+make test      # 单元测试；DB 测试在无 TESEA_TEST_DATABASE_URL 时跳过
+make test-pg   # 起临时本地 PostgreSQL 跑全量（含 DB 集成测试，无需 Docker）
+make vet
+make docker    # 构建单容器镜像
+```
+
+DB 测试每个用例建独立临时库、用完删除，跑真实 PostgreSQL
+（驱动、类型、迁移全覆盖），不用 mock。
+CI（`.github/workflows/ci.yml`）在 PostgreSQL 17 service 上跑
+`go vet` + 全量测试；`docker.yml` 构建 amd64/arm64 镜像并推送 GHCR
+（PR 只构建不推送）。
+
+模块划分：`cmd/tesea` 入口；`internal/` 下 config / store（迁移+设置）/
+auth / mediaserver / drives / unlock / archive / subs / pt / checkin /
+tgbot / scheduler / ai / backup / web。标准库优先
+（net/http 方法路由、html/template + embed、log/slog），
+第三方依赖只有 pgx 与 bcrypt。
+
+## 说明
+
+本项目只做媒体库管理与自动化调度，不提供任何媒体内容；
+云盘、PT、资源站等第三方服务的账号与使用合规由使用者自行负责。
+请勿把管理端直接暴露到公网；如需远程访问，请置于 HTTPS 反代之后
+并开启 `TESEA_COOKIE_SECURE=true`。
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,997 @@
+package mediaserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ScanOptions controls one scan pass.
+type ScanOptions struct {
+	// Scrape runs TMDB for new/changed/unscraped movie/series items
+	// when a TMDB key is configured. Failures never fail the scan.
+	Scrape bool
+	// Wait queues behind a scan already running on the same root
+	// instead of failing fast (post-archive local scans: the new
+	// STRM must be ingested even if the daily scan is mid-pass,
+	// because that pass may have enumerated before the STRM landed).
+	Wait bool
+}
+
+// ScanLibrary scans every enabled root of a library. Roots are
+// isolated: one root failing (unmounted, permission) never stops the
+// others and never triggers missing/deletion accounting for itself
+// (the lesson from Tesee's 国产剧 root stall, 2026-12-14).
+func (s *Service) ScanLibrary(ctx context.Context, libraryID int64, opts ScanOptions) ([]ScanRun, error) {
+	lib, err := s.GetLibrary(ctx, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	var runs []ScanRun
+	for _, root := range lib.Roots {
+		if !root.Enabled {
+			continue
+		}
+		run, err := s.scanRoot(ctx, lib, root, opts)
+		if err != nil {
+			s.log.Warn("scan root failed", "library", lib.Name,
+				"root", root.Path, "err", err)
+		}
+		if run != nil {
+			runs = append(runs, *run)
+		}
+	}
+	return runs, nil
+}
+
+type fileEntry struct {
+	path    string
+	size    int64
+	mtimeNs int64
+	isStrm  bool
+}
+
+func (s *Service) scanRoot(ctx context.Context, lib *Library, root Root, opts ScanOptions) (*ScanRun, error) {
+	release, err := s.acquireRootLock(ctx, root.ID, opts.Wait)
+	if err != nil {
+		return nil, fmt.Errorf("root %s is already scanning: %w", root.Path, err)
+	}
+	defer release()
+	var run ScanRun
+	err = s.pool.QueryRow(ctx,
+		`INSERT INTO scan_runs(library_id,root_id) VALUES($1,$2)
+		 RETURNING id,library_id,COALESCE(root_id,0),status,started_at`,
+		lib.ID, root.ID).Scan(&run.ID, &run.LibraryID, &run.RootID,
+		&run.Status, &run.StartedAt)
+	if err != nil {
+		return nil, err
+	}
+	finish := func(status string, scanErr error) (*ScanRun, error) {
+		run.Status = status
+		if scanErr != nil {
+			run.Error = scanErr.Error()
+		}
+		now := time.Now()
+		run.FinishedAt = &now
+		s.execLog(context.Background(), `
+UPDATE scan_runs SET status=$2,seen=$3,added=$4,updated=$5,unchanged=$6,
+  removed=$7,missing=$8,scraped=$9,error=$10,finished_at=now()
+WHERE id=$1`, run.ID, run.Status, run.Seen, run.Added, run.Updated,
+			run.Unchanged, run.Removed, run.Missing, run.Scraped, run.Error)
+		if status == "done" {
+			snap, _ := json.Marshal(map[string]any{
+				"run_id": run.ID, "seen": run.Seen,
+				"scanned_at": now.Format(time.RFC3339),
+			})
+			s.execLog(context.Background(),
+				`UPDATE library_roots SET snapshot=$2,last_scan_at=now() WHERE id=$1`,
+				root.ID, snap)
+		}
+		return &run, scanErr
+	}
+
+	info, err := os.Stat(root.Path)
+	if err != nil {
+		return finish("failed", fmt.Errorf("媒体根目录不可访问（%s）：%w", root.Path, err))
+	}
+	if !info.IsDir() {
+		return finish("failed", fmt.Errorf("媒体根目录不是文件夹：%s", root.Path))
+	}
+
+	// Enumerate (see enumerateRoot). Any walk error poisons the
+	// missing accounting for this pass (we cannot tell "deleted"
+	// from "unreadable"), so we still ingest what we saw but skip
+	// deletion. Ingest errors do NOT poison it: the failed file
+	// was enumerated (hence protected), and one permanently
+	// failing ingest must not block missing convergence.
+	files, walkErrs, firstWalkErr, walkErr := enumerateRoot(root.Path)
+	if walkErr != nil {
+		return finish("failed", walkErr)
+	}
+	run.Seen = len(files)
+
+	// Land the enumeration in a temp table and batch-compare
+	// against file_index in SQL (see scanSeenTable): only
+	// new/changed files come back to Go, instead of loading the
+	// root's whole file_index (tens of thousands of rows) into a
+	// map every pass. The same temp table then drives the seen
+	// reset and missing accounting as EXISTS joins, replacing
+	// the repeated path = ANY($2) binds of a 26k-50k element
+	// array (huge parameter, poor plans) those queries used.
+	seen, changed, err := s.openScanSeen(ctx, root.ID, run.ID, files)
+	if err != nil {
+		return finish("failed", err)
+	}
+	defer seen.close()
+	run.Unchanged = run.Seen - len(changed)
+
+	ing := s.ingestChanged(ctx, lib, root, run.ID, changed)
+	run.Added, run.Updated = ing.added, ing.updated
+	ingestErrs, firstIngestErr := ing.errs, ing.firstErr
+	scrapeIDs, warmSources := ing.scrapeIDs, ing.warmSources
+	s.resetSeenMissing(ctx, root.ID, seen, run.Seen)
+
+	missing, removed, note := s.applyMissing(ctx, root, seen, run.Seen, walkErrs)
+	if walkErrs > 0 && firstWalkErr != "" && note != "" {
+		note += "（首个错误：" + firstWalkErr + "）"
+	}
+	run.Missing, run.Removed = missing, removed
+	var notes []string
+	if ingestErrs > 0 {
+		notes = append(notes, fmt.Sprintf("%d 个文件入库失败，已跳过（首个：%s）", ingestErrs, firstIngestErr))
+	}
+	if note != "" {
+		notes = append(notes, note)
+	}
+	run.Error = strings.Join(notes, "; ")
+
+	if opts.Scrape && len(scrapeIDs) > 0 {
+		run.Scraped = s.scrapeMany(ctx, scrapeIDs)
+	}
+	// Preheat the Guangya persistent path cache in the background
+	// (new/changed STRMs first, then the root's existing STRMs
+	// newest-first so a cold/expired cache backfills gradually
+	// under the per-run cap). Enumeration itself is local-only —
+	// the scanner never lists Guangya directories — so warming is
+	// the only scan-triggered Guangya traffic, and it is async,
+	// batch-priority and failure-isolated: it cannot delay or
+	// fail this scan.
+	s.scheduleScanWarm(ctx, root.ID, warmSources)
+	return finish("done", nil)
+}
+
+// enumerateRoot walks one root collecting media files. Hidden
+// dirs/files and samples/trailers are skipped. Per-path errors
+// are counted (first kept for the operator note); only a walk
+// failure that prevents enumeration entirely returns walkErr.
+func enumerateRoot(rootPath string) (files []fileEntry, walkErrs int, firstErr string, walkErr error) {
+	walkErr = filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			walkErrs++
+			if firstErr == "" {
+				firstErr = path + "：" + err.Error()
+			}
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != rootPath && strings.HasPrefix(name, ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		if !isVideoFile(name) && !isStrmFile(name) {
+			return nil
+		}
+		lower := strings.ToLower(name)
+		if strings.Contains(lower, "sample") || strings.Contains(lower, "-trailer") {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			walkErrs++
+			if firstErr == "" {
+				firstErr = path + "：" + err.Error()
+			}
+			return nil
+		}
+		files = append(files, fileEntry{
+			path: path, size: fi.Size(),
+			mtimeNs: fi.ModTime().UnixNano(), isStrm: isStrmFile(name),
+		})
+		return nil
+	})
+	return files, walkErrs, firstErr, walkErr
+}
+
+type ingestResult struct {
+	added, updated, errs int
+	firstErr             string
+	scrapeIDs            []int64
+	warmSources          []string
+}
+
+// ingestChanged plans every changed file (parents resolved via the
+// per-pass cache), then batch-upserts the leaf items in chunks
+// (upsertItemsBatch) and the file_index rows pipelined. A failed
+// chunk falls back to per-row upserts so one bad row keeps the
+// old per-file error isolation/counting.
+func (s *Service) ingestChanged(ctx context.Context, lib *Library,
+	root Root, runID int64, changed []fileEntry) ingestResult {
+	var res ingestResult
+	parents := map[string]parentEntry{}
+	type pending struct {
+		f    fileEntry
+		plan ingestPlan
+	}
+	var pend []pending
+	for _, f := range changed {
+		plan, err := s.planIngest(ctx, lib, root, f, runID, parents)
+		if err != nil {
+			s.log.Warn("ingest failed", "path", f.path, "err", err)
+			res.errs++
+			if res.firstErr == "" {
+				res.firstErr = f.path + "：" + err.Error()
+			}
+			continue
+		}
+		pend = append(pend, pending{f, plan})
+	}
+	leaves := make([]upsert, len(pend))
+	for i, p := range pend {
+		leaves[i] = p.plan.leaf
+	}
+	results := s.upsertItemsBatch(ctx, leaves)
+	var indexRows []fileIndexRow
+	for i, p := range pend {
+		r := results[i]
+		if r.err != nil {
+			s.log.Warn("ingest failed", "path", p.f.path, "err", r.err)
+			res.errs++
+			if res.firstErr == "" {
+				res.firstErr = p.f.path + "：" + r.err.Error()
+			}
+			continue
+		}
+		if p.f.isStrm && p.plan.source != "" {
+			res.warmSources = append(res.warmSources, p.plan.source)
+		}
+		if r.created {
+			res.added++
+		} else {
+			res.updated++
+		}
+		indexRows = append(indexRows,
+			fileIndexRow{p.f.path, p.f.size, p.f.mtimeNs, r.id})
+		if p.plan.scrapeSeriesID > 0 {
+			res.scrapeIDs = append(res.scrapeIDs, p.plan.scrapeSeriesID)
+		} else if p.plan.scrapeLeaf && r.created {
+			res.scrapeIDs = append(res.scrapeIDs, r.id)
+		}
+	}
+	s.upsertFileIndex(ctx, root.ID, runID, indexRows)
+	return res
+}
+
+// resetSeenMissing clears missing streaks for seen items and
+// their parents without rewriting every row: only rows actually
+// marked missing get reset (tens of thousands of dead tuples per
+// pass otherwise). last_seen_run does not gate this (imported
+// items carry 0 and must still converge — see applyMissing).
+func (s *Service) resetSeenMissing(ctx context.Context, rootID int64,
+	seen *scanSeenTable, seenCount int) {
+	if seenCount == 0 {
+		return
+	}
+	s.execLogOn(ctx, seen.conn, `
+UPDATE items i SET missing_rounds=0, missing_since=NULL
+WHERE i.root_id=$1 AND i.missing_rounds > 0
+  AND EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)`,
+		rootID)
+	s.execLogOn(ctx, seen.conn, `
+UPDATE items p SET missing_rounds=0, missing_since=NULL
+WHERE p.root_id=$1 AND p.missing_rounds > 0 AND p.id IN (
+  SELECT c.parent_id FROM items c
+    JOIN `+seen.name+` t ON t.path=c.path
+    WHERE c.root_id=$1 AND c.parent_id IS NOT NULL
+  UNION
+  SELECT c.series_id FROM items c
+    JOIN `+seen.name+` t ON t.path=c.path
+    WHERE c.root_id=$1 AND c.series_id IS NOT NULL)`, rootID)
+}
+
+// applyMissing runs the two-round missing accounting for one root
+// pass and returns (incremented, removed, operator note).
+//
+// Rules (Tesee parity, hardened for the imported stock):
+//   - An item whose file is absent from a complete enumeration
+//     increments missing_rounds; at >= 2 it is deleted (parents
+//     included once no seen child protects them; FK cascade takes
+//     play states etc.). A file that reappears resets to 0 via the
+//     seen accounting above, so deletion needs two consecutive
+//     complete passes without it.
+//   - Enumeration errors poison the pass: nothing increments or is
+//     deleted ("unreadable" must not read as "deleted").
+//   - An enumeration that saw zero files while the root still has
+//     items is treated as a bad mount (empty mountpoint), not as
+//     "everything was deleted": accounting is skipped and the note
+//     says so. Legitimately emptying a root therefore needs the
+//     library/root removed by hand; a root with any surviving file
+//     converges normally.
+//   - last_seen_run does not gate incrementing. Imported Tesee rows
+//     carry last_seen_run=0 (the importer never stamps it) and an
+//     unchanged file never re-ingests, so gating on it left the
+//     imported missing stock (59 rows at cutover, missing_rounds
+//     already 1) permanently unconverged. Two complete enumerations
+//     of the root are the evidence, seen-before or not.
+//   - Guards (missing_guard.go): counting rounds for one streak
+//     must be spaced by media_missing_min_interval_minutes
+//     (default 60) via missing_since, and an enumeration that
+//     collapses vs the root baseline (or missing candidates
+//     outnumbering seen files) pauses accounting until a spaced
+//     re-enumeration confirms the new size.
+//   - Only items whose path lies under this root participate.
+//     Rows pointing elsewhere (mount-alias leftovers, virtual
+//     items with empty path) are never deleted by this root's scan;
+//     they are counted in the note so the operator can see them.
+//     The same guard applies to the DELETE, so an imported row
+//     already at missing_rounds >= 2 outside the root survives,
+//     while one under the root converges on the first clean pass.
+func (s *Service) applyMissing(ctx context.Context, root Root,
+	seen *scanSeenTable, seenCount, enumErrs int) (missing, removed int, note string) {
+	if enumErrs > 0 {
+		return 0, 0, fmt.Sprintf(
+			"%d 个路径读取失败，为防误删本轮未做缺失/删除判定", enumErrs)
+	}
+	rootPath := strings.TrimSuffix(root.Path, "/")
+	if rootPath == "" {
+		rootPath = "/"
+	}
+	prefix := rootPath + "/"
+	if rootPath == "/" {
+		prefix = "/"
+	}
+	if seenCount == 0 {
+		var existing int
+		if err := s.pool.QueryRow(ctx,
+			`SELECT count(*) FROM items WHERE root_id=$1`,
+			root.ID).Scan(&existing); err == nil && existing > 0 {
+			s.log.Warn("scan saw zero files but root has items; "+
+				"missing accounting skipped (bad mount?)",
+				"root", root.Path, "items", existing)
+			return 0, 0, fmt.Sprintf(
+				"该根目录扫到 0 个文件，但库里仍有 %d 条（疑似挂载异常），"+
+					"为防误删本轮未做缺失/删除判定", existing)
+		}
+	}
+	// Drop/surge guard: a collapsed enumeration pauses accounting
+	// (alert + note) until a spaced re-enumeration confirms it.
+	if pause, guardNote := s.checkMissingGuard(ctx, root, seen,
+		seenCount, rootPath, prefix); pause {
+		return 0, 0, guardNote
+	} else if guardNote != "" {
+		note = guardNote
+	}
+	interval := s.missingMinInterval(ctx)
+
+	// Seen-set membership is an EXISTS probe into the temp
+	// enumeration table (PK on path) on its dedicated connection.
+	// Interval gate: a streak younger than the minimum interval
+	// does not advance this pass (missing_since NULL = legacy
+	// streak of unknown age, advances as before; it stays NULL
+	// so the delete gate below still converges it this pass).
+	tag, err := seen.conn.Exec(ctx, `
+UPDATE items i SET missing_rounds=missing_rounds+1,
+  missing_since=CASE WHEN missing_rounds=0 THEN now()
+                     ELSE missing_since END
+WHERE i.root_id=$1
+  AND (i.path = $2 OR starts_with(i.path, $3))
+  AND (i.missing_rounds = 0 OR i.missing_since IS NULL
+       OR i.missing_since <= now() - $4::interval)
+  AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)
+  AND NOT EXISTS (SELECT 1 FROM items c
+    JOIN `+seen.name+` t ON t.path=c.path
+    WHERE c.root_id=$1 AND (c.parent_id=i.id OR c.series_id=i.id))`,
+		root.ID, rootPath, prefix, interval.String())
+	if err != nil {
+		s.log.Warn("missing increment failed", "root", root.Path, "err", err)
+		return 0, 0, "缺失判定失败：" + err.Error()
+	}
+	missing = int(tag.RowsAffected())
+
+	// Streaks held by the interval gate, for the operator note.
+	var held int
+	_ = seen.conn.QueryRow(ctx, `
+SELECT count(*) FROM items i
+WHERE i.root_id=$1 AND i.missing_rounds >= 1
+  AND i.missing_since IS NOT NULL
+  AND i.missing_since > now() - $4::interval
+  AND (i.path = $2 OR starts_with(i.path, $3))
+  AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)`,
+		root.ID, rootPath, prefix, interval.String()).Scan(&held)
+	if held > 0 {
+		heldNote := fmt.Sprintf(
+			"%d 条缺失未满最小间隔（%s），本轮暂不计数/删除",
+			held, interval)
+		if note != "" {
+			note += "; " + heldNote
+		} else {
+			note = heldNote
+		}
+	}
+
+	// Count the doomed set first: the DELETE command tag only
+	// counts directly deleted rows, not FK-cascade victims
+	// (season/episode rows under a deleted series). The interval
+	// gate applies here too (defence in depth: a rounds>=2 row
+	// with a young streak must not delete).
+	_ = s.pool.QueryRow(ctx, `
+SELECT count(*) FROM items
+WHERE root_id=$1 AND missing_rounds >= 2
+  AND (missing_since IS NULL OR missing_since <= now() - $4::interval)
+  AND (path = $2 OR starts_with(path, $3))`,
+		root.ID, rootPath, prefix, interval.String()).Scan(&removed)
+	if _, err := s.pool.Exec(ctx, `
+DELETE FROM items
+WHERE root_id=$1 AND missing_rounds >= 2
+  AND (missing_since IS NULL OR missing_since <= now() - $4::interval)
+  AND (path = $2 OR starts_with(path, $3))`,
+		root.ID, rootPath, prefix, interval.String()); err != nil {
+		s.log.Warn("missing delete failed", "root", root.Path, "err", err)
+		return missing, 0, "缺失条目删除失败：" + err.Error()
+	}
+	s.recordEnumBaseline(ctx, root.ID, seenCount)
+	s.execLogOn(ctx, seen.conn,
+		`DELETE FROM file_index fi WHERE fi.root_id=$1
+		   AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=fi.path)
+		   AND NOT EXISTS (SELECT 1 FROM items i
+		     WHERE i.root_id=$1 AND i.path=fi.path)`,
+		root.ID)
+
+	var outside int
+	if err := s.pool.QueryRow(ctx, `
+SELECT count(*) FROM items
+WHERE root_id=$1 AND NOT (path = $2 OR starts_with(path, $3))`,
+		root.ID, rootPath, prefix).Scan(&outside); err == nil && outside > 0 {
+		outsideNote := fmt.Sprintf(
+			"%d 条路径不在该根目录下，未处理", outside)
+		if note != "" {
+			note += "; " + outsideNote
+		} else {
+			note = outsideNote
+		}
+	}
+	return missing, removed, note
+}
+
+// scanSeenTable is one scan pass's enumeration landed in a
+// session temp table on a dedicated pooled connection. It serves
+// three batch comparisons that used to move tens of thousands of
+// paths through Go or through array parameters:
+//
+//  1. changed-file detection: temp LEFT JOIN file_index returns
+//     only new/changed files (the whole file_index no longer
+//     loads into a Go map each pass);
+//  2. seen reset: EXISTS probes instead of path = ANY(big array);
+//  3. missing accounting: NOT EXISTS probes, same replacement.
+//
+// The table is session-scoped (not ON COMMIT DROP) so no
+// transaction stays open across the ingest loop — an idle
+// transaction would pin the vacuum horizon for the whole scan.
+// close() drops the table before returning the connection to the
+// pool; if the drop fails the connection is destroyed instead of
+// pooled with a stray temp table. The name carries the scan run
+// id, so concurrent root scans never collide even if a drop is
+// somehow missed.
+type scanSeenTable struct {
+	conn *pgxpool.Conn
+	name string
+}
+
+// openScanSeen copies the enumeration into the temp table and
+// returns it plus the new/changed subset (path order, matching
+// the old WalkDir ingest order). On error the connection is
+// already released and no missing accounting may run: the caller
+// fails the scan, which is the safe direction (an incomplete
+// seen set must never read as "everything deleted").
+func (s *Service) openScanSeen(ctx context.Context, rootID, runID int64,
+	files []fileEntry) (*scanSeenTable, []fileEntry, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := &scanSeenTable{conn: conn, name: fmt.Sprintf("scan_enum_%d", runID)}
+	fail := func(err error) (*scanSeenTable, []fileEntry, error) {
+		seen.close()
+		return nil, nil, err
+	}
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE `+seen.name+` (
+  path TEXT PRIMARY KEY, size BIGINT NOT NULL,
+  mtime_ns BIGINT NOT NULL, is_strm BOOLEAN NOT NULL)`); err != nil {
+		return fail(err)
+	}
+	if len(files) > 0 {
+		_, err = conn.CopyFrom(ctx, pgx.Identifier{seen.name},
+			[]string{"path", "size", "mtime_ns", "is_strm"},
+			pgx.CopyFromSlice(len(files), func(i int) ([]any, error) {
+				f := files[i]
+				return []any{f.path, f.size, f.mtimeNs, f.isStrm}, nil
+			}))
+		if err != nil {
+			return fail(err)
+		}
+	}
+	// Planner statistics for the joins against items/file_index;
+	// without them a fresh temp table estimates as ~1 row and
+	// picks nested loops over the whole root.
+	if _, err := conn.Exec(ctx, `ANALYZE `+seen.name); err != nil {
+		return fail(err)
+	}
+	rows, err := conn.Query(ctx, `
+SELECT t.path, t.size, t.mtime_ns, t.is_strm
+FROM `+seen.name+` t
+LEFT JOIN file_index fi ON fi.root_id=$1 AND fi.path=t.path
+WHERE fi.path IS NULL OR fi.size <> t.size OR fi.mtime_ns <> t.mtime_ns
+ORDER BY t.path`, rootID)
+	if err != nil {
+		return fail(err)
+	}
+	defer rows.Close()
+	var changed []fileEntry
+	for rows.Next() {
+		var f fileEntry
+		if err := rows.Scan(&f.path, &f.size, &f.mtimeNs, &f.isStrm); err != nil {
+			return fail(err)
+		}
+		changed = append(changed, f)
+	}
+	if err := rows.Err(); err != nil {
+		return fail(err)
+	}
+	return seen, changed, nil
+}
+
+// close drops the temp table and releases the connection. A
+// failed drop destroys the connection rather than pooling it
+// with leftover session state.
+func (t *scanSeenTable) close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := t.conn.Exec(ctx, `DROP TABLE IF EXISTS `+t.name); err != nil {
+		_ = t.conn.Conn().Close(ctx)
+	}
+	t.conn.Release()
+}
+
+// upsertFileIndex writes ingested files' file_index rows in
+// pipelined batches (one round trip per chunk, was one per file).
+// Failures are logged, not fatal: the item rows are already
+// ingested, and a missing file_index row only means the file
+// re-ingests next pass.
+// fileIndexRow is one pending file_index upsert from ingest.
+type fileIndexRow struct {
+	path    string
+	size    int64
+	mtimeNs int64
+	itemID  int64
+}
+
+func (s *Service) upsertFileIndex(ctx context.Context, rootID, runID int64,
+	rows []fileIndexRow) {
+	const chunk = 500
+	for start := 0; start < len(rows); start += chunk {
+		end := min(start+chunk, len(rows))
+		batch := &pgx.Batch{}
+		for _, r := range rows[start:end] {
+			batch.Queue(`
+INSERT INTO file_index(root_id,path,size,mtime_ns,item_id,seen_run)
+VALUES($1,$2,$3,$4,$5,$6)
+ON CONFLICT(root_id,path) DO UPDATE SET size=EXCLUDED.size,
+  mtime_ns=EXCLUDED.mtime_ns,item_id=EXCLUDED.item_id,seen_run=EXCLUDED.seen_run`,
+				rootID, r.path, r.size, r.mtimeNs, r.itemID, runID)
+		}
+		results := s.pool.SendBatch(ctx, batch)
+		for range rows[start:end] {
+			if _, err := results.Exec(); err != nil {
+				s.log.Warn("file_index upsert", "err", err)
+			}
+		}
+		_ = results.Close()
+	}
+}
+
+// scheduleScanWarm launches one background Guangya path-cache
+// warm run for a scanned root. No-op when playback resolution is
+// disabled or scan_warm_guangya_cache is off.
+func (s *Service) scheduleScanWarm(ctx context.Context, rootID int64, fresh []string) {
+	if s.playback == nil || !s.playback.ScanWarmEnabled(ctx) {
+		return
+	}
+	s.warmWG.Add(1)
+	go func() {
+		defer s.warmWG.Done()
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Minute)
+		defer cancel()
+		sources := fresh
+		// Existing STRMs of the root, newest first: backfills a
+		// cold/expired cache across scans (already-cached paths
+		// are skipped inside WarmGuangya, so steady state is a
+		// PG lookup only). Bounded for safety; libraries are
+		// ~50k items.
+		rows, err := s.pool.Query(bg, `
+SELECT source_path FROM items
+WHERE root_id=$1 AND is_strm AND source_path <> ''
+ORDER BY added_at DESC, id DESC LIMIT 100000`, rootID)
+		if err != nil {
+			s.log.Warn("scan warm source query failed", "root", rootID, "err", err)
+		} else {
+			for rows.Next() {
+				var src string
+				if err := rows.Scan(&src); err != nil {
+					s.log.Warn("scan-warm source scan failed", "err", err)
+				} else {
+					sources = append(sources, src)
+				}
+			}
+			s.logRowsClose("scan-warm sources", rows)
+		}
+		stats := s.playback.WarmGuangya(bg, sources)
+		if stats.Candidates > 0 {
+			// Counts only: warming never fetches signed URLs.
+			s.log.Info("scan guangya cache warm", "root", rootID,
+				"candidates", stats.Candidates, "dirs", stats.Dirs,
+				"cached", stats.Cached, "resolved", stats.Resolved,
+				"failed", stats.Failed, "deferred", stats.Deferred,
+				"aborted", stats.Aborted, "abort_kind", stats.AbortKind)
+		}
+	}()
+}
+
+// WaitScanWarm blocks until background scan-warm runs finish
+// (shutdown/tests). Scans scheduled concurrently with the wait
+// are not covered.
+func (s *Service) WaitScanWarm() { s.warmWG.Wait() }
+
+type parentEntry struct {
+	id      int64
+	created bool
+}
+
+// upsertParent caches series/season upserts within one scan pass:
+// episodes of the same series share parents, and re-upserting them
+// per episode was ~2 extra round trips per file.
+func (s *Service) upsertParent(ctx context.Context, parents map[string]parentEntry, u upsert) (int64, bool, error) {
+	if e, ok := parents[u.path]; ok {
+		return e.id, false, nil
+	}
+	id, created, err := s.upsertItem(ctx, u)
+	if err == nil {
+		parents[u.path] = parentEntry{id: id, created: created}
+	}
+	return id, created, err
+}
+
+// ingestPlan is one changed file ready for leaf batch-upsert:
+// parents already resolved (cached per pass), leaf not yet written.
+type ingestPlan struct {
+	leaf           upsert
+	source         string // STRM target (or file path), for cache warming
+	scrapeSeriesID int64  // newly created series to scrape
+	scrapeLeaf     bool   // scrape leaf if it was created (movies)
+}
+
+// planIngest resolves the item chain for one media file without
+// writing the leaf, so leaves can batch-upsert (stage-3 B).
+func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fileEntry, runID int64, parents map[string]parentEntry) (ingestPlan, error) {
+	source := f.path
+	if f.isStrm {
+		raw, err := os.ReadFile(f.path)
+		if err != nil {
+			return ingestPlan{}, err
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasPrefix(line, "#") {
+				source = line
+				break
+			}
+		}
+	}
+	parsed := ParseName(filepath.Base(f.path))
+	rel, _ := filepath.Rel(root.Path, f.path)
+	relDir := filepath.Dir(rel)
+
+	isEpisode := parsed.IsEpisode || lib.Type == LibraryTVShows && parsed.Episode > 0
+	if lib.Type == LibraryHomeVideos {
+		isEpisode = false
+	}
+
+	if isEpisode {
+		seasonNo := parsed.Season
+		if seasonNo == 0 {
+			seasonNo = 1
+		}
+		// Series directory: parent dir, or grandparent when the
+		// parent is a season dir. Files directly in the root group
+		// under their parsed title.
+		seriesDir := filepath.Dir(f.path)
+		seasonDir := ""
+		if n := SeasonDirNo(filepath.Base(seriesDir)); n > 0 {
+			seasonNo = n
+			seasonDir = seriesDir
+			seriesDir = filepath.Dir(seriesDir)
+		}
+		seriesParsed := ParseName(filepath.Base(seriesDir))
+		seriesName := seriesParsed.Title
+		if seriesDir == root.Path || seriesName == "" {
+			seriesName = parsed.Title
+			seriesDir = filepath.Join(root.Path, seriesName)
+			seriesParsed = parsed
+		}
+		hint := seriesParsed.TmdbID
+		if hint == 0 {
+			hint = parsed.TmdbID
+		}
+		seriesID, seriesCreated, err := s.upsertParent(ctx, parents, upsert{
+			libraryID: lib.ID, rootID: root.ID, typ: ItemSeries,
+			name: seriesName, year: seriesParsed.Year, tmdbHint: hint,
+			path: seriesDir, runID: runID,
+		})
+		if err != nil {
+			return ingestPlan{}, err
+		}
+		seasonPath := seasonDir
+		if seasonPath == "" {
+			seasonPath = filepath.Join(seriesDir, fmt.Sprintf("Season %d", seasonNo))
+		}
+		seasonID, _, err := s.upsertParent(ctx, parents, upsert{
+			libraryID: lib.ID, rootID: root.ID, parentID: seriesID,
+			seriesID: seriesID, typ: ItemSeason,
+			name: fmt.Sprintf("Season %d", seasonNo), seasonNo: seasonNo,
+			path: seasonPath, runID: runID,
+		})
+		if err != nil {
+			return ingestPlan{}, err
+		}
+		epName := parsed.Title
+		if epName == "" || epName == seriesName {
+			epName = fmt.Sprintf("S%02dE%02d", seasonNo, parsed.Episode)
+		}
+		_ = relDir
+		plan := ingestPlan{source: source, leaf: upsert{
+			libraryID: lib.ID, rootID: root.ID, parentID: seasonID,
+			seriesID: seriesID, typ: ItemEpisode, name: epName,
+			seasonNo: seasonNo, episodeNo: parsed.Episode,
+			path: f.path, source: source, isStrm: f.isStrm,
+			fileSize: f.size, runID: runID,
+		}}
+		if seriesCreated {
+			plan.scrapeSeriesID = seriesID
+		}
+		return plan, nil
+	}
+
+	typ := ItemMovie
+	name := parsed.Title
+	if lib.Type == LibraryHomeVideos {
+		typ = ItemVideo
+		name = strings.TrimSuffix(filepath.Base(f.path), filepath.Ext(f.path))
+	}
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(f.path), filepath.Ext(f.path))
+	}
+	// A {tmdb-…} on the parent directory counts for movies too.
+	hint := parsed.TmdbID
+	if hint == 0 && relDir != "." {
+		hint = ParseName(filepath.Base(filepath.Dir(f.path))).TmdbID
+	}
+	return ingestPlan{
+		source: source, scrapeLeaf: typ == ItemMovie,
+		leaf: upsert{
+			libraryID: lib.ID, rootID: root.ID, typ: typ, name: name,
+			year: parsed.Year, tmdbHint: hint, path: f.path,
+			source: source, isStrm: f.isStrm, fileSize: f.size, runID: runID,
+		},
+	}, nil
+}
+
+type upsert struct {
+	libraryID, rootID, parentID, seriesID int64
+	typ, name                             string
+	year, seasonNo, episodeNo             int
+	tmdbHint                              int64
+	path, source                          string
+	isStrm                                bool
+	fileSize, runID                       int64
+}
+
+// upsertItem inserts or refreshes one item by (root_id, path).
+// Scraped metadata (name/overview/poster/…) is never clobbered by a
+// rescan: name only follows the filename while unscraped.
+func (s *Service) upsertItem(ctx context.Context, u upsert) (int64, bool, error) {
+	var id int64
+	var created bool
+	err := s.pool.QueryRow(ctx, `
+INSERT INTO items(library_id,root_id,parent_id,series_id,type,name,sort_name,
+  year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,
+  missing_rounds,last_seen_run)
+VALUES($1,$2,NULLIF($3,0),NULLIF($4,0),$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15)
+ON CONFLICT(root_id,path) DO UPDATE SET
+  parent_id=EXCLUDED.parent_id, series_id=EXCLUDED.series_id,
+  name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.name END,
+  year=CASE WHEN items.year=0 THEN EXCLUDED.year ELSE items.year END,
+  tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
+                 ELSE items.tmdb_hint END,
+  season_no=EXCLUDED.season_no, episode_no=EXCLUDED.episode_no,
+  source_path=EXCLUDED.source_path, is_strm=EXCLUDED.is_strm,
+  file_size=EXCLUDED.file_size, missing_rounds=0, missing_since=NULL,
+  last_seen_run=EXCLUDED.last_seen_run, updated_at=now()
+RETURNING id, (xmax = 0)`,
+		u.libraryID, u.rootID, u.parentID, u.seriesID, u.typ, u.name,
+		u.year, u.tmdbHint, u.seasonNo, u.episodeNo, u.path, u.source,
+		u.isStrm, u.fileSize, u.runID).Scan(&id, &created)
+	return id, created, err
+}
+
+type batchUpsertResult struct {
+	id      int64
+	created bool
+	err     error
+}
+
+// upsertItemsBatch upserts leaf items in chunks of 500 as one
+// INSERT ... SELECT FROM unnest(...) ON CONFLICT statement per
+// chunk (was one round trip per file; a 26k-episode root paid
+// 26k queries). Semantics match upsertItem exactly (same column
+// rules, xmax=0 created flag). A chunk that fails (one bad row
+// poisons the statement) falls back to per-row upsertItem so the
+// failure stays isolated to that file. Duplicate paths inside a
+// chunk (cannot happen from one enumeration, guarded anyway)
+// keep the last plan; earlier duplicates share its result.
+func (s *Service) upsertItemsBatch(ctx context.Context, rows []upsert) []batchUpsertResult {
+	out := make([]batchUpsertResult, len(rows))
+	const chunk = 500
+	for start := 0; start < len(rows); start += chunk {
+		end := min(start+chunk, len(rows))
+		s.upsertChunk(ctx, rows[start:end], out[start:end])
+	}
+	return out
+}
+
+func (s *Service) upsertChunk(ctx context.Context, rows []upsert, out []batchUpsertResult) {
+	// Dedupe by path (last wins) — ON CONFLICT cannot touch the
+	// same row twice in one statement.
+	last := map[string]int{}
+	for i, r := range rows {
+		last[r.path] = i
+	}
+	var uniq []int
+	for i, r := range rows {
+		if last[r.path] == i {
+			uniq = append(uniq, i)
+		}
+	}
+	n := len(uniq)
+	libraryIDs := make([]int64, n)
+	rootIDs := make([]int64, n)
+	parentIDs := make([]int64, n)
+	seriesIDs := make([]int64, n)
+	types := make([]string, n)
+	names := make([]string, n)
+	years := make([]int, n)
+	hints := make([]int64, n)
+	seasonNos := make([]int, n)
+	episodeNos := make([]int, n)
+	paths := make([]string, n)
+	sources := make([]string, n)
+	isStrms := make([]bool, n)
+	fileSizes := make([]int64, n)
+	runIDs := make([]int64, n)
+	for j, i := range uniq {
+		u := rows[i]
+		libraryIDs[j], rootIDs[j] = u.libraryID, u.rootID
+		parentIDs[j], seriesIDs[j] = u.parentID, u.seriesID
+		types[j], names[j] = u.typ, u.name
+		years[j], hints[j] = u.year, u.tmdbHint
+		seasonNos[j], episodeNos[j] = u.seasonNo, u.episodeNo
+		paths[j], sources[j] = u.path, u.source
+		isStrms[j], fileSizes[j], runIDs[j] = u.isStrm, u.fileSize, u.runID
+	}
+	qrows, err := s.pool.Query(ctx, `
+INSERT INTO items(library_id,root_id,parent_id,series_id,type,name,sort_name,
+  year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,
+  missing_rounds,last_seen_run)
+SELECT library_id,root_id,NULLIF(parent_id,0),NULLIF(series_id,0),type,name,name,
+  year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,0,run_id
+FROM unnest($1::bigint[],$2::bigint[],$3::bigint[],$4::bigint[],$5::text[],
+  $6::text[],$7::int[],$8::bigint[],$9::int[],$10::int[],$11::text[],
+  $12::text[],$13::bool[],$14::bigint[],$15::bigint[])
+  AS t(library_id,root_id,parent_id,series_id,type,name,year,tmdb_hint,
+       season_no,episode_no,path,source_path,is_strm,file_size,run_id)
+ON CONFLICT(root_id,path) DO UPDATE SET
+  parent_id=EXCLUDED.parent_id, series_id=EXCLUDED.series_id,
+  name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.name END,
+  year=CASE WHEN items.year=0 THEN EXCLUDED.year ELSE items.year END,
+  tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
+                 ELSE items.tmdb_hint END,
+  season_no=EXCLUDED.season_no, episode_no=EXCLUDED.episode_no,
+  source_path=EXCLUDED.source_path, is_strm=EXCLUDED.is_strm,
+  file_size=EXCLUDED.file_size, missing_rounds=0, missing_since=NULL,
+  last_seen_run=EXCLUDED.last_seen_run, updated_at=now()
+RETURNING id, path, (xmax = 0)`,
+		libraryIDs, rootIDs, parentIDs, seriesIDs, types, names, years,
+		hints, seasonNos, episodeNos, paths, sources, isStrms, fileSizes, runIDs)
+	if err == nil {
+		byPath := map[string]batchUpsertResult{}
+		for qrows.Next() {
+			var id int64
+			var path string
+			var created bool
+			if err = qrows.Scan(&id, &path, &created); err != nil {
+				break
+			}
+			byPath[path] = batchUpsertResult{id: id, created: created}
+		}
+		if err == nil {
+			err = qrows.Err()
+		}
+		qrows.Close()
+		if err == nil && len(byPath) == n {
+			for i, r := range rows {
+				out[i] = byPath[r.path]
+			}
+			return
+		}
+		if err == nil {
+			err = fmt.Errorf("batch upsert returned %d of %d rows", len(byPath), n)
+		}
+	}
+	// Fallback: per-row, isolating the bad row(s). The failed
+	// statement was atomic, so nothing was half-applied.
+	s.log.Warn("batch item upsert failed; per-row fallback",
+		"rows", len(rows), "err", err)
+	for i, u := range rows {
+		id, created, err := s.upsertItem(ctx, u)
+		out[i] = batchUpsertResult{id: id, created: created, err: err}
+	}
+}
+
+// ListScanRuns returns recent scan runs, newest first.
+func (s *Service) ListScanRuns(ctx context.Context, limit int) ([]ScanRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT id,library_id,COALESCE(root_id,0),status,seen,added,updated,
+  unchanged,removed,missing,scraped,error,started_at,finished_at
+FROM scan_runs ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer s.logRowsClose("scan runs", rows)
+	runs := []ScanRun{}
+	for rows.Next() {
+		var r ScanRun
+		if err := rows.Scan(&r.ID, &r.LibraryID, &r.RootID, &r.Status,
+			&r.Seen, &r.Added, &r.Updated, &r.Unchanged, &r.Removed,
+			&r.Missing, &r.Scraped, &r.Error, &r.StartedAt, &r.FinishedAt); err != nil {
+			return nil, err
+		}
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}

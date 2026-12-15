@@ -1,36 +1,52 @@
-# 多阶段构建：builder 装依赖并预编译字节码，runtime 只带运行所需。
-# 测试依赖（pytest/pytest-asyncio）不进运行镜像。
-FROM python:3.12-alpine AS builder
+# syntax=docker/dockerfile:1
+# Tesea: single container — Go binary + embedded PostgreSQL 17
+# (entrypoint.sh initdb/pg_ctl, PG on localhost:5432 only, data /data/pgdata).
+FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . ./
+RUN for f in internal/web/static/icons/*.png.b64; do base64 -d "$f" > "${f%.b64}"; rm "$f"; done
+ARG VERSION=0.7.17-dev
+ARG TARGETOS TARGETARCH
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w -X tesea/internal/server.Version=$VERSION" \
+    -o /out/tesea ./cmd/tesea
 
-WORKDIR /app
+# Image trim (2026-12-15): PG JIT is off in entrypoint.sh and the
+# postgres binary does not link LLVM (only llvmjit.so does), so
+# libLLVM (~182MB) + bitcode (~23MB) + static libs/headers are
+# dead weight. A plain `RUN rm` in the final image would not
+# shrink it (base layer stays), so stage the PG runtime, trim
+# there, and copy into a bare alpine. Verified: extensions in
+# use are plpgsql + pg_trgm only, both kept; entrypoint needs
+# sh/coreutils/gosu + zoneinfo + CA certs, all copied.
+FROM postgres:17-alpine AS pg
+RUN rm -rf /usr/lib/libLLVM* \
+      /usr/local/lib/postgresql/bitcode \
+      /usr/local/lib/postgresql/llvmjit.so \
+      /usr/local/lib/postgresql/llvmjit_types.bc \
+      /usr/local/lib/*.a /usr/local/include \
+      /usr/local/lib/postgresql/pgxs
 
-COPY requirements.txt /app/requirements.txt
-RUN grep -v -E '^(pytest|pytest-asyncio)([<>=!~ ]|$)' /app/requirements.txt > /tmp/requirements-runtime.txt \
- && pip install --no-cache-dir --prefix=/install -r /tmp/requirements-runtime.txt
-
-COPY app /app/app
-COPY tools/check_static_assets.py /app/tools/check_static_assets.py
-# 图标必须是真 PNG：文本渠道分发的 base64 图标先解码还原，再校验
-RUN python3 /app/tools/check_static_assets.py --fix /app/app/static
-RUN python3 -m compileall -q /app/app
-
-FROM python:3.12-alpine
-
-WORKDIR /app
-
-# ffprobe：媒体流/时长探测（ffmpeg 包含 ffprobe，Alpine 包+libav 依赖
-# 合计约 30MB，远小于静态 ffprobe 单文件 76MB）
-RUN apk add --no-cache ffmpeg
-
-COPY --from=builder /install /usr/local
-COPY --from=builder /app/app /app/app
-
-ENV MYMEDIA_DATA_DIR=/data \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-EXPOSE 8120
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
-  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8120/healthz', timeout=4)" || exit 1
-
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8120"]
+FROM alpine:3.25
+COPY --from=pg /usr/local /usr/local
+COPY --from=pg /usr/lib /usr/lib
+COPY --from=pg /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=pg /usr/share/icu /usr/share/icu
+COPY --from=pg /etc/ssl /etc/ssl
+RUN addgroup -g 70 -S postgres && adduser -u 70 -S -D -G postgres -H -s /bin/sh postgres \
+ && mkdir -p /run/postgresql /var/lib/postgresql/data \
+ && chown postgres:postgres /run/postgresql /var/lib/postgresql/data
+COPY --from=build /out/tesea /tesea
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+ENV TESEA_DATA_DIR=/data/app TESEA_ADMIN_ADDR=:8220 TESEA_MEDIA_ADDR=:8240 \
+    TESEA_DATABASE_URL=postgres://tesea@localhost:5432/tesea?sslmode=disable \
+    PGDATA=/data/pgdata
+VOLUME ["/data"]
+EXPOSE 8220 8240
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+    CMD ["/tesea", "healthcheck"]
+ENTRYPOINT ["/entrypoint.sh"]

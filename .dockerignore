@@ -1,15 +1,7 @@
-# 构建上下文瘦身：测试、数据与缓存不进镜像上下文
-tests/
-data/
-**/__pycache__/
-*.py[cod]
-.pytest_cache/
-.git/
-*.db
-*.db-journal
-*.db-wal
-*.db-shm
+.git
+data
+pgdata
+bin
 .env
-*.md
-migrate_from_myredia.py
-migrate_from_tesee.py
+secret.key
+docs
