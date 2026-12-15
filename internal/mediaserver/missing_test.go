@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 type missingFixture struct {

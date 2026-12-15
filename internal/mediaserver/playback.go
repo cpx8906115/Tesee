@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/playback"
+	"github.com/cpx8906115/Tesee/internal/playback"
 )
 
 // RecordPlayStart logs a play and bumps the user's play count.
@@ -288,6 +288,6 @@ func (s *Service) serveImage(w http.ResponseWriter, r *http.Request, it *Item, i
 		return
 	}
 	// Sized redirect (TMDB) / local original / cached thumbnail,
-	// per the request's size parameters (see teseecore/imagex).
+	// per the request's size parameters (see core/imagex).
 	s.serveImageFile(w, r, path)
 }

@@ -9,8 +9,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"tesea/internal/config"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/config"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // RunCLI implements `tesea import-tesee`:

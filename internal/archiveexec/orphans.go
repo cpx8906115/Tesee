@@ -23,11 +23,11 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/archive"
-	"tesea/internal/auth"
-	"tesea/internal/boolx"
-	"tesea/internal/httpx"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 type orphanService struct {

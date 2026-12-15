@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/mediaserver"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // Trial scan enumerates and estimates, but writes nothing: no

@@ -38,9 +38,9 @@ import (
 	"sync"
 	"time"
 
-	"tesea/internal/archive"
-	"tesea/internal/mediaserver"
-	"tesea/internal/tgbot"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
 
 // ArchivedEvent is one successfully archived file.

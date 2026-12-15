@@ -12,7 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 const orphanCols = `id, kind, drive, task_id, source_path, target_path,

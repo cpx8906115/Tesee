@@ -27,10 +27,10 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/boolx"
-	"tesea/internal/store"
-	"tesea/internal/subs"
-	"tesea/internal/unlock"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 // Source names (checkin_records.source), matching Tesee.

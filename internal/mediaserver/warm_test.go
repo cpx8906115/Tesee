@@ -22,11 +22,11 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/drives"
-	"tesea/internal/mediaserver"
-	"tesea/internal/playback"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/playback"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // mockGuangya serves get_file_list for a fixed tree and counts

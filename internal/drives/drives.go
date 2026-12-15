@@ -1,13 +1,13 @@
-// Package drives re-exports teseecore/drives.
+// Package drives re-exports core/drives.
 //
-// The implementation lives in the shared teseecore module
-// (../teseecore relative to this repo) so Tesea and Teseo share
+// The implementation lives in the shared core module
+// (../teseo relative to this repo) so Tesea and Teseo share
 // one copy. This alias shim keeps existing drives.* call sites
-// unchanged; new code may import teseecore/drives directly.
+// unchanged; new code may import core/drives directly.
 // Type aliases preserve identity (methods, interfaces, errors).
 package drives
 
-import core "github.com/cpx8906115/teseecore/drives"
+import core "github.com/cpx8906115/Tesee/core/drives"
 
 type (
 	AccountStatus   = core.AccountStatus

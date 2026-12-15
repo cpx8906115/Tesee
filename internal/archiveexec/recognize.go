@@ -9,10 +9,10 @@ import (
 	"strings"
 	"sync"
 
-	"tesea/internal/archive"
-	"tesea/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
 
-	"github.com/cpx8906115/teseecore/titlesim"
+	"github.com/cpx8906115/Tesee/core/titlesim"
 )
 
 // DefaultThreshold is the recognition confidence floor (Tesee
@@ -304,7 +304,7 @@ func scoreCandidate(c mediaserver.TMDBCandidate, parsed mediaserver.Parsed) floa
 	return score
 }
 
-// titleSimilarity: recognize profile in teseecore/titlesim
+// titleSimilarity: recognize profile in core/titlesim
 // (exact=1, containment floor 0.85, LCS ratio; golden corpus pins it).
 func titleSimilarity(parsedTitle string, c mediaserver.TMDBCandidate) float64 {
 	return titlesim.RecognizeSimilarity(parsedTitle, c.Title, c.OriginalTitle)

@@ -1,9 +1,9 @@
-// Package config is the tesea shim over teseecore/config: env
+// Package config is the tesea shim over core/config: env
 // prefix TESEA_*, default DSN/ports for this app. Business settings
 // live in the settings store, not here.
 package config
 
-import core "github.com/cpx8906115/teseecore/config"
+import core "github.com/cpx8906115/Tesee/core/config"
 
 // Config is the process-level configuration (core type alias).
 type Config = core.Config

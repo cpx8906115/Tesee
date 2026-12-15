@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"tesea/internal/migrate"
+	"github.com/cpx8906115/Tesee/internal/migrate"
 )
 
 // Minimal synthetic SQLite writer for a tasks+settings source db

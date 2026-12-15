@@ -54,10 +54,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"tesea/internal/archive"
-	"tesea/internal/boolx"
-	"tesea/internal/mediaserver"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Drive kinds for a task's execution mode.

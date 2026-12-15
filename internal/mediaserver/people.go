@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 
-	"tesea/internal/httpx"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
 
-	"github.com/cpx8906115/teseecore/people"
+	"github.com/cpx8906115/Tesee/core/people"
 )
 
 // People / probed media streams / external subtitles (schema v9).
@@ -20,14 +20,14 @@ import (
 // ms_item_people / ms_media_streams / ms_subtitles); this file is
 // the read side: batch loaders for Emby DTOs and the external
 // subtitle delivery endpoint. The pure types/DTO assembly
-// (combined streams etc.) live in teseecore/people.
+// (combined streams etc.) live in core/people.
 //
 // Person ids live in their own namespace: Emby DTOs expose
 // "person-{id}" (like library views' "lib-{id}") so they can
 // never collide with item ids.
 
 // PersonCredit/MediaStreamInfo/ExternalSubtitle and the pure DTO
-// assembly live in the shared teseecore/people module; these
+// assembly live in the shared core/people module; these
 // aliases keep existing call sites unchanged. The batch loaders
 // and Persons endpoints below stay per-repo (pool/Item-coupled).
 type (

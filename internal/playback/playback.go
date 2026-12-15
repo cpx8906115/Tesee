@@ -1,13 +1,13 @@
-// Package playback re-exports teseecore/playback.
+// Package playback re-exports core/playback.
 //
-// The implementation lives in the shared teseecore module
-// (../teseecore relative to this repo) so Tesea and Teseo share
+// The implementation lives in the shared core module
+// (../teseo relative to this repo) so Tesea and Teseo share
 // one copy. This alias shim keeps existing playback.* call sites
-// unchanged; new code may import teseecore/playback directly.
+// unchanged; new code may import core/playback directly.
 // Type aliases preserve identity (methods, interfaces, errors).
 package playback
 
-import core "github.com/cpx8906115/teseecore/playback"
+import core "github.com/cpx8906115/Tesee/core/playback"
 
 type (
 	Decision      = core.Decision

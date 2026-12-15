@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/archive"
-	"tesea/internal/drives"
-	"tesea/internal/mediaserver"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // --- mock cloud drive -------------------------------------------------

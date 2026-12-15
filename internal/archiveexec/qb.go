@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"tesea/internal/archive"
-	"tesea/internal/drives"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // QBArchiver returns the per-file archiver for one qb-archive

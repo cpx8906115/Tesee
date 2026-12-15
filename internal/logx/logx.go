@@ -1,7 +1,7 @@
-// Package logx re-exports teseecore/logx (shared redacting logger).
+// Package logx re-exports core/logx (shared redacting logger).
 package logx
 
-import core "github.com/cpx8906115/teseecore/logx"
+import core "github.com/cpx8906115/Tesee/core/logx"
 
 var (
 	New    = core.New

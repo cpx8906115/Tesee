@@ -7,11 +7,11 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/cpx8906115/teseecore/tmdb"
+	"github.com/cpx8906115/Tesee/core/tmdb"
 )
 
 // The TMDB client (search/details/candidates/confidence) lives in
-// the shared teseecore/tmdb module; these aliases keep existing
+// the shared core/tmdb module; these aliases keep existing
 // call sites (scanner, archive recognizer, tests) unchanged. Only
 // the Service-coupled scrape/apply tail below is per-repo: Teseo's
 // applyMeta also writes the tmdb_collection_* columns (its schema

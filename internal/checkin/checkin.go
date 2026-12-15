@@ -48,7 +48,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"tesea/internal/logx"
+	"github.com/cpx8906115/Tesee/internal/logx"
 )
 
 // Settings is the subset of store.Settings the engine needs.

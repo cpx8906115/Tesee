@@ -1,13 +1,13 @@
-// Package boolx re-exports teseecore/boolx.
+// Package boolx re-exports core/boolx.
 //
-// The implementation lives in the shared teseecore module
-// (../teseecore relative to this repo) so Tesea and Teseo share
+// The implementation lives in the shared core module
+// (../teseo relative to this repo) so Tesea and Teseo share
 // one copy. This alias shim keeps existing boolx.* call sites
-// unchanged; new code may import teseecore/boolx directly.
+// unchanged; new code may import core/boolx directly.
 // Type aliases preserve identity (methods, interfaces, errors).
 package boolx
 
-import core "github.com/cpx8906115/teseecore/boolx"
+import core "github.com/cpx8906115/Tesee/core/boolx"
 
 var (
 	Parse    = core.Parse

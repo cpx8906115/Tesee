@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"tesea/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
 )
 
 type embyPage struct {

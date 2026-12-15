@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/checkin"
+	"github.com/cpx8906115/Tesee/internal/checkin"
 )
 
 func TestDefaultSourcesAndGateOff(t *testing.T) {

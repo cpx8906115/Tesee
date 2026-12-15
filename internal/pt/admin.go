@@ -7,7 +7,7 @@ import (
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
-	"tesea/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 // RegisterAdmin mounts the PT admin API behind requireAuth,

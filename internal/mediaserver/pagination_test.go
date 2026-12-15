@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // TestBuildListQueriesDeferredJoin pins the pagination structure:

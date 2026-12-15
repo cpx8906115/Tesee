@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"tesea/internal/archive"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 func openOrphanService(t *testing.T, cfg *config) *orphanService {

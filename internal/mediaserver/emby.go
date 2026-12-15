@@ -13,11 +13,11 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/cpx8906115/teseecore/loginlimit"
+	"github.com/cpx8906115/Tesee/core/loginlimit"
 
-	"tesea/internal/boolx"
-	"tesea/internal/httpx"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // EmbyHandler serves the Emby-compatible subset SenPlayer/Infuse
@@ -478,7 +478,7 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 }
 
 // imageTag is people.Tag via the alias in people.go
-// (shared teseecore/people).
+// (shared core/people).
 
 func userDataDTO(it *Item) map[string]any {
 	pct := 0.0

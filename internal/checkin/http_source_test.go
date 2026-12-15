@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"tesea/internal/checkin"
+	"github.com/cpx8906115/Tesee/internal/checkin"
 )
 
 func TestHTTPSourceSuccessWithCookieAndPoints(t *testing.T) {

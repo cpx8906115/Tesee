@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"tesea/internal/migrate"
+	"github.com/cpx8906115/Tesee/internal/migrate"
 )
 
 // TestOnlyExtraImportIdempotentAndScoped covers the --only-extra

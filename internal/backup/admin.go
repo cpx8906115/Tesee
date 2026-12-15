@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"tesea/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 // RegisterAdmin mounts /api/backups* on mux behind requireAuth.

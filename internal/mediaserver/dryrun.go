@@ -24,7 +24,7 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 // DryRunRoot is one root's trial-scan report.

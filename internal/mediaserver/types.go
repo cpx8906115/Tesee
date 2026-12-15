@@ -25,10 +25,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cpx8906115/teseecore/loginlimit"
+	"github.com/cpx8906115/Tesee/core/loginlimit"
 
-	"tesea/internal/playback"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/playback"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Library types (Emby CollectionType names).
@@ -614,7 +614,7 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	// Play-state filters as EXISTS so the partial indexes
 	// (favorite/played/resume) drive the plan; COALESCE(ps.x)
-	// over a LEFT JOIN scanned every item (74-102ms on NAS).
+	// over a LEFT JOIN scanned every item (74-102ms on FNAS).
 	if f.Resume {
 		where = append(where,
 			"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+

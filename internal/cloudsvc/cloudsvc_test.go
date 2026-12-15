@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"tesea/internal/store"
-	"tesea/internal/testdb"
-	"tesea/internal/unlock"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 func TestGatesDefaultPausedAndLedgerDedup(t *testing.T) {

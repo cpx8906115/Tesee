@@ -1,12 +1,12 @@
-// Package auth is the tesea shim over teseecore/auth (shared
+// Package auth is the tesea shim over core/auth (shared
 // bcrypt/session/SSO/limiter implementation). This app's session
 // cookie is "tesea_session".
 package auth
 
 import (
-	core "github.com/cpx8906115/teseecore/auth"
+	core "github.com/cpx8906115/Tesee/core/auth"
 
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Service is the core auth service.

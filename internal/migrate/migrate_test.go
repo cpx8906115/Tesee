@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"tesea/internal/migrate"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/migrate"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 const fixtureDB = "testdata/source.db"

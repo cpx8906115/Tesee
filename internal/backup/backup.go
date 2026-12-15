@@ -47,7 +47,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // SettingKeep is the retention setting: how many backups to keep

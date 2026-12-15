@@ -14,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/boolx"
-	"tesea/internal/drives"
-	"tesea/internal/httpx"
-	"tesea/internal/store"
-	"tesea/internal/unlock"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 // Setting keys (secrets stored encrypted via store.Settings).

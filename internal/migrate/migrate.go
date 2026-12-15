@@ -35,7 +35,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Options selects the source database and key.
