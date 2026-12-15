@@ -10,12 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"github.com/cpx8906115/teseecore/episodemark"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 
-	"tesea/internal/httpx"
-	"tesea/internal/store"
-	"tesea/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/subs"
 )
 
 // Setting keys (same names as Tesee, so imported settings carry
@@ -685,7 +685,7 @@ func firstLine(text string, maxRunes int) string {
 	return line
 }
 
-// Season/episode patterns: teseecore/episodemark (radar口径
+// Season/episode patterns: core/episodemark (radar口径
 // variants preserved there).
 var (
 	seasonCNRe   = episodemark.SeasonCN

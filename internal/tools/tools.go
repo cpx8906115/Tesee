@@ -27,10 +27,10 @@ import (
 	"sync"
 	"time"
 
-	"tesea/internal/boolx"
-	"tesea/internal/drives"
-	"tesea/internal/httpx"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Setting keys read by this package.

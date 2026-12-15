@@ -38,14 +38,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"github.com/cpx8906115/teseecore/episodemark"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"tesea/internal/boolx"
-	"tesea/internal/store"
-	"tesea/internal/unlock"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 // Setting keys for the cloud wiring.

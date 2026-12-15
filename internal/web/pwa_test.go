@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/auth"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
-	"tesea/internal/web"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/web"
 )
 
 func TestPWAAndAIAndBackupWiring(t *testing.T) {

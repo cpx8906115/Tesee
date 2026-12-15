@@ -7,7 +7,7 @@
 // playback reads, native types (boolean, timestamptz, jsonb, arrays,
 // full-text/trigram indexes for later batches), and room for
 // multi-user/multi-instance later. The cost is one extra service in
-// compose, tuned small for NAS (see docker-compose.example.yml).
+// compose, tuned small for FNAS (see docker-compose.example.yml).
 // All SQL stays inside this package.
 package store
 
@@ -18,7 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cpx8906115/teseecore/storebase"
+	"github.com/cpx8906115/Tesee/core/storebase"
 )
 
 // Store wraps the pgx connection pool.
@@ -350,7 +350,7 @@ CREATE INDEX idx_import_id_map_target ON import_id_map(target_table, target_id);
 	// v6: performance indexes (2026-12-14 optimization round).
 	// Poster wall / Emby Items list by (library, top-level, added
 	// desc) previously scanned idx_items_added filtering tens of
-	// thousands of episode rows (77ms cold on NAS); ILIKE search
+	// thousands of episode rows (77ms cold on FNAS); ILIKE search
 	// was a 47ms seq scan. Trigram GIN covers substring search.
 	`
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -398,7 +398,7 @@ CREATE INDEX idx_items_name_chars ON items USING gin (name_chars);
 `,
 	// v8: B-group optimization indexes (2026-12-14). Sort orders
 	// name/year/rating previously top-N sorted the whole top-level
-	// set (11-22ms on NAS); favorite/played filters scanned
+	// set (11-22ms on FNAS); favorite/played filters scanned
 	// play_states; badge counters need event/status+date indexes.
 	`
 CREATE INDEX idx_items_lib_top_name ON items(library_id, lower(name), id)
@@ -886,7 +886,7 @@ CREATE INDEX idx_media_streams_updated ON media_streams(updated_at);
 CREATE INDEX idx_play_states_updated ON play_states(updated_at);
 `,
 	// v17 (2026-12-15 B组清理): drop import_id_map (27MB / 206k
-	// rows on NAS) — the one-time Tesee->Tesea cutover import is
+	// rows on FNAS) — the one-time Tesee->Tesea cutover import is
 	// done and nothing at runtime reads it; the pre-v17 pg_dump
 	// retains it if a re-import is ever needed (the migrate CLI
 	// recreates the table on demand). Also drop idx_items_people_fetch:
@@ -905,7 +905,7 @@ DROP INDEX IF EXISTS idx_items_people_fetch;
 const migrationLockKey = 0x7465736561 // "tesea"
 
 // Open connects, waits for PostgreSQL, runs pending migrations
-// (teseecore/storebase runner; the migration list above is this
+// (core/storebase runner; the migration list above is this
 // app's schema history and stays here).
 func Open(ctx context.Context, dsn string, maxConns int) (*Store, error) {
 	pool, ver, err := storebase.OpenPool(ctx, "TESEA", dsn, maxConns,

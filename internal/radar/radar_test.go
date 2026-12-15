@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/store"
-	"tesea/internal/subs"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // previewPage renders a minimal t.me/s page with the given posts

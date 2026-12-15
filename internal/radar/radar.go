@@ -28,7 +28,7 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/tgbot"
+	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
 
 // Fetch failure classes. ErrNoPreview / ErrNotFound are permanent

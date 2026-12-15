@@ -29,12 +29,12 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/archive"
-	"tesea/internal/boolx"
-	"tesea/internal/checkin"
-	"tesea/internal/httpx"
-	"tesea/internal/pt"
-	"tesea/internal/tgbot"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/checkin"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/pt"
+	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
 
 // ManualLinkHandler is the manual-transfer chain surface

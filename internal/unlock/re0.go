@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"github.com/cpx8906115/teseecore/episodemark"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 )
 
@@ -690,7 +690,7 @@ func extractRE0Items(data any, panHint string) []map[string]any {
 	return out
 }
 
-// episodeRangeFromText: RE0 profile in teseecore/episodemark.
+// episodeRangeFromText: RE0 profile in core/episodemark.
 var episodeRangeFromText = episodemark.RE0RangeText
 
 var yearRe = episodemark.Year

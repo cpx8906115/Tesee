@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"tesea/internal/archive"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // QBAdder is the qBittorrent add surface Push needs.

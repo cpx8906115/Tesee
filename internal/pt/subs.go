@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"tesea/internal/boolx"
-	"github.com/cpx8906115/teseecore/episodemark"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 )
 
@@ -26,7 +26,7 @@ import (
 // completed. Pushing is gated by the caller's enabled flag; with
 // the gate off the round is a dry run that only reports picks.
 
-// Episode patterns: PT variants in teseecore/episodemark
+// Episode patterns: PT variants in core/episodemark
 // (1-4 digit episodes, distinct口径 preserved there).
 var (
 	epRangeRe    = episodemark.PTRange

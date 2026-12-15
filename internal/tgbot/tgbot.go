@@ -25,9 +25,9 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/boolx"
-	"tesea/internal/logx"
-	"tesea/internal/store"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Setting keys. The token is stored encrypted (secret).

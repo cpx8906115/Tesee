@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/drives"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 func openWiring(t *testing.T) *linkWiring {

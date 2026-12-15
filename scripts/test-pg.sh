@@ -56,5 +56,5 @@ $RUN env HOME="$WORK" "$BIN/initdb" -D "$WORK/data" -U tesea --auth=trust --enco
 $RUN env HOME="$WORK" "$BIN/pg_ctl" -D "$WORK/data" -l "$WORK/pg.log" -w \
   -o "-p $PORT -k $WORK -c listen_addresses=127.0.0.1" start >/dev/null
 
-TESECORE_REQUIRE_TEST_DB=1 TESEA_TEST_DATABASE_URL="postgres://tesea@127.0.0.1:$PORT/postgres?sslmode=disable" \
+TESEO_CORE_REQUIRE_TEST_DB=1 TESEA_TEST_DATABASE_URL="postgres://tesea@127.0.0.1:$PORT/postgres?sslmode=disable" \
   "${GO:-go}" test ./... "$@"

@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/auth"
-	"tesea/internal/mediaserver"
-	"tesea/internal/server"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
-	"tesea/internal/web"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/server"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/web"
 )
 
 func newWebServer(t *testing.T) (*httptest.Server, *http.Client, *mediaserver.Service) {

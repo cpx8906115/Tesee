@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/scheduler"
 )
 
 // DailyAtFunc resolves the time dynamically (settings-backed):

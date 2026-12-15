@@ -11,10 +11,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cpx8906115/teseecore/auth"
+	"github.com/cpx8906115/Tesee/core/auth"
 )
 
-// User is one account (teseecore/auth type; alias keeps
+// User is one account (core/auth type; alias keeps
 // identity across the auth/store boundary).
 type User = auth.User
 

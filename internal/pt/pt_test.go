@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/archive"
 )
 
 // nexusFixture mimics a NexusPHP torrents.php table: free/2xfree

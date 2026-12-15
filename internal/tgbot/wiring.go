@@ -43,10 +43,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"tesea/internal/drives"
-	"tesea/internal/store"
-	"tesea/internal/subs"
-	"tesea/internal/unlock"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 // KeyPendingUnlock holds the pending-confirmation JSON.

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 func openStore(t *testing.T) (*store.Store, string) {

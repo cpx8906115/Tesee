@@ -4,8 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"tesea/internal/boolx"
-	"tesea/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 // RegisterAdmin mounts the subscription admin API behind requireAuth,

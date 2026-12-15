@@ -21,14 +21,14 @@ import (
 	"strings"
 	"time"
 
-	"tesea/internal/ai"
-	"tesea/internal/archiveexec"
-	"tesea/internal/auth"
-	"tesea/internal/backup"
-	"tesea/internal/mediaserver"
-	"tesea/internal/scheduler"
-	"tesea/internal/store"
-	"tesea/internal/tools"
+	"github.com/cpx8906115/Tesee/internal/ai"
+	"github.com/cpx8906115/Tesee/internal/archiveexec"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/backup"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/tools"
 )
 
 //go:embed templates static

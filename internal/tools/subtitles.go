@@ -37,12 +37,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"github.com/cpx8906115/teseecore/episodemark"
-	"github.com/cpx8906115/teseecore/titlesim"
+	"github.com/cpx8906115/Tesee/core/episodemark"
+	"github.com/cpx8906115/Tesee/core/titlesim"
 	"time"
 	"unicode"
 
-	"tesea/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 const openSubtitlesBase = "https://api.opensubtitles.com/api/v1"
@@ -648,7 +648,7 @@ func (p *openSubtitles) download(ctx context.Context, cand subtitleCandidate) ([
 // --- candidate scoring (Tesee score_candidate) ------------------------
 
 // seRe / normalizeTitle / titleSimilarity: subtitle profile in
-// teseecore/titlesim + episodemark (golden corpus pins scores).
+// core/titlesim + episodemark (golden corpus pins scores).
 var seRe = episodemark.SeasonEpisodeTight
 
 var normalizeTitle = titlesim.NormalizePlain

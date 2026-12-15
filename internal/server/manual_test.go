@@ -21,14 +21,14 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"tesea/internal/auth"
-	"tesea/internal/checkin"
-	"tesea/internal/cloudsvc"
-	"tesea/internal/pt"
-	"tesea/internal/server"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
-	"tesea/internal/tgbot"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/checkin"
+	"github.com/cpx8906115/Tesee/internal/cloudsvc"
+	"github.com/cpx8906115/Tesee/internal/pt"
+	"github.com/cpx8906115/Tesee/internal/server"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
 
 type fakeCheckinSource struct {

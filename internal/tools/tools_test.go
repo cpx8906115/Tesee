@@ -15,10 +15,10 @@ import (
 	"sync"
 	"testing"
 
-	"tesea/internal/auth"
-	"tesea/internal/drives"
-	"tesea/internal/store"
-	"tesea/internal/testdb"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/store"
+	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // --- harness ----------------------------------------------------------

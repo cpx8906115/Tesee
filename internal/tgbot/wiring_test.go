@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"tesea/internal/drives"
-	"tesea/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/internal/subs"
 )
 
 const tgSlug = "01234567-89ab-cdef-0123-456789abcdef"

@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cpx8906115/teseecore/episodemark"
-	"github.com/cpx8906115/teseecore/titlesim"
+	"github.com/cpx8906115/Tesee/core/episodemark"
+	"github.com/cpx8906115/Tesee/core/titlesim"
 )
 
 // Candidate scoring and hard vetoes.
@@ -202,7 +202,7 @@ func containsInt(xs []int, v int) bool {
 
 // --- title parsing ------------------------------------------------------------
 
-// Season/episode marker patterns live in teseecore/episodemark
+// Season/episode marker patterns live in core/episodemark
 // (single definition site; subs口径 variants preserved there).
 var (
 	reSeasonCN = episodemark.SeasonCN
@@ -413,7 +413,7 @@ func atoi(s string) int {
 
 // --- title similarity ---------------------------------------------------------
 //
-// Implementation lives in teseecore/titlesim (subs profile; golden
+// Implementation lives in core/titlesim (subs profile; golden
 // corpus pins the scores). These wrappers keep the exported API.
 
 func NormalizeTitle(title string) string { return titlesim.NormalizeRelease(title) }

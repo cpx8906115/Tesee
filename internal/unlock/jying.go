@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"github.com/cpx8906115/teseecore/episodemark"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 )
 
@@ -353,7 +353,7 @@ func (c *Jying) movieResources(ctx context.Context, movie map[string]any, mediaT
 	return out, nil
 }
 
-// jyingEpisodes: Jying profile in teseecore/episodemark.
+// jyingEpisodes: Jying profile in core/episodemark.
 var jyingEpisodes = episodemark.JyingRangeText
 
 func jyingRes(text string) string {

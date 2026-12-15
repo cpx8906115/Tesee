@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"tesea/internal/auth"
-	"tesea/internal/boolx"
-	"tesea/internal/httpx"
-	"tesea/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
 )
 
 // logRowsClose closes rows and logs a mid-iteration error

@@ -1,8 +1,8 @@
 package store
 
-import "github.com/cpx8906115/teseecore/storebase"
+import "github.com/cpx8906115/Tesee/core/storebase"
 
-// Settings is the encrypted settings KV (teseecore/storebase;
+// Settings is the encrypted settings KV (core/storebase;
 // alias keeps identity). Entry is one listed setting.
 type Settings = storebase.Settings
 

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"tesea/internal/unlock"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 const testSlug = "01234567-89ab-cdef-0123-456789abcdef"
