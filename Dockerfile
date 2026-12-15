@@ -4,6 +4,8 @@
 FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+# git: module proxy may not have indexed teseecore yet; direct fallback needs it
+RUN apk add --no-cache git
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
 RUN for f in internal/web/static/icons/*.png.b64; do base64 -d "$f" > "${f%.b64}"; rm "$f"; done
