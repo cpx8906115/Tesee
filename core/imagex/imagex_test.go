@@ -154,28 +154,73 @@ func TestServeImageThumbnailVariants(t *testing.T) {
 	}
 }
 
-func TestServeImageTMDBRedirectSizes(t *testing.T) {
+func TestServeImageTMDBProxiedAndCached(t *testing.T) {
 	testImageCache(t)
-	cases := []struct{ query, want string }{
-		{"", "https://image.tmdb.org/t/p/w500/abc.jpg"},
-		{"?w=342", "https://image.tmdb.org/t/p/w342/abc.jpg"},
-		{"?w=300", "https://image.tmdb.org/t/p/w342/abc.jpg"},
-		{"?maxWidth=92", "https://image.tmdb.org/t/p/w92/abc.jpg"},
-		{"?w=780", "https://image.tmdb.org/t/p/w780/abc.jpg"},
-		{"?w=1280", "https://image.tmdb.org/t/p/original/abc.jpg"},
+	poster := filepath.Join(t.TempDir(), "abc.jpg")
+	orig := writeJPEG(t, poster, 342, 513)
+	var hits int
+	var gotPaths []string
+	upstream := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			gotPaths = append(gotPaths, r.URL.Path)
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(orig)
+		}))
+	oldBase := tmdbImageBase
+	tmdbImageBase = upstream.URL + "/t/p/"
+	defer func() { tmdbImageBase = oldBase }()
+
+	cases := []struct{ query, wantPath string }{
+		{"", "/t/p/w500/abc.jpg"},
+		{"?w=342", "/t/p/w342/abc.jpg"},
+		{"?w=300", "/t/p/w342/abc.jpg"}, // same tier: cache hit
+		{"?maxWidth=92", "/t/p/w92/abc.jpg"},
+		{"?w=780", "/t/p/w780/abc.jpg"},
+		{"?w=1280", "/t/p/original/abc.jpg"},
 	}
 	for _, c := range cases {
 		rec := serve(t, "/abc.jpg", c.query, nil)
-		if rec.Code != http.StatusFound ||
-			rec.Header().Get("Location") != c.want {
-			t.Errorf("query %s: code=%d location=%q want %q",
-				c.query, rec.Code, rec.Header().Get("Location"), c.want)
+		if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), orig) {
+			t.Errorf("query %s: code=%d bytes=%d want 200/%d",
+				c.query, rec.Code, rec.Body.Len(), len(orig))
+		}
+		if rec.Header().Get("Location") != "" {
+			t.Errorf("query %s: unexpected redirect %q",
+				c.query, rec.Header().Get("Location"))
 		}
 	}
+	// 6 requests, 5 distinct tiers: the w300 repeat hit cache.
+	if hits != 5 {
+		t.Fatalf("upstream hits = %d, want 5 (paths %v)", hits, gotPaths)
+	}
+	for i, want := range []string{"/t/p/w500/abc.jpg",
+		"/t/p/w342/abc.jpg", "/t/p/w92/abc.jpg",
+		"/t/p/w780/abc.jpg", "/t/p/original/abc.jpg"} {
+		if gotPaths[i] != want {
+			t.Errorf("upstream path %d = %q, want %q", i, gotPaths[i], want)
+		}
+	}
+
+	// Upstream failure falls back to the TMDB redirect.
+	tmdbImageBase = upstream.URL + "/gone/"
+	upstream.Close()
+	rec := serve(t, "/xyz.jpg", "?w=342", nil)
+	if rec.Code != http.StatusFound ||
+		!strings.HasSuffix(rec.Header().Get("Location"), "/gone/w342/xyz.jpg") {
+		t.Fatalf("fallback: code=%d location=%q",
+			rec.Code, rec.Header().Get("Location"))
+	}
+
 	// External URLs redirect unchanged (never proxied/resized).
-	rec := serve(t, "https://cdn.example.com/p.jpg", "?w=342", nil)
+	rec = serve(t, "https://cdn.example.com/p.jpg", "?w=342", nil)
 	if rec.Header().Get("Location") != "https://cdn.example.com/p.jpg" {
 		t.Fatalf("external redirect = %q", rec.Header().Get("Location"))
+	}
+	// A local absolute path is not mistaken for a TMDB path.
+	if isTMDBPath("/data/media-images/a.jpg") || isTMDBPath("/../x.jpg") ||
+		isTMDBPath("/x.txt") || !isTMDBPath("/abc-1_2.jpg") {
+		t.Fatal("isTMDBPath classification wrong")
 	}
 }
 

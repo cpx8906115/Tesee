@@ -119,6 +119,8 @@ func TestHardVetoes(t *testing.T) {
 		{"season marker S0N mismatch", tv, CandidateInput{Title: "某某传 S01E05", Year: 2024}, true, "续作序号不符"},
 		{"season marker CN match", tv, CandidateInput{Title: "某某传 第二季", Year: 2024}, false, ""},
 		{"multi-season pack includes sub", tv, CandidateInput{Title: "某某传 S01-S02 全集", Year: 2024}, false, ""},
+		{"CN season marker beats mislabeled S01 tag", Subscription{Title: "D5小队", MediaType: MediaTV, Year: 2019, Season: 1, TotalEpisodes: 13},
+			CandidateInput{Title: "D5小队 第二季[全12集].D5.Xiao.Dui.2021.S01.Complete.2160p", Source: "jying"}, true, "续作序号不符"},
 		{"sequel cand for plain sub", movie, CandidateInput{Title: "流浪地球2", Year: 2019}, true, "续作序号不符"},
 		{"sequel cand 3 for plain sub", movie, CandidateInput{Title: "流浪地球3 2160p", Year: 2019}, true, "续作序号不符"},
 		{"part marker sequel", movie, CandidateInput{Title: "流浪地球 第二部", Year: 2019}, true, "续作序号不符"},
@@ -560,7 +562,7 @@ func TestRegisterAdmin(t *testing.T) {
 		!strings.Contains(rec.Body.String(), "某某传") {
 		t.Fatalf("list: %d %s", rec.Code, rec.Body)
 	}
-	if rec := do("GET", "/api/subs/99999", ""); rec.Code != 404 {
+	if rec := do("POST", "/api/subs/99999/check", ""); rec.Code != 404 {
 		t.Fatalf("missing: %d", rec.Code)
 	}
 	if rec := do("POST", "/api/subs", `{"title":"x","media_type":"book"}`); rec.Code != 400 {

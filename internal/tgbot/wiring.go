@@ -421,13 +421,14 @@ func (w *linkWiring) transferShare(ctx context.Context, pan, link string) (drive
 		return w.transferFunc(ctx, pan, link)
 	}
 	target := w.targetDir(ctx, pan)
+	minInterval := drives.ParseMinInterval(w.secret(ctx, "drive_min_interval_sec"))
 	switch pan {
 	case Kind115:
 		cookie := w.secret(ctx, "p115_cookie")
 		if cookie == "" {
 			return drives.TransferResult{}, fmt.Errorf("115 未登录")
 		}
-		return drives.NewP115(drives.P115Config{Cookie: cookie}).TransferShare(ctx, link, target)
+		return drives.NewP115(drives.P115Config{Config: drives.Config{MinInterval: minInterval}, Cookie: cookie}).TransferShare(ctx, link, target)
 	case KindGuangya:
 		access := w.secret(ctx, "guangya_access_token")
 		refresh := w.secret(ctx, "guangya_refresh_token")
@@ -435,6 +436,7 @@ func (w *linkWiring) transferShare(ctx context.Context, pan, link string) (drive
 			return drives.TransferResult{}, fmt.Errorf("光鸭未登录")
 		}
 		return drives.NewGuangya(drives.GuangyaConfig{
+			Config:      drives.Config{MinInterval: minInterval},
 			AccessToken: access, RefreshToken: refresh,
 		}).TransferShare(ctx, link, target)
 	case Kind123:
@@ -442,7 +444,7 @@ func (w *linkWiring) transferShare(ctx context.Context, pan, link string) (drive
 		if token == "" {
 			return drives.TransferResult{}, fmt.Errorf("123 未登录")
 		}
-		return drives.NewP123(drives.P123Config{Token: token}).TransferShare(ctx, link, target)
+		return drives.NewP123(drives.P123Config{Config: drives.Config{MinInterval: minInterval}, Token: token}).TransferShare(ctx, link, target)
 	}
 	return drives.TransferResult{}, fmt.Errorf("不支持的网盘 %q", pan)
 }
@@ -497,9 +499,11 @@ type transferClaim struct {
 // claimTransfer atomically claims the idempotency row before any
 // upstream transfer call (same contract as the unlock ledger):
 // a fresh or previously-failed row is claimed (pending); an ok
-// row returns the existing result for reuse; a pending row
-// means another channel is transferring right now — the caller
-// must not execute again.
+// row returns the existing result for reuse; a fresh pending
+// row means another channel is transferring right now — the
+// caller must not execute again. A pending row older than
+// 30 minutes is a crashed transfer and is reclaimed, or it
+// would block the link forever.
 func (w *linkWiring) claimTransfer(ctx context.Context,
 	pan, link, title, recordSource string) (transferClaim, error) {
 	key := transferIdemKey(pan, link)
@@ -514,6 +518,8 @@ ON CONFLICT(idem_key) WHERE idem_key <> '' DO UPDATE SET
              ELSE transfer_records.title END,
   updated_at=now()
 WHERE transfer_records.status='failed'
+   OR (transfer_records.status='pending'
+       AND transfer_records.updated_at < now() - interval '30 minutes')
 RETURNING id`, recordSource, pan, link, title, key).Scan(&c.id)
 	if err == nil {
 		c.claimed = true

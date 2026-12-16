@@ -111,28 +111,6 @@ RETURNING `+siteCols, name, baseURL, enabled))
 	return site, nil
 }
 
-// UpdateSite edits name/base_url/enabled. Cookie is untouched (use
-// SetSiteCookie; an empty cookie there clears it).
-func (s *Service) UpdateSite(ctx context.Context, id int64, name, baseURL string, enabled bool) (Site, error) {
-	if err := s.requireStore(); err != nil {
-		return Site{}, err
-	}
-	name = strings.TrimSpace(name)
-	baseURL = NormalizeBaseURL(baseURL)
-	if name == "" || baseURL == "" {
-		return Site{}, errors.New("pt: 站点名称与地址不能为空")
-	}
-	site, err := scanSite(s.Store.Pool().QueryRow(ctx, `
-UPDATE pt_sites SET name=$2, base_url=$3, enabled=$4, updated_at=now()
-WHERE id=$1 RETURNING `+siteCols, id, name, baseURL, enabled))
-	if err != nil {
-		return Site{}, err
-	}
-	sites := []Site{site}
-	s.fillHasCookie(ctx, sites)
-	return sites[0], nil
-}
-
 // DeleteSite removes a site (check-ins cascade) and its cookie.
 func (s *Service) DeleteSite(ctx context.Context, id int64) error {
 	if err := s.requireStore(); err != nil {
@@ -262,36 +240,6 @@ ORDER BY next_check_at NULLS FIRST, id`)
 		out = append(out, sub)
 	}
 	return out, rows.Err()
-}
-
-// UpdateSub edits the descriptive fields of a subscription.
-func (s *Service) UpdateSub(ctx context.Context, sub PTSub) (PTSub, error) {
-	if err := s.requireStore(); err != nil {
-		return PTSub{}, err
-	}
-	if sub.Status == "" {
-		sub.Status = "following"
-	}
-	return scanSub(s.Store.Pool().QueryRow(ctx, `
-UPDATE pt_subs SET title=$2, tmdb_id=$3, season=$4, total_episodes=$5,
-	status=$6, updated_at=now() WHERE id=$1 RETURNING `+subCols,
-		sub.ID, strings.TrimSpace(sub.Title), sub.TMDBID, sub.Season,
-		sub.TotalEpisodes, sub.Status))
-}
-
-// DeleteSub removes a subscription.
-func (s *Service) DeleteSub(ctx context.Context, id int64) error {
-	if err := s.requireStore(); err != nil {
-		return err
-	}
-	tag, err := s.Store.Pool().Exec(ctx, `DELETE FROM pt_subs WHERE id=$1`, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return pgx.ErrNoRows
-	}
-	return nil
 }
 
 // updateSubState persists a check outcome (status/timing/streak).

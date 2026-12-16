@@ -498,11 +498,9 @@ func p123TTLFromURL(rawURL string, now time.Time) time.Duration {
 		if ts > 1e12 { // milliseconds
 			ts /= 1000
 		}
-		ttl := time.Duration(ts-300-float64(now.Unix())) * time.Second
-		if ttl > 0 {
-			return ttl
-		}
-		return 0
+		// Known expiry inside the margin: negative
+		// do-not-cache sentinel, not unknown (0).
+		return time.Duration(ts-300-float64(now.Unix())) * time.Second
 	}
 	return 0
 }

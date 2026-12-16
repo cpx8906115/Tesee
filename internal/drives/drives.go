@@ -57,6 +57,7 @@ var (
 	NewP115          = core.NewP115
 	NewP123          = core.NewP123
 	Parse115Link     = core.Parse115Link
+	ParseMinInterval = core.ParseMinInterval
 	Parse123Link     = core.Parse123Link
 	ParseGuangyaLink = core.ParseGuangyaLink
 	SHA1Range        = core.SHA1Range

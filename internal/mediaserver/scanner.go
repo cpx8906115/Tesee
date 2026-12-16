@@ -7,9 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -30,6 +32,14 @@ type ScanOptions struct {
 // isolated: one root failing (unmounted, permission) never stops the
 // others and never triggers missing/deletion accounting for itself
 // (the lesson from Tesee's 国产剧 root stall, 2026-12-14).
+// CleanupStaleScanRuns marks runs left "running" by a previous
+// process (restart mid-scan) as failed; called once at startup.
+// Teseo already had this; Tesea rows stayed "running" forever.
+func (s *Service) CleanupStaleScanRuns(ctx context.Context) {
+	s.execLog(ctx, `UPDATE scan_runs SET status='failed',
+		error='扫描被重启中断', finished_at=now() WHERE status='running'`)
+}
+
 func (s *Service) ScanLibrary(ctx context.Context, libraryID int64, opts ScanOptions) ([]ScanRun, error) {
 	lib, err := s.GetLibrary(ctx, libraryID)
 	if err != nil {
@@ -153,8 +163,15 @@ WHERE id=$1`, run.ID, run.Status, run.Seen, run.Added, run.Updated,
 	}
 	run.Error = strings.Join(notes, "; ")
 
-	if opts.Scrape && len(scrapeIDs) > 0 {
-		run.Scraped = s.scrapeMany(ctx, scrapeIDs)
+	if opts.Scrape {
+		if len(scrapeIDs) > 0 {
+			run.Scraped = s.scrapeMany(ctx, scrapeIDs)
+		}
+		// Retry a bounded backlog of existing unscraped items:
+		// scrapeIDs only covers newly created rows, so an item
+		// whose first scrape failed (or predates scraping)
+		// stayed tmdb_id=0 forever no matter how often scanned.
+		run.Scraped += s.scrapeBacklog(ctx, root.ID, 50)
 	}
 	// Preheat the Guangya persistent path cache in the background
 	// (new/changed STRMs first, then the root's existing STRMs
@@ -197,11 +214,10 @@ func enumerateRoot(rootPath string) (files []fileEntry, walkErrs int, firstErr s
 		if !isVideoFile(name) && !isStrmFile(name) {
 			return nil
 		}
-		lower := strings.ToLower(name)
-		if strings.Contains(lower, "sample") || strings.Contains(lower, "-trailer") {
+		if isSampleOrTrailer(name) {
 			return nil
 		}
-		fi, err := d.Info()
+		fi, err := entryInfo(path, d)
 		if err != nil {
 			walkErrs++
 			if firstErr == "" {
@@ -216,6 +232,49 @@ func enumerateRoot(rootPath string) (files []fileEntry, walkErrs int, firstErr s
 		return nil
 	})
 	return files, walkErrs, firstErr, walkErr
+}
+
+var (
+	reSampleToken   = regexp.MustCompile(`(?i)(?:^|[._\- ])sample(?:[._\- ]|$)`)
+	reYearOrQuality = regexp.MustCompile(`(?i)(?:19|20)\d{2}|2160p|1080p|720p|480p|4k|bluray|web[._\- ]?dl|webrip|hdtv|remux|x26[45]|h\.?26[45]`)
+)
+
+// isSampleOrTrailer reports whether a filename is a release
+// sample/trailer extra rather than the work itself. The old
+// substring rule (Contains "sample") swallowed real titles:
+// "Sample (2019) {tmdb-620799}" never entered the library.
+// A sample token only counts when it trails a year/quality
+// marker (Movie.2020.1080p.sample) or stands alone (sample.mkv);
+// a leading/title-position Sample with a year after it is a title.
+func isSampleOrTrailer(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "-trailer") ||
+		strings.Contains(lower, ".trailer.") ||
+		strings.Contains(lower, "_trailer") {
+		return true
+	}
+	loc := reSampleToken.FindStringIndex(lower)
+	if loc == nil {
+		return false
+	}
+	stem := strings.TrimSuffix(lower, filepath.Ext(lower))
+	if stem == "sample" {
+		return true
+	}
+	return reYearOrQuality.MatchString(lower[:loc[0]])
+}
+
+// entryInfo stats a directory entry following symlinks: DirEntry
+// .Info reports the link itself, so a STRM symlink whose target
+// content changed (same link) looked unchanged forever. A
+// dangling link keeps its link info; planIngest handles it.
+func entryInfo(path string, d fs.DirEntry) (fs.FileInfo, error) {
+	if d.Type()&fs.ModeSymlink != 0 {
+		if fi, err := os.Stat(path); err == nil {
+			return fi, nil
+		}
+	}
+	return d.Info()
 }
 
 type ingestResult struct {
@@ -251,11 +310,27 @@ func (s *Service) ingestChanged(ctx context.Context, lib *Library,
 		}
 		pend = append(pend, pending{f, plan})
 	}
-	leaves := make([]upsert, len(pend))
+	var leaves []upsert
+	var leafOwner []int
 	for i, p := range pend {
-		leaves[i] = p.plan.leaf
+		leaves = append(leaves, p.plan.leaf)
+		leafOwner = append(leafOwner, i)
+		for _, extra := range p.plan.extraLeaves {
+			leaves = append(leaves, extra)
+			leafOwner = append(leafOwner, i)
+		}
 	}
-	results := s.upsertItemsBatch(ctx, leaves)
+	batchResults := s.upsertItemsBatch(ctx, leaves)
+	results := make([]batchUpsertResult, len(pend))
+	for j, owner := range leafOwner {
+		if batchResults[j].err != nil && results[owner].err == nil {
+			results[owner] = batchResults[j]
+		} else if results[owner].id == 0 {
+			results[owner] = batchResults[j]
+		} else if batchResults[j].created {
+			results[owner].created = true
+		}
+	}
 	var indexRows []fileIndexRow
 	for i, p := range pend {
 		r := results[i]
@@ -277,6 +352,13 @@ func (s *Service) ingestChanged(ctx context.Context, lib *Library,
 		}
 		indexRows = append(indexRows,
 			fileIndexRow{p.f.path, p.f.size, p.f.mtimeNs, r.id})
+		if r.created && p.plan.leaf.typ == ItemEpisode && p.plan.leaf.seriesID > 0 {
+			// New episode landed: touch series+season so
+			// Latest/DateLastModified reflect it (the series
+			// row itself may be years old).
+			s.execLog(ctx, `UPDATE items SET updated_at=now()
+				WHERE id IN ($1,$2)`, p.plan.leaf.seriesID, p.plan.leaf.parentID)
+		}
 		if p.plan.scrapeSeriesID > 0 {
 			res.scrapeIDs = append(res.scrapeIDs, p.plan.scrapeSeriesID)
 		} else if p.plan.scrapeLeaf && r.created {
@@ -378,6 +460,26 @@ func (s *Service) applyMissing(ctx context.Context, root Root,
 					"为防误删本轮未做缺失/删除判定", existing)
 		}
 	}
+	// Operator pause: freeze missing accounting (no increment,
+	// no delete) while a mass-missing cohort is investigated.
+	// Count the absent candidates read-only for the note.
+	if s.missingDeletePaused(ctx) {
+		var candidates int
+		_ = seen.conn.QueryRow(ctx, `
+SELECT count(*) FROM items i
+WHERE i.root_id=$1
+  AND (i.path = $2 OR starts_with(i.path, $3))
+  AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)
+  AND NOT EXISTS (SELECT 1 FROM items c
+    JOIN `+seen.name+` t ON t.path=c.path
+    WHERE c.root_id=$1 AND (c.parent_id=i.id OR c.series_id=i.id))`,
+			root.ID, rootPath, prefix).Scan(&candidates)
+		s.log.Warn("missing accounting paused by operator",
+			"root", root.Path, "candidates", candidates)
+		return 0, 0, fmt.Sprintf(
+			"缺失删除已暂停：%d 条缺失候选本轮未计数/未删除（排查后在设置中关闭暂停恢复）",
+			candidates)
+	}
 	// Drop/surge guard: a collapsed enumeration pauses accounting
 	// (alert + note) until a spaced re-enumeration confirms it.
 	if pause, guardNote := s.checkMissingGuard(ctx, root, seen,
@@ -394,6 +496,20 @@ func (s *Service) applyMissing(ctx context.Context, root Root,
 	// does not advance this pass (missing_since NULL = legacy
 	// streak of unknown age, advances as before; it stays NULL
 	// so the delete gate below still converges it this pass).
+	// Streaks held by the interval gate, counted BEFORE the
+	// increment: counting after it would include rows this pass
+	// just marked round 1 (missing_since=now) and the note would
+	// claim they were "not counted" when they were.
+	var held int
+	_ = seen.conn.QueryRow(ctx, `
+SELECT count(*) FROM items i
+WHERE i.root_id=$1 AND i.missing_rounds >= 1
+  AND i.missing_since IS NOT NULL
+  AND i.missing_since > now() - $4::interval
+  AND (i.path = $2 OR starts_with(i.path, $3))
+  AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)`,
+		root.ID, rootPath, prefix, interval.String()).Scan(&held)
+
 	tag, err := seen.conn.Exec(ctx, `
 UPDATE items i SET missing_rounds=missing_rounds+1,
   missing_since=CASE WHEN missing_rounds=0 THEN now()
@@ -413,19 +529,9 @@ WHERE i.root_id=$1
 	}
 	missing = int(tag.RowsAffected())
 
-	// Streaks held by the interval gate, for the operator note.
-	var held int
-	_ = seen.conn.QueryRow(ctx, `
-SELECT count(*) FROM items i
-WHERE i.root_id=$1 AND i.missing_rounds >= 1
-  AND i.missing_since IS NOT NULL
-  AND i.missing_since > now() - $4::interval
-  AND (i.path = $2 OR starts_with(i.path, $3))
-  AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)`,
-		root.ID, rootPath, prefix, interval.String()).Scan(&held)
 	if held > 0 {
 		heldNote := fmt.Sprintf(
-			"%d 条缺失未满最小间隔（%s），本轮暂不计数/删除",
+			"%d 条既有缺失未满最小间隔（%s），本轮未推进/未删除",
 			held, interval)
 		if note != "" {
 			note += "; " + heldNote
@@ -439,17 +545,30 @@ WHERE i.root_id=$1 AND i.missing_rounds >= 1
 	// (season/episode rows under a deleted series). The interval
 	// gate applies here too (defence in depth: a rounds>=2 row
 	// with a young streak must not delete).
-	_ = s.pool.QueryRow(ctx, `
-SELECT count(*) FROM items
-WHERE root_id=$1 AND missing_rounds >= 2
+	// Cascade guard: deleting a doomed parent FK-cascades its
+	// children whatever their own missing_rounds/interval state.
+	// A parent whose child has not itself converged (>=2) waits
+	// for a later pass instead of taking the child with it.
+	doomed := `root_id=$1 AND missing_rounds >= 2
   AND (missing_since IS NULL OR missing_since <= now() - $4::interval)
-  AND (path = $2 OR starts_with(path, $3))`,
+  AND (path = $2 OR starts_with(path, $3))
+  AND NOT EXISTS (SELECT 1 FROM items c
+    WHERE (c.parent_id=items.id OR c.series_id=items.id)
+      AND c.id <> items.id AND c.missing_rounds < 2
+      AND (c.path = $2 OR starts_with(c.path, $3)))`
+	_ = s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM items WHERE `+doomed,
 		root.ID, rootPath, prefix, interval.String()).Scan(&removed)
-	if _, err := s.pool.Exec(ctx, `
-DELETE FROM items
-WHERE root_id=$1 AND missing_rounds >= 2
-  AND (missing_since IS NULL OR missing_since <= now() - $4::interval)
-  AND (path = $2 OR starts_with(path, $3))`,
+	// Touch parents of doomed episodes first so Latest/
+	// DateLastModified move when episodes are removed too.
+	s.execLog(ctx, `
+UPDATE items p SET updated_at=now() WHERE p.id IN (
+  SELECT series_id FROM items WHERE root_id=$1 AND missing_rounds>=2
+    AND series_id IS NOT NULL
+  UNION SELECT parent_id FROM items WHERE root_id=$1 AND missing_rounds>=2
+    AND parent_id IS NOT NULL)`, root.ID)
+	if _, err := s.pool.Exec(ctx,
+		`DELETE FROM items WHERE `+doomed,
 		root.ID, rootPath, prefix, interval.String()); err != nil {
 		s.log.Warn("missing delete failed", "root", root.Path, "err", err)
 		return missing, 0, "缺失条目删除失败：" + err.Error()
@@ -623,6 +742,7 @@ func (s *Service) scheduleScanWarm(ctx context.Context, rootID int64, fresh []st
 	}
 	s.warmWG.Add(1)
 	go func() {
+		defer logx.Recover(s.log, "scan-warm")
 		defer s.warmWG.Done()
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Minute)
 		defer cancel()
@@ -630,12 +750,15 @@ func (s *Service) scheduleScanWarm(ctx context.Context, rootID int64, fresh []st
 		// Existing STRMs of the root, newest first: backfills a
 		// cold/expired cache across scans (already-cached paths
 		// are skipped inside WarmGuangya, so steady state is a
-		// PG lookup only). Bounded for safety; libraries are
-		// ~50k items.
+		// PG lookup only). Deduped in SQL (duplicate copies share a source_path)
+		// and bounded to the newest 20k distinct paths: the
+		// resolve cap is 300 dirs/run, so pulling all ~50k
+		// rows per scan only burned memory/CPU (A组).
 		rows, err := s.pool.Query(bg, `
 SELECT source_path FROM items
 WHERE root_id=$1 AND is_strm AND source_path <> ''
-ORDER BY added_at DESC, id DESC LIMIT 100000`, rootID)
+GROUP BY source_path
+ORDER BY MAX(added_at) DESC, MAX(id) DESC LIMIT 20000`, rootID)
 		if err != nil {
 			s.log.Warn("scan warm source query failed", "root", rootID, "err", err)
 		} else {
@@ -689,9 +812,10 @@ func (s *Service) upsertParent(ctx context.Context, parents map[string]parentEnt
 // parents already resolved (cached per pass), leaf not yet written.
 type ingestPlan struct {
 	leaf           upsert
-	source         string // STRM target (or file path), for cache warming
-	scrapeSeriesID int64  // newly created series to scrape
-	scrapeLeaf     bool   // scrape leaf if it was created (movies)
+	extraLeaves    []upsert // multi-episode file: E02.. rows sharing the file
+	source         string   // STRM target (or file path), for cache warming
+	scrapeSeriesID int64    // newly created series to scrape
+	scrapeLeaf     bool     // scrape leaf if it was created (movies)
 }
 
 // planIngest resolves the item chain for one media file without
@@ -701,6 +825,26 @@ func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fil
 	if f.isStrm {
 		raw, err := os.ReadFile(f.path)
 		if err != nil {
+			// Dangling symlink STRM (link to a /CloudNAS path
+			// that no longer exists: 28 files in 国产剧 root):
+			// enumeration sees the link, ReadFile fails, and
+			// the file re-failed ingest on every scan forever
+			// (no file_index row was ever written). Ingest it
+			// with its existing source_path preserved (empty
+			// for imported rows) so it converges; if the link
+			// target reappears, size/mtime change re-ingests.
+			if os.IsNotExist(err) {
+				if li, lerr := os.Lstat(f.path); lerr == nil &&
+					li.Mode()&fs.ModeSymlink != 0 {
+					source = ""
+					_ = s.pool.QueryRow(ctx, `
+SELECT source_path FROM items WHERE root_id=$1 AND path=$2`,
+						root.ID, f.path).Scan(&source)
+					s.log.Warn("dangling symlink strm; ingesting without source",
+						"path", f.path)
+					goto parsed
+				}
+			}
 			return ingestPlan{}, err
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
@@ -711,6 +855,7 @@ func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fil
 			}
 		}
 	}
+parsed:
 	parsed := ParseName(filepath.Base(f.path))
 	rel, _ := filepath.Rel(root.Path, f.path)
 	relDir := filepath.Dir(rel)
@@ -722,7 +867,7 @@ func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fil
 
 	if isEpisode {
 		seasonNo := parsed.Season
-		if seasonNo == 0 {
+		if !parsed.SeasonSet {
 			seasonNo = 1
 		}
 		// Series directory: parent dir, or grandparent when the
@@ -730,7 +875,7 @@ func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fil
 		// under their parsed title.
 		seriesDir := filepath.Dir(f.path)
 		seasonDir := ""
-		if n := SeasonDirNo(filepath.Base(seriesDir)); n > 0 {
+		if n := SeasonDirNo(filepath.Base(seriesDir)); n >= 0 {
 			seasonNo = n
 			seasonDir = seriesDir
 			seriesDir = filepath.Dir(seriesDir)
@@ -758,10 +903,14 @@ func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fil
 		if seasonPath == "" {
 			seasonPath = filepath.Join(seriesDir, fmt.Sprintf("Season %d", seasonNo))
 		}
+		seasonName := fmt.Sprintf("Season %d", seasonNo)
+		if seasonNo == 0 {
+			seasonName = "特别篇"
+		}
 		seasonID, _, err := s.upsertParent(ctx, parents, upsert{
 			libraryID: lib.ID, rootID: root.ID, parentID: seriesID,
 			seriesID: seriesID, typ: ItemSeason,
-			name: fmt.Sprintf("Season %d", seasonNo), seasonNo: seasonNo,
+			name: seasonName, seasonNo: seasonNo,
 			path: seasonPath, runID: runID,
 		})
 		if err != nil {
@@ -781,6 +930,16 @@ func (s *Service) planIngest(ctx context.Context, lib *Library, root Root, f fil
 		}}
 		if seriesCreated {
 			plan.scrapeSeriesID = seriesID
+		}
+		// Multi-episode file (S01E01E02): one row per covered
+		// episode, same path with a #eN suffix so (root,path)
+		// stays unique; source_path keeps the real file.
+		for ep := parsed.Episode + 1; ep <= parsed.EpisodeTo && ep <= parsed.Episode+10; ep++ {
+			extra := plan.leaf
+			extra.episodeNo = ep
+			extra.name = fmt.Sprintf("S%02dE%02d", seasonNo, ep)
+			extra.path = fmt.Sprintf("%s#e%d", f.path, ep)
+			plan.extraLeaves = append(plan.extraLeaves, extra)
 		}
 		return plan, nil
 	}
@@ -831,8 +990,10 @@ INSERT INTO items(library_id,root_id,parent_id,series_id,type,name,sort_name,
   missing_rounds,last_seen_run)
 VALUES($1,$2,NULLIF($3,0),NULLIF($4,0),$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15)
 ON CONFLICT(root_id,path) DO UPDATE SET
+  library_id=EXCLUDED.library_id, type=EXCLUDED.type,
   parent_id=EXCLUDED.parent_id, series_id=EXCLUDED.series_id,
   name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.name END,
+  sort_name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.sort_name END,
   year=CASE WHEN items.year=0 THEN EXCLUDED.year ELSE items.year END,
   tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
                  ELSE items.tmdb_hint END,
@@ -923,8 +1084,10 @@ FROM unnest($1::bigint[],$2::bigint[],$3::bigint[],$4::bigint[],$5::text[],
   AS t(library_id,root_id,parent_id,series_id,type,name,year,tmdb_hint,
        season_no,episode_no,path,source_path,is_strm,file_size,run_id)
 ON CONFLICT(root_id,path) DO UPDATE SET
+  library_id=EXCLUDED.library_id, type=EXCLUDED.type,
   parent_id=EXCLUDED.parent_id, series_id=EXCLUDED.series_id,
   name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.name END,
+  sort_name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.sort_name END,
   year=CASE WHEN items.year=0 THEN EXCLUDED.year ELSE items.year END,
   tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
                  ELSE items.tmdb_hint END,

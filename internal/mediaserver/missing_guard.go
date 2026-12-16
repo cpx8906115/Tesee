@@ -21,6 +21,9 @@ package mediaserver
 //     complete enumeration, at least the minimum interval after
 //     the trip, confirms a similar size — or the enumeration
 //     recovers toward the baseline, which clears the guard.
+//   - Operator pause (media_missing_delete_paused=1) freezes
+//     accounting entirely for investigation of a mass-missing
+//     cohort; see missingDeletePaused.
 //   - Empty-mount protection already existed (zero files seen
 //     while items exist skips accounting); it is kept in
 //     applyMissing and the baseline is not updated by such a
@@ -53,6 +56,21 @@ func (s *Service) missingMinInterval(ctx context.Context) time.Duration {
 		return time.Duration(n) * time.Minute
 	}
 	return time.Hour
+}
+
+// missingDeletePaused is the operator kill switch
+// (media_missing_delete_paused=1): missing accounting freezes
+// entirely — no round increments, no deletions — until the
+// operator turns it off. Used when a mass-missing cohort needs
+// investigation before the two-round rule may delete it; the
+// streaks keep their age, so resuming converges normally.
+func (s *Service) missingDeletePaused(ctx context.Context) bool {
+	v, _ := s.settings.Get(ctx, "media_missing_delete_paused", "")
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "y", "on", "t":
+		return true
+	}
+	return false
 }
 
 type missingGuardState struct {

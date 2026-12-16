@@ -314,9 +314,10 @@ func TestWebAPIs(t *testing.T) {
 	}
 }
 
-// UI parity with Tesee: sidebar 5 groups + standalone 设置， topbar
-// search/theme/今日播放/待处理， and no points anywhere (removed at
-// the operator's request; must not come back).
+// Nav parity with Tesee (5 groups + standalone 设置， topbar
+// search/theme/今日播放/待处理） in the 0.7.27 shell (desktop
+// topnav + mobile tab bar/drawer), and no points anywhere
+// (removed at the operator's request; must not come back).
 func TestUIParityAssets(t *testing.T) {
 	srv, client, _ := newWebServer(t)
 	fetch := func(p string) string {
@@ -373,7 +374,7 @@ func TestUIParityAssets(t *testing.T) {
 		last = i
 	}
 	if strings.Contains(nav, "'备份'") {
-		t.Error("备份 must not be a sidebar entry (Tesee parity)")
+		t.Error("备份 must not be a nav entry (Tesee parity)")
 	}
 	for _, want := range []string{"nav-standalone", "设置", "今日播放", "待处理",
 		"global-search", "theme-toggle", "drawer-status", "poster-wall-grid",
@@ -382,25 +383,36 @@ func TestUIParityAssets(t *testing.T) {
 		"cachePage", "rapidPage",
 		// secondary menus + content parity with Tesee
 		"SUBS_TABS", "缺集扫描", "雷达", "追更设置", "PT_TABS", "站点设置",
-		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传码", "清理任务", "115 账号",
+		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传任务", "115 账号",
 		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存", "转存重试队列",
-		"添加下载", "任务列表", "服务状态", "待确认", "元数据回填", "播放活动",
+		"添加下载", "任务列表", "服务状态", "播放活动",
 		"gotoTeseo", "正在打开媒体库（Teseo）",
-		"补全记录", "一、规则解析结果", "三、TMDB 匹配结果",
+		"补全记录", "一、规则解析结果", "二、TMDB 匹配结果",
 		// settings centre form parity
 		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘", "123 云盘",
-		"扫码登录", "短信登录", "测试连接", "已登录", "保存", "TMDB API Key",
+		"粘贴令牌", "测试连接", "已登录", "保存", "TMDB API Key",
 		"每日解锁上限（0 暂停）", "机器人管理员 ID", "qB 地址", "saveSettingsIn", "管理员用户名", "当前密码", "确认新密码", "保存账户设置", "/api/auth/credentials"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("split JS missing %q", want)
 		}
 	}
+	for _, dead := range []string{"秒传码", "元数据回填", "扫码登录", "短信登录", "三、TMDB 匹配结果"} {
+		if strings.Contains(js, dead) {
+			t.Errorf("split JS still carries removed placeholder %q", dead)
+		}
+	}
 	css := fetch("/static/app.css")
-	for _, want := range []string{"--sidebar-w:232px", "html[data-theme=\"light\"]",
-		".sys-row-main .sys-value{font-size:16px", ".poster-wall-grid",
-		"grid-template-columns:repeat(4", "body.drawer-open .sidebar"} {
+	for _, want := range []string{"single-layer stylesheet", ".topnav .nav a.active",
+		".tabbar", "html[data-theme=\"light\"]",
+		".biz-num{", "font-size:44px", ".poster-wall-grid",
+		".toast-error", "body.drawer-open .sidebar"} {
 		if !strings.Contains(css, want) {
 			t.Errorf("app.css missing %q", want)
+		}
+	}
+	for _, dead := range []string{".media-grid", ".media-lib-card", ".nav-ext"} {
+		if strings.Contains(css, dead) {
+			t.Errorf("app.css still carries dead %s", dead)
 		}
 	}
 	for name, body := range map[string]string{"js": js, "app.css": css, "shell": shell} {

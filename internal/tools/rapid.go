@@ -44,6 +44,7 @@ import (
 
 	"github.com/cpx8906115/Tesee/internal/drives"
 	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/logx"
 )
 
 type rapidTask struct {
@@ -77,23 +78,6 @@ type rapidRun struct {
 	Message    string     `json:"message,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
-}
-
-type rapidHistoryRow struct {
-	ID         int64     `json:"id"`
-	RunID      *int64    `json:"run_id,omitempty"`
-	TaskID     *int64    `json:"task_id,omitempty"`
-	FileName   string    `json:"file_name"`
-	RelPath    string    `json:"rel_path"`
-	Size       int64     `json:"size"`
-	SHA1       string    `json:"sha1,omitempty"`
-	PreID      string    `json:"preid,omitempty"`
-	Status     string    `json:"status"`
-	TargetPath string    `json:"target_path,omitempty"`
-	Pickcode   string    `json:"pickcode,omitempty"`
-	DurationMs int64     `json:"duration_ms"`
-	Error      string    `json:"error,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
 }
 
 const rapidTaskCols = `id,name,source_dir,target_cid,target_path,enabled,
@@ -256,86 +240,7 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
 	httpx.WriteJSON(w, 201, map[string]any{"task": task})
 }
 
-func (s *Service) rapidGetTask(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	task, err := s.getRapidTask(r.Context(), id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeErr(w, 404, "秒传任务不存在")
-		return
-	}
-	if err != nil {
-		writeErr(w, 500, "internal")
-		return
-	}
-	httpx.WriteJSON(w, 200, map[string]any{
-		"cloud_write": s.WriteEnabled(r.Context()),
-		"task":        task,
-	})
-}
-
-func (s *Service) rapidListRuns(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if _, err := s.getRapidTask(r.Context(), id); errors.Is(err, pgx.ErrNoRows) {
-		writeErr(w, 404, "秒传任务不存在")
-		return
-	}
-	rows, err := s.st.Pool().Query(r.Context(),
-		`SELECT `+rapidRunCols+` FROM rapid_runs WHERE task_id=$1
-		 ORDER BY id DESC LIMIT $2`, id, limitParam(r, 20, 200))
-	if err != nil {
-		writeErr(w, 500, "internal")
-		return
-	}
-	defer logRowsClose("rapidListRuns", rows)
-	out := []rapidRun{}
-	for rows.Next() {
-		run, err := scanRapidRun(rows)
-		if err != nil {
-			writeErr(w, 500, "internal")
-			return
-		}
-		out = append(out, run)
-	}
-	httpx.WriteJSON(w, 200, out)
-}
-
-// rapidListHistory serves both /tasks/{id}/history and the global
-// /history (task_id filter optional there).
-func (s *Service) rapidListHistory(w http.ResponseWriter, r *http.Request) {
-	var taskID int64
-	if v := r.PathValue("id"); v != "" {
-		taskID, _ = strconv.ParseInt(v, 10, 64)
-	} else if v := r.URL.Query().Get("task_id"); v != "" {
-		taskID, _ = strconv.ParseInt(v, 10, 64)
-	}
-	status := r.URL.Query().Get("status")
-	rows, err := s.st.Pool().Query(r.Context(), `
-SELECT id,run_id,task_id,file_name,rel_path,size,sha1,preid,status,
-       target_path,pickcode,duration_ms,error,created_at
-FROM rapid_history
-WHERE ($1 = 0 OR task_id = $1) AND ($2 = '' OR status = $2)
-ORDER BY id DESC LIMIT $3`, taskID, status, limitParam(r, 100, 500))
-	if err != nil {
-		writeErr(w, 500, "internal")
-		return
-	}
-	defer logRowsClose("rapidListHistory", rows)
-	out := []rapidHistoryRow{}
-	for rows.Next() {
-		var h rapidHistoryRow
-		if err := rows.Scan(&h.ID, &h.RunID, &h.TaskID, &h.FileName,
-			&h.RelPath, &h.Size, &h.SHA1, &h.PreID, &h.Status,
-			&h.TargetPath, &h.Pickcode, &h.DurationMs, &h.Error,
-			&h.CreatedAt); err != nil {
-			writeErr(w, 500, "internal")
-			return
-		}
-		out = append(out, h)
-	}
-	httpx.WriteJSON(w, 200, out)
-}
-
-// rapidRunTask starts a run now (202 + run row; poll GET task).
+// rapidRunTask starts a run now (202 + run row).
 // Optional body overrides dry_run / upload_fallback for this and
 // future runs (persisted, so retry keeps the operator's choice).
 func (s *Service) rapidRunTask(w http.ResponseWriter, r *http.Request) {
@@ -447,7 +352,7 @@ RETURNING id`, task.ID).Scan(&runID); err != nil {
 	if s.opts.RunRapidSync {
 		execute()
 	} else {
-		go execute()
+		logx.Go(nil, "rapid-execute", execute)
 	}
 	run, err := scanRapidRun(s.st.Pool().QueryRow(ctx,
 		`SELECT `+rapidRunCols+` FROM rapid_runs WHERE id=$1`, runID))

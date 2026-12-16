@@ -64,11 +64,7 @@ func TestSiteCRUDAndCookieSecret(t *testing.T) {
 		t.Errorf("cookie round-trip=%q", got)
 	}
 
-	updated, err := svc.UpdateSite(ctx, site.ID, "示例站2", "https://pt2.example.com/", false)
-	if err != nil || updated.Name != "示例站2" || updated.Enabled || !updated.HasCookie {
-		t.Errorf("updated=%+v err=%v", updated, err)
-	}
-	if sites, err := svc.ListSites(ctx, true); err != nil || len(sites) != 0 {
+	if sites, err := svc.ListSites(ctx, true); err != nil || len(sites) != 1 {
 		t.Errorf("enabled sites=%v err=%v", sites, err)
 	}
 	if err := svc.DeleteSite(ctx, site.ID); err != nil {
@@ -259,17 +255,18 @@ func TestRegisterAdminSmoke(t *testing.T) {
 		!strings.Contains(rec.Body.String(), `"has_cookie":true`) {
 		t.Fatalf("sites %d %s", rec.Code, rec.Body.String())
 	}
+	// Manual poll-all route exists (PT page button) and returns
+	// an empty result list when there are no subscriptions.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/pt/subs/run", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("subs/run %d %s", rec.Code, rec.Body.String())
+	}
 	// Push refuses while cloud_write_enabled is off (default).
 	rec = httptest.NewRecorder()
 	body := fmt.Sprintf(`{"site_id":%d,"torrent_id":"101"}`, site.ID)
 	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/pt/push", strings.NewReader(body)))
 	if rec.Code != http.StatusLocked {
 		t.Fatalf("push gate %d %s", rec.Code, rec.Body.String())
-	}
-	// Check-in likewise.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/pt/checkin", strings.NewReader(`{}`)))
-	if rec.Code != http.StatusLocked {
-		t.Fatalf("checkin gate %d %s", rec.Code, rec.Body.String())
 	}
 }

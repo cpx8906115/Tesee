@@ -381,10 +381,10 @@ func (c *Guangya) TransferShare(ctx context.Context, link, targetDir string) (Tr
 		return TransferResult{}, err
 	}
 	snapshotIDs := map[string]bool{}
-	snapshotNames := map[string]bool{}
+	snapshotByName := map[string]Entry{}
 	for _, e := range snapshot {
 		snapshotIDs[e.ID] = true
-		snapshotNames[e.Name] = true
+		snapshotByName[e.Name] = e
 	}
 	accessToken, err := c.shareAccessToken(ctx, shareID, code)
 	if err != nil {
@@ -401,20 +401,26 @@ func (c *Guangya) TransferShare(ctx context.Context, link, targetDir string) (Tr
 		return TransferResult{}, err
 	}
 	var fileIDs, expectedNames []string
+	shareByName := map[string]Entry{}
 	for _, e := range shareFiles {
 		if e.ID != "" {
 			fileIDs = append(fileIDs, e.ID)
 		}
 		if e.Name != "" {
 			expectedNames = append(expectedNames, e.Name)
+			shareByName[e.Name] = e
 		}
 	}
 	if len(fileIDs) == 0 {
 		return TransferResult{}, newError("guangya", KindInvalid, "光鸭分享内没有可转存的文件")
 	}
+	// Exists means same name AND (when both sizes are known)
+	// same size: a same-name different-size file is a different
+	// version and must not suppress the transfer.
 	allExist := len(expectedNames) > 0
 	for _, n := range expectedNames {
-		if !snapshotNames[n] {
+		have, ok := snapshotByName[n]
+		if !ok || (have.Size > 0 && shareByName[n].Size > 0 && have.Size != shareByName[n].Size) {
 			allExist = false
 			break
 		}

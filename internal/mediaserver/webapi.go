@@ -57,18 +57,26 @@ LIMIT 20`
 }
 
 // NextEpisode returns the following episode in the same series
-// (season/episode order), or ErrNotFound.
+// (season/episode order, merged across duplicate shells), or
+// ErrNotFound.
 func (s *Service) NextEpisode(ctx context.Context, it *Item) (*Item, error) {
 	if it.Type != ItemEpisode || it.SeriesID == 0 {
 		return nil, ErrNotFound
 	}
 	var id int64
+	// Union across duplicate shells (merge.go): the next
+	// distinct (season, episode) in the group, best copy first.
 	err := s.pool.QueryRow(ctx, `
-SELECT id FROM items
-WHERE series_id=$1 AND type='episode'
-  AND (season_no, episode_no, id) > ($2, $3, $4)
-ORDER BY season_no, episode_no, id LIMIT 1`,
-		it.SeriesID, it.SeasonNo, it.EpisodeNo, it.ID).Scan(&id)
+SELECT e.id FROM items e
+JOIN items s ON s.id=e.series_id
+JOIN items cur ON cur.id=$1
+WHERE e.type='episode'
+  AND ((cur.tmdb_id>0 AND s.type='series'
+		AND s.library_id=cur.library_id AND s.tmdb_id=cur.tmdb_id)
+	OR (cur.tmdb_id=0 AND e.series_id=cur.id))
+  AND (e.season_no, e.episode_no) > ($2, $3)
+ORDER BY e.season_no, e.episode_no, e.file_size DESC, e.id LIMIT 1`,
+		it.SeriesID, it.SeasonNo, it.EpisodeNo).Scan(&id)
 	if err != nil {
 		return nil, ErrNotFound
 	}

@@ -135,3 +135,29 @@ func TestFromSettingsReuseAndErrorSanitized(t *testing.T) {
 		t.Fatalf("error leaks key/url: %v", err)
 	}
 }
+
+func TestConfidenceEmptyCandidateTitle(t *testing.T) {
+	// strings.Contains(want, "") is true: a title-less result
+	// must not score above the 0.5 apply threshold.
+	if c := Confidence("第一滴血3", 1988, SearchResult{ReleaseDate: "1988-01-01"}); c >= 0.5 {
+		t.Errorf("empty-title candidate confidence %v, want <0.5", c)
+	}
+}
+
+func TestSearchMovieYearFallback(t *testing.T) {
+	// Year-filtered movie search empty -> retry without year.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("year") != "" {
+			_, _ = w.Write([]byte(`{"results":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"results":[{"id":42,"title":"误杀2","release_date":"2021-12-17"}]}`))
+	}))
+	defer srv.Close()
+	client := &Client{BaseURL: srv.URL, APIKey: "k"}
+	res, err := client.Search(context.Background(), "movie", "误杀2", 2020)
+	if err != nil || len(res) != 1 || res[0].ID != 42 {
+		t.Fatalf("year fallback = %+v err=%v", res, err)
+	}
+}

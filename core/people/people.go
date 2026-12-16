@@ -151,6 +151,12 @@ func CombinedStreams(itemID int64, info *MediaStreamInfo, subs []ExternalSubtitl
 		})
 		mapping[idx] = sub
 	}
+	// Path was only needed above to match probed external
+	// subtitles to subtitle rows; clients don't need the full
+	// filesystem path (detail pages render it verbatim).
+	for _, st := range streams {
+		delete(st, "Path")
+	}
 	sort.Slice(streams, func(i, j int) bool {
 		a, _ := streams[i]["Index"].(int)
 		b, _ := streams[j]["Index"].(int)
@@ -173,9 +179,26 @@ func NormalizeStreams(raw []map[string]any) []map[string]any {
 		if typ != "Video" && typ != "Audio" && typ != "Subtitle" {
 			continue
 		}
-		st := make(map[string]any, len(r))
-		for k, v := range r {
-			st[k] = v
+		// Whitelist: probed rows carry every ffprobe field
+		// (profile, frame rate, aspect ratio, sample rate,
+		// display titles...) and players render them all on
+		// the detail page. Keep only what playback/track
+		// selection needs plus resolution/codec/channels.
+		// Path survives here for external-subtitle matching
+		// in CombinedStreams, which strips it before return.
+		st := make(map[string]any, 10)
+		for _, k := range []string{
+			"Index", "Type", "Codec", "Language", "Title",
+			"Width", "Height", "Channels", "Path",
+			"IsDefault", "IsForced", "IsExternal",
+		} {
+			if v, ok := r[k]; ok {
+				st[k] = v
+			}
+		}
+		if typ == "Video" {
+			delete(st, "Title")
+			delete(st, "Language")
 		}
 		codec, _ := st["Codec"].(string)
 		st["Codec"] = strings.ToLower(codec)

@@ -37,10 +37,8 @@ type (
 )
 
 var (
-	personViewID      = people.ViewID
 	parsePersonViewID = people.ParseViewID
 	peopleDTO         = people.DTO
-	normalizeStreams  = people.NormalizeStreams
 	imageTag          = people.Tag
 )
 

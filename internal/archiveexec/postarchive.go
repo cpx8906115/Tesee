@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/internal/archive"
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
@@ -342,6 +343,7 @@ func (p *PostArchive) Close() {
 func (p *PostArchive) flushAsync(ctx context.Context) {
 	p.flushWG.Add(1)
 	go func() {
+		defer logx.Recover(p.log(), "post-archive-flush")
 		defer p.flushWG.Done()
 		p.flush(ctx)
 	}()
@@ -388,14 +390,18 @@ func (p *PostArchive) flush(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	p.notify(ctx, batch)
-	p.scan(ctx, batch)
+	// Scan first, then notify with the ingest outcome: a
+	// notice claiming 已归档 before the library scan ran (or
+	// after it failed) told the operator the episode was
+	// watchable when it was not in the library yet.
+	added, libs := p.scan(ctx, batch)
+	p.notify(ctx, batch, added, libs)
 }
 
 // notify groups the batch per title/season and sends one rich
 // notice per group, skipping AlreadyInCloud events and target
 // paths already notified inside the dedupe window.
-func (p *PostArchive) notify(ctx context.Context, batch []ArchivedEvent) {
+func (p *PostArchive) notify(ctx context.Context, batch []ArchivedEvent, addedByLib map[int64]int, libs []mediaserver.Library) {
 	if p.Notifier == nil {
 		return
 	}
@@ -434,6 +440,21 @@ func (p *PostArchive) notify(ctx context.Context, batch []ArchivedEvent) {
 	}
 	for _, group := range groupEvents(fresh) {
 		notice := noticeOf(group)
+		if len(libs) > 0 && len(group) > 0 {
+			if libID, ok := libraryForEvent(libs, group[0]); ok {
+				if added, scanned := addedByLib[libID]; scanned {
+					if added > 0 {
+						notice.Ingest = fmt.Sprintf("已入库（本轮扫描新增 %d 条）", added)
+					} else {
+						notice.Ingest = "扫描完成，本轮无新增（可能已在库）"
+					}
+				} else {
+					notice.Ingest = "扫描未完成，待每日扫描入库"
+				}
+			} else {
+				notice.Ingest = "未找到所属媒体库，待每日扫描入库"
+			}
+		}
 		if err := p.Notifier.NotifyArchive(ctx, notice); err != nil {
 			if errors.Is(err, tgbot.ErrNotConfigured) {
 				p.log().Info("归档通知跳过：TG 未配置", "title", notice.Title)
@@ -562,14 +583,15 @@ func seasonEpisodeLabel(season int, eps []int) string {
 // and scans each affected library once, queueing behind a running
 // scan. Unmatched events are logged; the daily auto-scan remains
 // the convergence fallback.
-func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) {
+func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) (map[int64]int, []mediaserver.Library) {
+	addedByLib := map[int64]int{}
 	if p.Scanner == nil {
-		return
+		return addedByLib, nil
 	}
 	libs, err := p.Scanner.ListLibraries(ctx)
 	if err != nil {
 		p.log().Warn("归档后扫描：列举媒体库失败", "err", err)
-		return
+		return addedByLib, nil
 	}
 	targets := map[int64]string{} // library id -> name
 	for _, ev := range batch {
@@ -592,19 +614,39 @@ func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) {
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
-		runs, err := p.Scanner.ScanLibrary(ctx, id,
-			mediaserver.ScanOptions{Scrape: true, Wait: true})
+		var runs []mediaserver.ScanRun
+		var err error
+		// One retry: a transient scan failure must not strand
+		// the archive until the daily scan.
+		for attempt := 0; attempt < 2; attempt++ {
+			runs, err = p.Scanner.ScanLibrary(ctx, id,
+				mediaserver.ScanOptions{Scrape: true, Wait: true})
+			if err == nil {
+				break
+			}
+			p.log().Warn("归档后扫描失败", "library", targets[id],
+				"attempt", attempt+1, "err", err)
+			if attempt == 0 {
+				select {
+				case <-ctx.Done():
+				case <-time.After(5 * time.Second):
+				}
+			}
+		}
 		if err != nil {
-			p.log().Warn("归档后扫描失败", "library", targets[id], "err", err)
 			continue
 		}
+		added := 0
 		for _, run := range runs {
+			added += run.Added
 			p.log().Info("归档后扫描完成", "library", targets[id],
 				"seen", run.Seen, "added", run.Added,
 				"updated", run.Updated, "removed", run.Removed,
 				"missing", run.Missing, "status", run.Status)
 		}
+		addedByLib[id] = added
 	}
+	return addedByLib, libs
 }
 
 // mountAliases are the interchangeable logical prefixes for the

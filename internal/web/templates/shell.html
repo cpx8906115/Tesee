@@ -3,20 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a101e">
+<meta name="theme-color" content="#100d0a">
 <meta name="color-scheme" content="dark light">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tesea">
 <title>{{.Title}} · Tesea</title>
-<script>try{var _t=localStorage.getItem("tesea-theme");if(_t!=="light"&&_t!=="dark")_t="dark";document.documentElement.dataset.theme=_t;var _m=document.querySelector('meta[name="theme-color"]');if(_m)_m.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");if(localStorage.getItem("tesea-sidebar-collapsed")==="1")document.documentElement.classList.add("sidebar-collapsed");}catch(e){document.documentElement.dataset.theme="dark";}</script>
+<script>try{var _t=localStorage.getItem("tesea-theme");if(_t!=="light"&&_t!=="dark")_t="dark";document.documentElement.dataset.theme=_t;var _m=document.querySelector('meta[name="theme-color"]');if(_m)_m.setAttribute("content",_t==="light"?"#f4f6fb":"#0a101e");}catch(e){document.documentElement.dataset.theme="dark";}</script>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png">
-<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png?v={{.AssetV}}">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v={{.AssetV}}">
 <link rel="stylesheet" href="/static/app.css?v={{.AssetV}}">
 </head>
-<body data-page="{{.Page}}" data-version="{{.Version}}">
+<body data-page="{{.Page}}" data-version="{{.Version}}" data-asset-v="{{.AssetV}}">
 <div id="app"></div>
 <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="false"></div>
 {{range .Scripts}}<script src="/static/{{.}}?v={{$.AssetV}}"></script>

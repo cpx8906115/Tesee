@@ -522,9 +522,9 @@ func (d Deps) progress(w http.ResponseWriter, r *http.Request) {
 		body.Event = "progress"
 	}
 	if body.Event == "start" {
-		d.Media.RecordPlayStart(r.Context(), u.ID, it.ID, "web")
+		d.Media.RecordPlayStart(r.Context(), u.ID, it.ID, r.UserAgent())
 	}
-	_ = d.Media.UpdateProgress(r.Context(), u.ID, it, body.PositionTicks, body.Event, "web")
+	_ = d.Media.UpdateProgress(r.Context(), u.ID, it, body.PositionTicks, body.Event, r.UserAgent())
 	httpx.WriteJSON(w, 200, map[string]bool{"ok": true})
 }
 

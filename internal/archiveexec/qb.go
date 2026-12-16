@@ -34,6 +34,7 @@ func QBArchiver(ctx context.Context, st *store.Store, settings *store.Settings) 
 	cfg := loadConfig(ctx, settings)
 	cfg.hook = currentHook()
 	cfg.pool = st.Pool()
+	cfg.loadLibraryRoots(ctx)
 	pg := &archive.PGStore{Pool: st.Pool()}
 	var once sync.Once
 	var tasks []Task
@@ -54,6 +55,16 @@ func chooseTask(tasks []Task, cfg *config, contentPath, file string) *Task {
 	if cfg.qbTaskID > 0 {
 		for i := range tasks {
 			if tasks[i].ID == cfg.qbTaskID {
+				// Explicit qb_archive_task_id must name a 115
+				// task: qB 先上云再归档 rapid-uploads to 115.
+				// A 光鸭/local task here silently broke the
+				// cloud-first rule, so refuse and fall through
+				// to prefix/enabled selection with a warning.
+				if kind, _ := cfg.mode(tasks[i]); kind != DriveP115 {
+					cfg.log().Warn("qb_archive_task_id points at a non-115 task; ignoring it",
+						"task", tasks[i].label(), "kind", kind)
+					break
+				}
 				return &tasks[i]
 			}
 		}
@@ -63,8 +74,14 @@ func chooseTask(tasks []Task, cfg *config, contentPath, file string) *Task {
 		if watch == "" {
 			continue
 		}
-		if strings.HasPrefix(file, watch) ||
-			(contentPath != "" && strings.HasPrefix(contentPath, watch)) ||
+		// Boundary match: watch /downloads/movie must not claim
+		// /downloads/movie2/... files for the wrong task.
+		under := func(p string) bool {
+			w := strings.TrimRight(watch, "/")
+			return p == w || strings.HasPrefix(p, w+"/")
+		}
+		if under(file) ||
+			(contentPath != "" && under(contentPath)) ||
 			(cfg.qbDownload != "" && watch == cfg.qbDownload) {
 			return &tasks[i]
 		}
@@ -90,6 +107,11 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 		return res
 	}
 	out := cfg.recognizerFor().Recognize(ctx, file)
+	if plan := task.planner().PlanTarget(task.archiveTask(), filepath.Base(file), out.Recognition); plan.Status == archive.StatusPlanned && !task.DryRun && !cfg.planCoveredByRoot(plan) {
+		return archive.Result{Status: archive.StatusFailed, SourcePath: file, Plan: plan,
+			TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
+			Error: "归档落点不在任何媒体库根目录内（检查 category_rules 与库根对齐），未上云：" + plan.StrmPath}
+	}
 	kind, prefix := cfg.mode(*task)
 	if kind == DriveP115 {
 		drv, err := cfg.driveFor(kind)
@@ -116,9 +138,17 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 			Planner:  task.planner(),
 			Uploader: cloud,
 			Verifier: cloud,
-			Fallback: archive.FileLocalFallback{},
 			Retries:  retries,
 			Drive:    kind,
+		}
+		// Local fallback only when target_root is a real local
+		// directory. Cloud-logical roots (/CloudNAS/115open/媒体)
+		// do not exist in the container, so the fallback copy
+		// always failed and masked the real upload error; the
+		// qB source stays seeding and the retry ledger + TG
+		// failure record carry the alert instead.
+		if info, err := os.Stat(task.TargetRoot); err == nil && info.IsDir() {
+			cf.Fallback = archive.FileLocalFallback{}
 		}
 		if sink, ok := retries.(archive.OrphanSink); ok {
 			cf.Orphans = sink
@@ -167,9 +197,10 @@ func archiveQBLocal(ctx context.Context, cfg *config, task Task,
 		Orphans: cfg.orphanSink(), Drive: DriveLocal, TaskID: task.ID}
 	got := engine.ArchiveLocal(ctx, task.archiveTask(), staged, out.Recognition)
 	got.SourcePath = file
-	if got.Status != archive.StatusSuccess {
-		_ = os.Remove(staged)
-	}
+	// Remove the staged copy in every outcome: on a move it is
+	// already gone (no-op), but the same-name+size success path
+	// leaves it behind in .tesee-staging forever.
+	_ = os.Remove(staged)
 	return got
 }
 

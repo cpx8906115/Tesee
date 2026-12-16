@@ -15,7 +15,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cpx8906115/Tesee/core/storebase"
@@ -897,6 +896,42 @@ CREATE INDEX idx_play_states_updated ON play_states(updated_at);
 DROP TABLE IF EXISTS import_id_map;
 DROP INDEX IF EXISTS idx_items_people_fetch;
 `,
+	// v18 (2026-12-15 A组): FK indexes. file_index.item_id
+	// (ON DELETE SET NULL) and play_states.item_id (PK is
+	// user_id-first) had no item-first index, so deleting an
+	// item / looking up all viewers of an item seq-scanned
+	// both tables. (subtitle_completion_records.item_id and
+	// pt_download_ledger sub_id/site_id already have FK
+	// indexes from v11 — verified, not duplicated here.)
+	`
+CREATE INDEX idx_file_index_item ON file_index(item_id)
+  WHERE item_id IS NOT NULL;
+CREATE INDEX idx_play_states_item ON play_states(item_id);
+`,
+	// v19 (2026-12-16 剧集补全): TMDB per-series totals cache for
+	// the 全库缺集扫描. items carries no total_episodes, so the old
+	// scan page could never show a gap. One row per TMDB series:
+	// status + per-season episode_count (JSONB map season->count),
+	// refreshed in batches from TMDB details. Tesea-only table
+	// (subscriptions live here; Teseo sync does not carry it).
+	`
+CREATE TABLE tmdb_tv_totals (
+    tmdb_id        BIGINT PRIMARY KEY,
+    title          TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT '',
+    total_episodes INTEGER NOT NULL DEFAULT 0,
+    seasons        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    fetched_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`,
+	// v20 (2026-12-16 双根剧集合并呈现): group probe index for
+	// presentation-layer merging of duplicate series shells
+	// (same library+tmdb across roots). Without it every list
+	// row scanned the library's series to find siblings.
+	`
+CREATE INDEX IF NOT EXISTS idx_items_series_group
+  ON items(library_id, tmdb_id) WHERE type='series' AND tmdb_id>0;
+`,
 }
 
 // migrationLockKey serializes migrations across instances
@@ -938,5 +973,3 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 
 // Close releases the pool.
 func (s *Store) Close() { s.pool.Close() }
-
-var errNoRows = pgx.ErrNoRows

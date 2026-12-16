@@ -1,0 +1,39 @@
+package mediaserver
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+// Players draw the poster episode badge from
+// UserData.UnplayedItemCount and totals from
+// RecursiveItemCount; ChildCount is seasons for a series.
+func TestItemDTOEpisodeBadgeFields(t *testing.T) {
+	s := &Service{}
+	r := httptest.NewRequest("GET", "/emby/Users/u/Items", nil)
+	series := &Item{ID: 1, Type: ItemSeries, Name: "S", ChildCount: 2,
+		EpisodeCount: 23, UnplayedCount: 20}
+	dto := s.itemDTO(r, series, "sid")
+	if dto["ChildCount"] != 2 || dto["SeasonCount"] != 2 ||
+		dto["RecursiveItemCount"] != 23 || dto["EpisodeCount"] != 23 ||
+		dto["UnplayedItemCount"] != 20 {
+		t.Fatalf("series badge fields: %v", dto)
+	}
+	ud, _ := dto["UserData"].(map[string]any)
+	if ud["UnplayedItemCount"] != 20 || ud["Played"] != false {
+		t.Fatalf("series userdata: %v", ud)
+	}
+	season := &Item{ID: 2, Type: ItemSeason, Name: "Season 1", ChildCount: 10,
+		EpisodeCount: 10, UnplayedCount: 0, SeasonNo: 1}
+	dto = s.itemDTO(r, season, "sid")
+	ud, _ = dto["UserData"].(map[string]any)
+	if dto["RecursiveItemCount"] != 10 || ud["UnplayedItemCount"] != 0 ||
+		ud["Played"] != true {
+		t.Fatalf("season badge fields: %v / %v", dto, ud)
+	}
+	movie := &Item{ID: 3, Type: ItemMovie, Name: "M"}
+	dto = s.itemDTO(r, movie, "sid")
+	if _, ok := dto["RecursiveItemCount"]; ok {
+		t.Fatalf("movie must not carry episode counts: %v", dto)
+	}
+}

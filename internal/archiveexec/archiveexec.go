@@ -217,6 +217,12 @@ type config struct {
 	// process-wide hook at run construction.
 	hook   PostArchiveHook
 	logger *slog.Logger
+	// libraryRoots: enabled library root paths; archive plans
+	// whose STRM/target lands outside every root are refused
+	// (category_rules drift put 国产剧 under 电视剧/国产剧 while
+	// the 光鸭 root is 剧集 — files archived but never ingested).
+	// Empty = validation off (unit tests).
+	libraryRoots []string
 	// verifyDelay between landing checks (tests shrink it).
 	verifyDelay time.Duration
 }
@@ -429,6 +435,24 @@ func (c *config) recognizerFor() *Recognizer {
 		searcher = c.tmdb
 	}
 	c.recognizer = NewRecognizer(searcher, c.threshold)
+	if c.pool != nil {
+		pool := c.pool
+		c.recognizer.LocalLookup = func(ctx context.Context, title string, episode bool) (int64, string, bool) {
+			typ, mediaType := "movie", "movie"
+			if episode {
+				typ, mediaType = "series", "tv"
+			}
+			var id int64
+			err := pool.QueryRow(ctx, `
+SELECT tmdb_id FROM items
+WHERE type=$1 AND name=$2 AND tmdb_id>0
+ORDER BY id LIMIT 1`, typ, title).Scan(&id)
+			if err != nil || id <= 0 {
+				return 0, "", false
+			}
+			return id, mediaType, true
+		}
+	}
 	return c.recognizer
 }
 
@@ -439,4 +463,80 @@ func (c *config) orphanSink() archive.OrphanSink {
 		return nil
 	}
 	return &archive.PGStore{Pool: c.pool}
+}
+
+// loadLibraryRoots reads enabled roots for plan validation.
+func (c *config) loadLibraryRoots(ctx context.Context) {
+	if c.pool == nil {
+		return
+	}
+	rows, err := c.pool.Query(ctx,
+		`SELECT path FROM library_roots WHERE enabled`)
+	if err != nil {
+		c.log().Warn("archive: load library roots failed, plan validation off", "err", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err == nil && path != "" {
+			c.libraryRoots = append(c.libraryRoots, path)
+		}
+	}
+}
+
+// planCoveredByRoot reports whether the plan's STRM (preferred)
+// or target path sits under an enabled library root, mount
+// aliases normalized. No roots loaded = covered (validation
+// off); no STRM/target = covered (nothing lands).
+func (c *config) planCoveredByRoot(plan archive.Plan) bool {
+	if len(c.libraryRoots) == 0 {
+		return true
+	}
+	for _, candidate := range []string{plan.StrmPath, plan.TargetPath} {
+		if candidate == "" {
+			continue
+		}
+		for _, variant := range pathVariants(candidate) {
+			for _, root := range c.libraryRoots {
+				rootPath := "/" + strings.Trim(root, "/")
+				if variant == rootPath || strings.HasPrefix(variant, rootPath+"/") {
+					return true
+				}
+			}
+		}
+		// First non-empty candidate decides: STRM location is
+		// what the scanner sees.
+		return false
+	}
+	return true
+}
+
+// validateTaskRules logs category rules whose landing dir is
+// outside every library root (startup/save-time surface; the
+// per-plan check in the executors is the hard gate).
+func (c *config) validateTaskRules(tasks []Task) {
+	if len(c.libraryRoots) == 0 {
+		return
+	}
+	for _, task := range tasks {
+		rules := task.CategoryRules
+		if len(rules) == 0 {
+			rules = archive.DefaultCategoryRules()
+		}
+		for _, r := range rules {
+			probe := archive.Plan{
+				StrmPath:   strings.TrimRight(task.StrmRoot, "/") + "/" + strings.Trim(r.Subdir, "/") + "/probe.strm",
+				TargetPath: strings.TrimRight(task.TargetRoot, "/") + "/" + strings.Trim(r.Subdir, "/") + "/probe.mkv",
+			}
+			if task.StrmRoot == "" {
+				probe.StrmPath = ""
+			}
+			if !c.planCoveredByRoot(probe) {
+				c.log().Warn("archive category rule lands outside every library root; plans will be refused until fixed",
+					"task", task.label(), "subdir", r.Subdir,
+					"strm_root", task.StrmRoot, "target_root", task.TargetRoot)
+			}
+		}
+	}
 }

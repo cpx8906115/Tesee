@@ -67,9 +67,24 @@ func (e Engine) ArchiveLocal(ctx context.Context, task Task, source string, rec 
 		res.Error = ""
 		return res
 	}
-	if _, err := os.Stat(target); err == nil {
+	if info, err := os.Stat(target); err == nil {
+		srcInfo, serr := os.Stat(source)
+		if serr == nil && !info.IsDir() && info.Size() == srcInfo.Size() {
+			// Same name+size already archived: just ensure
+			// the STRM exists and report success so the
+			// post-archive scan ingests it.
+			if strmTarget != "" {
+				if err := e.strmWriter().WriteStrm(ctx, strmTarget, StrmContent(target)); err != nil {
+					res.Status, res.Error = StatusFailed, "补写 STRM 失败："+err.Error()
+					return res
+				}
+			}
+			res.Status = StatusSuccess
+			res.AlreadyInCloud = true
+			return res
+		}
 		res.Status = StatusSkippedConflict
-		res.Error = "目标文件已存在，跳过不覆盖"
+		res.Error = "目标文件已存在且大小不同，跳过不覆盖，待人工核查后重试"
 		return res
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -138,7 +153,13 @@ func (e Engine) ArchiveLocal(ctx context.Context, task Task, source string, rec 
 }
 
 // containedJoin joins rel (POSIX) under root and verifies the result
-// stays inside root after cleaning.
+// stays inside root after cleaning AND symlink resolution: a
+// symlinked subdir inside the target root previously let a move
+// land outside the root despite the lexical check. The root
+// itself may be a symlink (mount alias) — it is resolved first
+// and containment is judged against the resolved root. A
+// not-yet-existing tail is checked via its nearest existing
+// ancestor.
 func containedJoin(root, rel string) (string, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
@@ -148,17 +169,50 @@ func containedJoin(root, rel string) (string, error) {
 	if joined != absRoot && !strings.HasPrefix(joined, absRoot+string(filepath.Separator)) {
 		return "", os.ErrInvalid
 	}
+	resolvedRoot := resolveExisting(absRoot)
+	resolved := resolveExisting(joined)
+	if resolved != resolvedRoot &&
+		!strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
+		return "", os.ErrInvalid
+	}
 	return joined, nil
+}
+
+// resolveExisting resolves symlinks in the longest existing
+// prefix of path and re-appends the non-existing tail.
+func resolveExisting(path string) string {
+	cur := path
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
 }
 
 // errSourceNotRemoved marks the copy-landed/source-remains
 // intermediate state (both copies exist).
 var errSourceNotRemoved = errors.New("source not removed after copy")
 
-// moveFile renames, falling back to copy+delete across devices.
+// moveFile moves source to target without ever overwriting an
+// existing target: hardlink+unlink first (link fails if the
+// target appeared since the caller's conflict check — a plain
+// Rename would silently replace it), copy+delete across devices.
 func moveFile(source, target string) error {
-	if err := os.Rename(source, target); err == nil {
+	if err := os.Link(source, target); err == nil {
+		if err := os.Remove(source); err != nil {
+			return fmt.Errorf("%w: %v", errSourceNotRemoved, err)
+		}
 		return nil
+	} else if errors.Is(err, os.ErrExist) {
+		return err
 	}
 	if err := copyFile(source, target); err != nil {
 		return err
@@ -169,7 +223,11 @@ func moveFile(source, target string) error {
 	return nil
 }
 
-// copyFile copies preserving mtime; target must not exist.
+// copyFile copies preserving mtime; target must not exist. The
+// copy lands in a temp file in the target directory and is
+// linked into place, so a crash mid-copy never leaves a
+// truncated file at the target (which the next round read as a
+// permanent size conflict).
 func copyFile(source, target string) error {
 	in, err := os.Open(source)
 	if err != nil {
@@ -180,20 +238,36 @@ func copyFile(source, target string) error {
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".archive-copy-*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(target)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after link+remove below
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
 		return err
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(target)
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
 		return err
 	}
-	_ = os.Chtimes(target, info.ModTime(), info.ModTime())
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o644)
+	_ = os.Chtimes(tmpName, info.ModTime(), info.ModTime())
+	if err := os.Link(tmpName, target); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return err
+		}
+		// Filesystem without hardlinks: rename after a final
+		// existence check (best effort, same as before).
+		if _, serr := os.Stat(target); serr == nil {
+			return os.ErrExist
+		}
+		return os.Rename(tmpName, target)
+	}
 	return nil
 }
 

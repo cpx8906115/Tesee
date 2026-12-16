@@ -312,6 +312,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	go func() {
+		defer logx.Recover(s.log, "scheduler-loop")
 		defer close(loopDone)
 		s.launchDue(rootCtx, false)
 		ticker := time.NewTicker(s.tick)

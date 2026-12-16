@@ -2,10 +2,10 @@ package subs
 
 import (
 	"errors"
+	"github.com/cpx8906115/Tesee/internal/httpx"
 	"net/http"
 	"strconv"
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"time"
 )
 
 // RegisterAdmin mounts the subscription admin API behind requireAuth,
@@ -61,32 +61,6 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler
 		}
 		httpx.WriteJSON(w, http.StatusCreated, sub)
 	})
-	reg("GET /api/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		sub, err := e.Get(ctx, pathID(r))
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		missing, _ := e.Missing(ctx, sub)
-		cands, _ := e.ListCandidates(ctx, sub.ID, true)
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"subscription": sub, "missing": missing, "candidates": cands,
-		})
-	})
-	reg("PUT /api/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		var body Subscription
-		if !httpx.DecodeJSON(w, r, &body) {
-			return
-		}
-		body.ID = pathID(r)
-		sub, err := e.Update(r.Context(), body)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, sub)
-	})
 	reg("DELETE /api/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := e.Delete(r.Context(), pathID(r)); err != nil {
 			writeErr(w, err)
@@ -116,29 +90,6 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler
 		}
 		httpx.WriteJSON(w, http.StatusOK, sub)
 	})
-	reg("GET /api/subs/{id}/candidates", func(w http.ResponseWriter, r *http.Request) {
-		includeVetoed := boolx.Parse(r.URL.Query().Get("include_vetoed"), false)
-		cands, err := e.ListCandidates(r.Context(), pathID(r), includeVetoed)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, cands)
-	})
-	reg("POST /api/subs/candidates/{id}/status", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Status string `json:"status"`
-		}
-		if !httpx.DecodeJSON(w, r, &body) {
-			return
-		}
-		cand, err := e.SetCandidateStatus(r.Context(), pathID(r), body.Status)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, cand)
-	})
 	reg("POST /api/subs/run", func(w http.ResponseWriter, r *http.Request) {
 		res, err := e.RunOnce(r.Context())
 		if err != nil {
@@ -146,6 +97,49 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, res)
+	})
+	// 全库缺集扫描 / 剧集补全: inventory vs cached TMDB totals,
+	// batch refresh of those totals, and staggered subscription
+	// creation for eligible missing seasons (unlock stays gated
+	// inside the normal subs pipeline).
+	reg("GET /api/subs/gaps", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := e.GapInventory(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, rep)
+	})
+	reg("POST /api/subs/gaps/refresh", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Limit int `json:"limit"`
+		}
+		_ = httpx.DecodeJSONOptional(w, r, &body)
+		fetched, remaining, errs, err := e.RefreshGapTotals(r.Context(), body.Limit)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"fetched": fetched, "remaining": remaining, "errors": errs,
+		})
+	})
+	reg("POST /api/subs/gaps/subscribe", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Limit              int  `json:"limit"`
+			IncludeWholeSeason bool `json:"include_whole_season"`
+		}
+		_ = httpx.DecodeJSONOptional(w, r, &body)
+		created, rows, err := e.SubscribeGapsOpts(r.Context(), SubscribeGapOptions{
+			Limit: body.Limit, BatchPerWindow: 20, Window: 12 * time.Hour,
+			IncludeWholeSeason: body.IncludeWholeSeason})
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"created": created, "rows": rows,
+		})
 	})
 }
 

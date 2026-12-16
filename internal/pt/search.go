@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"io"
 	"net/http"
 	"net/url"
@@ -98,6 +99,7 @@ func (s *Service) SearchStreamSites(ctx context.Context, sites []Site, keyword s
 	for _, site := range sites {
 		wg.Add(1)
 		go func(site Site) {
+			defer logx.Recover(s.log(), "pt-search-site")
 			defer wg.Done()
 			found, err := s.SearchSite(ctx, site, keyword)
 			res := SiteResult{Site: site, Torrents: found}
@@ -136,7 +138,7 @@ func (s *Service) SearchStream(ctx context.Context, keyword string, out chan<- S
 // arrival order plus the merged, free-first sorted torrent list.
 func (s *Service) SearchDetailed(ctx context.Context, keyword string) ([]Torrent, []SiteResult, error) {
 	ch := make(chan SiteResult)
-	go s.SearchStream(ctx, keyword, ch)
+	logx.Go(s.log(), "pt-search-stream", func() { s.SearchStream(ctx, keyword, ch) })
 	var merged []Torrent
 	var results []SiteResult
 	var errs []string

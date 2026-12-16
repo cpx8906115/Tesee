@@ -1,15 +1,27 @@
 'use strict';
-/* Tesea Web UI — layout/nav/topbar parity with Tesee (mymedia base.html):
-   sidebar 5 groups （概览/追更/归档/播放/工具） + 设置 standalone,
-   topbar search/theme/今日播放/待处理/网盘状态 (no points UI),
-   mobile drawer, compact cards, local time MM-DD HH:MM:SS. */
+/* Tesea Web UI — 0.7.27 redesign: desktop top command bar +
+   horizontal grouped topnav (no left sidebar), mobile brand
+   bar + bottom tab bar + drawer for the full nav tree.
+   Nav groups/order/copy unchanged （概览/追更/归档/播放/工具 +
+   设置 standalone); compact cards, local time MM-DD HH:MM:SS. */
 const $=s=>document.querySelector(s), el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const page=document.body.dataset.page||'', version=document.body.dataset.version||'';
+const page=document.body.dataset.page||'', version=document.body.dataset.version||'', assetV=document.body.dataset.assetV||'';
+const iconURL=n=>'/static/icons/'+n+(assetV?'?v='+assetV:'');
 const qs=new URLSearchParams(location.search);
-function toast(m){const root=$('#toast-root');if(!root)return;
- const t=el('div','toast',`<span>${esc(m)}</span>`);root.append(t);
- setTimeout(()=>{t.classList.add('is-leaving');setTimeout(()=>t.remove(),220)},2600)}
+/* toast: error variant, same-message dedupe (repeat clicks /
+   poll failures used to stack identical toasts), cap 4. */
+function toast(m,kind){const root=$('#toast-root');if(!root)return;
+ const msg=String(m??'');
+ const dup=[...root.children].find(t=>t.dataset.msg===msg&&!t.classList.contains('is-leaving'));
+ if(dup){const n=(+dup.dataset.count||1)+1;dup.dataset.count=n;
+  dup.querySelector('span').textContent=msg+(n>1?' ×'+n:'');return}
+ while(root.children.length>=4)root.firstChild.remove();
+ const t=el('div','toast'+(kind==='error'?' toast-error':''),`<span>${esc(msg)}</span>`);
+ t.dataset.msg=msg;t.dataset.count=1;root.append(t);
+ setTimeout(()=>{t.classList.add('is-leaving');setTimeout(()=>t.remove(),220)},
+  kind==='error'?4200:2600)}
+const toastError=m=>toast(m,'error');
 async function api(path,opt={}){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opt});
  if(r.status===401&&page!=='login'&&page!=='setup'){location.href='/login';throw new Error('未登录')}
  const txt=await r.text();let data=null;try{data=JSON.parse(txt)}catch(e){}
@@ -93,6 +105,15 @@ const SEARCH_PAGES=[['仪表盘','/'],['发现','/discover'],['媒体库','/medi
  ['媒体库管理','/libraries'],['115 秒传','/rapid'],['助手','/ai'],
  ['备份','/backup'],['全局日志','/logs'],['设置','/settings']];
 
+/* /media entries jump straight to Teseo (2026-12-15 A组):
+   dashboard/search/play links used to land on the /media
+   intermediate card first. Delegated so every current and
+   future a[href="/media"] is covered; modified clicks keep
+   native behaviour (open /media in a new tab still works). */
+document.addEventListener('click',e=>{
+ const a=e.target.closest&&e.target.closest('a[href="/media"]');
+ if(!a||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+ e.preventDefault();gotoTeseo()});
 let statusPromise=null;
 const loadStatus=()=>statusPromise||(statusPromise=api('/api/system-status').catch(()=>null));
 /* Settings list is fetched by shell (drive dots) and again by
@@ -128,68 +149,70 @@ async function gotoTeseo(target){
  location.assign(url);
 }
 
+/* Nav link builder shared by the desktop topnav, the mobile
+   drawer and (for 媒体库） the bottom tab bar. 媒体库 jumps to
+   Teseo same-page via gotoTeseo (see above). */
+function navLink(p,label,href,icon){
+ const a=el('a',navActive(p)?'active':'',
+  `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`);
+ if(href==='teseo:'){
+  a.href=teseoBase()+'/';
+  a.dataset.teseoLink=''; /* teseo_url setting may override href */
+  a.title='打开媒体库（Teseo，免登录）';
+  a.onclick=e=>{
+   if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+   e.preventDefault();
+   if(a.dataset.busy)return;a.dataset.busy='1';
+   const lab=a.querySelector('.nav-label');
+   if(lab)lab.textContent='打开中…';
+   gotoTeseo(a.href)};
+ }else{a.href=href;a.title=label}
+ return a;
+}
+/* One NAV tree, two presentations (0.7.27 redesign): desktop
+   renders it as a horizontal topnav (group clusters separated
+   by dividers, labels on wide screens); mobile keeps it as the
+   collapsible drawer behind the tab bar's 更多. */
+function buildNav(mode){
+ const nav=el('nav','nav');
+ for(const[key,group,items]of NAV){
+  const block=el('div','nav-group-block');block.dataset.navGroup=key;
+  if(mode==='drawer'&&localStorage.getItem('tesea-nav-'+key)==='0')
+   block.classList.add('is-collapsed');
+  const head=mode==='drawer'?el('button','nav-group nav-group-toggle'):el('span','nav-group');
+  head.innerHTML=`<span class="nav-group-label">${group}</span><span class="dot dot-ok" data-group-dot="${key}" aria-hidden="true"></span>`+
+   (mode==='drawer'?'<span class="nav-chevron" aria-hidden="true"></span>':'');
+  if(mode==='drawer'){
+   head.type='button';
+   head.setAttribute('aria-expanded',String(!block.classList.contains('is-collapsed')));
+   head.onclick=()=>{const c=block.classList.toggle('is-collapsed');
+    head.setAttribute('aria-expanded',String(!c));
+    localStorage.setItem('tesea-nav-'+key,c?'0':'1')}};
+  const list=el('div','nav-group-items');
+  for(const[p,label,href,icon]of items)list.append(navLink(p,label,href,icon));
+  block.append(head,list);nav.append(block)}
+ const settings=el('a','nav-standalone'+(page==='settings'?' active':''),
+  `<span class="nav-icon">${ICON.sliders}</span><span class="nav-label">设置</span><span class="dot dot-muted" data-drive-dot aria-hidden="true"></span>`);
+ settings.href='/settings';settings.title='设置';nav.append(settings);
+ return nav;
+}
+
 async function shell(title,opts={}){
  const me=await api('/api/auth/me').catch(()=>null);
  if(!me){location.href='/login';return null}
  const app=$('#app');app.innerHTML='';
  const layout=el('div','layout');
- /* sidebar */
- const side=el('aside','sidebar');side.id='sidebar';side.setAttribute('aria-label','主导航');
- side.innerHTML=`<div class="sidebar-head">
-   <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="/static/icons/icon-192.png" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">sea</span></span></a>
-   <button class="icon-btn collapse-btn" id="sidebar-collapse" type="button" aria-pressed="false" title="折叠/展开侧边栏" aria-label="折叠或展开侧边栏">
-     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
-   </button></div>
-  <div class="drawer-status" aria-label="状态概览">
-   <div class="drawer-status-row"><span>今日播放</span><strong><span data-bind="today-play">0</span> · 命中率 —</strong></div>
-   <div class="drawer-status-row"><span>待处理</span><strong data-bind="pending">0</strong></div>
-  </div>`;
- const nav=el('nav','nav');
- for(const[key,group,items]of NAV){
-  const block=el('div','nav-group-block');block.dataset.navGroup=key;
-  if(localStorage.getItem('tesea-nav-'+key)==='0')block.classList.add('is-collapsed');
-  const toggle=el('button','nav-group nav-group-toggle',
-   `<span class="nav-group-label">${group}</span><span class="dot dot-ok" data-group-dot="${key}" aria-hidden="true"></span><span class="nav-chevron" aria-hidden="true"></span>`);
-  toggle.type='button';toggle.setAttribute('aria-expanded',String(!block.classList.contains('is-collapsed')));
-  toggle.onclick=()=>{const c=block.classList.toggle('is-collapsed');
-   toggle.setAttribute('aria-expanded',String(!c));
-   localStorage.setItem('tesea-nav-'+key,c?'0':'1')};
-  const list=el('div','nav-group-items');
-  for(const[p,label,href,icon]of items){
-   const a=el('a',navActive(p)?'active':'',
-    `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`);
-   if(href==='teseo:'){
-    a.href=teseoBase()+'/';
-    a.dataset.teseoLink=''; /* teseo_url setting may override href */
-    a.title='打开媒体库（Teseo，免登录）';
-    a.onclick=e=>{
-     if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
-     e.preventDefault();
-     if(a.dataset.busy)return;a.dataset.busy='1';
-     const label=a.querySelector('.nav-label');
-     if(label)label.textContent='打开中…';
-     gotoTeseo(a.href)};
-   }else{a.href=href;a.title=label}
-   list.append(a)}
-  block.append(toggle,list);nav.append(block)}
- const settings=el('a','nav-standalone'+(page==='settings'?' active':''),
-  `<span class="nav-icon">${ICON.sliders}</span><span class="nav-label">设置</span><span class="dot dot-muted" data-drive-dot aria-hidden="true"></span>`);
- settings.href='/settings';settings.title='设置';nav.append(settings);
- side.append(nav);
- const foot=el('div','sidebar-foot',
-  `<span class="muted sidebar-user">${esc(me.username)}</span>`);
- const out=el('button','btn btn-ghost btn-sm','退出');
- out.onclick=async()=>{await api('/api/auth/logout',{method:'POST'});location.href='/login'};
- foot.append(out);side.append(foot);
- const overlay=el('div','drawer-overlay');overlay.id='drawer-overlay';
- /* content: topbar + main + footer */
- const content=el('div','content');
- const top=el('header','topbar');
  const group=CRUMB[page]??'';
+ /* header: brand bar + horizontal topnav (desktop). On mobile
+    the topnav hides and navigation moves to the bottom tab
+    bar + drawer. */
+ const top=el('header','topbar');
  top.innerHTML=`
+  <div class="topbar-row">
   <button class="icon-btn menu-btn" id="drawer-toggle" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="打开导航菜单">
    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
   </button>
+  <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="${iconURL('icon-192.png')}" alt="" width="34" height="34"><span class="brand-word">Te<span class="grad">sea</span></span></a>
   <div class="topbar-title"><nav class="breadcrumb" aria-label="面包屑">${group?`<span class="crumb-group">${group}</span>`:''}</nav></div>
   <div class="global-search" id="global-search">
    <button class="icon-btn search-toggle-btn" id="search-toggle" type="button" aria-expanded="false" aria-controls="global-search-box" aria-label="打开搜索">
@@ -202,10 +225,6 @@ async function shell(title,opts={}){
    </div>
    <div class="global-search-results" id="global-search-results" role="listbox" aria-label="搜索结果" hidden></div>
   </div>
-  <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="切换深色 / 浅色主题" title="切换深色 / 浅色主题">
-   <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
-   <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
-  </button>
   <div class="topbar-badges">
    <a class="tb-badge tb-play" href="/records?kind=play" title="今日播放"><span class="tb-label">今日播放</span><span class="tb-value" data-bind="today-play">0</span><span class="tb-label">命中率</span><span class="tb-value">—</span></a>
    <a class="tb-badge tb-pending" id="tb-pending" href="/" title="待处理计数（归档失败/待转存/待解锁）"><span class="tb-label">待处理</span><span class="tb-value" data-bind="pending">0</span></a>
@@ -214,7 +233,38 @@ async function shell(title,opts={}){
     <a class="tb-drive" href="/settings" title="光鸭云盘"><span class="dot dot-muted" data-drive="guangya_session"></span><span>光鸭</span></a>
     <a class="tb-drive" href="/settings" title="123 云盘"><span class="dot dot-muted" data-drive="p123_token"></span><span>123</span></a>
    </div>
+  </div>
+  <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="切换深色 / 浅色主题" title="切换深色 / 浅色主题">
+   <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+   <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+  </button>
+  <div class="topbar-user"><span class="muted sidebar-user">${esc(me.username)}</span><button class="btn btn-ghost btn-sm" id="logout-btn" type="button">退出</button></div>
   </div>`;
+ const topnav=el('div','topnav');
+ const topnavInner=el('div','topnav-inner');
+ topnavInner.append(buildNav('top'));
+ topnav.append(topnavInner);
+ top.append(topnav);
+ /* mobile drawer: full nav tree + status + account */
+ const side=el('aside','sidebar');side.id='sidebar';side.setAttribute('aria-label','主导航');
+ side.innerHTML=`<div class="sidebar-head">
+   <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="${iconURL('icon-192.png')}" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">sea</span></span></a>
+  </div>
+  <div class="drawer-status" aria-label="状态概览">
+   <div class="drawer-status-row"><span>今日播放</span><strong><span data-bind="today-play">0</span> · 命中率 —</strong></div>
+   <div class="drawer-status-row"><span>待处理</span><strong data-bind="pending">0</strong></div>
+  </div>`;
+ side.append(buildNav('drawer'));
+ const foot=el('div','sidebar-foot',
+  `<span class="muted sidebar-user">${esc(me.username)}</span>`);
+ const out=el('button','btn btn-ghost btn-sm','退出');
+ foot.append(out);side.append(foot);
+ const doLogout=async()=>{await api('/api/auth/logout',{method:'POST'});location.href='/login'};
+ out.onclick=doLogout;
+ top.querySelector('#logout-btn').onclick=doLogout;
+ const overlay=el('div','drawer-overlay');overlay.id='drawer-overlay';
+ /* content: main + footer (full width, no left rail) */
+ const content=el('div','content');
  const main=el('main','main');
  if(opts.head!==false){
   const head=el('div','page-head',`<h1 class="page-title">${esc(title)}</h1>`);
@@ -224,8 +274,26 @@ async function shell(title,opts={}){
  const footer=el('footer','site-footer',
   `<span>Tesea v${esc(version)}</span><span aria-hidden="true">·</span>
    <button class="footer-link" id="shortcuts-open" type="button">快捷键 <kbd>?</kbd></button>`);
- content.append(top,main,footer);
- layout.append(side,overlay,content);app.append(layout);
+ content.append(main,footer);
+ /* mobile bottom tab bar: primary destinations + 更多 drawer */
+ const tabbar=el('nav','tabbar');tabbar.setAttribute('aria-label','底部导航');
+ const tabDefs=[['','仪表盘','/',ICON.grid],['subs','订阅','/subs',ICON.bell],
+  ['teseo','媒体库','teseo:',ICON.film],['records','记录','/records',ICON.swap]];
+ let tabActive=false;
+ for(const[p,label,href,icon]of tabDefs){
+  const a=navLink(p,label,href,icon);a.className='tab-item'+(navActive(p)?' active':'');
+  if(navActive(p))tabActive=true;
+  tabbar.append(a)}
+ const more=el('button','tab-item'+(tabActive?'':' active'),
+  `<span class="nav-icon">${svg('<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>')}</span><span class="nav-label">更多</span>`);
+ more.type='button';more.setAttribute('aria-controls','sidebar');
+ more.setAttribute('aria-label','打开全部导航');
+ tabbar.append(more);
+ layout.append(top,side,overlay,content,tabbar);app.append(layout);
+ /* keep the active topnav entry visible when the row scrolls */
+ const activeTop=topnav.querySelector('a.active');
+ if(activeTop&&window.innerWidth>860)
+  activeTop.scrollIntoView({inline:'center',block:'nearest'});
  /* shortcuts overlay */
  const shortcuts=el('div','shortcuts-overlay',`
   <div class="shortcuts-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
@@ -244,22 +312,20 @@ async function shell(title,opts={}){
     <div class="shortcuts-row"><dt><kbd>Esc</kbd></dt><dd>关闭搜索结果 / 本说明 / 抽屉</dd></div>
    </dl></div>`);
  shortcuts.hidden=true;app.append(shortcuts);
- /* drawer / collapse / theme */
+ /* drawer / theme */
  const menuBtn=top.querySelector('#drawer-toggle');
  const setDrawer=open=>{document.body.classList.toggle('drawer-open',open);
   menuBtn.setAttribute('aria-expanded',String(open))};
  menuBtn.onclick=()=>setDrawer(!document.body.classList.contains('drawer-open'));
+ more.onclick=()=>setDrawer(!document.body.classList.contains('drawer-open'));
  overlay.onclick=()=>setDrawer(false);
  side.querySelectorAll('a').forEach(a=>a.addEventListener('click',()=>setDrawer(false)));
- side.querySelector('#sidebar-collapse').onclick=()=>{
-  const c=document.documentElement.classList.toggle('sidebar-collapsed');
-  localStorage.setItem('tesea-sidebar-collapsed',c?'1':'0')};
  top.querySelector('#theme-toggle').onclick=()=>{
   const next=document.documentElement.dataset.theme==='light'?'dark':'light';
   document.documentElement.dataset.theme=next;
   localStorage.setItem('tesea-theme',next);
   const meta=document.querySelector('meta[name="theme-color"]');
-  if(meta)meta.setAttribute('content',next==='light'?'#f4f6fb':'#0a101e')};
+  if(meta)meta.setAttribute('content',next==='light'?'#faf6ef':'#100d0a')};
  footer.querySelector('#shortcuts-open').onclick=()=>shortcuts.hidden=false;
  shortcuts.querySelector('#shortcuts-close').onclick=()=>shortcuts.hidden=true;
  shortcuts.addEventListener('click',e=>{if(e.target===shortcuts)shortcuts.hidden=true});
@@ -334,8 +400,8 @@ async function shell(title,opts={}){
    if(!set)anyMissing=true;
    d.className='dot '+(set?'dot-ok':'dot-warn');
    d.parentElement.title+='：'+(set?'已设置':'未设置')});
-  const sd=document.querySelector('[data-drive-dot]');
-  if(sd)sd.className='dot '+(anyMissing?'dot-warn':'dot-ok');
+  document.querySelectorAll('[data-drive-dot]').forEach(sd=>{
+   sd.className='dot '+(anyMissing?'dot-warn':'dot-ok')});
   const tu=byKey.teseo_url&&byKey.teseo_url.value;
   if(tu)document.querySelectorAll('[data-teseo-link]').forEach(a=>a.href=tu);
  }).catch(()=>{});
@@ -357,34 +423,62 @@ const PT_TABS=[['search','搜索','/pt'],['subs','订阅','/pt?tab=subs'],
  ['settings','站点设置','/pt?tab=settings']];
 const RECORDS_TABS=[['transfer','转存','/records?kind=transfer'],
  ['unlock','解锁记录','/records?kind=unlock']];
-const RAPID_TABS=[['tasks','秒传任务','/rapid'],['codes','秒传码','/rapid?tab=codes'],
- ['clean','清理任务','/rapid?tab=clean'],['account','115 账号','/rapid?tab=account']];
+const RAPID_TABS=[['tasks','秒传任务','/rapid'],['account','115 账号','/rapid?tab=account']];
 function sectionCard(title){const c=el('div','card');c.innerHTML=`<h2>${esc(title)}</h2>`;return c}
 function recCard(title,meta,ops,path){const c=el('div','rec');
  c.innerHTML=`<div class="t">${esc(title)}</div><div class="m">${meta}</div>`+
   (path?`<div class="path" title="${esc(path)}">${esc(path)}</div>`:'');
  if(ops&&ops.length){const o=el('div','ops');ops.forEach(b=>o.append(b));c.append(o)}return c}
-const opBtn=(label,fn,cls)=>{const b=el('button','btn btn-sm'+(cls?' '+cls:''),label);b.onclick=fn;return b};
+/* opBtn: disable while the (async) handler runs — double
+   clicks used to double-fire scan/transfer/unlock/check-in
+   requests. Handlers that disable themselves still work;
+   re-enable happens after settle either way. */
+const opBtn=(label,fn,cls)=>{const b=el('button','btn btn-sm'+(cls?' '+cls:''),label);
+ b.onclick=async e=>{if(b.disabled||b.dataset.busy)return;
+  b.dataset.busy='1';b.disabled=true;
+  try{await fn(e)}finally{delete b.dataset.busy;b.disabled=false}};
+ return b};
 const STATUS_LABEL={ok:'正常',done:'完成',success:'完成',failed:'失败',error:'失败',
  pending:'待处理',following:'追更中',paused:'已暂停',completed:'已完成',
  unlocked:'已解锁',rejected:'已拒绝',running:'运行中',skipped:'跳过',
  archived:'已归档',transferred:'已转存',start:'开始',stopped:'停止',progress:'播放中',
- unavailable:'不可用',never:'未扫描'};
-const statusTag=s=>{const ok=['ok','done','success','unlocked','following','completed','archived','transferred','start'].includes(s);
- const bad=['failed','error','rejected','unavailable'].includes(s);
- return `<span class="tag ${ok?'ok':bad?'bad':'warn'}">${esc(STATUS_LABEL[s]||s||'—')}</span>`};
+ unavailable:'不可用',never:'未扫描',needs_confirm:'待确认',idle:'空闲',
+ waiting:'等待中',queued:'排队中',downloading:'下载中',seeding:'做种中',
+ checking:'检查中',partial:'部分完成',missing:'缺失',open:'待处理',
+ inflight:'进行中',dismissed:'已关闭',repaired:'已修复',cleaned:'已清理',
+ not_found:'未找到',vetoed:'已否决',pushed:'已推送',added:'已添加',
+ already:'已存在',charged_no_link:'已扣·无链接',direct:'302 直链',
+ proxy:'代理转发',fallback:'直链失败回退',valid:'有效',expired:'已过期',
+ disabled:'已禁用',enabled:'已启用',unknown:'未知'};
+/* Unknown statuses render 未知状态， never the raw English code
+   (raw value stays in title for debugging). */
+const statusTag=s=>{const ok=['ok','done','success','unlocked','following','completed','archived','transferred','start','valid','enabled','pushed','added'].includes(s);
+ const bad=['failed','error','rejected','unavailable','expired','missing'].includes(s);
+ return `<span class="tag ${ok?'ok':bad?'bad':'warn'}"${s&&!STATUS_LABEL[s]?` title="${esc(s)}"`:''}>${esc(STATUS_LABEL[s]||(s?'未知状态':'—'))}</span>`};
+const LIB_TYPE_LABEL={movies:'电影',tvshows:'剧集',homevideos:'家庭视频',mixed:'混合',music:'音乐'};
+const libTypeLabel=t=>LIB_TYPE_LABEL[t]||'其他';
+const KIND_LABEL={transfer:'转存',unlock:'解锁',archive:'归档',play:'播放',
+ job:'任务',scan:'扫描',checkin:'签到','pt-checkin':'PT 签到',qb:'qB 归档',
+ moved_strm_missing:'归档文件缺失',orphan:'孤儿记录'};
+const kindLabel=k=>KIND_LABEL[k]||'其他';
+const SOURCE_LABEL={hdhaven:'HDHaven',re0:'影巢',jying:'聚影',radar:'雷达',
+ p115:'115',guangya:'光鸭',p123:'123',pt:'PT',manual:'手动'};
+const sourceLabel=s=>SOURCE_LABEL[s]||s||'';
+const ITEM_TYPE_LABEL={movie:'电影',series:'剧集',season:'季',episode:'集',video:'视频'};
+const itemTypeLabel=t=>ITEM_TYPE_LABEL[t]||'其他';
 
 /* poster card (Tesee .media-card) with episode-count badge toggle */
 function posterCard(it){
  const a=el('a','media-card-link');a.href='/item?id='+it.id;a.setAttribute('aria-label',it.name||'');
- const n=it.type==='series'?(badgeMode()==='unplayed'?it.unplayed_count:it.episode_count):0;
+ const n=it.type==='series'?(badgeMode()==='unplayed'?it.unplayed_count:it.episode_count)
+  :it.type==='season'?it.child_count:0;
  const pct=it.runtime_ticks&&it.position_ticks?
   Math.min(100,Math.round(it.position_ticks/it.runtime_ticks*100)):0;
  a.innerHTML=`<span class="media-poster-wrap">
    <span class="media-poster-fallback" aria-hidden="true">${esc((it.name||'?').slice(0,1))}</span>
    ${it.poster_url?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(it.poster_url)}" alt="${esc(it.name||'')} 海报" onerror="this.classList.add('is-broken')">`:''}
    ${it.played?'<span class="badge badge-ok media-played-badge">已播</span>':''}
-   ${n?`<span class="media-count-badge">${n}</span>`:''}
+   ${n?`<span class="media-count-badge${badgeMode()==='unplayed'&&it.type==='series'?' media-count-badge-unplayed':''}" title="${badgeMode()==='unplayed'&&it.type==='series'?'未看':'已入库'} ${n} 集">${badgeMode()==='unplayed'&&it.type==='series'?'未看':''}${n}集</span>`:''}
    ${pct?`<span class="media-progress" aria-hidden="true"><span class="media-progress-fill" style="width:${pct}%"></span></span>`:''}
   </span>
   <span class="media-card-body">
@@ -394,9 +488,9 @@ function posterCard(it){
  const card=el('article','media-card');card.append(a);return card;
 }
 const badgeBtn=onToggle=>{
- const b=el('button','btn btn-sm','角标：'+(badgeMode()==='unplayed'?'未看集数':'总集数'));
+ const b=el('button','btn btn-sm','角标：'+(badgeMode()==='unplayed'?'未看集数':'入库集数'));
  b.onclick=()=>{localStorage.setItem('badge',badgeMode()==='unplayed'?'total':'unplayed');
-  b.textContent='角标：'+(badgeMode()==='unplayed'?'未看集数':'总集数');onToggle()};
+  b.textContent='角标：'+(badgeMode()==='unplayed'?'未看集数':'入库集数');onToggle()};
  return b};
 
 /* ---------- auth ---------- */
@@ -407,7 +501,7 @@ async function authPage(setup){
  if(st.authenticated&&!setup){location.href='/';return}
  const app=$('#app');
  app.innerHTML=`<div class="auth-body"><div class="auth-card">
-  <div class="auth-badge"><img src="/static/icons/icon-192.png" alt=""><span class="auth-word">Te<span class="grad">sea</span></span></div>
+  <div class="auth-badge"><img src="${iconURL('icon-192.png')}" alt=""><span class="auth-word">Te<span class="grad">sea</span></span></div>
   <form class="form" id="auth-form">
    <label>用户名<input type="text" id="u" autocomplete="username"></label>
    <label>密码<input type="password" id="p" autocomplete="${setup?'new-password':'current-password'}"></label>
@@ -422,6 +516,6 @@ async function authPage(setup){
     body:JSON.stringify({username:$('#u').value.trim(),password:$('#p').value,
      remember:setup?true:$('#r').checked})});
    localStorage.setItem('username',$('#u').value.trim());location.href='/';
-  }catch(err){toast(err.message)}});
+  }catch(err){toastError(err.message)}});
 }
 

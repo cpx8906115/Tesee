@@ -263,7 +263,7 @@ func TestQBMonitorFailureThrottleCapPartial(t *testing.T) {
 	}
 }
 
-func TestQBMonitorThrottledFileKeepsState(t *testing.T) {
+func TestQBMonitorThrottledFilePersistsState(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	states := newFakeQBStates()
@@ -284,8 +284,10 @@ func TestQBMonitorThrottledFileKeepsState(t *testing.T) {
 	if err != nil || sum.Throttled != 1 {
 		t.Fatalf("sum=%+v err=%v", sum, err)
 	}
-	// Attempts/window untouched: CloudFirst's own throttle governs.
-	if st := states.m["h1"]; st.Attempts != 1 || !st.LastAttempt.Equal(prevAttempt) {
-		t.Fatalf("state mutated: %+v", st)
+	// Throttled state is persisted (visible + restart-safe)
+	// without consuming a retry attempt.
+	if st := states.m["h1"]; st.Attempts != 1 || st.Status != "failed" ||
+		!st.LastAttempt.Equal(now) {
+		t.Fatalf("throttled state not persisted: %+v", st)
 	}
 }

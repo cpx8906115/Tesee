@@ -6,8 +6,8 @@ package ai
 import (
 	"encoding/json"
 	"errors"
-	"net/http"
 	"github.com/cpx8906115/Tesee/internal/httpx"
+	"net/http"
 )
 
 // RegisterAdmin mounts /api/ai* on mux behind requireAuth.

@@ -25,11 +25,18 @@ package imagex
 //     a request at/above the original size serves the original.
 //   - No size parameter: the original file, as before (detail
 //     views), now with an ETag for revalidation.
-//   - TMDB-relative paths redirect to the matching TMDB size
-//     segment (w92…w780, original above that) instead of always
-//     w500. Absolute http(s) poster URLs redirect unchanged —
-//     remote bytes are never proxied or fetched (SSRF/cache
-//     poisoning), so they cannot be resized here.
+//   - TMDB-relative paths are fetched server-side from the
+//     fixed image.tmdb.org host at the matching size segment
+//     (w92…w780, original above that), disk-cached, and served
+//     same-origin: clients on networks that cannot reach the
+//     TMDB CDN (2026-12-16: phone webview poster wall all
+//     broken images while the NAS reached TMDB in ~0.1s) still
+//     get posters. Only the internally constructed TMDB URL is
+//     fetched (stored path validated to a bare filename), so
+//     this is not an open proxy; on fetch failure it falls
+//     back to the old redirect. Absolute http(s) poster URLs
+//     still redirect unchanged — arbitrary remote bytes are
+//     never proxied or fetched (SSRF/cache poisoning).
 //   - Local files are downscaled (area-average) and re-encoded as
 //     JPEG (PNG when format=png, e.g. for transparency) into a
 //     disk cache keyed by sha256(source path+size+mtime+target+
@@ -49,6 +56,7 @@ package imagex
 //     is capped (file size, dimensions, pixels) against bombs.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -188,6 +196,153 @@ func RedirectURL(path string) string {
 	return RedirectURLFor(path, SizeReq{})
 }
 
+// tmdbImageBase is the fixed TMDB image CDN prefix; a var so
+// tests can point it at a local server.
+var tmdbImageBase = "https://image.tmdb.org/t/p/"
+
+// isTMDBPath reports whether a stored path is a TMDB-relative
+// image path ("/abc.jpg"): a bare filename, image extension,
+// no directory depth (that would be a local absolute path).
+func isTMDBPath(path string) bool {
+	if len(path) < 2 || path[0] != '/' ||
+		strings.Contains(path[1:], "/") {
+		return false
+	}
+	for _, c := range path[1:] {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return imageExts[strings.ToLower(filepath.Ext(path))]
+}
+
+var tmdbClient = &http.Client{Timeout: 15 * time.Second}
+
+// tmdbNegCacheTTL bounds how long a failed TMDB fetch suppresses
+// retries (the redirect fallback still serves the client).
+const tmdbNegCacheTTL = time.Hour
+
+// serveTMDB serves a TMDB-relative image same-origin from the
+// disk cache, fetching it from image.tmdb.org on first use.
+// Fetch failure falls back to the redirect (no worse than
+// before); a cached copy is served even if TMDB is down.
+func serveTMDB(w http.ResponseWriter, r *http.Request,
+	storedPath string, req SizeReq, log *slog.Logger) {
+	segment := tmdbSizeSegment(req)
+	key := sha256.Sum256([]byte(segment + storedPath))
+	keyHex := hex.EncodeToString(key[:])
+	etag := `"` + keyHex[:32] + `"`
+	ext := strings.ToLower(filepath.Ext(storedPath))
+	if dir := imageCacheDir(); dir != "" {
+		cachePath := filepath.Join(dir, "tmdb-"+keyHex+ext)
+		if _, err := os.Stat(cachePath); err == nil {
+			serveCachedImage(w, r, cachePath, etag)
+			return
+		}
+		// Negative cache: a dead TMDB path (404) previously
+		// re-fetched on every poster-wall render (up to the 15s
+		// timeout each) before redirecting to the same dead URL.
+		negPath := cachePath + ".neg"
+		if fi, err := os.Stat(negPath); err == nil &&
+			time.Since(fi.ModTime()) < tmdbNegCacheTTL {
+			http.Redirect(w, r, tmdbImageBase+segment+storedPath,
+				http.StatusFound)
+			return
+		}
+		lock := &thumbLocks[key[0]%64]
+		lock.Lock()
+		_, statErr := os.Stat(cachePath)
+		if statErr != nil {
+			statErr = fetchTMDB(r.Context(),
+				tmdbImageBase+segment+storedPath, cachePath)
+			if statErr != nil {
+				// Marker only; pruneThumbCache ages it out.
+				_ = os.WriteFile(negPath, nil, 0o644)
+			} else {
+				_ = os.Remove(negPath)
+			}
+		}
+		lock.Unlock()
+		if statErr == nil {
+			maybePruneThumbCache(dir)
+			serveCachedImage(w, r, cachePath, etag)
+			return
+		}
+		if log != nil {
+			log.Debug("tmdb image fetch failed, redirecting",
+				"path", storedPath, "err", statErr)
+		}
+	}
+	http.Redirect(w, r, tmdbImageBase+segment+storedPath,
+		http.StatusFound)
+}
+
+// fetchTMDB downloads one TMDB image to dst atomically,
+// refusing non-200, oversized or non-image responses.
+func fetchTMDB(ctx context.Context, url, dst string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx,
+		http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("User-Agent", "Tesea/Teseo image cache")
+	resp, err := tmdbClient.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("tmdb image: %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 || len(body) > maxImageBytes ||
+		!strings.HasPrefix(http.DetectContentType(body), "image/") {
+		return fmt.Errorf("tmdb image: bad body (%d bytes)", len(body))
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmdb-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after rename
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpName, 0o644)
+	return os.Rename(tmpName, dst)
+}
+
+// serveCachedImage serves a disk-cached image with the
+// thumbnail cache headers (7d + ETag revalidation).
+func serveCachedImage(w http.ResponseWriter, r *http.Request,
+	path, etag string) {
+	f, err := os.Open(path)
+	if err != nil {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Cache-Control",
+		fmt.Sprintf("public, max-age=%d", int(thumbCacheMaxAge/time.Second)))
+	w.Header().Set("ETag", etag)
+	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
+}
+
 var imageExts = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".webp": true,
 	".gif": true, ".bmp": true, ".avif": true, ".heic": true,
@@ -199,6 +354,10 @@ var imageExts = map[string]bool{
 // log may be nil (thumbnail failures then go unlogged).
 func ServeFile(w http.ResponseWriter, r *http.Request, storedPath string, log *slog.Logger) {
 	req := ParseSize(r)
+	if isTMDBPath(storedPath) {
+		serveTMDB(w, r, storedPath, req, log)
+		return
+	}
 	if u := RedirectURLFor(storedPath, req); u != "" {
 		http.Redirect(w, r, u, http.StatusFound)
 		return

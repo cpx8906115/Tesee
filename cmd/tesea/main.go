@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/boolx"
@@ -107,6 +108,7 @@ func run() error {
 
 	mediaSvc := mediaserver.New(st, settings, log)
 	mediaSvc.Version = server.Version
+	mediaSvc.CleanupStaleScanRuns(context.Background())
 	cloudSvc := cloudsvc.New(st, settings)
 	bot := tgbot.New(st, settings)
 	// Post-archive follow-up: debounced local scan of the owning
@@ -134,8 +136,15 @@ func run() error {
 		return bot.SendMessage(ctx, cfgTG.AdminIDs[0], text)
 	}
 	libraryEpisodes := func(ctx context.Context, tmdbID int64, season int) ([]int, error) {
+		// Parent-series JOIN, same口径 as gaps: episode rows
+		// carry stale/zero tmdb_id (唐朝诡事录之长安 100 eps on
+		// the old id), so filtering on the episode's own
+		// tmdb_id undercounted入库 and re-searched owned eps.
 		rows, err := st.Pool().Query(ctx,
-			`SELECT episode_no FROM items WHERE tmdb_id=$1 AND season_no=$2 AND type='episode'`, tmdbID, season)
+			`SELECT DISTINCT e.episode_no FROM items e
+			 JOIN items s ON s.id=e.series_id AND s.type='series'
+			 WHERE s.tmdb_id=$1 AND e.season_no=$2 AND e.type='episode'
+			   AND e.missing_rounds=0 AND e.episode_no>0`, tmdbID, season)
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +160,7 @@ func run() error {
 		if len(eps) == 0 && season == 0 {
 			var n int
 			_ = st.Pool().QueryRow(ctx,
-				`SELECT count(*) FROM items WHERE tmdb_id=$1 AND type='movie'`, tmdbID).Scan(&n)
+				`SELECT count(*) FROM items WHERE tmdb_id=$1 AND type='movie' AND missing_rounds=0`, tmdbID).Scan(&n)
 			if n > 0 {
 				eps = []int{1}
 			}
@@ -184,6 +193,18 @@ func run() error {
 			default:
 				return fmt.Errorf("radar transfer: %s", res.Message)
 			}
+		},
+		// Magnet links from subscription unlocks go to qB under
+		// category tesee; qb-archive then rapid-uploads to 115
+		// and writes the cloud STRM (2026-12-12 rule).
+		MagnetAdd: func(ctx context.Context, magnet string) error {
+			adder := &pt.SettingsQBAdder{Settings: settings}
+			err := adder.AddTorrentURL(ctx, magnet, archive.TeseeCategory)
+			if errors.Is(err, pt.ErrAlreadyPushed) ||
+				errors.Is(err, archive.ErrTorrentExists) {
+				return nil
+			}
+			return err
 		},
 		// OnCandidate nil: self-wired gated unlock hand-off.
 	})
@@ -282,7 +303,7 @@ func run() error {
 	defer sched.Stop()
 	// Supervised: starting with tg_poll_enabled=0 (or a lock
 	// conflict) must not kill polling until restart.
-	go bot.PollSupervised(ctx)
+	logx.Go(log, "tg-poll", func() { bot.PollSupervised(ctx) })
 
 	select {
 	case <-ctx.Done():

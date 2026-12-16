@@ -65,6 +65,7 @@ const (
 	KeyUAFixed            = "ua_fixed"
 	KeyURLCacheExpire     = "url_cache_expire" // seconds, default 86400
 	KeyPrefetchNext       = "prefetch_next_episode"
+	KeyDriveMinInterval   = "drive_min_interval_sec" // seconds, floor 0.3
 )
 
 // BrowserUA is the fallback fetching UA when the client sends none
@@ -150,7 +151,17 @@ func MapSource(source string, rules []MappingRule) (MappedPath, bool) {
 	bestPrefix := ""
 	for i := range rules {
 		prefix := strings.ReplaceAll(rules[i].From, "\\", "/")
-		if strings.HasPrefix(source, prefix) && len(prefix) > len(bestPrefix) {
+		// Boundary match: a custom rule without a trailing
+		// slash (/media/115open) must not claim a sibling tree
+		// (/media/115open2/...) and resolve it on the wrong drive.
+		if !strings.HasPrefix(source, prefix) {
+			continue
+		}
+		if !strings.HasSuffix(prefix, "/") && len(source) > len(prefix) &&
+			source[len(prefix)] != '/' {
+			continue
+		}
+		if len(prefix) > len(bestPrefix) {
 			best = &rules[i]
 			bestPrefix = prefix
 		}
@@ -162,6 +173,13 @@ func MapSource(source string, rules []MappingRule) (MappedPath, bool) {
 	cloud := strings.Trim(strings.ReplaceAll(best.To, "\\", "/")+rest, "/")
 	if cloud == "" {
 		return MappedPath{}, false
+	}
+	// A crafted STRM (../ segments) must not escape the mapped
+	// cloud root into another tree on the same drive.
+	for _, seg := range strings.Split(cloud, "/") {
+		if seg == ".." || seg == "." {
+			return MappedPath{}, false
+		}
 	}
 	return MappedPath{Drive: best.Drive, CloudPath: cloud}, true
 }
@@ -482,9 +500,13 @@ func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool
 	r.mu.Lock()
 	if err == nil {
 		ttl := direct.TTL
-		if ttl <= 0 {
+		if ttl == 0 {
 			ttl = unknownTTLDefault
 		}
+		// ttl < 0: the drive reported a link expiring inside
+		// the safety margin. Caching it for unknownTTLDefault
+		// served an expired URL for minutes; serve it once,
+		// uncached, and re-resolve next play.
 		if expire := r.expireCap(ctx); ttl > expire {
 			ttl = expire
 		}
@@ -592,14 +614,16 @@ func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error
 	if drv, ok := r.injected[name]; ok && drv != nil {
 		return drv, nil
 	}
+	minInterval := drives.ParseMinInterval(r.setting(ctx, KeyDriveMinInterval, ""))
 	var secretMaterial string
 	var build func() DriveResolver
 	switch name {
 	case Drive115:
 		cookie := strings.TrimSpace(r.setting(ctx, KeyP115Cookie, ""))
-		secretMaterial = cookie
+		secretMaterial = cookie + "\x00" + minInterval.String()
 		build = func() DriveResolver {
 			return p115Adapter{client: drives.NewP115(drives.P115Config{
+				Config: drives.Config{MinInterval: minInterval},
 				Cookie: cookie, PathCache: r.pathCache,
 			})}
 		}
@@ -609,7 +633,7 @@ func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error
 		if access == "" && refresh == "" {
 			access, refresh = parseGuangyaSession(r.setting(ctx, KeyGuangyaSession, ""))
 		}
-		secretMaterial = access + "\x00" + refresh
+		secretMaterial = access + "\x00" + refresh + "\x00" + minInterval.String()
 		build = func() DriveResolver {
 			cfg := drives.GuangyaConfig{}
 			if r.guangyaCfg != nil {
@@ -620,6 +644,9 @@ func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error
 			// it would fight Tesee over the same session during
 			// parallel running. Re-login state comes from settings
 			// on the next rebuild/restart.
+			if minInterval > 0 {
+				cfg.MinInterval = minInterval
+			}
 			cfg.AccessToken = access
 			cfg.RefreshToken = refresh
 			cfg.OnTokens = nil

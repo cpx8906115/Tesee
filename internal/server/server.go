@@ -4,14 +4,12 @@
 package server
 
 import (
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cpx8906115/Tesee/internal/auth"
@@ -39,13 +37,13 @@ var boolSettingKeys = map[string]bool{
 	"p115_checkin_enabled": true, "re0_checkin_enabled": true,
 	"pt_free_first": true, "prefetch_next_episode": true,
 	"archive_api_115": true, "archive_api_guangya": true,
-	"tg_link_bot_enabled": true, "tg_notify_enabled": true,
-	"tg_notify_daily_briefing": true, "tg_notify_fail_302": true,
-	"tg_notify_proxy_start": true, "scheduler_autostart": true,
+	"tg_notify_enabled": true,
+	"tg_notify_daily_briefing": true,
+	"scheduler_autostart": true,
 }
 
 // Version is stamped at build time via -ldflags.
-var Version = "0.7.20-dev"
+var Version = "0.7.31-dev"
 
 // Deps are the server dependencies.
 type Deps struct {
@@ -193,7 +191,7 @@ func AdminHandler(d Deps) http.Handler {
 		Version: Version, Started: startedAt,
 	})
 
-	return accessLog(d.Log, gzipMiddleware(mux))
+	return httpx.Recover(d.Log, httpx.SecurityHeaders(accessLog(d.Log, httpx.Gzip(mux))))
 }
 
 // MediaHandler builds the Emby-compatible media mux (batch 2:
@@ -212,120 +210,7 @@ func MediaHandler(d Deps) http.Handler {
 				map[string]string{"error": "media server not configured"})
 		})
 	}
-	return accessLog(d.Log, gzipMiddleware(mux))
-}
-
-// gzipMiddleware compresses text/JSON responses (poster-wall and
-// Emby Items payloads, app.js/css). Streaming routes are excluded:
-// Range/media, images, NDJSON progressive search, and anything
-// already encoded. Small bodies pass through uncompressed.
-var gzipPool = sync.Pool{New: func() any {
-	w, _ := gzip.NewWriterLevel(nil, gzip.BestSpeed)
-	return w
-}}
-
-type gzipWriter struct {
-	http.ResponseWriter
-	gz          *gzip.Writer
-	wroteHeader bool
-	skip        bool
-	buf         []byte
-}
-
-func (w *gzipWriter) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	ct := w.Header().Get("Content-Type")
-	if code != http.StatusOK || w.Header().Get("Content-Encoding") != "" ||
-		w.Header().Get("Content-Range") != "" || !compressible(ct) {
-		w.skip = true
-		w.ResponseWriter.WriteHeader(code)
-		return
-	}
-	w.Header().Del("Content-Length")
-	w.Header().Set("Content-Encoding", "gzip")
-	w.Header().Add("Vary", "Accept-Encoding")
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func compressible(ct string) bool {
-	ct = strings.ToLower(ct)
-	for _, p := range []string{"application/json", "text/html",
-		"text/css", "text/javascript", "application/javascript",
-		"text/plain", "application/manifest+json", "image/svg+xml"} {
-		if strings.HasPrefix(ct, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func (w *gzipWriter) Write(b []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.skip {
-		return w.ResponseWriter.Write(b)
-	}
-	if w.gz == nil {
-		// Buffer until we know the body is worth compressing.
-		w.buf = append(w.buf, b...)
-		if len(w.buf) < 1024 {
-			return len(b), nil
-		}
-		w.gz = gzipPool.Get().(*gzip.Writer)
-		w.gz.Reset(w.ResponseWriter)
-		if _, err := w.gz.Write(w.buf); err != nil {
-			return 0, err
-		}
-		w.buf = nil
-		return len(b), nil
-	}
-	return w.gz.Write(b)
-}
-
-func (w *gzipWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *gzipWriter) Flush() {
-	if w.gz != nil {
-		_ = w.gz.Flush()
-	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *gzipWriter) finish() {
-	if w.gz != nil {
-		_ = w.gz.Close()
-		gzipPool.Put(w.gz)
-		w.gz = nil
-		return
-	}
-	if !w.skip && w.wroteHeader {
-		// Small body: headers already claim gzip, so compress it.
-		gz := gzipPool.Get().(*gzip.Writer)
-		gz.Reset(w.ResponseWriter)
-		_, _ = gz.Write(w.buf)
-		_ = gz.Close()
-		gzipPool.Put(gz)
-		w.buf = nil
-	}
-}
-
-func gzipMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
-			r.Header.Get("Range") != "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		gw := &gzipWriter{ResponseWriter: w}
-		next.ServeHTTP(gw, r)
-		gw.finish()
-	})
+	return httpx.Recover(d.Log, httpx.SecurityHeaders(accessLog(d.Log, httpx.Gzip(mux))))
 }
 
 // NewHTTPServer applies conservative timeouts. Streaming/302 playback
@@ -369,6 +254,9 @@ func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func accessLog(log *slog.Logger, next http.Handler) http.Handler {
+	if log == nil {
+		log = slog.Default()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}

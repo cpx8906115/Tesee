@@ -12,21 +12,39 @@ import (
 
 // Parsed is what a filename/dirname tells us before TMDB.
 type Parsed struct {
-	Title     string
-	Year      int
-	Season    int
-	Episode   int
+	Title   string
+	Year    int
+	Season  int
+	Episode int
+	// EpisodeTo > Episode for multi-episode files (S01E01E02,
+	// E01-E02): the file covers Episode..EpisodeTo.
+	EpisodeTo int
 	TmdbID    int64
 	IsEpisode bool
+	// SeasonSet distinguishes an explicit Season 0 (specials,
+	// S00E18 / 第0季) from "no season marker" (Season 0 unset,
+	// defaulted to 1 for episodes). Without it specials were
+	// folded into Season 1 and polluted gap accounting.
+	SeasonSet bool
 }
 
 var (
-	reTmdbHint  = regexp.MustCompile(`(?i)\{tmdb-(\d+)\}|\[tmdbid[=:-](\d+)\]|\{tmdbid-(\d+)\}`)
-	reSxxExx    = regexp.MustCompile(`(?i)\bS(\d{1,2})[ ._-]*E(\d{1,3})\b`)
-	reNxN       = regexp.MustCompile(`\b(\d{1,2})x(\d{1,3})\b`)
-	reSeasonCN  = regexp.MustCompile(`第\s*(\d{1,2})\s*季`)
-	reEpisodeCN = regexp.MustCompile(`第\s*(\d{1,4})\s*[集话回]`)
-	reEpisodeE  = regexp.MustCompile(`(?i)(?:^|[ ._-])E(\d{1,3})(?:[ ._-]|$)`)
+	reTmdbHint = regexp.MustCompile(`(?i)\{tmdb-(\d+)\}|\[tmdb-(\d+)\]|\[tmdbid[=:-](\d+)\]|\{tmdbid-(\d+)\}`)
+	// No \b before S: "_S01E05" (underscore is a word char, so \b
+	// fails) is a common release shape. The lookbehind-free guard
+	// is a non-alphanumeric separator or start. Episode numbers
+	// run to 4 digits (long 国漫 absolute numbering).
+	reSxxExx   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S(\d{1,2})[ ._-]*E(\d{1,4})(?:[ ._-]*E(\d{1,4})|[ ._-]*-[ ._-]*E?(\d{1,4}))?(?:[^0-9]|$)`)
+	reNxN      = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(\d{1,2})x(\d{1,4})(?:[^0-9]|$)`)
+	reSeasonCN = regexp.MustCompile(`第\s*(\d{1,2})\s*季`)
+	// Standalone season-pack markers: "Person.of.Interest.S05.1080p…",
+	// "Show Season 5" — a season, not an episode, and not title text.
+	reSeasonOnly = regexp.MustCompile(`(?i)(?:^|[ ._-])S(\d{1,2})(?:[ ._-]|$)`)
+	reSeasonWord = regexp.MustCompile(`(?i)(?:^|[ ._-])Season[ ._-]*(\d{1,2})(?:[ ._-]|$)`)
+	reEpisodeCN  = regexp.MustCompile(`第\s*(\d{1,4})\s*[集话回]`)
+	// E15 / E15_HDR / EP37 / Episode11 / Episode 11, with an
+	// optional multi-episode tail (E01E02, E01-E02).
+	reEpisodeE  = regexp.MustCompile(`(?i)(?:^|[ ._\[【-])(?:EP|Episode|E)[ ._-]?(\d{1,4})(?:[ ._-]*E(\d{1,4})|[ ._-]*-[ ._-]*E?(\d{1,4}))?(?:[ ._\]】-]|$)`)
 	reYear      = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
 	reSeasonDir = regexp.MustCompile(`(?i)^(?:season|s|第)\s*(\d{1,2})\s*(?:季)?$`)
 	reBrackets  = regexp.MustCompile(`\[[^\]]*\]|\{[^}]*\}`)
@@ -49,29 +67,43 @@ func ParseName(name string) Parsed {
 
 	if m := reSxxExx.FindStringSubmatch(work); m != nil {
 		p.Season, _ = strconv.Atoi(m[1])
+		p.SeasonSet = true
 		p.Episode, _ = strconv.Atoi(m[2])
+		p.EpisodeTo = multiTail(m[3], m[4], p.Episode)
 		p.IsEpisode = true
 	} else if m := reNxN.FindStringSubmatch(work); m != nil {
 		p.Season, _ = strconv.Atoi(m[1])
+		p.SeasonSet = true
 		p.Episode, _ = strconv.Atoi(m[2])
 		p.IsEpisode = true
 	}
-	if m := reSeasonCN.FindStringSubmatch(work); m != nil && p.Season == 0 {
+	if m := reSeasonCN.FindStringSubmatch(work); m != nil && !p.SeasonSet {
 		p.Season, _ = strconv.Atoi(m[1])
+		p.SeasonSet = true
 	}
-	if m := reEpisodeCN.FindStringSubmatch(work); m != nil {
-		p.Episode, _ = strconv.Atoi(m[1])
-		p.IsEpisode = true
-	} else if !p.IsEpisode {
-		if m := reEpisodeE.FindStringSubmatch(work); m != nil {
-			p.Episode, _ = strconv.Atoi(m[1])
-			p.IsEpisode = true
-			if p.Season == 0 {
-				p.Season = 1
+	if !p.SeasonSet {
+		for _, re := range []*regexp.Regexp{reSeasonOnly, reSeasonWord} {
+			if m := re.FindStringSubmatch(work); m != nil {
+				p.Season, _ = strconv.Atoi(m[1])
+				p.SeasonSet = true
+				break
 			}
 		}
 	}
-	if p.IsEpisode && p.Season == 0 {
+	// 第N集 only fills in when no SxxExx/NxN marker spoke: when
+	// both appear and disagree, SxxExx wins (the CN marker is
+	// often a stale/absolute count in the release name).
+	if !p.IsEpisode {
+		if m := reEpisodeCN.FindStringSubmatch(work); m != nil {
+			p.Episode, _ = strconv.Atoi(m[1])
+			p.IsEpisode = true
+		} else if m := reEpisodeE.FindStringSubmatch(work); m != nil {
+			p.Episode, _ = strconv.Atoi(m[1])
+			p.EpisodeTo = multiTail(m[2], m[3], p.Episode)
+			p.IsEpisode = true
+		}
+	}
+	if p.IsEpisode && !p.SeasonSet {
 		p.Season = 1
 	}
 	// Year: last plausible year that is not part of SxxExx; titles
@@ -88,10 +120,23 @@ func ParseName(name string) Parsed {
 	return p
 }
 
+// multiTail resolves the optional second episode of a
+// multi-episode marker; 0 unless it extends past the first.
+func multiTail(a, b string, first int) int {
+	for _, g := range []string{a, b} {
+		if g != "" {
+			if n, err := strconv.Atoi(g); err == nil && n > first {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
 func cleanTitle(s string) string {
 	// Cut at episode marker / year / quality tail, whichever first.
 	cut := len(s)
-	for _, re := range []*regexp.Regexp{reSxxExx, reSeasonCN, reEpisodeCN, reEpisodeE, reQuality} {
+	for _, re := range []*regexp.Regexp{reSxxExx, reSeasonCN, reSeasonOnly, reSeasonWord, reEpisodeCN, reEpisodeE, reQuality} {
 		if loc := re.FindStringIndex(s); loc != nil && loc[0] < cut {
 			cut = loc[0]
 		}
@@ -111,11 +156,14 @@ func cleanTitle(s string) string {
 }
 
 // SeasonDirNo returns the season number if dir is a season directory
-// ("Season 1", "S01", "第1季"), else 0.
+// ("Season 1", "S01", "第1季", "Season 0" specials), else -1.
+// Season 0 is a real season, so "not a season dir" needs its own
+// sentinel: returning 0 for both made "Season 0" dirs become
+// standalone series shells named "Season 0".
 func SeasonDirNo(dir string) int {
 	m := reSeasonDir.FindStringSubmatch(strings.TrimSpace(dir))
 	if m == nil {
-		return 0
+		return -1
 	}
 	n, _ := strconv.Atoi(m[1])
 	return n

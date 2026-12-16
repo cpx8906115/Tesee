@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -204,9 +205,15 @@ type Options struct {
 	OnCandidate     OnCandidateFunc
 	BriefSender     BriefSenderFunc
 	// ShareTransfer executes radar direct-link candidates through
-	// the self-wired OnCandidate. Ignored when OnCandidate is
-	// injected explicitly.
+	// the self-wired OnCandidate, and share links obtained by
+	// unlocking a subscription candidate (115/光鸭/123). Ignored
+	// when OnCandidate is injected explicitly.
 	ShareTransfer ShareTransferFunc
+	// MagnetAdd executes a magnet link obtained by unlocking a
+	// subscription candidate (qBittorrent, category tesee, so
+	// the qb-archive pipeline ingests it). Already-present must
+	// be reported as success by the implementation.
+	MagnetAdd func(ctx context.Context, magnet string) error
 
 	// SourceWeights overrides/adds per-source score bonuses
 	// (clamped to [-10, 15]). See DefaultSourceWeights.
@@ -273,6 +280,7 @@ func New(st *store.Store, settings *store.Settings, opts Options) *Engine {
 	if settings != nil && (opts.Source == nil || opts.OnCandidate == nil) {
 		e.wiring = newCloudWiring(st.Pool(), settings)
 		e.wiring.shareTransfer = opts.ShareTransfer
+		e.wiring.magnetAdd = opts.MagnetAdd
 		if e.opts.Source == nil {
 			e.opts.Source = e.wiring
 		}
@@ -602,6 +610,7 @@ func (e *Engine) UpsertCandidates(ctx context.Context, sub Subscription, missing
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	weights := e.loadScoreWeights(ctx)
 	out := []Candidate{}
 	seen := map[string]int{} // source\x00key -> index in out
 	for _, in := range inputs {
@@ -611,7 +620,7 @@ func (e *Engine) UpsertCandidates(ctx context.Context, sub Subscription, missing
 			continue
 		}
 		in = fillFromTitle(in)
-		score, vetoed, reason := e.Score(sub, in, missing)
+		score, vetoed, reason := e.scoreWithWeights(sub, in, missing, weights)
 		detail := in.Detail
 		if len(detail) == 0 {
 			detail = json.RawMessage(`{}`)
@@ -874,6 +883,14 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		return outcomeChecked, 0, fmt.Errorf("library episodes: %w", err)
 	}
 	if complete(sub, missing) {
+		// A still-returning show at today's total is not done:
+		// next season/episode growth must reopen it. Park it
+		// on a long recheck instead of closing forever.
+		if sub.MediaType == MediaTV && e.tmdbReturning(ctx, sub.TmdbID) {
+			next := now.Add(7 * 24 * time.Hour)
+			err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
+			return outcomeChecked, 0, err
+		}
 		err := e.advance(ctx, sub.ID, now, nil, 0, StatusDone)
 		return outcomeDone, 0, err
 	}
@@ -901,6 +918,7 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	// candidates can land out-of-band (radar) while every search
 	// source returns nothing usable, and they must still be
 	// offered instead of the subscription waiting forever.
+	e.expireAccepted(ctx, sub.ID)
 	best, offerable, err := e.bestOfferable(ctx, sub, missing)
 	if err != nil {
 		return outcomeChecked, len(cands), err
@@ -940,6 +958,42 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	return outcomeOffered, len(cands), nil
 }
 
+// tmdbReturning reports whether the cached TMDB status says
+// the show is still airing (unknown status = not returning).
+func (e *Engine) tmdbReturning(ctx context.Context, tmdbID int64) bool {
+	if tmdbID <= 0 {
+		return false
+	}
+	var status string
+	if err := e.pool.QueryRow(ctx,
+		`SELECT status FROM tmdb_tv_totals WHERE tmdb_id=$1`,
+		tmdbID).Scan(&status); err != nil {
+		return false
+	}
+	switch status {
+	case "Returning Series", "In Production", "Planned", "Pilot":
+		return true
+	}
+	return false
+}
+
+// expireAccepted returns stale accepted candidates to pending:
+// an accepted pack that never landed (transfer/archive chain
+// died silently) otherwise blocks its whole coverage forever,
+// since bestOfferable treats accepted coverage as handled.
+// Re-offering the same candidate is safe: the unlock ledger
+// reuses the recorded link instead of spending again.
+func (e *Engine) expireAccepted(ctx context.Context, subID int64) {
+	tag, err := e.pool.Exec(ctx, `
+UPDATE sub_candidates SET status='pending', updated_at=now()
+WHERE sub_id=$1 AND status='accepted'
+  AND updated_at < now() - interval '7 days'`, subID)
+	if err == nil && tag.RowsAffected() > 0 {
+		slog.Default().Warn("subs: accepted 候选过期未入库，已回 pending 对账重试",
+			"sub", subID, "count", tag.RowsAffected())
+	}
+}
+
 // bestOfferable picks the highest-scored pending, non-vetoed
 // candidate at/above MinScore that covers at least one missing
 // episode not already covered by an accepted/done candidate (so a
@@ -964,21 +1018,56 @@ func (e *Engine) bestOfferable(ctx context.Context, sub Subscription, missing []
 			}
 		}
 	}
-	for _, c := range all { // already score-desc, points-asc
+	// Two passes: candidates with a known range that adds
+	// missing episodes first; unknown-range (range0) packs
+	// only when nothing ranged qualifies — a whole-series
+	// pack (完美世界 1-288 / 牧神记 1-112) must not beat a
+	// targeted tail pack and re-unlock episodes already in
+	// the library. A ranged pack whose new-episode share is
+	// tiny (<10% of its span, span>20) is likewise deferred
+	// behind range0: it is a duplicate unlock in disguise.
+	var range0 *Candidate
+	var lowYield *Candidate
+	for i := range all { // already score-desc, points-asc
+		c := &all[i]
 		if c.Status != CandidatePending || c.Score < e.minScore() {
 			continue
 		}
 		if sub.MediaType == MediaMovie || len(missing) == 0 {
-			return c, true, nil // movie, or unknown total: best wins
+			return *c, true, nil // movie, or unknown total: best wins
 		}
 		if c.EpisodeFrom <= 0 {
-			return c, true, nil // unknown range: assume it may cover
+			if range0 == nil {
+				range0 = c
+			}
+			continue
 		}
+		span := c.EpisodeTo - c.EpisodeFrom + 1
+		if span < 1 {
+			span = 1
+		}
+		newEps := 0
 		for ep := c.EpisodeFrom; ep <= c.EpisodeTo; ep++ {
 			if uncovered[ep] {
-				return c, true, nil
+				newEps++
 			}
 		}
+		if newEps == 0 {
+			continue
+		}
+		if span > 20 && newEps*10 < span {
+			if lowYield == nil {
+				lowYield = c
+			}
+			continue
+		}
+		return *c, true, nil
+	}
+	if range0 != nil {
+		return *range0, true, nil
+	}
+	if lowYield != nil {
+		return *lowYield, true, nil
 	}
 	return Candidate{}, false, nil
 }

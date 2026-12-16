@@ -283,7 +283,15 @@ func (b *Bot) supervisePoll(ctx context.Context,
 	sleep func(context.Context, time.Duration) bool) {
 	backoff := 30 * time.Second
 	for ctx.Err() == nil {
-		err := poll(ctx)
+		err := func() (err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					b.log().Error("tgbot poll panic", "panic", rec)
+					err = fmt.Errorf("tgbot poll panic: %v", rec)
+				}
+			}()
+			return poll(ctx)
+		}()
 		if ctx.Err() != nil {
 			return
 		}

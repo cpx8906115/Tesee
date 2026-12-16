@@ -106,8 +106,9 @@ VALUES($1,$2,'chi','srt',2),($1,$3,'eng','ass',3)`,
 	}
 	sources, _ := dto["MediaSources"].([]any)
 	src0, _ := sources[0].(map[string]any)
-	if src0["Container"] != "mkv" || src0["Size"] != float64(987654321) ||
-		src0["Bitrate"] != float64(20000000) {
+	// Bitrate is intentionally not exposed (media-stream
+	// field whitelist, 2026-12-16).
+	if src0["Container"] != "mkv" || src0["Size"] != float64(987654321) {
 		t.Fatalf("media source = %v", src0)
 	}
 

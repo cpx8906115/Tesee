@@ -16,6 +16,7 @@ services:
       # login): same >=32-char value as TESEO_SSO_SECRET there.
       # Leave unset to disable (plain link fallback).
       # TESEA_SSO_SECRET: "change-me-at-least-32-chars-long"
+      GOMAXPROCS: "1"
       TZ: Asia/Shanghai
     ports:
       - "8220:8220"

@@ -17,6 +17,7 @@ import (
 
 	"github.com/cpx8906115/Tesee/internal/boolx"
 	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -33,7 +34,14 @@ func (s *Service) EmbyHandler() http.Handler {
 
 func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 	reg := func(method, path string, fn http.HandlerFunc) {
-		mux.HandleFunc(method+" "+prefix+path, fn)
+		mux.HandleFunc(method+" "+prefix+path, func(w http.ResponseWriter, r *http.Request) {
+			// Item/badge JSON must never be cached by players
+			// or proxies: a stale UnplayedItemCount reads as a
+			// wrong badge long after the library changed.
+			// Image/stream handlers set their own headers after.
+			w.Header().Set("Cache-Control", "no-store")
+			fn(w, r)
+		})
 	}
 	reg("GET", "/System/Info/Public", s.embyInfoPublic)
 	reg("GET", "/System/Info", s.embyAuth(s.embyInfo))
@@ -347,13 +355,24 @@ func (s *Service) embyViews(w http.ResponseWriter, r *http.Request, u *store.Use
 	sid := s.ServerID(r.Context())
 	items := []any{}
 	for _, lib := range libs {
-		items = append(items, map[string]any{
+		view := map[string]any{
 			"Name": lib.Name, "ServerId": sid, "Id": libraryViewID(lib.ID),
 			"Type": "CollectionFolder", "IsFolder": true,
 			"CollectionType": lib.Type,
 			"ImageTags":      map[string]any{},
 			"UserData":       emptyUserData(),
-		})
+		}
+		// Advertise the dynamic mosaic cover: without a tag
+		// players never request the image and the library
+		// card stays blank.
+		if picks := s.libraryCoverPicks(r.Context(), lib.ID); len(picks) > 0 {
+			tag := libraryCoverTag(lib.ID, picks)
+			view["ImageTags"] = map[string]any{
+				"Primary": tag, "Thumb": tag}
+			view["BackdropImageTags"] = []string{tag}
+			view["PrimaryImageAspectRatio"] = 16.0 / 9.0
+		}
+		items = append(items, view)
 	}
 	httpx.WriteJSON(w, 200, map[string]any{
 		"Items": items, "TotalRecordCount": len(items), "StartIndex": 0,
@@ -401,9 +420,10 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 		"Name": it.Name, "ServerId": sid,
 		"Id":   strconv.FormatInt(it.ID, 10),
 		"Type": embyTypeNames[it.Type], "IsFolder": it.IsFolder(),
-		"DateCreated": embyTime(it.AddedAt),
-		"UserData":    userDataDTO(it),
-		"ImageTags":   map[string]any{},
+		"DateCreated":      embyTime(it.AddedAt),
+		"DateLastModified": embyTime(it.UpdatedAt),
+		"UserData":         userDataDTO(it),
+		"ImageTags":        map[string]any{},
 	}
 	if it.ParentID > 0 {
 		dto["ParentId"] = strconv.FormatInt(it.ParentID, 10)
@@ -430,14 +450,46 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 			"Tmdb": strconv.FormatInt(it.TmdbID, 10),
 		}
 	}
+	// Thumb drives landscape cards (continue watching): without
+	// it players show a blank tile even when art exists. Episode
+	// art is inherited from the series in the item query
+	// (artFallback), so resume rows carry tags too.
+	tags := map[string]any{}
 	if it.PosterPath != "" {
-		dto["ImageTags"] = map[string]any{"Primary": imageTag(it.PosterPath, it.UpdatedAt)}
+		tags["Primary"] = imageTag(it.PosterPath, it.UpdatedAt)
+	}
+	if thumb := it.BackdropPath; thumb != "" {
+		tags["Thumb"] = imageTag(thumb, it.UpdatedAt)
+	} else if it.PosterPath != "" {
+		tags["Thumb"] = imageTag(it.PosterPath, it.UpdatedAt)
+	}
+	if len(tags) > 0 {
+		dto["ImageTags"] = tags
+		if it.Type == ItemEpisode || it.Type == ItemVideo {
+			dto["PrimaryImageAspectRatio"] = 16.0 / 9.0
+		} else {
+			dto["PrimaryImageAspectRatio"] = 2.0 / 3.0
+		}
 	}
 	if it.BackdropPath != "" {
 		dto["BackdropImageTags"] = []string{imageTag(it.BackdropPath, it.UpdatedAt)}
 	}
 	if it.ChildCount > 0 {
 		dto["ChildCount"] = it.ChildCount
+	}
+	// Episode-count badge fields (Emby BaseItemDto): players
+	// (SenPlayer/Infuse/Emby clients) draw the poster badge
+	// from UserData.UnplayedItemCount (see userDataDTO) and
+	// read totals from RecursiveItemCount; ChildCount alone
+	// is seasons for a series, so it never showed episodes.
+	if (it.Type == ItemSeries || it.Type == ItemSeason) && it.EpisodeCount > 0 {
+		dto["RecursiveItemCount"] = it.EpisodeCount
+		dto["EpisodeCount"] = it.EpisodeCount
+		dto["LeafCount"] = it.EpisodeCount
+		dto["UnplayedItemCount"] = it.UnplayedCount
+		if it.Type == ItemSeries && it.ChildCount > 0 {
+			dto["SeasonCount"] = it.ChildCount
+		}
 	}
 	switch it.Type {
 	case ItemEpisode:
@@ -461,7 +513,7 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 		dto["People"] = peopleDTO(it.People)
 	}
 	if it.Playable() {
-		dto["Path"] = it.Path
+		dto["Path"] = displayPath(it.Path)
 		// combinedStreams + token extraction once per item
 		// (was twice: here and inside mediaSource).
 		token := extractToken(r)
@@ -480,6 +532,17 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 // imageTag is people.Tag via the alias in people.go
 // (shared core/people).
 
+// displayPath trims a stored media path to its file name for
+// Emby DTOs: players render Path verbatim at the bottom of the
+// detail page, and the full cloud path is noise there. Playback
+// goes through DirectStreamUrl, never Path.
+func displayPath(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 func userDataDTO(it *Item) map[string]any {
 	pct := 0.0
 	if it.Played {
@@ -496,6 +559,12 @@ func userDataDTO(it *Item) map[string]any {
 		"IsFavorite":            it.Favorite,
 		"Played":                it.Played,
 		"PlayedPercentage":      pct,
+	}
+	if (it.Type == ItemSeries || it.Type == ItemSeason) && it.EpisodeCount > 0 {
+		d["UnplayedItemCount"] = it.UnplayedCount
+		d["PlayedPercentage"] = float64(it.EpisodeCount-it.UnplayedCount) /
+			float64(it.EpisodeCount) * 100
+		d["Played"] = it.UnplayedCount == 0
 	}
 	if it.LastPlayedAt != nil {
 		d["LastPlayedDate"] = embyTime(*it.LastPlayedAt)
@@ -520,7 +589,6 @@ func (s *Service) mediaSourceWith(it *Item, token string, streams []any) map[str
 		direct += "?api_key=" + token
 	}
 	size := it.FileSize
-	var bitrate int64
 	if it.StreamInfo != nil {
 		if it.StreamInfo.Container != "" {
 			container = it.StreamInfo.Container
@@ -528,20 +596,16 @@ func (s *Service) mediaSourceWith(it *Item, token string, streams []any) map[str
 		if it.StreamInfo.SizeBytes > 0 {
 			size = it.StreamInfo.SizeBytes
 		}
-		bitrate = it.StreamInfo.Bitrate
 	}
 	out := map[string]any{
 		"Id": strconv.FormatInt(it.ID, 10), "Name": it.Name,
-		"Path": source, "Protocol": "Http",
+		"Path": displayPath(source), "Protocol": "Http",
 		"Type": "Default", "Container": container,
 		"Size": size, "RunTimeTicks": it.RuntimeTicks,
 		"SupportsDirectPlay": true, "SupportsDirectStream": true,
 		"SupportsTranscoding": false, "IsRemote": it.IsStrm,
 		"DirectStreamUrl": direct,
 		"MediaStreams":    streams,
-	}
-	if bitrate > 0 {
-		out["Bitrate"] = bitrate
 	}
 	return out
 }
@@ -590,7 +654,7 @@ func (s *Service) itemsResponse(w http.ResponseWriter, r *http.Request, items []
 }
 
 func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.User) {
-	f := ItemFilter{UserID: u.ID, SkipEpisodeCounts: true}
+	f := ItemFilter{UserID: u.ID} // counts feed player badge
 	parent := qget(r, "ParentId", "parentId")
 	recursive := qbool(r, "Recursive")
 	if parent != "" {
@@ -700,6 +764,7 @@ func (s *Service) embyItemDetail(w http.ResponseWriter, r *http.Request, u *stor
 	// background (按需懒加载), response never waits on it.
 	if (it.Type == ItemMovie || it.Type == ItemSeries) && it.TmdbID == 0 {
 		go func() {
+			defer logx.Recover(s.log, "lazy-scrape")
 			ctx, cancel := contextWithTimeout(60 * time.Second)
 			defer cancel()
 			_ = s.ScrapeItem(ctx, it.ID)
@@ -762,10 +827,10 @@ func (s *Service) embyLatest(w http.ResponseWriter, r *http.Request, u *store.Us
 	zero := int64(0)
 	limit, _ := pageParams(r, 20)
 	f := ItemFilter{
-		UserID: u.ID, ParentID: &zero, Sort: "added_desc",
-		SkipTotal: true, SkipEpisodeCounts: true,
-		Limit: limit,
-		Types: []string{ItemMovie, ItemSeries, ItemVideo},
+		UserID: u.ID, ParentID: &zero, Sort: "latest_desc",
+		SkipTotal: true,
+		Limit:     limit,
+		Types:     []string{ItemMovie, ItemSeries, ItemVideo},
 	}
 	if parent := qget(r, "ParentId"); parent != "" {
 		if libID, ok := parseLibraryViewID(parent); ok {
@@ -803,30 +868,51 @@ func (s *Service) embyNextUp(w http.ResponseWriter, r *http.Request, u *store.Us
 	if v := qget(r, "SeriesId", "seriesId"); v != "" {
 		seriesID, _ = strconv.ParseInt(v, 10, 64)
 	}
+	// Merge-group aware (merge.go): started/next-up are computed
+	// per (library, tmdb) group, an episode counts played when
+	// any copy is, and the returned copy prefers the in-progress
+	// one. SeriesId may name any shell of the group.
 	rows, err := s.pool.Query(r.Context(), `
-WITH started AS (
-  SELECT i.series_id,
+WITH grp AS (
+  SELECT s.id AS series_id,
+         CASE WHEN s.tmdb_id>0 THEN 't:'||s.library_id||':'||s.tmdb_id
+              ELSE 's:'||s.id END AS gkey
+  FROM items s WHERE s.type='series'
+), started AS (
+  SELECT g.gkey,
          MAX(COALESCE(ps.last_played_at, ps.updated_at)) AS last_activity
   FROM items i
+  JOIN grp g ON g.series_id=i.series_id
   JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1
-  WHERE i.type='episode' AND i.series_id > 0
+  WHERE i.type='episode'
     AND (ps.played OR ps.position_ticks > 0 OR ps.play_count > 0)
-  GROUP BY i.series_id
-), next_up AS (
-  SELECT DISTINCT ON (i.series_id) i.id, i.series_id, st.last_activity
+  GROUP BY g.gkey
+), cand AS (
+  SELECT i.id, g.gkey, st.last_activity, i.season_no, i.episode_no,
+         ROW_NUMBER() OVER (PARTITION BY g.gkey, i.season_no, i.episode_no
+           ORDER BY `+episodeStateRank("i", "$1")+` DESC,
+                    i.file_size DESC, i.id) AS copy_rn
   FROM items i
-  JOIN started st ON st.series_id=i.series_id
-  LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1
+  JOIN grp g ON g.series_id=i.series_id
+  JOIN started st ON st.gkey=g.gkey
   WHERE i.type='episode' AND i.season_no > 0
-    AND COALESCE(ps.played,FALSE)=FALSE
-    AND ($4::bigint = 0 OR i.series_id = $4)
-  ORDER BY i.series_id, i.season_no, i.episode_no, i.id
+    AND NOT EXISTS (
+      SELECT 1 FROM items x
+      JOIN grp gx ON gx.series_id=x.series_id AND gx.gkey=g.gkey
+      JOIN play_states px ON px.item_id=x.id AND px.user_id=$1 AND px.played
+      WHERE x.type='episode' AND x.season_no=i.season_no
+        AND x.episode_no=i.episode_no)
+    AND ($4::bigint = 0 OR g.gkey = (SELECT gkey FROM grp WHERE series_id=$4))
+), next_up AS (
+  SELECT DISTINCT ON (gkey) id, gkey, last_activity
+  FROM cand WHERE copy_rn=1
+  ORDER BY gkey, season_no, episode_no
 )
 SELECT COALESCE(page.id, 0), totals.total
 FROM (SELECT COUNT(*) AS total FROM next_up) totals
 LEFT JOIN (
   SELECT id FROM next_up
-  ORDER BY last_activity DESC NULLS LAST, series_id
+  ORDER BY last_activity DESC NULLS LAST, gkey
   LIMIT $2 OFFSET $3
 ) page ON TRUE`, u.ID, limit, start, seriesID)
 	if err != nil {
@@ -927,13 +1013,7 @@ func (s *Service) embyImage(w http.ResponseWriter, r *http.Request, u *store.Use
 		return
 	}
 	if libID, ok := parseLibraryViewID(raw); ok {
-		// Library cover: newest top-level item with a poster,
-		// one light row (was a 50-item full ListItems page).
-		if it, err := s.libraryCoverItem(r.Context(), libID); err == nil {
-			s.serveImage(w, r, it, r.PathValue("imageType"))
-			return
-		}
-		http.Error(w, "no image", http.StatusNotFound)
+		s.serveLibraryCover(w, r, libID, r.PathValue("imageType"))
 		return
 	}
 	id, err := strconv.ParseInt(raw, 10, 64)

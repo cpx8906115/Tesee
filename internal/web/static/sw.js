@@ -11,8 +11,8 @@ const SHELL = ['/', '/static/app.css?v=__ASSET_V__',
   '/static/app-media.js?v=__ASSET_V__', '/static/app-subs.js?v=__ASSET_V__',
   '/static/app-records.js?v=__ASSET_V__', '/static/app-settings.js?v=__ASSET_V__',
   '/static/app-tools.js?v=__ASSET_V__', '/static/app-router.js?v=__ASSET_V__',
-  '/manifest.webmanifest', '/static/icons/icon-192.png',
-  '/static/icons/icon-512.png'];
+  '/manifest.webmanifest', '/static/icons/icon-192.png?v=__ASSET_V__',
+  '/static/icons/icon-512.png?v=__ASSET_V__'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))
@@ -31,13 +31,20 @@ self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return; // live data, never cache
   if (e.request.mode === 'navigate') {
+    // Cache per pathname (2026-12-15 A组串页 fix): every shell
+    // used to be stored under '/', so an offline visit to /subs
+    // could render the last-visited page's shell (wrong
+    // data-page -> wrong page). Only cache successful shells.
     e.respondWith(fetch(e.request)
       .then(resp => {
-        const copy = resp.clone();
-        caches.open(CACHE).then(c => c.put('/', copy));
+        if (resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE).then(c => c.put(url.pathname, copy));
+        }
         return resp;
       })
-      .catch(() => caches.match('/')));
+      .catch(async () => (await caches.match(url.pathname)) ||
+        caches.match('/')));
     return;
   }
   if (url.pathname.startsWith('/static/') ||

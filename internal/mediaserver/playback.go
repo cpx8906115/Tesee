@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/playback"
 )
 
@@ -43,6 +44,10 @@ const progressWriteInterval = 30 * time.Second
 
 // UpdateProgress stores the resume position. Crossing 90% of runtime
 // marks the item played (Emby convention) and clears the resume point.
+// A positive position below the threshold unmarks played: rewatching a
+// finished item must return it to continue-watching / the unplayed
+// badge instead of leaving played=true with a resume point nobody
+// surfaces (Resume filters NOT played).
 func (s *Service) UpdateProgress(ctx context.Context, userID int64, it *Item, positionTicks int64, event, client string) error {
 	played := false
 	if it.RuntimeTicks > 0 && positionTicks >= it.RuntimeTicks*9/10 {
@@ -57,7 +62,7 @@ INSERT INTO play_states(user_id,item_id,position_ticks,played,last_played_at,upd
 VALUES($1,$2,$3,$4,now(),now())
 ON CONFLICT(user_id,item_id) DO UPDATE SET
   position_ticks=EXCLUDED.position_ticks,
-  played=play_states.played OR EXCLUDED.played,
+  played=EXCLUDED.played OR (play_states.played AND EXCLUDED.position_ticks=0),
   last_played_at=now(),updated_at=now()`,
 		userID, it.ID, positionTicks, played)
 	if err != nil {
@@ -107,10 +112,37 @@ func (s *Service) claimProgressWrite(userID, itemID int64) bool {
 }
 
 // SetPlayed marks/unmarks played (clearing resume when played).
+// A series/season target cascades to every episode copy in the
+// merge group (dual-root shells included): players mark a whole
+// show watched from the poster, and a single-shell update left
+// the sibling copies unplayed, so the badge never cleared.
 func (s *Service) SetPlayed(ctx context.Context, userID, itemID int64, played bool) error {
 	_, err := s.pool.Exec(ctx, `
+WITH target AS (SELECT * FROM items WHERE id=$2),
+ids AS (
+  SELECT $2::bigint AS id
+  UNION
+  SELECT e.id FROM items e, target t
+  WHERE e.type='episode' AND e.missing_rounds=0 AND (
+    (t.type='series' AND e.series_id IN (
+      SELECT g.id FROM items g WHERE g.type='series' AND (
+        (t.tmdb_id>0 AND g.library_id=t.library_id AND g.tmdb_id=t.tmdb_id)
+        OR (t.tmdb_id=0 AND g.id=t.id))))
+    OR (t.type='season' AND e.season_no=t.season_no AND e.series_id IN (
+      SELECT g.id FROM items g JOIN items par ON par.id=t.parent_id
+      WHERE g.type='series' AND (
+        (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
+        OR (par.tmdb_id=0 AND g.id=par.id))))
+    OR (t.type='episode' AND e.season_no=t.season_no
+        AND e.episode_no=t.episode_no AND t.episode_no>0
+        AND e.series_id IN (
+          SELECT g.id FROM items g JOIN items par ON par.id=t.series_id
+          WHERE g.type='series' AND (
+            (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
+            OR (par.tmdb_id=0 AND g.id=par.id))))
+  ))
 INSERT INTO play_states(user_id,item_id,played,position_ticks,updated_at)
-VALUES($1,$2,$3,0,now())
+SELECT $1, id, $3, 0, now() FROM ids
 ON CONFLICT(user_id,item_id) DO UPDATE SET played=EXCLUDED.played,
   position_ticks=CASE WHEN EXCLUDED.played THEN 0
                       ELSE play_states.position_ticks END,
@@ -118,11 +150,36 @@ ON CONFLICT(user_id,item_id) DO UPDATE SET played=EXCLUDED.played,
 	return err
 }
 
-// SetFavorite toggles the favorite flag.
+// SetFavorite toggles the favorite flag on the item and every
+// same-work copy in its merge group (series shells, the same
+// season number / episode across shells). groupFavorite ORs
+// shells for display, so toggling only the canonical shell
+// could never un-favorite a show favorited on a sibling shell.
 func (s *Service) SetFavorite(ctx context.Context, userID, itemID int64, fav bool) error {
 	_, err := s.pool.Exec(ctx, `
+WITH target AS (SELECT * FROM items WHERE id=$2),
+ids AS (
+  SELECT $2::bigint AS id
+  UNION
+  SELECT o.id FROM items o, target t
+  WHERE o.type=t.type AND (
+    (t.type='series' AND t.tmdb_id>0
+      AND o.library_id=t.library_id AND o.tmdb_id=t.tmdb_id)
+    OR (t.type='season' AND o.season_no=t.season_no AND o.parent_id IN (
+      SELECT g.id FROM items g JOIN items par ON par.id=t.parent_id
+      WHERE g.type='series' AND (
+        (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
+        OR (par.tmdb_id=0 AND g.id=par.id))))
+    OR (t.type='episode' AND t.episode_no>0
+        AND o.season_no=t.season_no AND o.episode_no=t.episode_no
+        AND o.series_id IN (
+          SELECT g.id FROM items g JOIN items par ON par.id=t.series_id
+          WHERE g.type='series' AND (
+            (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
+            OR (par.tmdb_id=0 AND g.id=par.id))))
+  ))
 INSERT INTO play_states(user_id,item_id,favorite,updated_at)
-VALUES($1,$2,$3,now())
+SELECT $1, id, $3, now() FROM ids
 ON CONFLICT(user_id,item_id) DO UPDATE SET favorite=EXCLUDED.favorite,
   updated_at=now()`, userID, itemID, fav)
 	return err
@@ -212,14 +269,26 @@ func (s *Service) prefetchNext(r *http.Request, it *Item) {
 	}
 	ua := r.UserAgent()
 	go func() {
+		defer logx.Recover(s.log, "prefetch-next")
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
+		if it.EpisodeNo <= 0 {
+			return // unnumbered extra: no well-defined next episode
+		}
 		var source string
+		// Union across merge-group shells (the next episode may
+		// hang under the sibling shell) and never prefetch a
+		// missing file. Largest copy wins, matching dedupe rank.
 		err := s.pool.QueryRow(bg, `
 SELECT source_path FROM items
-WHERE series_id=$1 AND type='episode'
+WHERE type='episode' AND missing_rounds=0 AND source_path <> ''
+  AND series_id IN (
+    SELECT g.id FROM items g JOIN items par ON par.id=$1
+    WHERE g.type='series' AND (
+      (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
+      OR (par.tmdb_id=0 AND g.id=par.id)))
   AND (season_no=$2 AND episode_no=$3 OR season_no=$2+1 AND episode_no=1)
-ORDER BY season_no, episode_no LIMIT 1`,
+ORDER BY season_no, episode_no, file_size DESC, id LIMIT 1`,
 			it.SeriesID, it.SeasonNo, it.EpisodeNo+1).Scan(&source)
 		if err != nil || source == "" {
 			return
@@ -234,24 +303,9 @@ ORDER BY season_no, episode_no LIMIT 1`,
 func (s *Service) imageItem(ctx context.Context, id int64) (*Item, error) {
 	var it Item
 	err := s.pool.QueryRow(ctx, `
-SELECT id, COALESCE(series_id,0), path, poster_path, backdrop_path
-FROM items WHERE id=$1`, id).
-		Scan(&it.ID, &it.SeriesID, &it.Path, &it.PosterPath, &it.BackdropPath)
-	if err != nil {
-		return nil, err
-	}
-	return &it, nil
-}
-
-// libraryCoverItem is the newest top-level item with a poster
-// in a library (light columns only, for the library cover).
-func (s *Service) libraryCoverItem(ctx context.Context, libID int64) (*Item, error) {
-	var it Item
-	err := s.pool.QueryRow(ctx, `
-SELECT id, COALESCE(series_id,0), path, poster_path, backdrop_path
-FROM items
-WHERE library_id=$1 AND parent_id IS NULL AND poster_path <> ''
-ORDER BY added_at DESC, id DESC LIMIT 1`, libID).
+SELECT i.id, COALESCE(i.series_id,0), i.path,
+`+artFallback("poster_path")+`, `+artFallback("backdrop_path")+`
+FROM items i WHERE i.id=$1`, id).
 		Scan(&it.ID, &it.SeriesID, &it.Path, &it.PosterPath, &it.BackdropPath)
 	if err != nil {
 		return nil, err
@@ -260,20 +314,36 @@ ORDER BY added_at DESC, id DESC LIMIT 1`, libID).
 }
 
 func (s *Service) serveImage(w http.ResponseWriter, r *http.Request, it *Item, imageType string) {
+	// Only Primary/Backdrop art exists (Thumb maps to backdrop,
+	// then poster). Logo/Art/Banner previously returned the
+	// poster, which clients stretched into logo slots; 404 lets
+	// them fall back cleanly. ImageTags never advertises them.
+	backdrop := strings.EqualFold(imageType, "Backdrop") ||
+		strings.EqualFold(imageType, "Thumb")
+	if !backdrop && !strings.EqualFold(imageType, "Primary") && imageType != "" {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
 	path := it.PosterPath
-	if strings.EqualFold(imageType, "Backdrop") {
+	if backdrop {
 		path = it.BackdropPath
 	}
-	// Episode/season without own art falls back to the series poster.
+	// Episode/season without own art falls back to the series art.
 	if path == "" && it.SeriesID > 0 {
 		if series, err := s.imageItem(r.Context(), it.SeriesID); err == nil {
 			path = series.PosterPath
-			if strings.EqualFold(imageType, "Backdrop") {
+			if backdrop {
 				path = series.BackdropPath
 			}
 		}
 	}
-	if path == "" {
+	if path == "" && backdrop && it.PosterPath != "" &&
+		strings.EqualFold(imageType, "Thumb") {
+		path = it.PosterPath
+	}
+	// The sidecar next to the media file is a poster; serving it
+	// as a Backdrop gave portrait art in landscape slots.
+	if path == "" && !backdrop {
 		// Local sidecar poster next to the media file.
 		for _, cand := range []string{"poster.jpg", "poster.png", "folder.jpg", "cover.jpg"} {
 			p := filepath.Join(filepath.Dir(it.Path), cand)

@@ -1,13 +1,12 @@
 # syntax=docker/dockerfile:1
 # Tesea: single container — Go binary + embedded PostgreSQL 17
 # (entrypoint.sh initdb/pg_ctl, PG on localhost:5432 only, data /data/pgdata).
-FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
-RUN for f in internal/web/static/icons/*.png.b64; do base64 -d "$f" > "${f%.b64}"; rm "$f"; done
-ARG VERSION=0.7.22-dev
+ARG VERSION=0.7.29-dev
 ARG TARGETOS TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
@@ -42,7 +41,10 @@ RUN addgroup -g 70 -S postgres && adduser -u 70 -S -D -G postgres -H -s /bin/sh 
 COPY --from=build /out/tesea /tesea
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
-ENV TESEA_DATA_DIR=/data/app TESEA_ADMIN_ADDR=:8220 TESEA_MEDIA_ADDR=:8240 \
+# GOMAXPROCS=1 (2026-12-15 A组): container CPU quota is
+# 0.8/0.4 core; Go defaulting to host CPUs (6) only adds
+# scheduler/GC contention. PG shares the quota.
+ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app TESEA_ADMIN_ADDR=:8220 TESEA_MEDIA_ADDR=:8240 \
     TESEA_DATABASE_URL=postgres://tesea@localhost:5432/tesea?sslmode=disable \
     PGDATA=/data/pgdata
 VOLUME ["/data"]

@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 17 {
-		t.Fatalf("schema version = %d, %v; want 17", v, err)
+	if err != nil || v != 20 {
+		t.Fatalf("schema version = %d, %v; want 20", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,12 +36,12 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 17 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 20 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 17 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 20 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
@@ -202,6 +202,8 @@ func TestIndexSlimmingV15(t *testing.T) {
 		"idx_items_name_trgm", "idx_items_name_chars",
 		"idx_sessions_expires", "idx_direct_url_expires",
 		"idx_unlock_updated_budget", "idx_unlock_records_created",
+		"idx_file_index_item", "idx_play_states_item",
+		"idx_subtitle_completion_item",
 	} {
 		if !have[kept] {
 			t.Errorf("verified index %s missing after v15", kept)

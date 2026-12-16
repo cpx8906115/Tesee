@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/cpx8906115/Tesee/internal/httpx"
 )
 
 func TestGzipMiddleware(t *testing.T) {
 	body := strings.Repeat(`{"name":"黑镜","year":2011},`, 200)
-	h := gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := httpx.Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, body)
 	}))

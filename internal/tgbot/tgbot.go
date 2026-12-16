@@ -53,16 +53,25 @@ const defaultBaseURL = "https://api.telegram.org"
 
 // Config is the bot's runtime configuration.
 type Config struct {
-	Token       string
-	AdminIDs    []int64 // first is the notify target
+	Token    string
+	AdminIDs []int64 // first is the notify target
+	// AllowedIDs (tg_allowed_user_ids) may also command the bot
+	// but never receive notifications. Empty = admins only.
+	AllowedIDs  []int64
 	PollEnabled bool
 }
 
-// IsAdmin reports whether userID may command the bot.
+// IsAdmin reports whether userID may command the bot (admins
+// plus the tg_allowed_user_ids allowlist).
 func (c Config) IsAdmin(userID int64) bool {
-	for _, id := range c.AdminIDs {
-		if id == userID && userID != 0 {
-			return true
+	if userID == 0 {
+		return false
+	}
+	for _, ids := range [][]int64{c.AdminIDs, c.AllowedIDs} {
+		for _, id := range ids {
+			if id == userID {
+				return true
+			}
 		}
 	}
 	return false
@@ -163,7 +172,16 @@ func (b *Bot) httpClient() *http.Client {
 	if b.HTTPClient != nil {
 		return b.HTTPClient
 	}
-	return &http.Client{}
+	// Timeout must exceed the getUpdates long-poll (default
+	// 25s) or every poll would abort client-side; without any
+	// timeout a hung connection wedged polling/notify forever
+	// (2026-12-15 A组). PollTimeoutSec is configurable, so
+	// derive from it with headroom.
+	poll := b.PollTimeoutSec
+	if poll <= 0 {
+		poll = 25
+	}
+	return &http.Client{Timeout: time.Duration(poll+15) * time.Second}
 }
 
 func parseAdminIDs(raw string) []int64 {
@@ -200,10 +218,12 @@ func (b *Bot) Config(ctx context.Context) (Config, error) {
 	if adminRaw == "" {
 		adminRaw, _ = b.Settings.Get(ctx, "tg_chat_id", "")
 	}
+	allowedRaw, _ := b.Settings.Get(ctx, "tg_allowed_user_ids", "")
 	pollRaw, _ := b.Settings.Get(ctx, KeyPollEnabled, "0")
 	return Config{
 		Token:       strings.TrimSpace(token),
 		AdminIDs:    parseAdminIDs(adminRaw),
+		AllowedIDs:  parseAdminIDs(allowedRaw),
 		PollEnabled: boolx.Parse(pollRaw, false),
 	}, nil
 }

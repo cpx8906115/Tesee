@@ -422,16 +422,19 @@ func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (Trans
 		return TransferResult{}, err
 	}
 	existingKeys := map[string]bool{}
-	existingNames := map[string]bool{}
+	existingByName := map[string]Entry{}
 	for _, item := range existing {
 		existingKeys[item.Name+"\x00"+item.SHA1] = true
-		existingNames[item.Name] = true
+		existingByName[item.Name] = item
 	}
 	already := func(e Entry) bool {
 		if e.SHA1 != "" {
 			return existingKeys[e.Name+"\x00"+e.SHA1]
 		}
-		return existingNames[e.Name]
+		// No SHA1 to compare: same name must also match size
+		// (when known) or it is a different version.
+		have, ok := existingByName[e.Name]
+		return ok && (have.Size <= 0 || e.Size <= 0 || have.Size == e.Size)
 	}
 	var pending []Entry
 	var expectedNames []string

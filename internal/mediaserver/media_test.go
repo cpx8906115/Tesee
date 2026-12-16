@@ -334,7 +334,7 @@ func TestEmbyProtocolFlow(t *testing.T) {
 	}
 	// Seasons/episodes.
 	code, body, _ = f.get(t, fmt.Sprintf("/Shows/%d/Seasons", f.series.ID))
-	if code != 200 || !strings.Contains(string(body), "Season 1") {
+	if code != 200 || !strings.Contains(string(body), "第 1 季") {
 		t.Fatalf("seasons: %d %s", code, body)
 	}
 	code, body, _ = f.get(t, fmt.Sprintf("/Shows/%d/Episodes", f.series.ID))

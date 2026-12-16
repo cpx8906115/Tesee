@@ -24,6 +24,7 @@ func PollSources(ctx context.Context, st *store.Store, settings *store.Settings)
 	cfg := loadConfig(ctx, settings)
 	cfg.hook = currentHook()
 	cfg.pool = st.Pool()
+	cfg.loadLibraryRoots(ctx)
 	tasks, err := loadTasks(ctx, st.Pool(), true)
 	if err != nil {
 		return []archive.WatchSource{{
@@ -36,6 +37,7 @@ func PollSources(ctx context.Context, st *store.Store, settings *store.Settings)
 			},
 		}}
 	}
+	cfg.validateTaskRules(tasks)
 	return buildSources(cfg, tasks)
 }
 
@@ -218,6 +220,11 @@ func (s *taskSource) archiveOne(ctx context.Context, obs archive.FileObs) (archi
 
 func (s *taskSource) archiveLocal(ctx context.Context, obs archive.FileObs) (archive.Result, Outcome) {
 	out := s.cfg.recognizerFor().Recognize(ctx, obs.Path)
+	if plan := s.task.planner().PlanTarget(s.task.archiveTask(), path.Base(obs.Path), out.Recognition); plan.Status == archive.StatusPlanned && !s.task.DryRun && !s.cfg.planCoveredByRoot(plan) {
+		return archive.Result{Status: archive.StatusFailed, SourcePath: obs.Path, Plan: plan,
+			TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
+			Error: "归档落点不在任何媒体库根目录内（检查 category_rules 与库根对齐），未移动源文件：" + plan.StrmPath}, out
+	}
 	engine := archive.Engine{Enabled: true, Planner: s.task.planner(),
 		Orphans: s.cfg.orphanSink(), Drive: DriveLocal, TaskID: s.task.ID}
 	return engine.ArchiveLocal(ctx, s.task.archiveTask(), obs.Path, out.Recognition), out
@@ -246,6 +253,10 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 	res.Plan, res.TargetPath, res.StrmPath = plan, plan.TargetPath, plan.StrmPath
 	if plan.Status != archive.StatusPlanned {
 		res.Status, res.Error = plan.Status, plan.Error
+		return res, out
+	}
+	if !s.task.DryRun && !s.cfg.planCoveredByRoot(plan) {
+		res.Error = "归档落点不在任何媒体库根目录内（检查 category_rules 与库根对齐），未移动源文件：" + plan.StrmPath
 		return res, out
 	}
 	if s.task.DryRun {
@@ -299,8 +310,21 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 			res.AlreadyInCloud = true
 			return res, out
 		}
+		if !e.IsDir && e.Size == entry.Size {
+			// Same name + same size already at target: the
+			// file landed earlier (another channel/run) but
+			// its STRM/scan may be missing. Complete those
+			// instead of permanent conflict-skip.
+			if err := writeStrmIfConfigured(plan); err != nil {
+				res.Error = "补写 STRM 失败：" + err.Error()
+				return res, out
+			}
+			res.Status = archive.StatusSuccess
+			res.AlreadyInCloud = true
+			return res, out
+		}
 		res.Status = archive.StatusSkippedConflict
-		res.Error = "目标文件已存在，跳过不覆盖"
+		res.Error = fmt.Sprintf("目标文件已存在且大小不同（目标 %d ≠ 源 %d），跳过不覆盖，待人工核查后重试", e.Size, entry.Size)
 		return res, out
 	}
 

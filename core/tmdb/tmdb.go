@@ -39,6 +39,11 @@ type Client struct {
 
 var sharedHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
+// ErrNotFound marks a TMDB 404: the id does not exist (deleted /
+// merged upstream), so retrying it forever is pure waste.
+// Callers that track "checked" state should record it as done.
+var ErrNotFound = errors.New("tmdb not found (404)")
+
 // sanitizeErr strips the request URL (and with it any api_key
 // query param) from transport errors. The inner cause (dial/DNS/
 // TLS/timeout) is kept for diagnosis; the key is also scrubbed
@@ -146,8 +151,10 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 				return ctx.Err()
 			case <-time.After(time.Duration(attempt+1) * time.Second):
 			}
+		case resp.StatusCode == http.StatusNotFound:
+			return ErrNotFound
 		default:
-			// 4xx (bad key, not found): no retry, no key in message.
+			// Other 4xx (bad key, ...): no retry, no key in message.
 			return fmt.Errorf("tmdb request failed: status %d", resp.StatusCode)
 		}
 	}
@@ -170,6 +177,25 @@ type Meta struct {
 	// only; 0/"" when the movie belongs to no TMDB collection).
 	CollectionID   int64
 	CollectionName string
+	// Status / totals come from TV details (empty/0 for movies):
+	// Status is TMDB's series status (Ended, Returning Series,
+	// Canceled, In Production, Planned, Pilot).
+	Status        string
+	TotalEpisodes int
+	TotalSeasons  int
+	// Seasons carries per-season name/overview/poster/episode
+	// count for TV details (empty for movies).
+	Seasons []SeasonMeta
+}
+
+// SeasonMeta is one season entry from a TV detail response.
+type SeasonMeta struct {
+	SeasonNumber int
+	Name         string
+	Overview     string
+	PosterPath   string
+	EpisodeCount int
+	AirDate      string
 }
 
 type SearchResult struct {
@@ -323,17 +349,26 @@ func (c *Client) CandidateDetails(ctx context.Context, mediaType string, id int6
 // Search finds candidates for a title. mediaType: movie|tv.
 func (c *Client) Search(ctx context.Context, mediaType, title string, year int) ([]SearchResult, error) {
 	q := url.Values{"query": {title}, "include_adult": {"false"}}
-	if year > 0 {
-		if mediaType == "movie" {
-			q.Set("year", strconv.Itoa(year))
-		} else {
-			q.Set("first_air_date_year", strconv.Itoa(year))
-		}
+	// TV: never filter by first_air_date_year. Release names
+	// carry the season's year (遮天 S01E194.2026 for a 2023
+	// show), which filtered the real series out entirely;
+	// scoring already weighs year distance. Movies keep the
+	// year filter (release year is identity there).
+	if year > 0 && mediaType == "movie" {
+		q.Set("year", strconv.Itoa(year))
 	}
 	var out struct {
 		Results []SearchResult `json:"results"`
 	}
 	err := c.get(ctx, "/search/"+mediaType, q, &out)
+	if err == nil && len(out.Results) == 0 && mediaType == "movie" && year > 0 {
+		// Filename year is not always the release year (festival
+		// year, season year, mislabel): a year-filtered search
+		// returning nothing must not end the scrape. Retry
+		// unfiltered; Confidence still penalizes year mismatch.
+		q.Del("year")
+		err = c.get(ctx, "/search/"+mediaType, q, &out)
+	}
 	return out.Results, err
 }
 
@@ -353,9 +388,20 @@ func (c *Client) Details(ctx context.Context, mediaType string, id int64) (*Meta
 		BackdropPath   string  `json:"backdrop_path"`
 		Runtime        int     `json:"runtime"`
 		EpisodeRunTime []int   `json:"episode_run_time"`
+		Status         string  `json:"status"`
+		NumEpisodes    int     `json:"number_of_episodes"`
+		NumSeasons     int     `json:"number_of_seasons"`
 		Genres         []struct {
 			Name string `json:"name"`
 		} `json:"genres"`
+		Seasons []struct {
+			SeasonNumber int    `json:"season_number"`
+			Name         string `json:"name"`
+			Overview     string `json:"overview"`
+			PosterPath   string `json:"poster_path"`
+			EpisodeCount int    `json:"episode_count"`
+			AirDate      string `json:"air_date"`
+		} `json:"seasons"`
 		BelongsToCollection *struct {
 			ID   int64  `json:"id"`
 			Name string `json:"name"`
@@ -367,7 +413,8 @@ func (c *Client) Details(ctx context.Context, mediaType string, id int64) (*Meta
 	m := &Meta{
 		TmdbID: raw.ID, Overview: raw.Overview, Rating: raw.VoteAverage,
 		PosterPath: raw.PosterPath, BackdropPath: raw.BackdropPath,
-		RuntimeMin: raw.Runtime,
+		RuntimeMin: raw.Runtime, Status: raw.Status,
+		TotalEpisodes: raw.NumEpisodes, TotalSeasons: raw.NumSeasons,
 	}
 	m.Title = raw.Title
 	if m.Title == "" {
@@ -390,6 +437,13 @@ func (c *Client) Details(ctx context.Context, mediaType string, id int64) (*Meta
 	for _, g := range raw.Genres {
 		m.Genres = append(m.Genres, g.Name)
 	}
+	for _, sn := range raw.Seasons {
+		m.Seasons = append(m.Seasons, SeasonMeta{
+			SeasonNumber: sn.SeasonNumber, Name: sn.Name,
+			Overview: sn.Overview, PosterPath: sn.PosterPath,
+			EpisodeCount: sn.EpisodeCount, AirDate: sn.AirDate,
+		})
+	}
 	if raw.BelongsToCollection != nil {
 		m.CollectionID = raw.BelongsToCollection.ID
 		m.CollectionName = raw.BelongsToCollection.Name
@@ -407,12 +461,16 @@ func Confidence(parsedTitle string, parsedYear int, r SearchResult) float64 {
 				"：", " ").Replace(s)), " "))
 	}
 	want := norm(parsedTitle)
+	candTitle, candOriginal := norm(r.TitleText()), norm(r.OriginalText())
 	score := 0.0
 	switch {
-	case want != "" && (norm(r.TitleText()) == want || norm(r.OriginalText()) == want):
+	case want != "" && (candTitle == want || candOriginal == want):
 		score = 0.8
-	case want != "" && (strings.Contains(norm(r.TitleText()), want) ||
-		strings.Contains(want, norm(r.TitleText()))):
+	// Empty candidate title: strings.Contains(want, "") is
+	// always true and used to score a title-less result 0.55,
+	// above the 0.5 apply threshold.
+	case want != "" && candTitle != "" &&
+		(strings.Contains(candTitle, want) || strings.Contains(want, candTitle)):
 		score = 0.55
 	default:
 		score = 0.3

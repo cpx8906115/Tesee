@@ -47,19 +47,26 @@ func (c *config) driveFor(kind string) (cloudDrive, error) {
 			return d, nil
 		}
 	}
+	var minInterval time.Duration
+	if c.settings != nil {
+		raw, _ := c.settings.Get(context.Background(), "drive_min_interval_sec", "")
+		minInterval = drives.ParseMinInterval(raw)
+	}
 	switch kind {
 	case DriveP115:
 		if c.p115Cookie == "" {
 			return nil, fmt.Errorf("115 未登录（p115_cookie 未配置）")
 		}
-		return p115Drive{client: drives.NewP115(
-			drives.P115Config{Cookie: c.p115Cookie})}, nil
+		return p115Drive{client: drives.NewP115(drives.P115Config{
+			Config: drives.Config{MinInterval: minInterval},
+			Cookie: c.p115Cookie})}, nil
 	case DriveGuangya:
 		if c.gyAccess == "" && c.gyRefresh == "" {
 			return nil, fmt.Errorf("光鸭未登录（guangya token 未配置）")
 		}
 		settings := c.settings
 		return guangyaDrive{client: drives.NewGuangya(drives.GuangyaConfig{
+			Config:      drives.Config{MinInterval: minInterval},
 			AccessToken: c.gyAccess, RefreshToken: c.gyRefresh,
 			// Post-cutover Tesea owns this session: persist
 			// rotated tokens so the next run/restart does not

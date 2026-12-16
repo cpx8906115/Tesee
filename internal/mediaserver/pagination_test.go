@@ -27,21 +27,24 @@ func TestBuildListQueriesDeferredJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Merge-presentation dedupe predicates carry JOINs inside
+	// EXISTS subqueries; the count itself must not join
+	// play_states/series-name at the top level.
 	if !strings.Contains(countSQL, "SELECT COUNT(*) FROM items i WHERE") ||
-		strings.Contains(countSQL, "JOIN") {
-		t.Errorf("count query should be join-free: %s", countSQL)
+		strings.Contains(countSQL, "LEFT JOIN") {
+		t.Errorf("count query should not top-level join: %s", countSQL)
 	}
 	inner := pageSQL[strings.Index(pageSQL, "(SELECT i.id"):]
 	if !strings.HasPrefix(inner, "(SELECT i.id FROM items i WHERE") {
 		t.Errorf("inner page query must select ids only: %s", pageSQL)
 	}
-	if strings.Count(pageSQL, "LIMIT") != 1 || strings.Count(pageSQL, "OFFSET") != 1 {
+	if strings.Count(pageSQL, "LIMIT $") != 1 || strings.Count(pageSQL, "OFFSET") != 1 {
 		t.Errorf("LIMIT/OFFSET must appear once (inner only): %s", pageSQL)
 	}
 	// Wide-column subqueries sit in the outer select list, i.e.
 	// before the inner query textually but evaluated per page row
 	// after the join; the inner query must not carry them.
-	if strings.Contains(inner, "COUNT(*)") || strings.Contains(inner, "overview") {
+	if strings.Contains(inner, "i.overview") {
 		t.Errorf("inner query carries wide columns: %s", inner)
 	}
 	if !strings.Contains(pageSQL, "i.season_no=$") {

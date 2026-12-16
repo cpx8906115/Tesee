@@ -128,11 +128,10 @@ func (s *Service) dryRunRoot(ctx context.Context, root Root, limit int) DryRunRo
 		if !isVideoFile(name) && !isStrmFile(name) {
 			return nil
 		}
-		lower := strings.ToLower(name)
-		if strings.Contains(lower, "sample") || strings.Contains(lower, "-trailer") {
+		if isSampleOrTrailer(name) {
 			return nil
 		}
-		fi, err := d.Info()
+		fi, err := entryInfo(path, d)
 		if err != nil {
 			rep.WalkErrors++
 			return nil
@@ -195,6 +194,11 @@ func (s *Service) dryRunRoot(ctx context.Context, root Root, limit int) DryRunRo
 	if rep.WalkErrors > 0 {
 		rep.Note = fmt.Sprintf("%d 个枚举错误，真实扫描将跳过 missing 核算，未估算", rep.WalkErrors)
 		return rep
+	}
+	if s.missingDeletePaused(ctx) {
+		// Estimates below stay hypothetical: a real scan right
+		// now would freeze missing accounting entirely.
+		rep.Note = "缺失删除已暂停：真实扫描本轮不会计数/删除，以下为假设估算"
 	}
 	if rep.Seen == 0 && rep.Items > 0 {
 		rep.Note = "枚举到 0 个文件但库中仍有条目（疑似挂载异常），真实扫描将跳过 missing 核算"

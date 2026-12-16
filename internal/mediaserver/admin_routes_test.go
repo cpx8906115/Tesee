@@ -20,9 +20,8 @@ func TestRegisterAdminRoutes(t *testing.T) {
 	(&Service{}).RegisterAdmin(mux, marker)
 	routes := []struct{ method, path string }{
 		{"GET", "/api/libraries"}, {"POST", "/api/libraries"},
-		{"GET", "/api/libraries/1"}, {"DELETE", "/api/libraries/1"},
+		{"DELETE", "/api/libraries/1"},
 		{"POST", "/api/libraries/1/roots"},
-		{"DELETE", "/api/libraries/1/roots/2"},
 		{"POST", "/api/libraries/1/scan"},
 		{"GET", "/api/scan-runs"},
 		{"GET", "/api/media/items"}, {"GET", "/api/media/items/1"},

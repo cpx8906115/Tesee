@@ -98,6 +98,22 @@ AES-256-GCM 加密落库，接口只报有无、不回明文。常用键：
 | `ai_base_url` / `ai_model` / `ai_api_key`（secret） | AI 助手，如 `https://api.openai.com/v1` 或本地 `http://host:11434/v1`（本地无 key 可留空） |
 | `backup_keep` | 备份保留份数，默认 `7`，`0` = 不清理 |
 
+## 从 Tesee（Python 版）迁移
+
+旧版 Tesee 的数据（媒体库、订阅、PT、签到、设置与登录态）可用
+内置导入器迁入，源库只读打开、不写回：
+
+```bash
+# 预览（默认，不写任何数据）
+tesea import-tesee --source /path/to/mymedia.db
+# 执行（两个开关同时给出才写入；secret 解密需要源库同目录的 secret.key）
+tesea import-tesee --source /path/to/mymedia.db --execute --confirm
+```
+
+写路径门控（`cloud_write_enabled` 等）不随迁移导入，新装默认关，
+确认无误后在设置里手动开启。`--only-people-media` / `--only-extra` /
+`--only-archive-tasks` 可只补导对应部分（不覆盖现数据）。
+
 ## 备份与恢复
 
 「备份」页创建备份，文件落在 `$TESEA_DATA_DIR/backups/`

@@ -83,3 +83,44 @@ func TestCombinedStreamsMergesSubtitles(t *testing.T) {
 		t.Fatalf("placeholder streams = %v", streams)
 	}
 }
+
+func TestNormalizeStreamsTrimsDetailFields(t *testing.T) {
+	out := NormalizeStreams([]map[string]any{
+		{"Type": "Video", "Codec": "H264", "Index": float64(0),
+			"Width": float64(1920), "Height": float64(1080),
+			"DisplayTitle": "1080p H264", "Profile": "High",
+			"AverageFrameRate": 25.0, "AspectRatio": "16:9",
+			"BitRate": float64(1638000), "BitDepth": float64(8),
+			"Path": "/CloudNAS/x/E06.mp4"},
+		{"Type": "Audio", "Codec": "AAC", "Index": float64(1),
+			"Channels": float64(2), "ChannelLayout": "stereo",
+			"SampleRate": float64(48000), "Language": "chi",
+			"DisplayTitle": "AAC stereo"},
+	})
+	if len(out) != 2 {
+		t.Fatalf("out = %v", out)
+	}
+	for _, k := range []string{"DisplayTitle", "Profile",
+		"AverageFrameRate", "AspectRatio", "BitRate", "BitDepth"} {
+		if _, ok := out[0][k]; ok {
+			t.Fatalf("video still carries %s: %v", k, out[0])
+		}
+	}
+	if out[0]["Width"] == nil || out[0]["Codec"] != "h264" {
+		t.Fatalf("video key fields lost: %v", out[0])
+	}
+	if _, ok := out[1]["SampleRate"]; ok {
+		t.Fatalf("audio still carries SampleRate: %v", out[1])
+	}
+	if out[1]["Channels"] == nil || out[1]["Language"] != "chi" {
+		t.Fatalf("audio key fields lost: %v", out[1])
+	}
+	// CombinedStreams strips Path before clients see it.
+	streams, _ := CombinedStreams(1, &MediaStreamInfo{Streams: []map[string]any{
+		{"Type": "Video", "Codec": "h264", "Index": float64(0),
+			"Path": "/CloudNAS/x/E06.mp4"},
+	}}, nil, "")
+	if _, ok := streams[0].(map[string]any)["Path"]; ok {
+		t.Fatalf("stream Path leaked: %v", streams[0])
+	}
+}

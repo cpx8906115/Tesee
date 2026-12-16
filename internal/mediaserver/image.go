@@ -7,18 +7,7 @@ import (
 )
 
 // Image serving (size params, TMDB redirect, thumbnail cache)
-// lives in the shared core/imagex module; these aliases keep
-// existing call sites and tests unchanged. Type alias preserves
-// identity; SizeReq fields are the exported W/H/Quality/Format.
-type imageSizeReq = imagex.SizeReq
-
-const maxThumbDim = imagex.MaxThumbDim
-
-var (
-	parseImageSize   = imagex.ParseSize
-	targetDims       = imagex.TargetDims
-	resolveImagePath = imagex.ResolvePath
-)
+// lives in the shared core/imagex module.
 
 // serveImageFile is imagex.ServeFile with this service's logger.
 func (s *Service) serveImageFile(w http.ResponseWriter, r *http.Request, storedPath string) {

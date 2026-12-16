@@ -300,9 +300,25 @@ func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
 SELECT l.id,l.name,l.type,l.created_at,l.updated_at,
        COALESCE(c.n,0)
 FROM libraries l
-LEFT JOIN (SELECT library_id, COUNT(*) AS n FROM items
-           WHERE type IN ('movie','series','video')
-           GROUP BY library_id) c ON c.library_id=l.id
+LEFT JOIN (SELECT library_id, SUM(n) AS n FROM (
+             SELECT library_id, COUNT(*) AS n FROM items
+              WHERE type IN ('movie','video') GROUP BY library_id
+             UNION ALL
+             SELECT d.library_id, COUNT(*) FROM (
+               SELECT DISTINCT library_id, tmdb_id FROM items
+                WHERE type='series' AND tmdb_id>0) d
+              WHERE EXISTS (SELECT 1 FROM items e
+                JOIN items g ON g.id=e.series_id
+                WHERE e.type='episode' AND g.type='series'
+                  AND g.library_id=d.library_id AND g.tmdb_id=d.tmdb_id)
+              GROUP BY d.library_id
+             UNION ALL
+             SELECT s.library_id, COUNT(*) FROM items s
+              WHERE s.type='series' AND s.tmdb_id=0
+                AND EXISTS (SELECT 1 FROM items e
+                  WHERE e.series_id=s.id AND e.type='episode')
+              GROUP BY s.library_id
+           ) x GROUP BY library_id) c ON c.library_id=l.id
 ORDER BY l.id`)
 	if err != nil {
 		return nil, err
@@ -413,40 +429,30 @@ func (s *Service) ListRoots(ctx context.Context, libraryID int64) ([]Root, error
 	return roots, rows.Err()
 }
 
-func (s *Service) DeleteRoot(ctx context.Context, rootID int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM library_roots WHERE id=$1`, rootID)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
-}
-
 // --- items ---------------------------------------------------------------
 
 // Unplayed count is episode_count - played_count (one aggregate
 // join per series row). The previous NOT EXISTS form seq-scanned
 // the tiny play_states table once per episode — ~30k seq scans in
 // two hours of poster-wall browsing (pg_stat_user_tables).
-const itemColsBase = `
+// Counts/flags are merge-group aware (see merge.go): episode
+// and unplayed counts run over the distinct union across
+// duplicate shells, favorite ORs across the group, and a
+// poster-less canonical shell borrows sibling art.
+var itemColsBase = `
 i.id,i.library_id,COALESCE(i.root_id,0),COALESCE(i.parent_id,0),
 COALESCE(i.series_id,0),i.type,i.name,i.sort_name,i.overview,i.year,
 i.tmdb_id,i.tmdb_hint,i.season_no,i.episode_no,i.path,i.source_path,
 i.is_strm,i.file_size,i.runtime_ticks,i.community_rating,i.genres,
-i.poster_path,i.backdrop_path,i.match_confidence,i.locked_fields,
+` + artFallback("poster_path") + `,
+` + artFallback("backdrop_path") + `,
+i.match_confidence,i.locked_fields,
 i.scrape_status,i.missing_rounds,i.added_at,i.updated_at,
-CASE WHEN i.type IN ('series','season','folder')
-  THEN (SELECT COUNT(*) FROM items c WHERE c.parent_id=i.id) ELSE 0 END,
-CASE WHEN i.type='series'
-  THEN (SELECT COUNT(*) FROM items e WHERE e.series_id=i.id AND e.type='episode')
-  ELSE 0 END,
-CASE WHEN i.type='series'
-  THEN (SELECT COUNT(*) FROM items e WHERE e.series_id=i.id AND e.type='episode')
-     - (SELECT COUNT(*) FROM items e
-        JOIN play_states p ON p.item_id=e.id
-         AND p.user_id=$USER AND p.played
-        WHERE e.series_id=i.id AND e.type='episode') ELSE 0 END,
+` + unionSeasonCount() + `,
+` + unionEpisodeCount() + `,
+` + unionUnplayedCount() + `,
 COALESCE(ps.position_ticks,0),COALESCE(ps.played,FALSE),
-COALESCE(ps.play_count,0),COALESCE(ps.favorite,FALSE),ps.last_played_at,
+COALESCE(ps.play_count,0),` + groupFavorite() + `,ps.last_played_at,
 COALESCE(sr.name,'')`
 
 // itemCols returns the select list; skipEpisodeCounts replaces the
@@ -456,12 +462,16 @@ func itemCols(skipEpisodeCounts bool) string {
 		return itemColsBase
 	}
 	cols := itemColsBase
-	start := strings.Index(cols, "CASE WHEN i.type='series'")
+	// Anchor on the union count expressions themselves: the
+	// old 'CASE WHEN i.type IN (...)' anchor no longer exists
+	// in itemColsBase (merge counts), so skipping silently
+	// did nothing.
+	start := strings.Index(cols, "CASE WHEN i.type='series' THEN")
 	end := strings.Index(cols, "COALESCE(ps.position_ticks,0)")
 	if start < 0 || end < 0 || end <= start {
 		return cols
 	}
-	return cols[:start] + "0,0,\n" + cols[end:]
+	return cols[:start] + "0,0,0,\n" + cols[end:]
 }
 
 const itemJoins = `
@@ -519,8 +529,9 @@ type ItemFilter struct {
 	// SkipTotal skips the COUNT(*) (Latest/cover/search callers
 	// discard total); returned total is then len(items).
 	SkipTotal bool
-	// SkipEpisodeCounts zeroes episode/unplayed counts (Emby DTO
-	// does not expose them; admin poster badge does).
+	// SkipEpisodeCounts zeroes episode/unplayed counts. Emby
+	// list/detail paths must NOT skip: players render the
+	// poster badge from UserData.UnplayedItemCount.
 	SkipEpisodeCounts bool
 }
 
@@ -544,6 +555,11 @@ func listOrder(sort string) string {
 		return "ps.last_played_at DESC NULLS LAST, i.added_at DESC, i.id DESC"
 	case "episode":
 		return "i.season_no ASC, i.episode_no ASC, i.id ASC"
+	case "latest_desc":
+		// Latest = newest activity: a series whose new episode
+		// just landed (scanner touches updated_at) outranks a
+		// series created later but untouched since.
+		return "GREATEST(i.added_at, i.updated_at) DESC, i.id DESC"
 	default: // added_desc
 		return "i.added_at DESC, i.id DESC"
 	}
@@ -569,7 +585,30 @@ func listOrder(sort string) string {
 func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageArgs []any, err error) {
 	// Empty series shells (dual-root duplicates whose episodes
 	// hang under the sibling series) never surface in lists.
-	where := []string{"(i.type <> 'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode'))"}
+	where := []string{"i.missing_rounds=0",
+		"(i.type <> 'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0))"}
+	// Merge presentation (merge.go): only pay for the dedupe
+	// predicate of row types this query can return.
+	mayType := func(t string) bool {
+		if len(f.Types) == 0 {
+			return true
+		}
+		for _, x := range f.Types {
+			if x == t {
+				return true
+			}
+		}
+		return false
+	}
+	if mayType(ItemSeries) {
+		where = append(where, canonicalSeriesPred("i"))
+	}
+	if mayType(ItemSeason) {
+		where = append(where, seasonDedupePred("i"))
+	}
+	if mayType(ItemEpisode) {
+		where = append(where, episodeDedupePred("i", "$1"))
+	}
 	args := []any{f.UserID} // $1 is the play-state user
 	add := func(cond string, v any) {
 		args = append(args, v)
@@ -582,11 +621,39 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		if *f.ParentID == 0 {
 			where = append(where, "i.parent_id IS NULL")
 		} else {
-			add("i.parent_id=$%d", *f.ParentID)
+			// Children of any shell are the merged union:
+			// seasons of a series shell come from the whole
+			// group, episodes of a season from every shell's
+			// same season number (dedupe predicates above
+			// collapse the copies). IN form keeps the planner
+			// on the parent/series indexes (the OR form
+			// seq-scanned items).
+			args = append(args, *f.ParentID)
+			n := len(args)
+			where = append(where, fmt.Sprintf(`(i.parent_id IN (
+					SELECT g.id FROM items g JOIN items p ON p.id=$%d
+					WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
+					AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+					UNION SELECT $%d)
+				OR (i.type='episode'
+					AND i.season_no = (SELECT season_no FROM items WHERE id=$%d AND type='season')
+					AND i.series_id IN (
+						SELECT g.id FROM items g
+						JOIN items p ON p.id=$%d
+						JOIN items ps ON ps.id=p.parent_id
+						WHERE p.type='season' AND ps.tmdb_id>0 AND g.type='series'
+						AND g.library_id=ps.library_id AND g.tmdb_id=ps.tmdb_id)))`, n, n, n, n))
 		}
 	}
 	if f.SeriesID > 0 {
-		add("i.series_id=$%d", f.SeriesID)
+		// Episodes of any shell = union across the group.
+		args = append(args, f.SeriesID)
+		n := len(args)
+		where = append(where, fmt.Sprintf(`i.series_id IN (
+			SELECT g.id FROM items g JOIN items p ON p.id=$%d
+			WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
+			AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+			UNION SELECT $%d)`, n, n))
 	}
 	if f.SeasonSet {
 		add("i.season_no=$%d", f.SeasonNo)
@@ -620,21 +687,26 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
 				" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
 	}
+	// Series-shell state filters are group-aware: a favorite /
+	// played mark on any shell applies to the canonical one.
+	groupState := func(col string) string {
+		return "(EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
+			" AND psf.user_id=$1 AND psf." + col + ")" +
+			" OR (i.type='series' AND i.tmdb_id>0 AND EXISTS (" +
+			"SELECT 1 FROM items g JOIN play_states psf ON psf.item_id=g.id" +
+			" AND psf.user_id=$1 AND psf." + col +
+			" WHERE g.type='series' AND g.library_id=i.library_id" +
+			" AND g.tmdb_id=i.tmdb_id)))"
+	}
 	if f.Played != nil {
 		if *f.Played {
-			where = append(where,
-				"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
-					" AND psf.user_id=$1 AND psf.played)")
+			where = append(where, groupState("played"))
 		} else {
-			where = append(where,
-				"NOT EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
-					" AND psf.user_id=$1 AND psf.played)")
+			where = append(where, "NOT "+groupState("played"))
 		}
 	}
 	if f.Favorite {
-		where = append(where,
-			"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
-				" AND psf.user_id=$1 AND psf.favorite)")
+		where = append(where, groupState("favorite"))
 	}
 	whereSQL := strings.Join(where, " AND ")
 	order := listOrder(f.Sort)
@@ -680,7 +752,7 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			" LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1"+
 			" LEFT JOIN items sr ON sr.id=i.series_id"+
 			" ORDER BY %s",
-		strings.Replace(itemCols(f.SkipEpisodeCounts), "$USER", "$1", 1),
+		strings.ReplaceAll(itemCols(f.SkipEpisodeCounts), "$USER", "$1"),
 		innerJoin, pageWhere, order, len(args)-1, len(args), order)
 	return countSQL, pageSQL, countArgs, args, nil
 }
@@ -718,10 +790,14 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 		}
 		items = append(items, *it)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	if f.SkipTotal {
 		total = len(items)
 	}
-	return items, total, rows.Err()
+	s.canonicalizePresentation(ctx, items)
+	return items, total, nil
 }
 
 // GetItemsByIDs fetches many items in one query, preserving input
@@ -735,7 +811,7 @@ func (s *Service) GetItemsByIDs(ctx context.Context, ids []int64, userID int64) 
 	}
 	joins := strings.Replace(itemJoins, "$USER", "$2", 1)
 	rows, err := s.pool.Query(ctx,
-		"SELECT "+strings.Replace(itemCols(true), "$USER", "$2", 1)+" "+joins+
+		"SELECT "+strings.ReplaceAll(itemCols(false), "$USER", "$2")+" "+joins+
 			" WHERE i.id = ANY($1)", ids, userID)
 	if err != nil {
 		return nil, err
@@ -758,6 +834,7 @@ func (s *Service) GetItemsByIDs(ctx context.Context, ids []int64, userID int64) 
 			out = append(out, it)
 		}
 	}
+	s.canonicalizePresentation(ctx, out)
 	return out, nil
 }
 
@@ -782,7 +859,7 @@ func cjkChars(search string) ([]string, bool) {
 func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) {
 	joins := strings.Replace(itemJoins, "$USER", "$2", 1)
 	rows, err := s.pool.Query(ctx,
-		"SELECT "+strings.Replace(itemCols(false), "$USER", "$2", 1)+" "+joins+" WHERE i.id=$1", id, userID)
+		"SELECT "+strings.ReplaceAll(itemCols(false), "$USER", "$2")+" "+joins+" WHERE i.id=$1", id, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -798,13 +875,15 @@ func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) 
 
 // Stats returns item counts by type.
 func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
+	out := map[string]int{}
 	rows, err := s.pool.Query(ctx,
-		`SELECT type, COUNT(*) FROM items GROUP BY type`)
+		`SELECT type, COUNT(*) FROM items
+		 WHERE type NOT IN ('series','season','episode')
+		   AND missing_rounds=0 GROUP BY type`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]int{}
 	for rows.Next() {
 		var t string
 		var n int
@@ -813,7 +892,44 @@ func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
 		}
 		out[t] = n
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Series/season/episode totals over the merged presentation
+	// (merge.go): canonical shells only, distinct union counts.
+	// Distinct-key counting instead of the dedupe predicates —
+	// those rank every candidate pair and cost seconds here.
+	var n int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM items i WHERE i.type='series' AND i.missing_rounds=0
+		 AND EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0)
+		 AND `+canonicalSeriesPred("i")).Scan(&n); err == nil {
+		out[ItemSeries] = n
+	}
+	if err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM (
+	SELECT DISTINCT s.library_id, s.tmdb_id, sn.season_no
+	FROM items sn JOIN items s ON s.id=sn.parent_id
+	WHERE sn.type='season' AND sn.missing_rounds=0 AND s.type='series' AND s.tmdb_id>0
+	UNION ALL
+	SELECT DISTINCT 0, sn.parent_id, sn.season_no
+	FROM items sn LEFT JOIN items s ON s.id=sn.parent_id
+	WHERE sn.type='season' AND sn.missing_rounds=0 AND COALESCE(s.tmdb_id,0)=0) d`).Scan(&n); err == nil {
+		out[ItemSeason] = n
+	}
+	if err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM (
+	SELECT DISTINCT
+		CASE WHEN COALESCE(s.tmdb_id,0)>0 THEN s.library_id ELSE 0 END,
+		CASE WHEN COALESCE(s.tmdb_id,0)>0 THEN s.tmdb_id
+			ELSE COALESCE(e.series_id,-e.id) END,
+		e.season_no, e.episode_no,
+		CASE WHEN e.episode_no>0 THEN 0 ELSE e.id END
+	FROM items e LEFT JOIN items s ON s.id=e.series_id
+	WHERE e.type='episode' AND e.missing_rounds=0) d`).Scan(&n); err == nil {
+		out[ItemEpisode] = n
+	}
+	return out, nil
 }
 
 // ServerID is the stable Emby server identity, persisted in settings.

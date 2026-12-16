@@ -371,7 +371,7 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		Detail: res.Error,
 	}
 	switch res.Status {
-	case StatusSuccess, StatusSkippedConflict:
+	case StatusSuccess:
 		next.Processed = true
 		next.FailCount = 0
 		next.LastFailedAt = time.Time{}
@@ -380,9 +380,25 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 			return pollNotCandidate, err
 		}
 		m.record(ctx, ev)
-		if res.Status == StatusSuccess {
-			return pollArchived, nil
+		return pollArchived, nil
+	case StatusSkippedConflict:
+		// Different-size conflict is not terminal: the target
+		// may be replaced/cleaned by the operator, so retry
+		// on the failure throttle until the cap, then stop
+		// with a warning. (Same-size already completed as
+		// success upstream.)
+		next.FailCount++
+		next.LastFailedAt = m.now()
+		next.LastError = res.Error
+		if next.FailCount >= m.retryMax() {
+			next.Processed = true
+			m.log().Warn("archive poll: conflict retry cap reached, stopping until file changes",
+				"path", o.Path, "attempts", next.FailCount, "err", res.Error)
 		}
+		if err := m.States.PutState(ctx, next); err != nil {
+			return pollNotCandidate, err
+		}
+		m.record(ctx, ev)
 		return pollSkipped, nil
 	case StatusDryRun, StatusThrottled:
 		// Rehearsal / cloud-side throttle: not processed, but do not
@@ -594,8 +610,12 @@ func (m *QBMonitor) qbTorrent(ctx context.Context, t Torrent) (qbOutcome, error)
 			res = Result{Status: StatusFailed, SourcePath: f, Error: aerr.Error()}
 		}
 		switch res.Status {
-		case StatusSuccess, StatusSkippedConflict:
+		case StatusSuccess:
 			done++
+		case StatusSkippedConflict:
+			// Conflict is not done: counting it archived
+			// buried different-size collisions forever.
+			failed++
 		case StatusDryRun:
 			dry++
 		case StatusThrottled:
@@ -611,10 +631,19 @@ func (m *QBMonitor) qbTorrent(ctx context.Context, t Torrent) (qbOutcome, error)
 	}
 	detail := truncateRunes(strings.Join(details, "；"), 1000)
 
-	// Cloud-side throttle in play: keep the previous state (and its
-	// throttle window) untouched unless everything actually landed.
+	// Cloud-side throttle in play: record the throttled state
+	// (status partial/failed with the throttle detail) so the
+	// window survives restarts and is visible, instead of
+	// silently keeping whatever stale state was there.
 	// Successes re-verify idempotently next round (AlreadyInCloud).
 	if throttled > 0 && done < len(files) {
+		status := "failed"
+		if done > 0 {
+			status = "partial"
+		}
+		if err := record(status, "throttled: "+detail, prev.Attempts); err != nil {
+			return qbSkipped, err
+		}
 		return qbThrottled, nil
 	}
 

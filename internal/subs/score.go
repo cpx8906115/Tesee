@@ -45,7 +45,25 @@ var DefaultSourceWeights = map[string]float64{
 // Score scores one candidate for a subscription. missing is the
 // subscription's current missing-episode list (nil when unknown).
 func (e *Engine) Score(sub Subscription, in CandidateInput, missing []int) (float64, bool, string) {
-	return ScoreCandidate(sub, in, missing, e.sourceWeights())
+	return e.scoreWithWeights(sub, in, missing, defaultScoreWeights)
+}
+
+// scoreWithWeights adds the settings-driven quality delta
+// (score_weights.go) on top of the base score; vetoed candidates
+// stay 0 regardless of weights.
+func (e *Engine) scoreWithWeights(sub Subscription, in CandidateInput, missing []int, w scoreWeights) (float64, bool, string) {
+	score, vetoed, reason := ScoreCandidate(sub, in, missing, e.sourceWeights())
+	if vetoed {
+		return score, vetoed, reason
+	}
+	score += w.qualityDelta(in)
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	return score, false, ""
 }
 
 func (e *Engine) sourceWeights() map[string]float64 {
@@ -118,7 +136,10 @@ func coverageScore(sub Subscription, in CandidateInput, missing []int) float64 {
 		return 20
 	}
 	if in.EpisodeFrom <= 0 {
-		return 8 // unknown range: assume it may help, don't reward fully
+		// Unknown range: may help, but whole-series packs
+		// hiding behind range0 must not outrank a targeted
+		// tail pack (duplicate-unlock guard).
+		return 4
 	}
 	to := in.EpisodeTo
 	if to < in.EpisodeFrom {
@@ -138,7 +159,13 @@ func coverageScore(sub Subscription, in CandidateInput, missing []int) float64 {
 			covered++
 		}
 	}
-	return 20 * float64(covered) / float64(len(missing))
+	score := 20 * float64(covered) / float64(len(missing))
+	// New-episode share: a 288-pack adding 5 missing episodes
+	// is mostly duplicate unlock; scale down hard.
+	if span := to - in.EpisodeFrom + 1; span > 20 && covered*10 < span {
+		score *= 0.25
+	}
+	return score
 }
 
 // vetoReason returns "" when the candidate survives, else the hard
@@ -151,11 +178,18 @@ func vetoReason(sub Subscription, in CandidateInput) string {
 
 	markers := seasonMarkers(in.Title)
 	if sub.MediaType == MediaTV {
-		// 3a. Season marker in title must include the subscribed
+		// 3a. Explicit 第N季/Season N markers must include the
+		// subscribed season. Checked separately from S0N markers:
+		// a pack titled 「第二季 … S01.Complete」 (season 2
+		// mislabeled S01 in the release name) otherwise passes
+		// for an S01 subscription via the S01 marker and the
+		// wrong season gets unlocked (D5小队， 2026-12-16).
+		if explicit := explicitSeasonMarkers(in.Title); len(explicit) > 0 &&
+			sub.Season > 0 && !containsInt(explicit, sub.Season) {
+			return fmt.Sprintf("续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", explicit, sub.Season)
+		}
+		// Season marker in title must include the subscribed
 		// season (a multi-season pack S01-S02 passes for S02).
-		// Checked before the season field: fillFromTitle derives
-		// the field from a single marker, and the marker is the
-		// more specific reason.
 		if len(markers) > 0 && sub.Season > 0 && !containsInt(markers, sub.Season) {
 			return fmt.Sprintf("续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", markers, sub.Season)
 		}
@@ -210,6 +244,26 @@ var (
 	reSeasonS  = episodemark.SeasonS
 	rePartCN   = episodemark.PartCN
 )
+
+// explicitSeasonMarkers extracts 第N季 / Season N markers only
+// (not S0N release tags, which packs routinely mislabel).
+func explicitSeasonMarkers(title string) []int {
+	var out []int
+	seen := map[int]bool{}
+	add := func(n int) {
+		if n > 0 && n <= 99 && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	for _, m := range reSeasonCN.FindAllStringSubmatch(title, -1) {
+		add(parseNumber(m[1]))
+	}
+	for _, m := range reSeasonEN.FindAllStringSubmatch(title, -1) {
+		add(atoi(m[1]))
+	}
+	return out
+}
 
 // seasonMarkers extracts every season number a title claims.
 func seasonMarkers(title string) []int {

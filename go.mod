@@ -1,6 +1,6 @@
 module github.com/cpx8906115/Tesee
 
-go 1.23.4
+go 1.27.5
 
 require (
 	github.com/jackc/pgx/v5 v5.7.2

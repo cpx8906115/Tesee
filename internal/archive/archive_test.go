@@ -186,10 +186,17 @@ func TestEngineDryRunZeroWriteAndLocalArchive(t *testing.T) {
 	if err != nil || string(data) != res.TargetPath {
 		t.Errorf("strm=%q err=%v", data, err)
 	}
-	// Conflict: re-archive onto existing target never overwrites.
+	// Same name+size already archived: idempotent success
+	// (STRM ensured), target untouched.
 	src2 := filepath.Join(root, "watch2", "ep.mkv")
 	os.MkdirAll(filepath.Dir(src2), 0o755)
-	os.WriteFile(src2, []byte("other"), 0o644)
+	os.WriteFile(src2, []byte("other"), 0o644) // same size as "video"
+	res = Engine{Enabled: true}.ArchiveLocal(ctx, task, src2, tvRec())
+	if res.Status != StatusSuccess || !res.AlreadyInCloud {
+		t.Fatalf("same-size res=%+v", res)
+	}
+	// Different size: conflict, never overwrites.
+	os.WriteFile(src2, []byte("other-longer"), 0o644)
 	res = Engine{Enabled: true}.ArchiveLocal(ctx, task, src2, tvRec())
 	if res.Status != StatusSkippedConflict {
 		t.Fatalf("conflict res=%+v", res)

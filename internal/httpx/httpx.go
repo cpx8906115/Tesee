@@ -13,4 +13,7 @@ var (
 	DecodeJSON         = core.DecodeJSON
 	DecodeJSONOptional = core.DecodeJSONOptional
 	WriteJSON          = core.WriteJSON
+	Gzip               = core.Gzip
+	Recover            = core.Recover
+	SecurityHeaders    = core.SecurityHeaders
 )

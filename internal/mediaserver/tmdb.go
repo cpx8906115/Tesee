@@ -3,11 +3,15 @@ package mediaserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/cpx8906115/Tesee/core/tmdb"
+	"github.com/cpx8906115/Tesee/internal/logx"
 )
 
 // The TMDB client (search/details/candidates/confidence) lives in
@@ -64,6 +68,7 @@ func (s *Service) scrapeMany(ctx context.Context, ids []int64) int {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(id int64) {
+			defer logx.Recover(s.log, "tmdb-scrape")
 			defer wg.Done()
 			defer func() { <-sem }()
 			if err := s.scrapeWith(ctx, client, id); err != nil {
@@ -77,7 +82,35 @@ func (s *Service) scrapeMany(ctx context.Context, ids []int64) int {
 	return int(done.Load())
 }
 
-// ScrapeItem scrapes one item (episode → its series). Exported for
+// scrapeBacklog retries up to limit existing unscraped
+// movie/series rows of one root (tmdb_id=0, status empty/error;
+// needs_review rows wait for a human and are not retried).
+// Called from scanRoot so a failed first scrape is not forever.
+func (s *Service) scrapeBacklog(ctx context.Context, rootID int64, limit int) int {
+	rows, err := s.pool.Query(ctx, `
+SELECT id FROM items
+WHERE root_id=$1 AND type IN ('movie','series') AND tmdb_id=0
+  AND missing_rounds=0 AND scrape_status IN ('','error')
+ORDER BY id LIMIT $2`, rootID, limit)
+	if err != nil {
+		s.log.Warn("scrape backlog query failed", "err", err)
+		return 0
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(ids) == 0 {
+		return 0
+	}
+	return s.scrapeMany(ctx, ids)
+}
+
+// ScrapeItem scrapes one item (episode/season → its series). Exported for
 // the admin API / lazy loading.
 func (s *Service) ScrapeItem(ctx context.Context, id int64) error {
 	client := s.tmdbFromSettings(ctx)
@@ -86,6 +119,10 @@ func (s *Service) ScrapeItem(ctx context.Context, id int64) error {
 	}
 	return s.scrapeWith(ctx, client, id)
 }
+
+// errNeedsReview: search found no confident candidate; status
+// already persisted, nothing to apply, not a failure.
+var errNeedsReview = errors.New("tmdb match needs review")
 
 // scrapeWith applies TMDB metadata with Tesee's rules:
 //   - a {tmdb-…} hint wins outright (confidence 1.0);
@@ -98,10 +135,18 @@ func (s *Service) scrapeWith(ctx context.Context, client *TMDBClient, id int64) 
 	if err != nil {
 		return err
 	}
-	if it.Type == ItemEpisode && it.SeriesID > 0 {
+	if (it.Type == ItemEpisode || it.Type == ItemSeason) && it.SeriesID > 0 && it.SeriesID != it.ID {
 		it, err = s.GetItem(ctx, it.SeriesID, 0)
 		if err != nil {
 			return err
+		}
+		// Dual-root shells can point series_id at another season
+		// row; follow one more hop to the real series.
+		if it.Type == ItemSeason && it.SeriesID > 0 && it.SeriesID != it.ID {
+			it, err = s.GetItem(ctx, it.SeriesID, 0)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if it.Type != ItemMovie && it.Type != ItemSeries {
@@ -113,8 +158,54 @@ func (s *Service) scrapeWith(ctx context.Context, client *TMDBClient, id int64) 
 	}
 	hasGood := it.TmdbID > 0 && (it.Overview != "" || it.PosterPath != "")
 
+	// Legacy rows may carry the hint only in the directory name
+	// ("紫川[tmdb-153869]") or on their episodes (imported
+	// metadata) while the series row itself has tmdb_id=0.
+	if it.TmdbHint == 0 && it.TmdbID == 0 {
+		if h := ParseName(filepath.Base(it.Path)).TmdbID; h > 0 {
+			it.TmdbHint = h
+		} else if it.Type == ItemSeries {
+			var childTmdb int64
+			_ = s.pool.QueryRow(ctx, `
+SELECT tmdb_id FROM items WHERE series_id=$1 AND type='episode' AND tmdb_id>0
+GROUP BY tmdb_id ORDER BY count(*) DESC LIMIT 1`, it.ID).Scan(&childTmdb)
+			it.TmdbHint = childTmdb
+		}
+	}
 	var meta *TMDBMeta
 	conf := 0.0
+	search := func() error {
+		// Legacy season-pack series are named "Person of Interest
+		// S05"; searching that verbatim scores below the apply
+		// threshold, so search/confidence use the parsed title.
+		searchName := it.Name
+		if parsed := ParseName(it.Name); parsed.Title != "" {
+			searchName = parsed.Title
+		}
+		// "凡人修仙传（真人" — parenthetical qualifiers break
+		// TMDB search/confidence; the bare title matches.
+		if i := strings.IndexAny(searchName, "（("); i > 0 {
+			searchName = strings.TrimSpace(searchName[:i])
+		}
+		var results []tmdbSearchResult
+		results, err = client.Search(ctx, mediaType, searchName, it.Year)
+		if err == nil {
+			best := -1
+			for i, r := range results {
+				if c := confidence(searchName, it.Year, r); c > conf {
+					conf, best = c, i
+				}
+			}
+			if best < 0 || conf < 0.5 {
+				s.execLog(ctx, `
+UPDATE items SET scrape_status='needs_review',match_confidence=$2,
+  scraped_at=now(),updated_at=now() WHERE id=$1`, it.ID, conf)
+				return errNeedsReview
+			}
+			meta, err = client.Details(ctx, mediaType, results[best].ID)
+		}
+		return err
+	}
 	switch {
 	case it.TmdbHint > 0:
 		meta, err = client.Details(ctx, mediaType, it.TmdbHint)
@@ -126,23 +217,20 @@ func (s *Service) scrapeWith(ctx context.Context, client *TMDBClient, id int64) 
 			conf = *it.MatchConfidence
 		}
 	default:
-		var results []tmdbSearchResult
-		results, err = client.Search(ctx, mediaType, it.Name, it.Year)
-		if err == nil {
-			best := -1
-			for i, r := range results {
-				if c := confidence(it.Name, it.Year, r); c > conf {
-					conf, best = c, i
-				}
-			}
-			if best < 0 || conf < 0.5 {
-				s.execLog(ctx, `
-UPDATE items SET scrape_status='needs_review',match_confidence=$2,
-  scraped_at=now(),updated_at=now() WHERE id=$1`, it.ID, conf)
-				return nil
-			}
-			meta, err = client.Details(ctx, mediaType, results[best].ID)
-		}
+		err = search()
+	}
+	if errors.Is(err, tmdb.ErrNotFound) && !hasGood &&
+		(it.TmdbHint > 0 || it.TmdbID > 0) {
+		// Dead hint/id (TMDB entry deleted/merged): retrying
+		// the same id forever never scrapes. Fall back to a
+		// title search when no good metadata would be lost.
+		s.log.Warn("tmdb id not found; falling back to title search",
+			"item", it.ID, "hint", it.TmdbHint, "tmdb_id", it.TmdbID)
+		conf = 0
+		err = search()
+	}
+	if errors.Is(err, errNeedsReview) {
+		return nil // status already recorded by search()
 	}
 	if err != nil {
 		// Failure must not clobber good metadata (batch-1 Tesee rule).
@@ -207,12 +295,68 @@ WHERE id=$1`, it.ID, name, overview, year, m.TmdbID, rating,
 	if err != nil {
 		return err
 	}
-	// Episodes/seasons inherit the series poster for clients that
-	// ask for episode Primary images.
-	if it.Type == ItemSeries && poster != "" {
-		s.execLog(ctx, `
+	// Seasons get their own TMDB season poster/name (falling back
+	// to the series poster); episodes inherit the series poster
+	// for clients that ask for episode Primary images. Only
+	// empty/generic fields are filled — custom art/names stay.
+	if it.Type == ItemSeries {
+		seasonArt := map[int]tmdb.SeasonMeta{}
+		for _, sn := range m.Seasons {
+			seasonArt[sn.SeasonNumber] = sn
+		}
+		rows, qerr := s.pool.Query(ctx, `
+SELECT id,season_no,name,poster_path FROM items
+WHERE series_id=$1 AND type='season'`, it.ID)
+		if qerr == nil {
+			type seasonRow struct {
+				id     int64
+				no     int
+				name   string
+				poster string
+			}
+			var seasons []seasonRow
+			for rows.Next() {
+				var r seasonRow
+				if rows.Scan(&r.id, &r.no, &r.name, &r.poster) == nil {
+					seasons = append(seasons, r)
+				}
+			}
+			rows.Close()
+			for _, r := range seasons {
+				sn := seasonArt[r.no]
+				sp := sn.PosterPath
+				if sp == "" {
+					sp = poster
+				}
+				name := r.name
+				if name == "" || name == fmt.Sprintf("Season %d", r.no) {
+					// TMDB zh season names are often still
+					// "Season N"; prefer the Chinese form.
+					if sn.Name != "" && sn.Name != fmt.Sprintf("Season %d", r.no) {
+						name = sn.Name
+					} else if r.no > 0 {
+						name = fmt.Sprintf("第 %d 季", r.no)
+					} else if r.no == 0 && sn.Name == "" {
+						name = "特别篇"
+					} else if sn.Name != "" {
+						name = sn.Name
+					}
+				}
+				s.execLog(ctx, `
+UPDATE items SET name=$2,sort_name=$2,
+  poster_path=CASE WHEN poster_path='' THEN $3 ELSE poster_path END,
+  backdrop_path=CASE WHEN backdrop_path='' THEN $4 ELSE backdrop_path END,
+  overview=CASE WHEN overview='' THEN $5 ELSE overview END,
+  tmdb_id=CASE WHEN tmdb_id=0 THEN $6 ELSE tmdb_id END,
+  updated_at=now()
+WHERE id=$1`, r.id, name, sp, backdrop, sn.Overview, m.TmdbID)
+			}
+		}
+		if poster != "" {
+			s.execLog(ctx, `
 UPDATE items SET poster_path=$2,backdrop_path=$3,updated_at=now()
-WHERE series_id=$1 AND poster_path=''`, it.ID, poster, backdrop)
+WHERE series_id=$1 AND type='episode' AND poster_path=''`, it.ID, poster, backdrop)
+		}
 	}
 	return nil
 }

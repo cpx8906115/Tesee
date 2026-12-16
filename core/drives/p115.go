@@ -659,11 +659,10 @@ func ttlFromURL(rawURL string, now time.Time) time.Duration {
 	if err != nil {
 		return 0
 	}
-	ttl := time.Duration(ts-300-float64(now.Unix())) * time.Second
-	if ttl <= 0 {
-		return 0
-	}
-	return ttl
+	// Expiry known but inside the safety margin: negative
+	// do-not-cache sentinel (0 would mean unknown and the
+	// playback cache would keep the dying link for 20 minutes).
+	return time.Duration(ts-300-float64(now.Unix())) * time.Second
 }
 
 func isAllDigits(s string) bool {

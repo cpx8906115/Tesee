@@ -33,12 +33,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
-	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -190,6 +190,9 @@ func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClie
 
 	clients := &UnlockClients{configured: map[string]bool{}}
 	clients.HDHaven = unlock.NewHDHaven(appKey, accessToken)
+	if base := settingStr(ctx, settings, "hdhaven_api_base"); base != "" {
+		clients.HDHaven.BaseURL = base
+	}
 	clients.configured[unlock.SourceHDHaven] = appKey != "" && accessToken != ""
 
 	headers := http.Header{}
@@ -304,6 +307,8 @@ type cloudWiring struct {
 	// shareTransfer executes radar direct-link candidates
 	// (Options.ShareTransfer); nil = record-only.
 	shareTransfer ShareTransferFunc
+	// magnetAdd executes unlocked magnet links (Options.MagnetAdd).
+	magnetAdd func(ctx context.Context, magnet string) error
 }
 
 func newCloudWiring(pool *pgxpool.Pool, settings *store.Settings) *cloudWiring {
@@ -543,11 +548,45 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 	w.mu.Lock()
 	w.thisRun++
 	w.mu.Unlock()
-	// The unlocked link is persisted in unlock_ledger (detail.link);
-	// transfer/archive execution is the cloudsvc write path wired
-	// at cutover, deliberately not duplicated here.
 	w.log.Info("subs candidate unlocked", "source", cand.Source, "sub", sub.ID,
 		"pan", res.PanType, "points_cost", res.PointsCost, "status", res.Status)
+	// Execute the unlocked link, or the subscription never
+	// actually fills the gap: share links go through the same
+	// transfer chain as radar/manual links, magnets go to qB
+	// (category tesee -> qb-archive -> cloud STRM). A failure
+	// here leaves the candidate pending; the next check reuses
+	// the ledger link (no double spend) and retries execution.
+	if res.Link == "" {
+		return nil
+	}
+	switch pan := unlock.NormalizePan(res.PanType, res.Link); pan {
+	case "115", "guangya", "123":
+		if w.shareTransfer == nil {
+			w.log.Warn("subs unlocked share link not transferred: chain not wired",
+				"sub", sub.ID, "pan", pan)
+			return ErrCandidateDeferred
+		}
+		if err := w.shareTransfer(ctx, cand.Title, res.Link, pan, ""); err != nil {
+			if errors.Is(err, ErrCandidateDeferred) {
+				return err
+			}
+			return fmt.Errorf("transfer unlocked link: %w", err)
+		}
+		w.log.Info("subs unlocked link transferred", "sub", sub.ID, "pan", pan)
+	case "magnet":
+		if w.magnetAdd == nil {
+			w.log.Warn("subs unlocked magnet not added: qB not wired", "sub", sub.ID)
+			return ErrCandidateDeferred
+		}
+		if err := w.magnetAdd(ctx, res.Link); err != nil {
+			return fmt.Errorf("add unlocked magnet to qB: %w", err)
+		}
+		w.log.Info("subs unlocked magnet added to qB", "sub", sub.ID)
+	default:
+		w.log.Warn("subs unlocked link has unsupported pan type",
+			"sub", sub.ID, "pan", res.PanType)
+		return ErrCandidateDeferred
+	}
 	return nil
 }
 

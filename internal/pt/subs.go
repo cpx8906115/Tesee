@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/episodemark"
+	"github.com/cpx8906115/Tesee/internal/boolx"
 	"sort"
 	"strconv"
 	"strings"
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/core/episodemark"
 	"time"
 )
 
@@ -435,6 +435,26 @@ func (s *Service) RunDueSubs(ctx context.Context, opts CheckSubOptions) ([]Check
 	if err != nil {
 		return nil, err
 	}
+	return s.runSubs(ctx, subs, opts), nil
+}
+
+// RunAllSubs checks every following subscription now, ignoring
+// next_check_at (manual 立即轮询全部 from the PT page).
+func (s *Service) RunAllSubs(ctx context.Context, opts CheckSubOptions) ([]CheckSubResult, error) {
+	all, err := s.ListSubs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	subs := []PTSub{}
+	for _, sub := range all {
+		if sub.Status == "" || sub.Status == "following" {
+			subs = append(subs, sub)
+		}
+	}
+	return s.runSubs(ctx, subs, opts), nil
+}
+
+func (s *Service) runSubs(ctx context.Context, subs []PTSub, opts CheckSubOptions) []CheckSubResult {
 	out := []CheckSubResult{}
 	for _, sub := range subs {
 		res, err := s.CheckSub(ctx, sub, opts)
@@ -443,7 +463,7 @@ func (s *Service) RunDueSubs(ctx context.Context, opts CheckSubOptions) ([]Check
 		}
 		out = append(out, res)
 	}
-	return out, nil
+	return out
 }
 
 // ledgerClaim takes the per-torrent advisory lock and reports

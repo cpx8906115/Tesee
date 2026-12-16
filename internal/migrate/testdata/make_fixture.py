@@ -330,7 +330,9 @@ def main():
                   [("re0", "2026-12-01", TS, 0, "失败"),
                    ("re0", "2026-12-01", TS, 1, "已签到")])
 
-    future = time.time() + 86400
+    # Far future: the committed fixture must not become a time bomb
+    # when test-pg runs without regenerating it first.
+    future = time.time() + 10 * 365 * 86400
     past = time.time() - 86400
     c.executemany("INSERT INTO url_cache VALUES(?,?,?,?,?,?,?)",
                   [("k1", "115", "/a", "https://example.invalid/direct", "UA", TS, future),

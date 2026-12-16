@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"net/http"
 	"strconv"
-	"github.com/cpx8906115/Tesee/internal/httpx"
 	"time"
 )
 
@@ -68,18 +70,6 @@ func (s *Service) registerLibraryAdmin(reg routeReg) {
 		}
 		httpx.WriteJSON(w, 201, lib)
 	})
-	reg("GET /api/libraries/{id}", func(w http.ResponseWriter, r *http.Request) {
-		lib, err := s.GetLibrary(r.Context(), pathID(r, "id"))
-		if errors.Is(err, ErrNotFound) {
-			httpx.WriteJSON(w, 404, map[string]string{"error": "library not found"})
-			return
-		}
-		if err != nil {
-			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-			return
-		}
-		httpx.WriteJSON(w, 200, lib)
-	})
 	reg("DELETE /api/libraries/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.DeleteLibrary(r.Context(), pathID(r, "id")); err != nil {
 			httpx.WriteJSON(w, 404, map[string]string{"error": "library not found"})
@@ -101,13 +91,6 @@ func (s *Service) registerLibraryAdmin(reg routeReg) {
 		}
 		httpx.WriteJSON(w, 201, root)
 	})
-	reg("DELETE /api/libraries/{id}/roots/{rootId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := s.DeleteRoot(r.Context(), pathID(r, "rootId")); err != nil {
-			httpx.WriteJSON(w, 404, map[string]string{"error": "root not found"})
-			return
-		}
-		httpx.WriteJSON(w, 200, map[string]bool{"ok": true})
-	})
 	reg("POST /api/libraries/{id}/scan", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Scrape *bool `json:"scrape"`
@@ -121,6 +104,7 @@ func (s *Service) registerLibraryAdmin(reg routeReg) {
 		libID := pathID(r, "id")
 		if body.Async {
 			go func() {
+				defer logx.Recover(s.log, "async-scan")
 				ctx, cancel := contextWithTimeout(6 * time.Hour)
 				defer cancel()
 				if _, err := s.ScanLibrary(ctx, libID, ScanOptions{Scrape: scrape}); err != nil {
@@ -155,6 +139,9 @@ func (s *Service) registerItemAdmin(reg routeReg) {
 	// Poster wall / item browsing.
 	reg("GET /api/media/items", func(w http.ResponseWriter, r *http.Request) {
 		f := ItemFilter{
+			// UserID drives unplayed counts: without it the
+			// web badge's 未看 mode silently showed totals.
+			UserID:    userID(r),
 			LibraryID: int64(qint(r, 0, "library_id")),
 			Search:    qget(r, "search", "q"),
 			Sort:      qget(r, "sort"),
@@ -203,7 +190,7 @@ func (s *Service) registerItemAdmin(reg routeReg) {
 		})
 	})
 	reg("GET /api/media/items/{id}", func(w http.ResponseWriter, r *http.Request) {
-		it, err := s.GetItem(r.Context(), pathID(r, "id"), 0)
+		it, err := s.GetItem(r.Context(), pathID(r, "id"), userID(r))
 		if err != nil {
 			httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
 			return
@@ -214,7 +201,9 @@ func (s *Service) registerItemAdmin(reg routeReg) {
 		httpx.WriteJSON(w, 200, it)
 	})
 	reg("GET /api/media/items/{id}/poster", func(w http.ResponseWriter, r *http.Request) {
-		it, err := s.GetItem(r.Context(), pathID(r, "id"), 0)
+		// Light row only (Teseo parity): GetItem ran the
+		// episode-count subqueries per poster-wall card.
+		it, err := s.imageItem(r.Context(), pathID(r, "id"))
 		if err != nil {
 			http.Error(w, "no image", http.StatusNotFound)
 			return
@@ -261,4 +250,11 @@ type itemListResponse struct {
 	Limit      int    `json:"limit"`
 	Offset     int    `json:"offset"`
 	NextCursor string `json:"next_cursor"`
+}
+
+func userID(r *http.Request) int64 {
+	if u := auth.UserFromContext(r.Context()); u != nil {
+		return u.ID
+	}
+	return 0
 }

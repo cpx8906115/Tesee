@@ -186,7 +186,12 @@ GROUP BY l.id ORDER BY l.id`)
 		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
 		rows, err := pool.Query(ctx, `
 SELECT i.id, i.name, i.type, i.year, i.community_rating,
-       (SELECT count(*) FROM items e WHERE e.series_id = i.id AND e.type = 'episode')
+       (SELECT count(*) FROM (SELECT DISTINCT e.season_no, e.episode_no,
+          CASE WHEN e.episode_no>0 THEN 0 ELSE e.id END
+        FROM items e JOIN items g ON g.id=e.series_id AND g.type='series'
+        WHERE e.type='episode' AND e.missing_rounds=0 AND i.type='series' AND (
+          (i.tmdb_id>0 AND g.library_id=i.library_id AND g.tmdb_id=i.tmdb_id)
+          OR (i.tmdb_id=0 AND g.id=i.id))) d)
 FROM items i
 WHERE i.name ILIKE '%' || $1 || '%' ESCAPE '\'
   AND ($2 = '' OR i.type = $2)

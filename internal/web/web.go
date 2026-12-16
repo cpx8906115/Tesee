@@ -25,6 +25,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/backup"
+	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -105,7 +106,14 @@ func assetVersion() string {
 		raw, _ := assets.ReadFile("static/" + name)
 		h.Write(raw)
 	}
-	for _, name := range []string{"static/app.css", "static/sw.js"} {
+	// Icons + manifest included (2026-12-15 A组): they are
+	// referenced with ?v=<fingerprint> everywhere (shell,
+	// manifest, SW precache, JS brand/auth imgs), so an icon
+	// change must bust the immutable cache too.
+	for _, name := range []string{"static/app.css", "static/sw.js",
+		"static/manifest.webmanifest", "static/icons/favicon-32.png",
+		"static/icons/apple-touch-icon.png", "static/icons/icon-192.png",
+		"static/icons/icon-512.png", "static/icons/icon-maskable-512.png"} {
 		raw, _ := assets.ReadFile(name)
 		h.Write(raw)
 	}
@@ -145,6 +153,12 @@ func Register(mux *http.ServeMux, d Deps) {
 				w.Header().Set("Cache-Control", "no-cache")
 			}
 			name := strings.TrimPrefix(r.URL.Path, "/")
+			etag := `"` + assetV + "-" + name + `"`
+			w.Header().Set("ETag", etag)
+			if r.Header.Get("If-None-Match") == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
 			if gz, ok := precompressed[name]; ok &&
 				strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 				if strings.HasSuffix(name, ".js") {
@@ -193,6 +207,10 @@ func Register(mux *http.ServeMux, d Deps) {
 				w.Header().Set("Service-Worker-Allowed", "/")
 				raw = []byte(strings.ReplaceAll(string(raw), "__ASSET_V__", assetV))
 			}
+			if name == "manifest.webmanifest" {
+				raw = []byte(strings.ReplaceAll(string(raw),
+					".png\"", ".png?v="+assetV+"\""))
+			}
 			_, _ = w.Write(raw)
 		}
 	}
@@ -221,6 +239,7 @@ func Register(mux *http.ServeMux, d Deps) {
 				media := d.Media
 				opts.ScanLibrary = func(ctx context.Context, libraryID int64) error {
 					go func() {
+						defer logx.Recover(nil, "ai-scan-library")
 						scanCtx, cancel := context.WithTimeout(
 							context.Background(), 30*time.Minute)
 						defer cancel()

@@ -28,6 +28,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/episodemark"
+	"github.com/cpx8906115/Tesee/core/titlesim"
 	"io"
 	"math"
 	"net/http"
@@ -37,8 +39,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"github.com/cpx8906115/Tesee/core/episodemark"
-	"github.com/cpx8906115/Tesee/core/titlesim"
 	"time"
 	"unicode"
 
@@ -329,48 +329,6 @@ func (s *Service) subtitleScan(w http.ResponseWriter, r *http.Request) {
 		"languages":  s.desiredLanguages(ctx),
 		"items":      items,
 	})
-}
-
-type subtitleRecord struct {
-	ID        int64     `json:"id"`
-	ItemID    *int64    `json:"item_id,omitempty"`
-	Title     string    `json:"title"`
-	Season    *int      `json:"season,omitempty"`
-	Episode   *int      `json:"episode,omitempty"`
-	Language  string    `json:"language,omitempty"`
-	Provider  string    `json:"provider,omitempty"`
-	Status    string    `json:"status"`
-	SavedPath string    `json:"saved_path,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-func (s *Service) subtitleRecords(w http.ResponseWriter, r *http.Request) {
-	limit := limitParam(r, 50, 500)
-	status := r.URL.Query().Get("status")
-	rows, err := s.st.Pool().Query(r.Context(), `
-SELECT id, item_id, title, season, episode, language, provider,
-       status, saved_path, error, created_at
-FROM subtitle_completion_records
-WHERE ($1 = '' OR status = $1)
-ORDER BY id DESC LIMIT $2`, status, limit)
-	if err != nil {
-		writeErr(w, 500, "internal")
-		return
-	}
-	defer logRowsClose("subtitleRecords", rows)
-	out := []subtitleRecord{}
-	for rows.Next() {
-		var rec subtitleRecord
-		if err := rows.Scan(&rec.ID, &rec.ItemID, &rec.Title, &rec.Season,
-			&rec.Episode, &rec.Language, &rec.Provider, &rec.Status,
-			&rec.SavedPath, &rec.Error, &rec.CreatedAt); err != nil {
-			writeErr(w, 500, "internal")
-			return
-		}
-		out = append(out, rec)
-	}
-	httpx.WriteJSON(w, 200, out)
 }
 
 // --- OpenSubtitles provider -------------------------------------------

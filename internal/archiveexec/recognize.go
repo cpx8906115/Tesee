@@ -41,6 +41,11 @@ type tmdbSearcher interface {
 type Recognizer struct {
 	tmdb      tmdbSearcher
 	threshold float64
+	// LocalLookup resolves an exact library title to its TMDB
+	// id (wired from the items table): a new episode of a show
+	// already in the library must not depend on TMDB search
+	// ranking (遮天 E194 lost to 遮天剧场版 on year filtering).
+	LocalLookup func(ctx context.Context, title string, episode bool) (int64, string, bool)
 
 	mu    sync.Mutex
 	cache map[string][]mediaserver.TMDBCandidate
@@ -125,8 +130,8 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 		// Episode-only filenames ("E05.mkv") carry the title in
 		// the parent folder (skipping a Season dir).
 		dir := path.Dir(slash)
-		if mediaserver.SeasonDirNo(path.Base(dir)) > 0 {
-			if parsed.Season <= 1 && parsed.IsEpisode {
+		if mediaserver.SeasonDirNo(path.Base(dir)) >= 0 {
+			if !parsed.SeasonSet && parsed.IsEpisode {
 				parsed.Season = mediaserver.SeasonDirNo(path.Base(dir))
 			}
 			dir = path.Dir(dir)
@@ -141,6 +146,7 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 			}
 		}
 	}
+	parsed.Title = stripReleaseTags(parsed.Title)
 	out := Outcome{Parsed: parsed}
 	season, episode := parsed.Season, parsed.Episode
 	finish := func(match *archive.Match, conf float64, note string) Outcome {
@@ -189,7 +195,32 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 	if strings.TrimSpace(parsed.Title) == "" {
 		return finish(nil, 0, "文件名无法解析出标题，未匹配")
 	}
+	// Local exact-title direct hit first. Release titles often
+	// carry an English tail ("遮天 Shrounding The Heavens"), so
+	// also try the leading CJK run and the first field.
+	if r.LocalLookup != nil {
+		for _, variant := range titleVariants(parsed.Title) {
+			id, mediaType, ok := r.LocalLookup(ctx, variant, parsed.IsEpisode)
+			if !ok || id <= 0 {
+				continue
+			}
+			order := []string{mediaType}
+			if mediaType == "" {
+				order = []string{"tv", "movie"}
+			}
+			for _, mt := range order {
+				if cand, err := r.tmdb.CandidateDetails(ctx, mt, id); err == nil && cand != nil {
+					return finish(matchOf(*cand), 1.0, "本地同名剧 TMDB 直达")
+				}
+			}
+		}
+	}
 	candidates, searchErr := r.search(ctx, parsed.Title, parsed.Year)
+	if len(candidates) == 0 && parsed.Year > 0 {
+		// Year-filtered search came back empty (season year
+		// in the release name): retry unfiltered.
+		candidates, searchErr = r.search(ctx, parsed.Title, 0)
+	}
 	if len(candidates) == 0 {
 		if searchErr != nil {
 			return finish(nil, 0, "TMDB 搜索失败，未匹配（待重试）："+searchErr.Error())
@@ -197,6 +228,13 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 		return finish(nil, 0, "TMDB 无搜索结果，未匹配")
 	}
 	best, conf := pickBest(candidates, parsed)
+	if (best == nil || conf < r.threshold) && parsed.Year > 0 {
+		if retry, rerr := r.search(ctx, parsed.Title, 0); rerr == nil && len(retry) > 0 {
+			if b2, c2 := pickBest(retry, parsed); c2 > conf {
+				best, conf = b2, c2
+			}
+		}
+	}
 	if best != nil && conf >= r.threshold {
 		return finish(matchOf(*best), conf, "TMDB 规则搜索命中")
 	}
@@ -308,4 +346,46 @@ func scoreCandidate(c mediaserver.TMDBCandidate, parsed mediaserver.Parsed) floa
 // (exact=1, containment floor 0.85, LCS ratio; golden corpus pins it).
 func titleSimilarity(parsedTitle string, c mediaserver.TMDBCandidate) float64 {
 	return titlesim.RecognizeSimilarity(parsedTitle, c.Title, c.OriginalTitle)
+}
+
+var reLeadingTag = regexp.MustCompile(`^[\[【][^\]】]*[\]】]\s*`)
+
+// stripReleaseTags removes leading language/quality bracket
+// tags ([国语]、【中字】…) that survive filename parsing and
+// poison title similarity.
+func stripReleaseTags(title string) string {
+	t := strings.TrimSpace(title)
+	for {
+		next := reLeadingTag.ReplaceAllString(t, "")
+		if next == t {
+			return strings.TrimSpace(t)
+		}
+		t = strings.TrimSpace(next)
+	}
+}
+
+// titleVariants returns lookup candidates for a parsed title:
+// the full title, its leading CJK run, and its first field.
+func titleVariants(title string) []string {
+	out := []string{title}
+	seen := map[string]bool{title: true}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	runes := []rune(title)
+	end := 0
+	for end < len(runes) && runes[end] >= 0x4e00 && runes[end] <= 0x9fff {
+		end++
+	}
+	if end >= 2 {
+		add(string(runes[:end]))
+	}
+	if fields := strings.Fields(title); len(fields) > 1 {
+		add(fields[0])
+	}
+	return out
 }

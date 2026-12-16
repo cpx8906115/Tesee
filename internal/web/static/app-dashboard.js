@@ -17,12 +17,12 @@ async function dashboard(){
    <span class="system-updated" id="sys-updated"></span>
    <span class="drawer-chevron" aria-hidden="true"></span></summary>
   <div class="drawer-body"><div class="system-unavailable">加载中…</div></div>`;
- body.append(sys);
  const biz=el('details','card biz-panel drawer');biz.open=true;
  biz.innerHTML=`<summary class="biz-panel-head drawer-head"><h2>业务概览</h2>
    <span class="drawer-chevron" aria-hidden="true"></span></summary>
   <div class="drawer-body"><div class="biz-strip" id="biz-strip"></div></div>`;
- body.append(biz);
+ /* 0.7.27: big-number business deck leads, system strip follows */
+ body.append(biz,sys);
  const renderStatus=s=>{
   const memPct=s.mem_total?Math.round(s.mem_used/s.mem_total*100):0;
   const diskPct=s.disk_total?Math.round(s.disk_used/s.disk_total*100):0;

@@ -175,7 +175,10 @@ func (s *Service) httpClient() *http.Client {
 	if s.HTTPClient != nil {
 		return s.HTTPClient
 	}
-	return &http.Client{}
+	// Per-request ctx timeouts (site/checkin) bound normal
+	// calls; this is the backstop so a hung site connection
+	// cannot wedge a search/check-in goroutine forever.
+	return &http.Client{Timeout: 30 * time.Second}
 }
 
 func (s *Service) log() *slog.Logger {

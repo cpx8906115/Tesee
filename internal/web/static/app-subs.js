@@ -16,24 +16,42 @@ async function subsPage(){
    ['评分','相似度 · 覆盖集数 · 来源权重 · 积分惩罚'],['退避','失败 30 分钟起指数退避，上限 24 小时']]
    .forEach(([t,m])=>l.append(recCard(t,`<span>${esc(m)}</span>`)));
   c.append(l);body.append(c);
-  const add=sectionCard('新建规则');
-  add.append(el('div','',emptyState('自定义规则未启用：当前使用内置硬否决与评分',true)));
-  body.append(add);return}
+  return}
  if(tab==='scan'){const bar=el('div','toolbar');
-  bar.innerHTML='<button class="btn btn-primary" id="rescan">重新扫描</button><button class="btn" id="only">只看缺集</button><button class="btn" id="all">显示全部剧集</button>';
-  body.append(bar);const list=el('div','list');body.append(list);
-  let onlyMissing=true;
+  bar.innerHTML='<button class="btn btn-primary" id="refresh">刷新 TMDB 总集数</button><button class="btn" id="subscribe">订阅补全缺集</button><button class="btn" id="subscribe-whole">整季未入库也订</button><button class="btn" id="only">只看缺集</button><button class="btn" id="all">显示全部异常</button>';
+  body.append(bar);
+  const sum=el('div','card');body.append(sum);
+  const list=el('div','list');body.append(list);
+  let onlyMissing=true,rows=[];
+  const epList=a=>{if(!a||!a.length)return'';const out=[];let s=a[0],p=a[0];
+   for(let i=1;i<=a.length;i++){if(a[i]===p+1){p=a[i];continue}
+    out.push(s===p?'E'+s:'E'+s+'–E'+p);s=p=a[i]}return out.join('、')};
+  const render=()=>{list.innerHTML='';let shown=0;
+   rows.forEach(r=>{if(onlyMissing&&r.kind!=='missing')return;shown++;
+    const kind=r.kind==='missing'?'缺集':r.kind==='anomaly'?'集号异常':'总集数未知';
+    list.append(recCard(`${r.title} S${r.season}`,
+     `<span>${kind} · 入库 ${r.have_count}/${r.total||'?'} 集${r.missing_count?' · 缺 '+r.missing_count+' 集':''}${r.missing&&r.missing.length?'（'+epList(r.missing)+'）':''}</span><span>${esc(r.status||'')}${r.subscribed?' · 已订阅补全':''}${r.reason?' · '+esc(r.reason):''}</span>`))});
+   if(!shown)list.innerHTML=emptyState(onlyMissing?'无缺集剧集':'暂无异常',true)};
   const loadScan=async()=>{list.innerHTML=emptyState('扫描中…',true);
-   const d=await api('/api/media/items?limit=500&type=series&sort=name').catch(()=>({items:[]}));
-   list.innerHTML='';let shown=0;
-   (d.items||[]).forEach(it=>{const missing=(it.total_episodes||0)-(it.episode_count||0);
-    if(onlyMissing&&missing<=0)return;shown++;
-    list.append(recCard(it.name,`<span>已入库 ${it.episode_count||0} 集${it.total_episodes?' · 共 '+it.total_episodes+' 集 · 缺 '+Math.max(0,missing):''}</span>`,
-     [opBtn('查看订阅',()=>location.href='/subs'),opBtn('详情',()=>location.href='/item?id='+it.id)]))});
-   if(!shown)list.innerHTML=emptyState(onlyMissing?'无缺集剧集（或未刮削总集数）':'暂无剧集',true)};
-  bar.querySelector('#rescan').onclick=loadScan;
-  bar.querySelector('#only').onclick=()=>{onlyMissing=true;loadScan()};
-  bar.querySelector('#all').onclick=()=>{onlyMissing=false;loadScan()};
+   const d=await api('/api/subs/gaps').catch(e=>({summary:{},rows:[],error:e.message}));
+   const s=d.summary||{};rows=d.rows||[];
+   sum.innerHTML=`<span>剧集 ${s.series||0} 部 · ${s.seasons||0} 季 · 完整 ${s.complete_seasons||0} 季 · 缺集 ${s.missing_seasons||0} 季/${s.missing_episodes||0} 集（已订阅 ${s.subscribed||0} 季，可自动补全 ${s.eligible_seasons||0} 季/${s.eligible_episodes||0} 集，整季未入库 ${s.whole_season_seasons||0} 季/${s.whole_season_episodes||0} 集，低覆盖残片 ${s.low_coverage_seasons||0} 季不自动订）· 集号异常 ${s.anomaly_seasons||0} 季 · 总集数待刷新 ${s.stale_series||0} 部</span>`;
+   render()};
+  bar.querySelector('#refresh').onclick=async ev=>{const btn=ev.currentTarget;btn.disabled=true;
+   try{for(;;){const r=await api('/api/subs/gaps/refresh',{method:'POST',body:JSON.stringify({limit:200})});
+     toast(`已刷新 ${r.fetched} 部，剩余 ${r.remaining} 部`);
+     if(!r.remaining||!r.fetched)break}
+    await loadScan()}catch(e){toastError(e.message)}finally{btn.disabled=false}};
+  const doSubscribe=async(ev,whole)=>{const btn=ev.currentTarget;
+   if(whole&&!confirm('整季未入库的季也全部订阅补全？将分批检查（20季/12小时，排在现有队列后），解锁仍走门控，低覆盖残片不订。'))return;
+   btn.disabled=true;
+   try{const r=await api('/api/subs/gaps/subscribe',{method:'POST',body:JSON.stringify({include_whole_season:!!whole})});
+    toast(`已新建 ${r.created} 个补全订阅（分批检查，解锁走门控）`);await loadScan()}
+   catch(e){toastError(e.message)}finally{btn.disabled=false}};
+  bar.querySelector('#subscribe').onclick=ev=>doSubscribe(ev,false);
+  bar.querySelector('#subscribe-whole').onclick=ev=>doSubscribe(ev,true);
+  bar.querySelector('#only').onclick=()=>{onlyMissing=true;render()};
+  bar.querySelector('#all').onclick=()=>{onlyMissing=false;render()};
   loadScan();return}
  if(tab==='radar'){const add=sectionCard('添加频道');
   add.innerHTML+='<div class="toolbar" style="margin:0"><input id="ch" placeholder="TG 频道名（需公开预览 t.me/s/）" style="flex:1;min-width:180px"><button class="btn btn-primary" id="add">添加</button><button class="btn" id="scan">立即扫描</button></div>';
@@ -42,22 +60,22 @@ async function subsPage(){
   const loadRadar=async()=>{const d=await api('/api/radar').catch(()=>({channels:[]}));
    list.innerHTML='';
    (d.channels||[]).forEach(ch=>list.append(recCard(ch.label&&ch.label!==ch.name?`${ch.label}（@${ch.name}）`:'@'+ch.name,
-    `${statusTag(ch.status)}${ch.reason?`<span>${esc(ch.reason)}</span>`:''}<span>上次 ${fmtTime(ch.checked_at)} · 新帖 ${ch.last_posts||0} · last_id ${ch.last_id||0}</span>`,
+    `${statusTag(ch.status)}${ch.reason?`<span>${esc(ch.reason)}</span>`:''}<span>上次 ${fmtTime(ch.checked_at)} · 新帖 ${ch.last_posts||0} · 最新帖 ${ch.last_id||0}</span>`,
     [opBtn('删除',async()=>{if(!confirm('删除频道 @'+ch.name+'？'))return;
       try{await api('/api/radar/channels/'+encodeURIComponent(ch.name),{method:'DELETE'});loadRadar()}
-      catch(e){toast(e.message)}},'btn-danger')])));
+      catch(e){toastError(e.message)}},'btn-danger')])));
    if(!(d.channels||[]).length)list.innerHTML=emptyState('暂无频道（radar_channels=[]，雷达未运行）',true)};
   add.querySelector('#add').onclick=async()=>{const name=add.querySelector('#ch').value.trim();
    if(!name){toast('请输入频道名');return}
    try{await api('/api/radar/channels',{method:'POST',body:JSON.stringify({name})});
     add.querySelector('#ch').value='';toast('已添加，点立即扫描验证公开预览');loadRadar()}
-   catch(e){toast(e.message)}};
+   catch(e){toastError(e.message)}};
   add.querySelector('#scan').onclick=async ev=>{const btn=ev.currentTarget;btn.disabled=true;
    try{const r=await api('/api/radar/run',{method:'POST'});
     if(r.note)toast(r.note);
     else toast(`雷达扫描完成：新帖 ${r.posts||0} · 命中订阅 ${r.matched||0} · 候选 ${r.candidates||0} · 未匹配 ${r.unmatched||0}`+
      ((r.errors||[]).length?' · '+r.errors.join('；'):''));
-    loadRadar()}catch(e){toast(e.message)}finally{btn.disabled=false}};
+    loadRadar()}catch(e){toastError(e.message)}finally{btn.disabled=false}};
   loadRadar();return}
  if(tab==='settings'){const entries=await loadSettings();
   const byKey={};entries.forEach(e=>byKey[e.key]=e);
@@ -66,16 +84,14 @@ async function subsPage(){
    ['每日简报',['tg_notify_daily_briefing','daily_briefing_time']],
    ['调度与签到',['subs_poll_interval_sec','radar_poll_interval_sec','checkin_enabled',
     'p115_checkin_enabled','re0_checkin_enabled','checkin_time','pt_checkin_time']],
-   ['转存目标目录',['guangya_target_dir','guangya_offline_dir','p115_target_dir','p115_offline_dir',
-    'p123_target_dir','p123_offline_dir','transfer_delay_sec','p115_offline_daily_max',
-    'transfer_retry_max','transfer_retry_base_sec']],
+   ['转存目标目录',['guangya_target_dir','p115_target_dir','p123_target_dir']],
    ['候选评分（同集多候选按评分取优）',['candidate_score_weight_resolution',
     'candidate_score_weight_subtitle','candidate_score_weight_size','candidate_score_weight_source',
     'candidate_source_priority']]];
   for(const[name,keys]of sections){const c=sectionCard(name);
    keys.forEach(k=>c.append(settingRow(k,byKey[k])));
    const sr=el('div','btn-row');
-   sr.append(opBtn('保存'+name+'设置',()=>saveSettingsIn(c).catch(e=>toast(e.message)),'btn-primary'));
+   sr.append(opBtn('保存'+name+'设置',()=>saveSettingsIn(c).catch(e=>toastError(e.message)),'btn-primary'));
    c.append(sr);body.append(c)}
   return}
  const search=el('div','card');
@@ -84,7 +100,7 @@ async function subsPage(){
   <button class="btn btn-primary" id="go">搜索</button><button class="btn" id="run">立即检查</button></div><div class="list" id="hits" style="margin-top:10px"></div>`;
  body.append(search);
  search.querySelector('#run').onclick=async()=>{try{await api('/api/subs/run',{method:'POST'});toast('检查完成');load()}
-  catch(e){toast(e.message)}};
+  catch(e){toastError(e.message)}};
  search.querySelector('#go').onclick=async()=>{
   const hits=search.querySelector('#hits');hits.innerHTML=emptyState('搜索中…',true);
   try{const rs=await api(`/api/subs/search?q=${encodeURIComponent(search.querySelector('#q').value)}&media_type=${search.querySelector('#mt').value}`);
@@ -92,7 +108,7 @@ async function subsPage(){
    rs.forEach(r=>hits.append(recCard(r.title||r.name||'',
     `<span>${r.year||''} · TMDB ${r.tmdb_id||r.id||''}</span>`,
     [opBtn('订阅',async()=>{try{await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(r)});
-      toast('已订阅');load()}catch(e){toast(e.message)}},'btn-primary')])));
+      toast('已订阅');load()}catch(e){toastError(e.message)}},'btn-primary')])));
    if(!rs.length)hits.innerHTML=emptyState('无结果',true);
   }catch(e){hits.innerHTML=emptyState(e.message,true)}};
  const list=el('div','list');body.append(list);
@@ -104,8 +120,8 @@ async function subsPage(){
      await api(`/api/subs/${s.id}/status`,{method:'POST',
       body:JSON.stringify({status:s.status==='paused'?'following':'paused'})});load()}),
     opBtn('立即检查',async()=>{try{const r=await api(`/api/subs/${s.id}/check`,{method:'POST'});
-      toast(`检查完成 · fail_streak ${r.fail_streak||0} · 下次 ${fmtTime(r.next_check_at)}`);load()}
-     catch(e){toast(e.message)}}),
+      toast(`检查完成 · 连续失败 ${r.fail_streak||0} · 下次 ${fmtTime(r.next_check_at)}`);load()}
+     catch(e){toastError(e.message)}}),
     opBtn('删除',async()=>{if(!confirm('删除订阅？'))return;
      await api('/api/subs/'+s.id,{method:'DELETE'});load()},'btn-danger')]))}
   if(!subs.length)list.innerHTML=emptyState('暂无订阅')};
@@ -132,7 +148,7 @@ async function ptPage(){
     `<span>${esc(t.site_name)} · ${fmtSize(t.size_bytes)} · 做种 ${t.seeders}</span>${t.free?'<span class="tag ok">免费</span>':''}<span>${fmtTime(t.added_at)}</span>`,
     [opBtn('推送 qB',async()=>{try{await api('/api/pt/push',{method:'POST',
       body:JSON.stringify({site_id:t.site_id,torrent_id:t.id,download_url:t.download_url,title:t.title})});
-      toast('已推送')}catch(e){toast(e.message)}})]));
+      toast('已推送')}catch(e){toastError(e.message)}})]));
    for(;;){const{done,value}=await reader.read();if(done)break;
     buf+=dec.decode(value,{stream:true});
     let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);
@@ -156,15 +172,15 @@ async function ptPage(){
  form.querySelector('button').onclick=async()=>{try{
   await api('/api/pt/sites',{method:'POST',body:JSON.stringify({
    name:form.querySelector('#n').value,base_url:form.querySelector('#u').value,
-   cookie:form.querySelector('#c').value})});location.reload()}catch(e){toast(e.message)}};
+   cookie:form.querySelector('#c').value})});location.reload()}catch(e){toastError(e.message)}};
  sitesCard.append(form);
  const subsCard=el('div','card');subsCard.innerHTML='<h2>新建 PT 订阅</h2><div class="toolbar" style="margin:0"><input id="pt-title" placeholder="标题" style="flex:1;min-width:160px"><button class="btn btn-primary" id="pt-add">添加订阅</button><button class="btn" id="pt-poll">立即轮询全部</button></div><h2 style="margin-top:14px">订阅列表</h2>';
  if(tab==='subs')body.append(subsCard);
  subsCard.querySelector('#pt-add').onclick=async()=>{try{
   await api('/api/pt/subs',{method:'POST',body:JSON.stringify({title:subsCard.querySelector('#pt-title').value})});
-  toast('已添加');location.reload()}catch(e){toast(e.message)}};
+  toast('已添加');location.reload()}catch(e){toastError(e.message)}};
  subsCard.querySelector('#pt-poll').onclick=async()=>{try{
-  await api('/api/pt/subs/run',{method:'POST'});toast('轮询完成')}catch(e){toast(e.message)}};
+  await api('/api/pt/subs/run',{method:'POST'});toast('轮询完成')}catch(e){toastError(e.message)}};
  const psubs=await api('/api/pt/subs').catch(()=>[]);
  const pl=el('div','list');
  psubs.forEach(s=>pl.append(recCard(s.title||'',
@@ -181,10 +197,10 @@ async function checkinPage(){
  const byKey={};(times||[]).forEach(e=>byKey[e.key]=e);
  head.append(settingRow('checkin_time',byKey.checkin_time));
  head.append(settingRow('pt_checkin_time',byKey.pt_checkin_time));
- const saveTimes=el('div','btn-row');saveTimes.append(opBtn('保存',()=>saveSettingsIn(head).catch(e=>toast(e.message)),'btn-primary'));head.append(saveTimes);
+ const saveTimes=el('div','btn-row');saveTimes.append(opBtn('保存',()=>saveSettingsIn(head).catch(e=>toastError(e.message)),'btn-primary'));head.append(saveTimes);
  const runRow=el('div','btn-row');
  const runCheckin=async scope=>{try{const r=await api('/api/checkin/run',{method:'POST',body:JSON.stringify({scope})});
-   toast(r.message||'签到完成');setTimeout(()=>location.reload(),600)}catch(e){toast(e.message)}};
+   toast(r.message||'签到完成');setTimeout(()=>location.reload(),600)}catch(e){toastError(e.message)}};
  runRow.append(opBtn('立即签到',()=>runCheckin('cloud'),'btn-primary'),
   opBtn('全部签到',()=>runCheckin('all')));
  head.append(runRow);body.append(head);

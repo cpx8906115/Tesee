@@ -364,11 +364,11 @@ VALUES($1,'[{"Type":"Subtitle","Language":"chi"}]'::jsonb)`, embID); err != nil 
 	if code != 200 || !strings.Contains(string(raw), `"attempted":0`) {
 		t.Fatalf("second batch = %d %s", code, raw)
 	}
-	// Records endpoint lists the fills.
-	code, raw = h.do(t, "GET", "/api/subtitles/records?status=ok", "")
-	var recs []subtitleRecord
-	if code != 200 || json.Unmarshal(raw, &recs) != nil || len(recs) != 2 {
-		t.Fatalf("records = %d %s", code, raw)
+	// Fill records landed in the ledger table.
+	var recCount int
+	if err := h.st.Pool().QueryRow(context.Background(),
+		`SELECT count(*) FROM subtitle_completion_records WHERE status='ok'`).Scan(&recCount); err != nil || recCount != 2 {
+		t.Fatalf("records count = %d err=%v", recCount, err)
 	}
 }
 
@@ -650,33 +650,32 @@ func TestRapidTaskLifecycleAndRetry(t *testing.T) {
 		t.Fatalf("retry2 = %+v", r3)
 	}
 
-	// Status + runs + history endpoints.
-	code, raw = h.do(t, "GET", fmt.Sprintf("/api/rapid/tasks/%d", task.ID), "")
-	var got struct {
-		Task rapidTask `json:"task"`
+	// Task list carries latest run; history rows in the ledger.
+	code, raw = h.do(t, "GET", "/api/rapid/tasks", "")
+	var listed struct {
+		Tasks []rapidTask `json:"tasks"`
 	}
-	if code != 200 || json.Unmarshal(raw, &got) != nil ||
-		got.Task.LatestRun == nil || got.Task.LatestRun.ID != r3.ID || got.Task.Running {
-		t.Fatalf("get task = %d %s", code, raw)
+	if code != 200 || json.Unmarshal(raw, &listed) != nil || len(listed.Tasks) != 1 ||
+		listed.Tasks[0].LatestRun == nil || listed.Tasks[0].LatestRun.ID != r3.ID || listed.Tasks[0].Running {
+		t.Fatalf("list tasks = %d %s", code, raw)
 	}
-	code, raw = h.do(t, "GET", fmt.Sprintf("/api/rapid/tasks/%d/runs", task.ID), "")
-	var runs []rapidRun
-	if code != 200 || json.Unmarshal(raw, &runs) != nil || len(runs) != 3 {
-		t.Fatalf("runs = %d %s", code, raw)
+	var runCount int
+	if err := h.st.Pool().QueryRow(context.Background(),
+		`SELECT count(*) FROM rapid_runs WHERE task_id=$1`, task.ID).Scan(&runCount); err != nil || runCount != 3 {
+		t.Fatalf("runs count = %d err=%v", runCount, err)
 	}
-	code, raw = h.do(t, "GET",
-		fmt.Sprintf("/api/rapid/tasks/%d/history?status=uploaded", task.ID), "")
-	var hist []rapidHistoryRow
-	if code != 200 || json.Unmarshal(raw, &hist) != nil || len(hist) != 1 ||
-		hist[0].RelPath != "sub/b.mkv" || hist[0].SHA1 == "" ||
-		hist[0].TargetPath != "/媒体/sub/b.mkv" {
-		t.Fatalf("history uploaded = %d %s", code, raw)
+	var histRel, histSHA, histPre, histTarget string
+	if err := h.st.Pool().QueryRow(context.Background(), `
+SELECT rel_path, sha1, preid, target_path FROM rapid_history
+WHERE task_id=$1 AND status='uploaded'`, task.ID).Scan(&histRel, &histSHA, &histPre, &histTarget); err != nil ||
+		histRel != "sub/b.mkv" || histSHA == "" || histTarget != "/媒体/sub/b.mkv" {
+		t.Fatalf("history uploaded = %s %s %s err=%v", histRel, histSHA, histTarget, err)
 	}
 	// Hash in history is the real file hash.
 	wantHash, err := drives.HashFile(filepath.Join(src, "sub", "b.mkv"), nil)
-	if err != nil || hist[0].SHA1 != wantHash.SHA1 || hist[0].PreID != wantHash.PreID {
+	if err != nil || histSHA != wantHash.SHA1 || histPre != wantHash.PreID {
 		t.Fatalf("history hash = %s/%s, want %s/%s",
-			hist[0].SHA1, hist[0].PreID, wantHash.SHA1, wantHash.PreID)
+			histSHA, histPre, wantHash.SHA1, wantHash.PreID)
 	}
 }
 
@@ -724,10 +723,7 @@ func TestRapidLoginFailureIsRetryable(t *testing.T) {
 		fmt.Sprintf("/api/rapid/tasks/%d/retry", out.Task.ID), `{}`); code != 409 {
 		t.Fatalf("retry with nothing pending = %d, want 409", code)
 	}
-	// Unknown task: 404 on get/run/retry.
-	if code, _ := h.do(t, "GET", "/api/rapid/tasks/999999", ""); code != 404 {
-		t.Fatalf("get unknown = %d, want 404", code)
-	}
+	// Unknown task: 404 on run/retry.
 	if code, _ := h.do(t, "POST", "/api/rapid/tasks/999999/run", `{}`); code != 404 {
 		t.Fatalf("run unknown = %d, want 404", code)
 	}

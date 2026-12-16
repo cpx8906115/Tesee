@@ -170,6 +170,17 @@ func (s *orphanService) repair(ctx context.Context,
 }
 
 func (s *orphanService) recordRepaired(ctx context.Context, o archive.Orphan) {
+	// Emit the post-archive scan (AlreadyInCloud: scan only,
+	// no second notice) so a repaired orphan actually enters
+	// the library instead of waiting for the daily scan.
+	if hook := currentHook(); hook != nil {
+		hook(ctx, ArchivedEvent{
+			Title:   path.Base(filepath.ToSlash(o.TargetPath)),
+			Storage: storageLabel(o.Drive), Size: o.Size,
+			TargetPath: o.TargetPath, StrmPath: o.StrmPath,
+			AlreadyInCloud: true,
+		})
+	}
 	_ = s.pg.RecordArchive(ctx, archive.RecordEvent{
 		Source: "orphan-repair", Drive: o.Drive,
 		Title:      path.Base(filepath.ToSlash(o.TargetPath)),

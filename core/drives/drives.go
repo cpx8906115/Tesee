@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"io"
 	"math"
 	"net/http"
@@ -33,7 +34,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"github.com/cpx8906115/Tesee/core/boolx"
 	"time"
 )
 
@@ -210,7 +210,8 @@ type FileRef struct {
 }
 
 // DirectURL is a resolved download URL. TTL is the suggested cache
-// lifetime (0 = unknown, use caller's default).
+// lifetime (0 = unknown, use caller's default; negative = the link
+// expires inside the safety margin, do not cache).
 type DirectURL struct {
 	URL string
 	TTL time.Duration
@@ -243,6 +244,24 @@ type Config struct {
 	// Direct-url calls take an explicit UA because 115 binds the
 	// URL to the fetching UA.
 	UserAgent string
+}
+
+// ParseMinInterval parses the drive_min_interval_sec setting
+// (seconds, Tesee default 0.35): unset/invalid returns 0 (client
+// default spacing), values clamp to [0.3s, 5s] so the setting can
+// only slow batch requests down, never hammer the drives.
+func ParseMinInterval(raw string) time.Duration {
+	f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || f <= 0 {
+		return 0
+	}
+	if f < 0.3 {
+		f = 0.3
+	}
+	if f > 5 {
+		f = 5
+	}
+	return time.Duration(f * float64(time.Second))
 }
 
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +

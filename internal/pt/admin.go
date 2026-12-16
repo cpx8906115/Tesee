@@ -6,8 +6,9 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/jackc/pgx/v5"
 )
 
 // RegisterAdmin mounts the PT admin API behind requireAuth,
@@ -38,28 +39,6 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handle
 		site, err := s.CreateSite(r.Context(), body.Name, body.BaseURL, enabled, body.Cookie)
 		writeResult(w, site, err)
 	})
-	handle("PUT /api/pt/sites/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, ok := pathID(w, r)
-		if !ok {
-			return
-		}
-		var body struct {
-			Name    string  `json:"name"`
-			BaseURL string  `json:"base_url"`
-			Enabled *bool   `json:"enabled"`
-			Cookie  *string `json:"cookie"` // present = set/clear, absent = keep
-		}
-		if !httpx.DecodeJSON(w, r, &body) {
-			return
-		}
-		enabled := body.Enabled == nil || *body.Enabled
-		site, err := s.UpdateSite(r.Context(), id, body.Name, body.BaseURL, enabled)
-		if err == nil && body.Cookie != nil {
-			err = s.SetSiteCookie(r.Context(), id, *body.Cookie)
-			site.HasCookie = *body.Cookie != ""
-		}
-		writeResult(w, site, err)
-	})
 	handle("DELETE /api/pt/sites/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := pathID(w, r)
 		if !ok {
@@ -76,7 +55,7 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handle
 		w.Header().Set("X-Accel-Buffering", "no")
 		flusher, _ := w.(http.Flusher)
 		ch := make(chan SiteResult)
-		go s.SearchStream(r.Context(), keyword, ch)
+		logx.Go(s.log(), "pt-search-stream", func() { s.SearchStream(r.Context(), keyword, ch) })
 		enc := json.NewEncoder(w)
 		for res := range ch {
 			if err := enc.Encode(res); err != nil {
@@ -117,34 +96,6 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handle
 		writeResult(w, result, err)
 	})
 
-	handle("POST /api/pt/checkin", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			SiteID int64 `json:"site_id"` // 0 = all enabled sites
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		ctx := r.Context()
-		enabled := s.WriteEnabled(ctx)
-		if body.SiteID != 0 {
-			site, err := s.GetSite(ctx, body.SiteID)
-			if err != nil {
-				writeResult(w, nil, err)
-				return
-			}
-			c, err := s.CheckinSite(ctx, enabled, site)
-			if errors.Is(err, ErrWriteDisabled) {
-				httpx.WriteJSON(w, http.StatusLocked, map[string]string{"error": err.Error()})
-				return
-			}
-			writeResult(w, c, err)
-			return
-		}
-		results, err := s.CheckinAll(ctx, enabled)
-		if errors.Is(err, ErrWriteDisabled) {
-			httpx.WriteJSON(w, http.StatusLocked, map[string]string{"error": err.Error()})
-			return
-		}
-		writeResult(w, results, err)
-	})
 	handle("GET /api/pt/checkins", func(w http.ResponseWriter, r *http.Request) {
 		results, err := s.ListCheckins(r.Context(), r.URL.Query().Get("date"))
 		writeResult(w, results, err)
@@ -162,46 +113,15 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handle
 		created, err := s.CreateSub(r.Context(), sub)
 		writeResult(w, created, err)
 	})
-	handle("PUT /api/pt/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, ok := pathID(w, r)
-		if !ok {
-			return
-		}
-		var sub PTSub
-		if !httpx.DecodeJSON(w, r, &sub) {
-			return
-		}
-		sub.ID = id
-		updated, err := s.UpdateSub(r.Context(), sub)
-		writeResult(w, updated, err)
-	})
-	handle("DELETE /api/pt/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, ok := pathID(w, r)
-		if !ok {
-			return
-		}
-		writeResult(w, map[string]bool{"ok": true}, s.DeleteSub(r.Context(), id))
-	})
-	handle("POST /api/pt/subs/{id}/check", func(w http.ResponseWriter, r *http.Request) {
-		id, ok := pathID(w, r)
-		if !ok {
-			return
-		}
-		ctx := r.Context()
-		sub, err := s.GetSub(ctx, id)
-		if err != nil {
-			writeResult(w, nil, err)
-			return
-		}
-		// Search/selection always run (dry run); pushing follows
-		// the cloud_write_enabled gate inside CheckSubOptions.
-		result, err := s.CheckSub(ctx, sub, CheckSubOptions{Enabled: s.WriteEnabled(ctx)})
-		if err != nil && len(result.Picks) == 0 {
-			httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error": err.Error(), "result": result})
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, result)
+	// Manual poll-all (the PT page's 立即轮询全部 button): checks
+	// every following subscription now, ignoring next_check_at;
+	// pushing still follows the cloud_write_enabled gate inside
+	// CheckSub. (Previously the button called this path but no
+	// route existed — 404.)
+	handle("POST /api/pt/subs/run", func(w http.ResponseWriter, r *http.Request) {
+		results, err := s.RunAllSubs(r.Context(),
+			CheckSubOptions{Enabled: s.WriteEnabled(r.Context())})
+		writeResult(w, results, err)
 	})
 }
 

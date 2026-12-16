@@ -189,15 +189,11 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handle
 	reg("POST /api/subtitles/scan", s.subtitleScan)
 	reg("POST /api/subtitles/fill", s.subtitleFill)
 	reg("POST /api/subtitles/fill-batch", s.subtitleFillBatch)
-	reg("GET /api/subtitles/records", s.subtitleRecords)
 	// 115 rapid upload （秒传）.
 	reg("GET /api/rapid/tasks", s.rapidListTasks)
 	reg("POST /api/rapid/tasks", s.rapidCreateTask)
-	reg("GET /api/rapid/tasks/{id}", s.rapidGetTask)
 	reg("POST /api/rapid/tasks/{id}/run", s.rapidRunTask)
 	reg("POST /api/rapid/tasks/{id}/retry", s.rapidRetryTask)
-	reg("GET /api/rapid/tasks/{id}/runs", s.rapidListRuns)
-	reg("GET /api/rapid/tasks/{id}/history", s.rapidListHistory)
 }
 
 // rapidClient builds the 115 client from the cookie secret. A

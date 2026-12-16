@@ -38,11 +38,11 @@ async function itemPage(){
    <span class="media-detail-poster-wrap">
     <span class="media-poster-fallback" aria-hidden="true">${esc((it.name||'?').slice(0,1))}</span>
     ${it.poster_url?`<img class="media-detail-poster" src="${esc(it.poster_url)}" alt="${esc(it.name||'')} 海报" onerror="this.classList.add('is-broken')">`:''}
+    ${((it.type==='series'||it.type==='season')&&(it.episode_count||it.child_count))?`<span class="media-count-badge" title="已入库 ${it.episode_count||it.child_count} 集">${it.episode_count||it.child_count}集</span>`:''}
    </span>
    <div class="media-detail-main">
     <h1 class="page-title media-detail-title">${esc(it.name)}</h1>
     <p class="media-detail-meta">${[it.year,rating,
-      it.episode_count?it.episode_count+' 集':'',
       it.file_size?fmtSize(it.file_size):''].filter(Boolean).join('<span aria-hidden="true">·</span>')}</p>
     ${(it.genres||[]).length?`<div class="media-genres">${it.genres.map(g=>`<span class="badge badge-muted">${esc(g)}</span>`).join('')}</div>`:''}
     ${it.overview?`<p class="media-overview">${esc(it.overview)}</p>`:''}
@@ -62,7 +62,7 @@ async function itemPage(){
  const scrape=el('button','btn','重新刮削');
  scrape.onclick=async()=>{scrape.disabled=true;
   try{await api(`/api/media/items/${it.id}/scrape`,{method:'POST'});location.reload()}
-  catch(e){toast(e.message);scrape.disabled=false}};
+  catch(e){toastError(e.message);scrape.disabled=false}};
  ops.append(scrape);
  if(it.type==='series'||it.type==='season'){
   const kids=await api(`/api/media/items?parent_id=${it.id}&limit=500&sort=episode`).catch(()=>({items:[]}));
@@ -176,35 +176,30 @@ async function librariesPage(){
  form.querySelector('#create').onclick=async()=>{try{
   await api('/api/libraries',{method:'POST',body:JSON.stringify({
    name:form.querySelector('#name').value.trim(),type:form.querySelector('#type').value,
-   root:form.querySelector('#root').value.trim()})});location.reload()}catch(e){toast(e.message)}};
+   root:form.querySelector('#root').value.trim()})});location.reload()}catch(e){toastError(e.message)}};
  const libs=await api('/api/libraries').catch(()=>[]);
  const list=el('div','list');body.append(list);
  for(const lib of libs){
   const roots=(lib.roots||[]).map(r=>r.path);
   const c=recCard(`${lib.name}（${lib.item_count||0}）`,
-   `<span class="badge badge-muted">${esc({movies:'电影',tvshows:'剧集',homevideos:'家庭视频',mixed:'混合'}[lib.type]||lib.type)}</span>`,[
+   `<span class="badge badge-muted">${esc(libTypeLabel(lib.type))}</span>`,[
    opBtn('扫描',async()=>{try{await api(`/api/libraries/${lib.id}/scan`,
-     {method:'POST',body:JSON.stringify({async:true})});toast('扫描已启动')}catch(e){toast(e.message)}}),
+     {method:'POST',body:JSON.stringify({async:true})});toast('扫描已启动')}catch(e){toastError(e.message)}}),
    opBtn('试扫',async()=>{try{const r=await api(`/api/libraries/${lib.id}/scan/dry-run`,
      {method:'POST',body:JSON.stringify({})});
      const roots=r.roots||[];
      toast('试扫完成（未写入）：'+roots.map(x=>x.error?`${x.path} ${x.error}`:
       `发现 ${x.seen} · 新增 ${x.new} · 变更 ${x.changed} · 未变 ${x.unchanged} · 预估缺失 ${x.would_missing}（将删 ${x.would_delete}）${x.note?' · '+x.note:''}`).join('；')||'无根');
-    }catch(e){toast(e.message)}}),
+    }catch(e){toastError(e.message)}}),
    opBtn('加根',async()=>{const p=prompt('根路径');if(!p)return;
      try{await api(`/api/libraries/${lib.id}/roots`,{method:'POST',body:JSON.stringify({path:p})});location.reload()}
-     catch(e){toast(e.message)}}),
+     catch(e){toastError(e.message)}}),
    opBtn('删除',async()=>{if(!confirm(`删除库「${lib.name}」？条目一并删除`))return;
-     try{await api('/api/libraries/'+lib.id,{method:'DELETE'});location.reload()}catch(e){toast(e.message)}},'btn-danger')],
+     try{await api('/api/libraries/'+lib.id,{method:'DELETE'});location.reload()}catch(e){toastError(e.message)}},'btn-danger')],
    roots.join(' · '));
   list.append(c)}
  if(!libs.length)list.innerHTML=emptyState('暂无媒体库');
  const runs=await api('/api/scan-runs?limit=20').catch(()=>[]);
- const pending=sectionCard('待确认');
- pending.append(el('div','',emptyState('暂无待确认条目',true)));body.append(pending);
- const backfill=sectionCard('元数据回填');
- backfill.append(recCard('回填任务','<span>未运行</span>',
-  [opBtn('启动回填',()=>toast('回填未启用：配 TMDB key 后可用'))]));body.append(backfill);
  const activity=sectionCard('播放活动');
  const plays=await api('/api/records?kind=play&limit=10').catch(()=>[]);
  const al=el('div','list');

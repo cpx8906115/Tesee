@@ -1038,7 +1038,10 @@ func (c *Guangya) DirectURL(ctx context.Context, fileID string, p Priority) (Dir
 	}
 	duration := data.integer("urlDuration", "duration")
 	var ttl time.Duration
-	if duration > 300 {
+	if duration > 0 {
+		// duration<=300 yields a negative TTL (do-not-cache
+		// sentinel), not 0: 0 means unknown and the playback
+		// cache would keep the dying link for 20 minutes.
 		ttl = time.Duration(duration-300) * time.Second
 	}
 	return DirectURL{URL: downloadURL, TTL: ttl}, nil

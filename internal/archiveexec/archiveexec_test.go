@@ -636,9 +636,15 @@ func TestChooseTaskAndMode(t *testing.T) {
 	if got := chooseTask(tasks, cfg, "/elsewhere", "/elsewhere/f.mkv"); got.ID != 2 {
 		t.Fatalf("enabled choose = %d", got.ID)
 	}
+	// Explicit qb_archive_task_id naming a non-115 task is
+	// refused (qB archives cloud-first to 115 only).
 	cfg.qbTaskID = 1
-	if got := chooseTask(tasks, cfg, "/elsewhere", "/elsewhere/f.mkv"); got.ID != 1 {
-		t.Fatalf("explicit choose = %d", got.ID)
+	if got := chooseTask(tasks, cfg, "/elsewhere", "/elsewhere/f.mkv"); got.ID != 2 {
+		t.Fatalf("explicit non-115 choose = %d, want fallback 2", got.ID)
+	}
+	cfg.qbTaskID = 2
+	if got := chooseTask(tasks, cfg, "/downloads/x", "/downloads/x/f.mkv"); got.ID != 2 {
+		t.Fatalf("explicit 115 choose = %d", got.ID)
 	}
 	if kind, prefix := cfg.mode(tasks[1]); kind != DriveP115 || prefix != "/CloudNAS/115open" {
 		t.Fatalf("mode = %s %s", kind, prefix)

@@ -27,6 +27,11 @@ func TestMissingMinIntervalHoldsSecondRound(t *testing.T) {
 	if run.Missing != 1 || run.Removed != 0 {
 		t.Fatalf("round1 missing=%d removed=%d", run.Missing, run.Removed)
 	}
+	// The just-counted round-1 row must not be reported as held
+	// by the interval gate (held is counted before increment).
+	if strings.Contains(run.Error, "未满最小间隔") {
+		t.Fatalf("round1 note falsely claims held: %q", run.Error)
+	}
 	run = f.scan(t) // immediate re-scan: held
 	if run.Removed != 0 {
 		t.Fatalf("immediate round2 removed=%d, want held", run.Removed)
@@ -133,5 +138,37 @@ func TestMissingSurgeGuardPauses(t *testing.T) {
 	}
 	if !strings.Contains(run.Error, "枚举骤降保护") {
 		t.Fatalf("surge note = %q", run.Error)
+	}
+}
+
+// Operator pause freezes missing accounting entirely (no
+// increment, no delete) until turned off; streaks keep their
+// age so resuming converges under the normal rules.
+func TestMissingDeletePausedFreezes(t *testing.T) {
+	f := newMissingFixture(t)
+	ctx := context.Background()
+	f.write(t, "保留片 (2024).mkv")
+	target := f.write(t, "目标片 (2023).mkv")
+	f.scan(t)
+	_ = os.Remove(target)
+	_ = f.settings.Set(ctx, "media_missing_delete_paused", "1")
+	for i := 0; i < 2; i++ {
+		run := f.scan(t)
+		if run.Missing != 0 || run.Removed != 0 {
+			t.Fatalf("paused pass %d missing=%d removed=%d",
+				i, run.Missing, run.Removed)
+		}
+		if !strings.Contains(run.Error, "缺失删除已暂停") {
+			t.Fatalf("paused note = %q", run.Error)
+		}
+		if rounds, ok := f.itemState(t, target); !ok || rounds != 0 {
+			t.Fatalf("paused rounds=%d exists=%v, want 0/true", rounds, ok)
+		}
+	}
+	_ = f.settings.Set(ctx, "media_missing_delete_paused", "0")
+	run := f.scan(t)
+	if run.Missing != 1 || run.Removed != 0 {
+		t.Fatalf("resumed round1 missing=%d removed=%d",
+			run.Missing, run.Removed)
 	}
 }

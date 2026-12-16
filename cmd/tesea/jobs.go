@@ -7,10 +7,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/internal/boolx"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pt"
@@ -36,7 +38,27 @@ func (a *app) registerJobs() {
 			return def
 		}
 	}
-	addJob(a.sched, a.log, scheduler.Job{Name: "subs-run", Interval: 30 * time.Minute, Timeout: 10 * time.Minute,
+	// Bool setting gate helper (default-on toggles).
+	settingOn := func(key string) func(context.Context) bool {
+		return func(ctx context.Context) bool {
+			v, _ := a.settings.Get(ctx, key, "1")
+			return boolx.Parse(v, true)
+		}
+	}
+	// Subs poll interval (subs_poll_interval_sec, Tesee default
+	// 1800s; legacy subs_interval_sec honoured as fallback; read
+	// at startup like radar/media-scan intervals).
+	subsInterval := 1800
+	for _, key := range []string{"subs_poll_interval_sec", "subs_interval_sec"} {
+		if v, _ := a.settings.Get(context.Background(), key, ""); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 60 {
+				subsInterval = n
+			}
+			break
+		}
+	}
+	addJob(a.sched, a.log, scheduler.Job{Name: "subs-run",
+		Interval: time.Duration(subsInterval) * time.Second, Timeout: 10 * time.Minute,
 		Run: func(ctx context.Context) error { _, err := a.subs.RunOnce(ctx); return err }})
 	// Radar poll (radar_poll_interval_sec, Tesee default 1200s;
 	// read at startup like media_auto_scan_hours). Fetching is
@@ -55,15 +77,19 @@ func (a *app) registerJobs() {
 		Run: func(ctx context.Context) error { _, err := a.radar.RunOnce(ctx, false); return err }})
 	addJob(a.sched, a.log, scheduler.Job{Name: "subs-brief", DailyAt: "09:00",
 		DailyAtFunc: dailyAt("daily_briefing_time", "09:00"), Timeout: 2 * time.Minute,
-		Run: func(ctx context.Context) error { _, _, err := a.subs.SendDailyBrief(ctx, false); return err }})
+		Enabled: settingOn("tg_notify_daily_briefing"),
+		Run:     func(ctx context.Context) error { _, _, err := a.subs.SendDailyBrief(ctx, false); return err }})
 	addJob(a.sched, a.log, scheduler.Job{Name: "pt-subs", Interval: 30 * time.Minute, Timeout: 10 * time.Minute,
 		Run: func(ctx context.Context) error {
 			_, err := a.pt.RunDueSubs(ctx, pt.CheckSubOptions{Enabled: a.cloud.WriteEnabled(ctx)})
 			return err
 		}})
+	checkinEnabled := func(ctx context.Context) bool {
+		return a.cloud.WriteEnabled(ctx) && settingOn("checkin_enabled")(ctx)
+	}
 	addJob(a.sched, a.log, scheduler.Job{Name: "checkin", DailyAt: "06:30",
 		DailyAtFunc: dailyAt("checkin_time", "06:30"), Timeout: 15 * time.Minute,
-		Enabled: a.cloud.WriteEnabled,
+		Enabled: checkinEnabled,
 		Run:     func(ctx context.Context) error { _, err := a.checkin.Run(ctx); return err }})
 	// Non-blocking check-in retries: Run briefs immediately after
 	// the first pass; failed sources are retried here every 5m
@@ -72,7 +98,7 @@ func (a *app) registerJobs() {
 	// source is terminal. Quiet: routine successes are not logged.
 	addJob(a.sched, a.log, scheduler.Job{Name: "checkin-retry", Interval: 5 * time.Minute,
 		Timeout: 10 * time.Minute, QuietSuccess: true,
-		Enabled: a.cloud.WriteEnabled,
+		Enabled: checkinEnabled,
 		Run: func(ctx context.Context) error {
 			pending, err := a.checkin.PendingRetry(ctx)
 			if err != nil || !pending {
@@ -106,7 +132,17 @@ func (a *app) registerJobs() {
 	}
 	addJob(a.sched, a.log, scheduler.Job{Name: "media-scan",
 		Interval: time.Duration(scanHours) * time.Hour, Timeout: 6 * time.Hour,
-		Enabled: a.cloud.WriteEnabled,
+		// 0 = off (UI label), checked per tick so toggling the
+		// setting works without a restart; the old code read
+		// 0 as "unset" and scanned every 24h anyway.
+		Enabled: func(ctx context.Context) bool {
+			if !a.cloud.WriteEnabled(ctx) {
+				return false
+			}
+			v, _ := a.settings.Get(ctx, "media_auto_scan_hours", "24")
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			return err != nil || n > 0
+		},
 		Run: func(ctx context.Context) error {
 			libs, err := a.media.ListLibraries(ctx)
 			if err != nil {
@@ -132,23 +168,60 @@ func (a *app) registerJobs() {
 		productionArchiveJobs(a.st, a.settings, a.cloud.WriteEnabled, a.log)); err != nil {
 		a.log.Warn("archive jobs register", "err", err)
 	}
+	// Daily TMDB totals refresh + subscription total sync:
+	// without it 连载 totals froze at subscribe time and done
+	// subs never reopened when a show grew. Batches of 200
+	// stale series, at most 3 rounds (rate-limited client).
+	addJob(a.sched, a.log, scheduler.Job{Name: "gap-totals-refresh",
+		DailyAt: "05:10", Timeout: 30 * time.Minute,
+		Run: func(ctx context.Context) error {
+			for round := 0; round < 3; round++ {
+				_, remaining, errs, err := a.subs.RefreshGapTotals(ctx, 200)
+				if err != nil {
+					return err
+				}
+				if len(errs) > 0 {
+					a.log.Warn("gap-totals-refresh partial", "errs", errs)
+				}
+				if remaining == 0 {
+					break
+				}
+			}
+			return a.subs.SyncSubscriptionTotals(ctx)
+		}})
 	addJob(a.sched, a.log, scheduler.Job{Name: "housekeeping", DailyAt: "04:30", Timeout: 10 * time.Minute,
 		Run: a.housekeeping})
 }
 
 // housekeeping is the daily retention/zombie sweep (04:30).
 func (a *app) housekeeping(ctx context.Context) error {
-	cutoff := time.Now().AddDate(0, 0, -90)
+	// Aggregate every step's error (2026-12-15 A组): previously
+	// failures only logged and the job reported success, so a
+	// broken retention sweep looked healthy in the scheduler.
+	var errs []error
+	fail := func(what string, err error) {
+		a.log.Warn("housekeeping "+what, "err", err)
+		errs = append(errs, fmt.Errorf("%s: %w", what, err))
+	}
+	// Run-log retention (log_retention_days, default 90, clamped
+	// so a stray small value cannot wipe history wholesale).
+	retentionDays := 90
+	if v, _ := a.settings.Get(ctx, "log_retention_days", ""); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			retentionDays = min(max(n, 7), 3650)
+		}
+	}
+	cutoff := time.Now().AddDate(0, 0, -retentionDays)
 	if _, err := a.sched.PruneRuns(ctx, cutoff); err != nil {
-		a.log.Warn("housekeeping job_runs", "err", err)
+		fail("job_runs", err)
 	}
 	if _, err := a.radar.CleanupLegacyKeys(ctx); err != nil {
-		a.log.Warn("housekeeping radar legacy keys", "err", err)
+		fail("radar legacy keys", err)
 	}
 	// Legacy job naming (pre-rename rows no code writes
 	// anymore) only pollutes the logs page.
 	if n, err := a.sched.PruneOldJobNames(ctx); err != nil {
-		a.log.Warn("housekeeping job_runs old names", "err", err)
+		fail("job_runs old names", err)
 	} else if n > 0 {
 		a.log.Info("housekeeping: 清理旧命名 job_runs", "rows", n)
 	}
@@ -158,7 +231,7 @@ func (a *app) housekeeping(ctx context.Context) error {
 DELETE FROM job_runs WHERE started_at < $1
   AND status IN ('success','skipped')`,
 		time.Now().AddDate(0, 0, -7)); err != nil {
-		a.log.Warn("housekeeping job_runs routine", "err", err)
+		fail("job_runs routine", err)
 	}
 	// Routine run logs only: play_records / check-in /
 	// ledger history is never retention-deleted here
@@ -169,11 +242,12 @@ DELETE FROM job_runs WHERE started_at < $1
 		`DELETE FROM rapid_runs WHERE started_at < $1 AND status <> 'running'`,
 	} {
 		if _, err := a.st.Pool().Exec(ctx, q, cutoff); err != nil {
-			a.log.Warn("housekeeping", "err", err)
+			fail("retention", err)
 		}
 	}
 	for _, q := range []string{
 		`DELETE FROM sessions WHERE expires_at < now()`,
+		`DELETE FROM sso_used_tokens WHERE expires_at < now()`,
 		`DELETE FROM direct_url_cache WHERE expires_at < now()`,
 		`DELETE FROM guangya_path_cache WHERE expires_at <= now()`,
 		// Retention: vetoed/rejected candidates are
@@ -189,7 +263,7 @@ DELETE FROM job_runs WHERE started_at < $1
 		    AND updated_at < now() - interval '180 days'`,
 	} {
 		if _, err := a.st.Pool().Exec(ctx, q); err != nil {
-			a.log.Warn("housekeeping", "err", err)
+			fail("retention", err)
 		}
 	}
 	// Zombie 'running' rows: every job/scan timeout is
@@ -211,7 +285,7 @@ DELETE FROM job_runs WHERE started_at < $1
 		    AND started_at < now() - interval '24 hours'`,
 	} {
 		if tag, err := a.st.Pool().Exec(ctx, q); err != nil {
-			a.log.Warn("housekeeping zombie", "err", err)
+			fail("zombie", err)
 		} else if tag.RowsAffected() > 0 {
 			a.log.Warn("housekeeping: 回收僵尸 running 行",
 				"rows", tag.RowsAffected())
@@ -224,9 +298,11 @@ DELETE FROM job_runs WHERE started_at < $1
 	if err := a.st.Pool().QueryRow(ctx, `
 SELECT count(*) FROM unlock_ledger
 WHERE status IN ('pending','charged_no_link') AND updated_at < now() - interval '24 hours'`,
-	).Scan(&stuckPending); err == nil && stuckPending > 0 {
+	).Scan(&stuckPending); err != nil {
+		fail("unlock pending count", err)
+	} else if stuckPending > 0 {
 		a.log.Warn("housekeeping: unlock 台账有超过 24h 的 pending/charged_no_link，请在解锁记录页人工回收（不自动重claim防双扣）",
 			"count", stuckPending)
 	}
-	return nil
+	return errors.Join(errs...)
 }

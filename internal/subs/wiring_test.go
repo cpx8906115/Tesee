@@ -60,7 +60,9 @@ func mockClients(t *testing.T, mock *mockHDHaven) *UnlockClients {
 func TestWiringSearchRecordOnlyThenGatedUnlock(t *testing.T) {
 	ctx := context.Background()
 	mock := &mockHDHaven{}
-	f := newFixture(t, Options{}) // default wiring
+	f := newFixture(t, Options{ShareTransfer: func(context.Context, string, string, string, string) error {
+		return nil // transfer chain stub: unlock execution succeeds
+	}}) // default wiring
 	if f.engine.wiring == nil {
 		t.Fatal("default wiring not installed")
 	}

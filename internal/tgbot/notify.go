@@ -26,6 +26,9 @@ type ArchiveNotice struct {
 	Synopsis      string
 	Is4K          bool
 	PosterURL     string
+	// Ingest is the post-archive scan outcome line
+	// (入库：新增 N 集 / 扫描失败待每日扫描), empty = unknown.
+	Ingest string
 }
 
 func humanSize(total int64) string {
@@ -108,6 +111,9 @@ func FormatArchiveNotice(n ArchiveNotice, now time.Time) string {
 	)
 	if n.TMDBID > 0 {
 		lines = append(lines, fmt.Sprintf("🍿 TMDB ID：%d", n.TMDBID))
+	}
+	if n.Ingest != "" {
+		lines = append(lines, "📥 入库："+n.Ingest)
 	}
 	lines = append(lines,
 		"⚡️ 用时："+humanElapsed(n.Elapsed)+" ",
