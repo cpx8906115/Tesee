@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 20 {
-		t.Fatalf("schema version = %d, %v; want 20", v, err)
+	if err != nil || v != 21 {
+		t.Fatalf("schema version = %d, %v; want 21", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,12 +36,12 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 20 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 21 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 20 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 21 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
