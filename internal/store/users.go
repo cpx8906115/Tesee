@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/cpx8906115/Tesee/core/auth"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // User is one account (core/auth type; alias keeps
@@ -20,6 +21,29 @@ type User = auth.User
 
 // ErrNotFound is returned when a row does not exist.
 var ErrNotFound = auth.ErrNotFound
+
+// ErrUsernameTaken reports a duplicate username (unique index).
+var ErrUsernameTaken = errors.New("username taken")
+
+// ErrLastAdmin reports an attempt to delete or demote the only
+// remaining administrator, which would lock everyone out of admin.
+var ErrLastAdmin = errors.New("last admin")
+
+// ErrDeleteSelf reports an admin deleting their own account via
+// the user-management API.
+var ErrDeleteSelf = errors.New("cannot delete self")
+
+// userAdminLockKey serializes admin-count-sensitive mutations
+// (delete/demote) across concurrent requests.
+const userAdminLockKey = 0x746573656f757372 // "teseausr"
+
+func mapUserErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return ErrUsernameTaken
+	}
+	return err
+}
 
 // CountUsers reports how many accounts exist (0 => first-run setup).
 func (s *Store) CountUsers(ctx context.Context) (int, error) {
@@ -34,35 +58,160 @@ func (s *Store) CreateUser(ctx context.Context, username, passwordHash string) (
 	return s.CreateUserWithRole(ctx, username, passwordHash, true)
 }
 
-// CreateUserWithRole inserts an account with an explicit role
-// (SSO first-jump provisioning).
+// CreateUserWithRole inserts an account with an explicit role.
 func (s *Store) CreateUserWithRole(ctx context.Context, username, passwordHash string, isAdmin bool) (*User, error) {
 	u := &User{Username: username, PasswordHash: passwordHash, IsAdmin: isAdmin}
 	err := s.pool.QueryRow(ctx,
 		`INSERT INTO users(username, password_hash, is_admin) VALUES($1, $2, $3)
-		 RETURNING id`,
-		username, passwordHash, isAdmin).Scan(&u.ID)
+		 RETURNING id, created_at`,
+		username, passwordHash, isAdmin).Scan(&u.ID, &u.CreatedAt)
+	if err != nil {
+		return nil, mapUserErr(err)
+	}
+	return u, nil
+}
+
+// ListUsers returns all accounts, oldest first (no password hashes
+// are exposed by callers; the field is simply left empty here).
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.pool.Query(ctx,
+		"SELECT id, username, is_admin, created_at FROM users ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
-	return u, nil
+	defer rows.Close()
+	users := []User{}
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.IsAdmin, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		users = append(users, u)
+	}
+	return users, rows.Err()
+}
+
+// UserUpdate carries the optional fields of an admin user edit;
+// nil means "leave unchanged".
+type UserUpdate struct {
+	Username     *string
+	PasswordHash *string
+	IsAdmin      *bool
+}
+
+// UpdateUser applies an admin edit (rename / password reset / role
+// change). Demoting the last administrator is refused. The
+// advisory lock makes the admin-count check race-free against a
+// concurrent delete/demote.
+func (s *Store) UpdateUser(ctx context.Context, id int64, upd UserUpdate) (*User, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", userAdminLockKey); err != nil {
+		return nil, err
+	}
+	var cur User
+	err = tx.QueryRow(ctx,
+		"SELECT id, username, password_hash, is_admin, created_at FROM users WHERE id=$1 FOR UPDATE", id).
+		Scan(&cur.ID, &cur.Username, &cur.PasswordHash, &cur.IsAdmin, &cur.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if upd.IsAdmin != nil && cur.IsAdmin && !*upd.IsAdmin {
+		var admins int
+		if err := tx.QueryRow(ctx,
+			"SELECT COUNT(*) FROM users WHERE is_admin").Scan(&admins); err != nil {
+			return nil, err
+		}
+		if admins <= 1 {
+			return nil, ErrLastAdmin
+		}
+	}
+	if upd.Username != nil {
+		cur.Username = *upd.Username
+	}
+	if upd.PasswordHash != nil {
+		cur.PasswordHash = *upd.PasswordHash
+	}
+	if upd.IsAdmin != nil {
+		cur.IsAdmin = *upd.IsAdmin
+	}
+	if _, err := tx.Exec(ctx,
+		"UPDATE users SET username=$2, password_hash=$3, is_admin=$4 WHERE id=$1",
+		id, cur.Username, cur.PasswordHash, cur.IsAdmin); err != nil {
+		return nil, mapUserErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	s.invalidateUserSessions(id, "")
+	cur.PasswordHash = ""
+	return &cur, nil
+}
+
+// DeleteUser removes an account (sessions/play states cascade).
+// Deleting yourself or the last administrator is refused.
+func (s *Store) DeleteUser(ctx context.Context, id, actorID int64) error {
+	if id == actorID {
+		return ErrDeleteSelf
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", userAdminLockKey); err != nil {
+		return err
+	}
+	var isAdmin bool
+	err = tx.QueryRow(ctx,
+		"SELECT is_admin FROM users WHERE id=$1 FOR UPDATE", id).Scan(&isAdmin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if isAdmin {
+		var admins int
+		if err := tx.QueryRow(ctx,
+			"SELECT COUNT(*) FROM users WHERE is_admin").Scan(&admins); err != nil {
+			return err
+		}
+		if admins <= 1 {
+			return ErrLastAdmin
+		}
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM users WHERE id=$1", id); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.invalidateUserSessions(id, "")
+	return nil
 }
 
 // UserByName looks up an account by username.
 func (s *Store) UserByName(ctx context.Context, username string) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx,
-		"SELECT id, username, password_hash, is_admin FROM users WHERE username=$1", username))
+		"SELECT id, username, password_hash, is_admin, created_at FROM users WHERE username=$1", username))
 }
 
 // UserByID looks up an account by id.
 func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx,
-		"SELECT id, username, password_hash, is_admin FROM users WHERE id=$1", id))
+		"SELECT id, username, password_hash, is_admin, created_at FROM users WHERE id=$1", id))
 }
 
 func (s *Store) scanUser(row pgx.Row) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.IsAdmin)
+	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -74,37 +223,16 @@ func (s *Store) scanUser(row pgx.Row) (*User, error) {
 
 // --- session cache ---------------------------------------------------
 //
-// Every authenticated request (admin API + every Emby call from
-// SenPlayer/Infuse) resolved its session with a JOIN query. The
-// cache keeps that to one query per session per TTL window.
-//
-// Safety properties:
-//   - Keys are SHA-256 token hashes (the same value stored in
-//     the sessions table); raw tokens are never retained.
-//   - Values are user snapshots with PasswordHash stripped: no
-//     password material, plaintext or hashed, lives in the cache.
-//     Callers needing the hash (credential change) re-fetch the
-//     user row by id. SessionUser therefore returns an empty
-//     PasswordHash on both cache hit and miss.
-//   - TTL is short (5s) and never extends past the session's
-//     own expiry, so a session still dies on schedule and an
-//     out-of-process revocation (peer app, manual DB edit) is
-//     honoured within 5s. 5s still absorbs Emby client request
-//     bursts; the indexed lookup once per session per 5s is
-//     negligible next to the media queries it guards.
-//   - Logout, kick-other-sessions, delete-all-sessions and
-//     credential changes invalidate synchronously in-process
-//     (single-container deployment: no cross-process staleness
-//     beyond the TTL if a second instance ever shares the DB).
-//   - Misses are negative-cached for the same 5s window: an
-//     invalid-token flood (stale client retrying, scanner)
-//     otherwise costs one DB query per request. Tokens are
-//     256-bit random and never reused, and CreateSession clears
-//     any negative entry for its hash, so a just-minted token
-//     is never judged by a stale negative entry.
-//   - The map is size-capped; a flood of distinct valid sessions
-//     evicts expired entries, then resets rather than growing
-//     without bound.
+// Every authenticated request (admin API + every Emby call)
+// resolved its token with a JOIN query, and API-key clients paid
+// a second guaranteed-miss query. Ported from Tesea: 5s TTL
+// (burst absorption; out-of-process revocation honoured within
+// 5s), SHA-256 hash keys, password hash stripped from snapshots
+// (callers needing it re-fetch by id), misses negative-cached
+// for the same window (invalid-token floods must not cost a DB
+// query each; CreateSession/CreateAPIKey clear their hash),
+// size-capped, invalidated synchronously on logout / credential
+// change / user update / API-key delete.
 
 const (
 	sessionCacheTTL = 5 * time.Second
@@ -112,34 +240,27 @@ const (
 )
 
 type sessionCacheEntry struct {
-	user       User // PasswordHash always empty
-	negative   bool // token judged invalid; user is zero
+	user       User   // PasswordHash always empty
+	kind       string // "session" | "api" | "negative[:session|:api]"
 	validUntil time.Time
 }
 
-func (s *Store) sessionCacheGet(hash string) (*User, bool) {
+func (s *Store) sessionCacheGet(hash, wantKind string) (*User, bool) {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	e, ok := s.sessCache[hash]
-	if !ok || e.negative {
-		if ok && !time.Now().Before(e.validUntil) {
-			delete(s.sessCache, hash)
-		}
+	if !ok || (wantKind != "" && e.kind != wantKind) {
 		return nil, false
 	}
 	if !time.Now().Before(e.validUntil) {
 		delete(s.sessCache, hash)
 		return nil, false
 	}
-	u := e.user // copy: callers must not mutate the cached snapshot
+	u := e.user
 	return &u, true
 }
 
-func (s *Store) sessionCachePut(hash string, u *User, sessionExpires time.Time) {
-	validUntil := time.Now().Add(sessionCacheTTL)
-	if sessionExpires.Before(validUntil) {
-		validUntil = sessionExpires
-	}
+func (s *Store) sessionCachePut(hash string, u *User, kind string, validUntil time.Time) {
 	if !time.Now().Before(validUntil) {
 		return
 	}
@@ -161,15 +282,21 @@ func (s *Store) sessionCachePut(hash string, u *User, sessionExpires time.Time) 
 	}
 	snap := *u
 	snap.PasswordHash = ""
-	s.sessCache[hash] = sessionCacheEntry{user: snap, validUntil: validUntil}
+	s.sessCache[hash] = sessionCacheEntry{user: snap, kind: kind, validUntil: validUntil}
 }
 
-// sessionNegativeGet reports a live negative entry for hash.
-func (s *Store) sessionNegativeGet(hash string) bool {
+// sessionNegativeGet reports a live negative entry covering
+// wantKind ("" = both kinds, "session", "api"). A session-only
+// miss must not poison an API-key lookup of the same token and
+// vice versa, so negatives are scoped: "negative:" (both),
+// "negative:session", "negative:api". A scoped entry only
+// satisfies a lookup of that same scope; a both-kinds entry
+// satisfies every lookup.
+func (s *Store) sessionNegativeGet(hash, wantKind string) bool {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	e, ok := s.sessCache[hash]
-	if !ok || !e.negative {
+	if !ok || (e.kind != "negative:" && e.kind != "negative:"+wantKind) {
 		return false
 	}
 	if !time.Now().Before(e.validUntil) {
@@ -179,7 +306,7 @@ func (s *Store) sessionNegativeGet(hash string) bool {
 	return true
 }
 
-func (s *Store) sessionNegativePut(hash string) {
+func (s *Store) sessionNegativePut(hash, wantKind string) {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	if s.sessCache == nil {
@@ -193,28 +320,20 @@ func (s *Store) sessionNegativePut(hash string) {
 			}
 		}
 		if len(s.sessCache) >= sessionCacheMax {
-			// Never evict live positive entries for negatives:
-			// skip caching this miss instead.
-			return
+			return // never evict live positives for negatives
 		}
 	}
 	s.sessCache[hash] = sessionCacheEntry{
-		negative: true, validUntil: time.Now().Add(sessionCacheTTL),
+		kind: "negative:" + wantKind, validUntil: time.Now().Add(sessionCacheTTL),
 	}
 }
 
-// invalidateSession drops one cached session by token hash.
 func (s *Store) invalidateSession(hash string) {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	delete(s.sessCache, hash)
 }
 
-// invalidateUserSessions drops every cached session of a user,
-// optionally sparing one token hash (credential change keeps the
-// current session; it re-fetches fresh user data next request
-// because the username may have changed, so callers pass "" to
-// drop it too — see UpdateUserCredentials).
 func (s *Store) invalidateUserSessions(userID int64, keepHash string) {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
@@ -244,38 +363,14 @@ func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Durati
 	return token, nil
 }
 
-// SessionUser resolves a session token to its user, enforcing expiry
-// in the database (single clock source) on a cache miss. The
-// returned User never carries PasswordHash (see session cache
-// notes); use UserByID/UserByName when the hash is needed.
+// SessionUser resolves a session token to its user (cached;
+// returned User never carries PasswordHash — use UserByID when
+// the hash is needed).
 func (s *Store) SessionUser(ctx context.Context, token string) (*User, error) {
-	hash := hashToken(token)
-	if u, ok := s.sessionCacheGet(hash); ok {
-		return u, nil
-	}
-	if s.sessionNegativeGet(hash) {
-		return nil, ErrNotFound
-	}
-	var u User
-	var expires time.Time
-	err := s.pool.QueryRow(ctx, `
-SELECT u.id, u.username, u.is_admin, s.expires_at
-FROM sessions s JOIN users u ON u.id = s.user_id
-WHERE s.token_hash = $1 AND s.expires_at > now()`, hash).
-		Scan(&u.ID, &u.Username, &u.IsAdmin, &expires)
-	if errors.Is(err, pgx.ErrNoRows) {
-		s.sessionNegativePut(hash)
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	s.sessionCachePut(hash, &u, expires)
-	return &u, nil
+	return s.tokenUser(ctx, token, false, true)
 }
 
-// DeleteSession revokes one session (logout) and drops it from
-// the cache immediately.
+// DeleteSession revokes one session (logout).
 func (s *Store) DeleteSession(ctx context.Context, token string) error {
 	hash := hashToken(token)
 	_, err := s.pool.Exec(ctx,
@@ -286,8 +381,7 @@ func (s *Store) DeleteSession(ctx context.Context, token string) error {
 	return err
 }
 
-// DeleteUserSessions revokes all sessions of a user (password
-// change) and drops them from the cache immediately.
+// DeleteUserSessions revokes all sessions of a user (password change).
 func (s *Store) DeleteUserSessions(ctx context.Context, userID int64) error {
 	_, err := s.pool.Exec(ctx,
 		"DELETE FROM sessions WHERE user_id=$1", userID)
@@ -303,10 +397,6 @@ func hashToken(token string) string {
 }
 
 // UpdateUserCredentials changes username and/or password hash.
-// All cached sessions of the user are dropped (including the
-// current one, whose snapshot may carry the old username); the
-// next request re-resolves from the database. Other sessions are
-// revoked separately via DeleteOtherSessions.
 func (s *Store) UpdateUserCredentials(ctx context.Context, userID int64, username, passwordHash string) error {
 	_, err := s.pool.Exec(ctx,
 		"UPDATE users SET username=$2, password_hash=$3 WHERE id=$1",
@@ -314,12 +404,11 @@ func (s *Store) UpdateUserCredentials(ctx context.Context, userID int64, usernam
 	if err == nil {
 		s.invalidateUserSessions(userID, "")
 	}
-	return err
+	return mapUserErr(err)
 }
 
 // DeleteOtherSessions revokes every session of a user except the
-// current one (credential change kicks other devices, Tesee parity)
-// and drops the kicked sessions from the cache immediately.
+// current one (credential change kicks other devices, Tesee parity).
 func (s *Store) DeleteOtherSessions(ctx context.Context, userID int64, keepToken string) error {
 	keepHash := hashToken(keepToken)
 	_, err := s.pool.Exec(ctx,

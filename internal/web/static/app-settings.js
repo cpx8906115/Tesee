@@ -18,7 +18,7 @@ const FIELD_LABELS={
  qb_password:'qB 密码',media_auto_scan_hours:'自动扫描间隔（小时，0 关闭）',
  scan_warm_guangya_cache:'扫描后预热光鸭路径缓存（首播免冷列目录）',
  server_name:'服务器名称',log_retention_days:'日志保留天数',
- media_missing_min_interval_minutes:'缺失删除两轮最小间隔（分钟，0 关闭）',media_missing_delete_paused:'暂停缺失计数/删除（排查 mass-missing 时开）',qb_archive_enabled:'下载完成自动归档（先上云 115 再归档）',backup_keep:'备份保留份数',teseo_url:'媒体库（Teseo）地址（留空=同主机 8320）',
+ media_missing_min_interval_minutes:'缺失删除两轮最小间隔（分钟，0 关闭）',media_missing_delete_paused:'暂停缺失计数/删除（排查 mass-missing 时开）',qb_archive_enabled:'下载完成自动归档（先上云 115 再归档）',backup_keep:'备份保留份数',media_url:'媒体库（Tesea）地址（留空=同主机 8320）',
  checkin_enabled:'每日自动签到',p115_checkin_enabled:'115 自动签到（枫叶）',
  re0_checkin_enabled:'影巢自动签到',pt_free_first:'PT 搜索免费优先',
  prefetch_next_episode:'播放预热：播放成功后后台预取同剧下一集直链',archive_api_115:'115 归档走 115 API',
@@ -72,7 +72,7 @@ const SETTING_GROUPS=[
  ['网盘与转存',[['归档触发（轮询）',['cloud_write_enabled','archive_api_guangya','archive_api_115']],
   ['下载器',['qb_url','qb_username','qb_password','qb_archive_enabled']]]],
  ['系统与维护',[['账户与安全',[]],['授权',[]],
-  ['系统',['backup_keep','teseo_url']]]]];
+  ['系统',['backup_keep','media_url']]]]];
 function settingRow(key,entry){
  const secret=SECRET_KEYS.has(key)||(entry&&entry.secret);
  const row=el('div','setting-row');

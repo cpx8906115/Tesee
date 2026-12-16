@@ -932,6 +932,49 @@ CREATE TABLE tmdb_tv_totals (
 CREATE INDEX IF NOT EXISTS idx_items_series_group
   ON items(library_id, tmdb_id) WHERE type='series' AND tmdb_id>0;
 `,
+	// v21 (2026-12-16 Teseo融入Tesea 单应用单库): collections,
+	// api_keys and TMDB-collection columns formerly only in the
+	// separate media app. Idempotent so a restored dump that
+	// already carries them upgrades cleanly.
+	`
+CREATE TABLE IF NOT EXISTS collections (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL,
+    overview TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    tmdb_collection_id BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id BIGINT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    item_id BIGINT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    sort INTEGER NOT NULL DEFAULT 0,
+    added_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(collection_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_collection_items_item ON collection_items(item_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_tmdb_collection
+  ON collections(tmdb_collection_id) WHERE tmdb_collection_id > 0;
+CREATE TABLE IF NOT EXISTS api_keys (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    app_name TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL UNIQUE,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ
+);
+ALTER TABLE items ADD COLUMN IF NOT EXISTS tmdb_collection_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS tmdb_collection_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN IF NOT EXISTS tmdb_collection_checked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_items_tmdb_collection ON items(tmdb_collection_id)
+  WHERE tmdb_collection_id > 0;
+CREATE INDEX IF NOT EXISTS idx_items_collection_unchecked ON items(id)
+  WHERE type='movie' AND tmdb_id > 0 AND tmdb_collection_checked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_items_top_type_rating
+  ON items(type, community_rating DESC, added_at DESC)
+  WHERE parent_id IS NULL;
+`,
 }
 
 // migrationLockKey serializes migrations across instances

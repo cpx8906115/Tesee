@@ -44,11 +44,11 @@ RUN chmod +x /entrypoint.sh
 # GOMAXPROCS=1 (2026-12-15 A组): container CPU quota is
 # 0.8/0.4 core; Go defaulting to host CPUs (6) only adds
 # scheduler/GC contention. PG shares the quota.
-ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app TESEA_ADMIN_ADDR=:8220 TESEA_MEDIA_ADDR=:8240 \
+ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app TESEA_ADMIN_ADDR=:8220 TESEA_MEDIA_ADDR=:8240 TESEA_WEB_ADDR=:8320 TESEA_MEDIA2_ADDR=:8340 \
     TESEA_DATABASE_URL=postgres://tesea@localhost:5432/tesea?sslmode=disable \
     PGDATA=/data/pgdata
 VOLUME ["/data"]
-EXPOSE 8220 8240
+EXPOSE 8220 8240 8320 8340
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD ["/tesea", "healthcheck"]
 ENTRYPOINT ["/entrypoint.sh"]

@@ -12,6 +12,8 @@ var defaults = core.Defaults{
 	DatabaseURL: "postgres://tesea:tesea@127.0.0.1:5432/tesea?sslmode=disable",
 	AdminAddr:   ":8220",
 	MediaAddr:   ":8240",
+	WebAddr:     ":8320",
+	Media2Addr:  ":8340",
 }
 
 // Default returns this app's defaults (beside Tesee/Tesea/Teseo

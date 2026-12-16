@@ -99,9 +99,9 @@ func TestPagesAndStatic(t *testing.T) {
 			t.Errorf("%s: %d, %d bytes", p, resp.StatusCode, len(body))
 		}
 	}
-	// Sidebar 媒体库 is the Teseo entry (same host, :8320,
+	// Sidebar 媒体库 is the Tesea entry (same host, :8320,
 	// same-page SSO token jump — in-app webviews swallow
-	// window.open('_blank')); no separate Teseo entry, and
+	// window.open('_blank')); no separate Tesea entry, and
 	// library management stays reachable via 媒体库管理 (/libraries).
 	resp2, err := client.Get(srv.URL + "/static/app-core.js")
 	if err != nil {
@@ -109,29 +109,29 @@ func TestPagesAndStatic(t *testing.T) {
 	}
 	core, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
-	for _, want := range []string{"'teseo','媒体库','teseo:'",
+	for _, want := range []string{"'media','媒体库','media:'",
 		"'libraries','媒体库管理','/libraries'", ":8320", "location.assign(url)",
 		"/api/auth/sso-token", "/sso?token="} {
 		if !strings.Contains(string(core), want) {
 			t.Errorf("app-core.js missing %q", want)
 		}
 	}
-	if strings.Contains(string(core), "Teseo 播放") ||
+	if strings.Contains(string(core), "Tesea 播放") ||
 		strings.Contains(string(core), "window.open('about:blank'") ||
 		strings.Contains(string(core), "'media','媒体库','/media'") {
-		t.Errorf("app-core.js still has the old media/Teseo nav entries")
+		t.Errorf("app-core.js still has the old media/Tesea nav entries")
 	}
-	// /media itself jumps to Teseo (媒体库换 Teseo): no local
+	// /media itself jumps to Tesea (媒体库换 Tesea): no local
 	// wall with empty 今日推荐/合集/继续观看 placeholders —
-	// collections/resume data lives in Teseo only.
+	// collections/resume data lives in Tesea only.
 	resp3, err := client.Get(srv.URL + "/static/app-media.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	mediaJS, _ := io.ReadAll(resp3.Body)
 	resp3.Body.Close()
-	if !strings.Contains(string(mediaJS), "gotoTeseo()") {
-		t.Errorf("app-media.js mediaPage does not jump to Teseo")
+	if !strings.Contains(string(mediaJS), "gotoMedia()") {
+		t.Errorf("app-media.js mediaPage does not jump to Tesea")
 	}
 	for _, gone := range []string{"暂无合集", "暂无推荐", "暂无继续观看"} {
 		if strings.Contains(string(mediaJS), gone) {
@@ -386,7 +386,7 @@ func TestUIParityAssets(t *testing.T) {
 		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传任务", "115 账号",
 		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存", "转存重试队列",
 		"添加下载", "任务列表", "服务状态", "播放活动",
-		"gotoTeseo", "正在打开媒体库（Teseo）",
+		"gotoMedia", "正在打开媒体库（Tesea）",
 		"补全记录", "一、规则解析结果", "二、TMDB 匹配结果",
 		// settings centre form parity
 		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘", "123 云盘",

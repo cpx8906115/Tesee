@@ -37,13 +37,13 @@ var boolSettingKeys = map[string]bool{
 	"p115_checkin_enabled": true, "re0_checkin_enabled": true,
 	"pt_free_first": true, "prefetch_next_episode": true,
 	"archive_api_115": true, "archive_api_guangya": true,
-	"tg_notify_enabled": true,
+	"tg_notify_enabled":        true,
 	"tg_notify_daily_briefing": true,
-	"scheduler_autostart": true,
+	"scheduler_autostart":      true,
 }
 
 // Version is stamped at build time via -ldflags.
-var Version = "0.7.31-dev"
+var Version = "0.8.0-dev"
 
 // Deps are the server dependencies.
 type Deps struct {
@@ -95,7 +95,7 @@ func AdminHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/auth/logout", d.Auth.HandleLogout)
 	mux.Handle("POST /api/auth/credentials", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleChangeCredentials)))
 	mux.Handle("GET /api/auth/me", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleMe)))
-	// SSO one-time tokens: mint for Teseo, consume Teseo's.
+	// SSO one-time tokens: mint for Tesea, consume Tesea's.
 	mux.Handle("POST /api/auth/sso-token", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleSSOToken)))
 	mux.HandleFunc("GET /sso", d.Auth.HandleSSOConsume)
 

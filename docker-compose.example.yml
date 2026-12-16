@@ -1,6 +1,5 @@
-# Tesea 单容器（内嵌 PostgreSQL 17，5432 仅容器内）与 Tesee 并行：
-#   Tesee  admin 8120 / media 8140
-#   Tesea  admin 8220 / media 8240
+# Tesea 单容器单库（内嵌 PostgreSQL 17，5432 仅容器内）：
+#   管理 8220 / Emby 8240 / 媒体网页 8320 / Emby 8340
 # 用法：docker compose -f docker-compose.example.yml up -d --build
 services:
   tesea:
@@ -8,19 +7,18 @@ services:
     container_name: Tesea
     restart: unless-stopped
     # 资源预算：Tesee 0.8 + Tesea(含PG) 0.8 = 1.6/6 核 ≈ 27%，≤29% 内。
-    cpus: 0.8
-    mem_limit: 768m
+    cpus: 1.2
+    mem_limit: 1024m
     environment:
       TESEA_DB_MAX_CONNS: "10"
-      # SSO one-time tokens with Teseo (sidebar jump, no second
-      # login): same >=32-char value as TESEO_SSO_SECRET there.
-      # Leave unset to disable (plain link fallback).
       # TESEA_SSO_SECRET: "change-me-at-least-32-chars-long"
       GOMAXPROCS: "1"
       TZ: Asia/Shanghai
     ports:
       - "8220:8220"
       - "8240:8240"
+      - "8320:8320"
+      - "8340:8340"
     volumes:
       - ./data:/data
       - /path/to/media:/media:ro

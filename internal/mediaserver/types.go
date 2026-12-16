@@ -112,12 +112,26 @@ type Item struct {
 	// SeriesName is denormalized for episode DTOs.
 	SeriesName string `json:"series_name,omitempty"`
 	// PosterURL is filled by the admin API for the poster wall.
-	PosterURL string `json:"poster_url,omitempty"`
+	PosterURL          string `json:"poster_url,omitempty"`
+	BackdropURL        string `json:"backdrop_url,omitempty"`
+	TmdbCollectionID   int64  `json:"tmdb_collection_id,omitempty"`
+	TmdbCollectionName string `json:"tmdb_collection_name,omitempty"`
 	// People/StreamInfo/Subtitles are batch-loaded for Emby DTOs
 	// (schema v9) only when requested; never persisted on Item.
-	People     []PersonCredit     `json:"-"`
+	People     []PersonCredit     `json:"people,omitempty"`
 	StreamInfo *MediaStreamInfo   `json:"-"`
 	Subtitles  []ExternalSubtitle `json:"-"`
+}
+
+func FillImageURLs(items []Item) {
+	for i := range items {
+		if items[i].PosterPath != "" || items[i].SeriesID > 0 {
+			items[i].PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=342", items[i].ID)
+		}
+		if items[i].BackdropPath != "" || items[i].SeriesID > 0 {
+			items[i].BackdropURL = fmt.Sprintf("/api/media/items/%d/backdrop?w=780", items[i].ID)
+		}
+	}
 }
 
 func (it *Item) Playable() bool {
@@ -453,7 +467,7 @@ i.scrape_status,i.missing_rounds,i.added_at,i.updated_at,
 ` + unionUnplayedCount() + `,
 COALESCE(ps.position_ticks,0),COALESCE(ps.played,FALSE),
 COALESCE(ps.play_count,0),` + groupFavorite() + `,ps.last_played_at,
-COALESCE(sr.name,'')`
+COALESCE(sr.name,''),i.tmdb_collection_id,i.tmdb_collection_name`
 
 // itemCols returns the select list; skipEpisodeCounts replaces the
 // two series episode-count subqueries with constants.
@@ -491,7 +505,7 @@ func scanItem(rows pgx.Rows) (*Item, error) {
 		&it.MissingRounds, &it.AddedAt, &it.UpdatedAt, &it.ChildCount,
 		&it.EpisodeCount, &it.UnplayedCount,
 		&it.PositionTicks, &it.Played, &it.PlayCount, &it.Favorite,
-		&it.LastPlayedAt, &it.SeriesName)
+		&it.LastPlayedAt, &it.SeriesName, &it.TmdbCollectionID, &it.TmdbCollectionName)
 	if err != nil {
 		return nil, err
 	}
@@ -942,3 +956,41 @@ func (s *Service) ServerID(ctx context.Context) string {
 	_ = s.settings.Set(ctx, "server_id", id)
 	return id
 }
+
+func (s *Service) DeleteRoot(ctx context.Context, rootID int64) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM library_roots WHERE id=$1`, rootID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Service) UpdateLibrary(ctx context.Context, id int64, name, typ *string) (*Library, error) {
+	lib, err := s.GetLibrary(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" {
+			return nil, fmt.Errorf("library name required")
+		}
+		lib.Name = trimmed
+	}
+	if typ != nil {
+		if !validLibraryType(*typ) {
+			return nil, fmt.Errorf("invalid library type %q", *typ)
+		}
+		lib.Type = *typ
+	}
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE libraries SET name=$2, type=$3, updated_at=now() WHERE id=$1`,
+		id, lib.Name, lib.Type); err != nil {
+		return nil, err
+	}
+	return s.GetLibrary(ctx, id)
+}
+
+// ScanEnabled: unified Tesea always scans (the old sync-mode
+// media_scan_enabled=0 setting is retired).
+func (s *Service) ScanEnabled(ctx context.Context) bool { return true }

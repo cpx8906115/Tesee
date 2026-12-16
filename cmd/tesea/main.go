@@ -30,6 +30,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/config"
 	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/mediaweb"
 	"github.com/cpx8906115/Tesee/internal/migrate"
 	"github.com/cpx8906115/Tesee/internal/pt"
 	"github.com/cpx8906115/Tesee/internal/radar"
@@ -260,7 +261,7 @@ func run() error {
 	// Scheduler is created before the HTTP deps so the logs page
 	// can show per-job last-success/next-run; jobs register below.
 	sched := scheduler.New(scheduler.Options{Pool: st.Pool(), Settings: settings, Logger: log})
-	authSvc := auth.New(st, cfg.CookieSecure).WithSSO(cfg.SSOSecret, "tesea", "teseo", "/login?sso=failed")
+	authSvc := auth.New(st, cfg.CookieSecure).WithSSO(cfg.SSOSecret, "tesea", "tesea", "/login?sso=failed")
 	// One failed-login budget across web + Emby login surfaces.
 	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
 	deps := server.Deps{
@@ -279,16 +280,21 @@ func run() error {
 	}
 	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
 	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
+	mediaweb.Version = server.Version
+	webDeps := mediaweb.Deps{Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log}
+	web := server.NewHTTPServer(cfg.WebAddr, mediaweb.WebHandler(webDeps))
+	media2 := server.NewHTTPServer(cfg.Media2Addr, mediaweb.MediaHandler(webDeps))
 
-	errCh := make(chan error, 2)
-	go func() {
-		log.Info("admin listening", "addr", cfg.AdminAddr, "version", server.Version)
-		errCh <- admin.ListenAndServe()
-	}()
-	go func() {
-		log.Info("media listening", "addr", cfg.MediaAddr)
-		errCh <- media.ListenAndServe()
-	}()
+	errCh := make(chan error, 4)
+	for _, srv := range []struct {
+		name string
+		s    *http.Server
+	}{{"admin", admin}, {"media", media}, {"web", web}, {"media2", media2}} {
+		go func(name string, srv *http.Server) {
+			log.Info(name+" listening", "addr", srv.Addr, "version", server.Version)
+			errCh <- srv.ListenAndServe()
+		}(srv.name, srv.s)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -304,6 +310,7 @@ func run() error {
 	// Supervised: starting with tg_poll_enabled=0 (or a lock
 	// conflict) must not kill polling until restart.
 	logx.Go(log, "tg-poll", func() { bot.PollSupervised(ctx) })
+	logx.Go(log, "collection-backfill", func() { collectionBackfill(ctx, settings, mediaSvc, log) })
 
 	select {
 	case <-ctx.Done():
@@ -318,6 +325,8 @@ func run() error {
 	defer cancel()
 	_ = admin.Shutdown(shutdownCtx)
 	_ = media.Shutdown(shutdownCtx)
+	_ = web.Shutdown(shutdownCtx)
+	_ = media2.Shutdown(shutdownCtx)
 	return nil
 }
 
@@ -337,4 +346,32 @@ func healthcheck() int {
 		return 1
 	}
 	return 0
+}
+
+// collectionBackfill advances TMDB collection auto-generation
+// (formerly the separate media app's loop): 200 movies / 5m,
+// collection_auto_backfill=0 disables.
+func collectionBackfill(ctx context.Context, settings *store.Settings, mediaSvc *mediaserver.Service, log *slog.Logger) {
+	timer := time.NewTimer(3 * time.Minute)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(5 * time.Minute)
+		runCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		res, ran, err := mediaSvc.TryAutoGenerateCollections(runCtx, 200)
+		cancel()
+		if err != nil {
+			if !errors.Is(err, mediaserver.ErrTMDBNotConfigured) {
+				log.Warn("collection backfill", "err", err)
+			}
+			continue
+		}
+		if ran && res != nil {
+			log.Info("collection backfill", "checked", res.Checked, "created", res.Created, "collections", res.Collections, "remaining", res.Remaining)
+		}
+	}
 }

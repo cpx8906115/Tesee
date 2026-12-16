@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0806">
+<title>Tesea</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ff6a3d'/%3E%3Cpath d='M12 9l11 7-11 7z' fill='%23221005'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<!-- 登录 / 首次设置 -->
+<div id="auth-view" hidden>
+  <div class="auth-art" aria-hidden="true">
+    <p>你的影院，<br>开场了。</p>
+    <small>电影 · 剧集 · 合集 · 继续观看</small>
+  </div>
+  <div class="auth-side"><div class="auth-card">
+    <div class="logo logo-lg">
+      <span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span>
+      <span class="logo-text">Tesea</span>
+    </div>
+    <h1 id="auth-title">登录</h1>
+    <p id="auth-sub" class="auth-sub">登录后继续观看你的媒体库</p>
+    <form id="auth-form" autocomplete="on">
+      <label class="field">
+        <span>用户名</span>
+        <input id="auth-username" name="username" type="text" autocomplete="username" required maxlength="64" placeholder="用户名">
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <input id="auth-password" name="password" type="password" autocomplete="current-password" required placeholder="密码">
+      </label>
+      <label class="field" id="auth-confirm-wrap" hidden>
+        <span>确认密码</span>
+        <input id="auth-confirm" type="password" autocomplete="new-password" placeholder="再次输入密码">
+      </label>
+      <label class="check" id="auth-remember-wrap">
+        <input id="auth-remember" type="checkbox" checked>
+        <span>记住我</span>
+      </label>
+      <p id="auth-error" class="form-error" role="alert" hidden></p>
+      <button id="auth-submit" class="btn btn-primary btn-block" type="submit">登录</button>
+    </form>
+  </div></div>
+</div>
+
+<!-- 主应用 -->
+<div id="app" hidden>
+  <aside id="sidebar" aria-label="主导航">
+    <a class="logo" href="#/">
+      <span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span>
+      <span class="logo-text">Tesea</span>
+    </a>
+    <nav class="side-nav">
+      <a class="side-link" data-nav="home" href="#/">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/></svg>
+        <span>首页</span>
+      </a>
+      <a class="side-link" data-nav="favorites" href="#/favorites">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.5s-7.5-4.6-9.3-9C1.3 8 3.4 4.8 6.7 4.8c2 0 3.9 1.1 5.3 3 1.4-1.9 3.3-3 5.3-3 3.3 0 5.4 3.2 4 6.7-1.8 4.4-9.3 9-9.3 9z"/></svg>
+        <span>我的收藏</span>
+      </a>
+      <a class="side-link" data-nav="collections" href="#/collections">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M8 5v14M16 5v14"/></svg>
+        <span>系列合集</span>
+      </a>
+    </nav>
+    <div class="side-section">我的媒体库</div>
+    <nav id="side-libs" class="side-nav side-libs" aria-label="媒体库"></nav>
+    <div class="side-spacer"></div>
+    <div id="sidebar-search"></div>
+    <div class="side-bottom">
+      <button class="side-link side-btn" id="scan-all" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
+        <span>扫描媒体库</span>
+      </button>
+      <a class="side-link" id="tesea-link" href="#" title="打开 Tesea 管理（免登录）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+        <span>Tesea 管理</span>
+      </a>
+      <a class="side-link" data-nav="settings" href="#/settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.23.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+        <span>设置</span>
+      </a>
+      <div class="side-user">
+        <span class="avatar" id="side-avatar">T</span>
+        <span class="side-username" id="side-username"></span>
+        <button class="icon-btn" id="logout-btn" type="button" title="退出登录" aria-label="退出登录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+  <div id="scrim" hidden></div>
+
+  <div class="main-wrap">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="打开菜单">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <a class="top-logo" href="#/" aria-label="Tesea 首页"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span></a>
+      <div class="search-wrap" id="search-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+        <input id="search-input" type="search" autocomplete="off" spellcheck="false"
+               placeholder="搜索影片、剧集、拼音首字母、演员…" aria-label="搜索">
+        <kbd class="search-kbd">&#8984;K</kbd>
+        <div id="search-drop" class="search-drop" hidden></div>
+      </div>
+    </header>
+    <main id="view" tabindex="-1"></main>
+  </div>
+  <nav id="tabbar" aria-label="底部导航">
+    <a class="tab-link" data-nav="home" href="#/">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/></svg>
+      <span>首页</span>
+    </a>
+    <a class="tab-link" data-nav="favorites" href="#/favorites">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.5s-7.5-4.6-9.3-9C1.3 8 3.4 4.8 6.7 4.8c2 0 3.9 1.1 5.3 3 1.4-1.9 3.3-3 5.3-3 3.3 0 5.4 3.2 4 6.7-1.8 4.4-9.3 9-9.3 9z"/></svg>
+      <span>收藏</span>
+    </a>
+    <a class="tab-link" data-nav="collections" href="#/collections">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M8 5v14M16 5v14"/></svg>
+      <span>合集</span>
+    </a>
+    <a class="tab-link" data-nav="settings" href="#/settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.23.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+      <span>设置</span>
+    </a>
+  </nav>
+</div>
+
+<!-- 全屏播放器 -->
+<div id="player" hidden>
+  <video id="player-video" controls playsinline preload="auto"></video>
+  <div class="player-bar">
+    <button class="icon-btn player-close" id="player-close" type="button" aria-label="关闭播放器">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+    </button>
+    <div class="player-titles">
+      <div id="player-title"></div>
+      <div id="player-sub"></div>
+    </div>
+  </div>
+  <div id="player-error" hidden>
+    <p>无法播放此文件，浏览器可能不支持该编码格式。</p>
+    <button class="btn btn-ghost" id="player-error-close" type="button">返回</button>
+  </div>
+</div>
+
+<!-- 确认 / 输入弹窗 -->
+<div id="modal-wrap" hidden>
+  <div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title">确认</h2>
+    <p id="modal-body"></p>
+    <label class="field" id="modal-input-wrap" hidden>
+      <span id="modal-input-label"></span>
+      <input id="modal-input" type="text">
+    </label>
+    <div class="modal-actions">
+      <button class="btn" id="modal-cancel" type="button">取消</button>
+      <button class="btn btn-primary" id="modal-ok" type="button">确认</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast-wrap" aria-live="polite"></div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

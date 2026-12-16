@@ -38,7 +38,7 @@ Docker 单容器（内嵌 PostgreSQL 17，5432 仅容器内监听）：
 
 ```bash
 docker compose -f docker-compose.example.yml up -d --build
-# 管理端 http://localhost:8220   媒体端 http://localhost:8240
+# 管理 8220 / Emby 8240 / 媒体网页 8320 / Emby 8340（单应用单库四端口）
 ```
 
 或使用 GHCR 预构建镜像（amd64 / arm64）：
@@ -51,6 +51,8 @@ services:
     ports:
       - "8220:8220"
       - "8240:8240"
+      - "8320:8320"
+      - "8340:8340"
     volumes:
       - ./data:/data
       - ./media:/media:ro

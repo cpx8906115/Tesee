@@ -5,6 +5,7 @@ set -e
 PGDATA="${PGDATA:-/data/pgdata}"
 mkdir -p /data/app "$PGDATA" /run/postgresql /data/pglog
 chown postgres:postgres "$PGDATA" /run/postgresql /data/pglog
+touch /data/pg.log && chown postgres:postgres /data/pg.log
 # App runs as uid 1000 to read the NAS media tree (700, owner 1000).
 chown 1000:1001 /data/app
 

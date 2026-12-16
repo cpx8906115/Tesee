@@ -60,6 +60,9 @@ func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 		httpx.WriteJSON(w, 200, map[string]any{"LoginDisclaimer": "", "CustomCss": ""})
 	})
 	reg("POST", "/Users/AuthenticateByName", s.embyAuthenticate)
+	reg("GET", "/Auth/Keys", s.embyAuth(s.embyAuthKeys))
+	reg("POST", "/Auth/Keys", s.embyAuth(s.embyCreateAuthKey))
+	reg("DELETE", "/Auth/Keys/{key}", s.embyAuth(s.embyDeleteAuthKey))
 	reg("GET", "/Users/Public", s.embyUsersPublic)
 	reg("GET", "/Users", s.embyAuth(s.embyUsers))
 	reg("GET", "/Users/Query", s.embyAuth(s.embyUsersQuery))
@@ -158,7 +161,7 @@ func (s *Service) embyAuth(fn embyHandlerFunc) http.HandlerFunc {
 			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		u, err := s.store.SessionUser(r.Context(), token)
+		u, err := s.store.TokenUser(r.Context(), token)
 		if err != nil {
 			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
@@ -1126,4 +1129,67 @@ func (s *Service) embyMarkFavorite(fav bool) embyHandlerFunc {
 		}
 		httpx.WriteJSON(w, 200, userDataDTO(it))
 	}
+}
+
+// --- API keys (Emby /Auth/Keys, admin only) ---
+// Tokens are hash-stored and shown once at creation, so list
+// responses carry an empty AccessToken (deviation from Emby,
+// which re-shows the full key).
+
+func (s *Service) embyAuthKeys(w http.ResponseWriter, r *http.Request, u *store.User) {
+	if !u.IsAdmin {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "admin only"})
+		return
+	}
+	keys, err := s.store.ListAPIKeys(r.Context())
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "list keys failed"})
+		return
+	}
+	items := []map[string]any{}
+	for _, k := range keys {
+		items = append(items, map[string]any{
+			"Id": strconv.FormatInt(k.ID, 10), "AppName": k.AppName,
+			"AccessToken": "", "DateCreated": embyTime(k.CreatedAt),
+		})
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"Items": items, "TotalRecordCount": len(items)})
+}
+
+func (s *Service) embyCreateAuthKey(w http.ResponseWriter, r *http.Request, u *store.User) {
+	if !u.IsAdmin {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "admin only"})
+		return
+	}
+	app := r.URL.Query().Get("App")
+	if app == "" {
+		var body struct{ AppName string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		app = body.AppName
+	}
+	if app == "" {
+		app = "第三方应用"
+	}
+	k, token, err := s.store.CreateAPIKey(r.Context(), u.ID, app)
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "create key failed"})
+		return
+	}
+	httpx.WriteJSON(w, 200, map[string]any{
+		"Id": strconv.FormatInt(k.ID, 10), "AppName": k.AppName,
+		"AccessToken": token, "DateCreated": embyTime(k.CreatedAt),
+	})
+}
+
+func (s *Service) embyDeleteAuthKey(w http.ResponseWriter, r *http.Request, u *store.User) {
+	if !u.IsAdmin {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "admin only"})
+		return
+	}
+	ok, err := s.store.DeleteAPIKey(r.Context(), r.PathValue("key"))
+	if err != nil || !ok {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "key not found"})
+		return
+	}
+	w.WriteHeader(204)
 }

@@ -65,7 +65,7 @@ const NAV=[
  ['overview','概览',[
    ['','仪表盘','/',ICON.grid],
    ['discover','发现','/discover',ICON.compass],
-   ['teseo','媒体库','teseo:',ICON.film]]],
+   ['media','媒体库','media:',ICON.film]]],
  ['tesee','追更',[
    ['subs','订阅','/subs',ICON.bell],
    ['pt','PT','/pt',ICON.download],
@@ -105,7 +105,7 @@ const SEARCH_PAGES=[['仪表盘','/'],['发现','/discover'],['媒体库','/medi
  ['媒体库管理','/libraries'],['115 秒传','/rapid'],['助手','/ai'],
  ['备份','/backup'],['全局日志','/logs'],['设置','/settings']];
 
-/* /media entries jump straight to Teseo (2026-12-15 A组):
+/* /media entries jump straight to Tesea (2026-12-15 A组):
    dashboard/search/play links used to land on the /media
    intermediate card first. Delegated so every current and
    future a[href="/media"] is covered; modified clicks keep
@@ -113,7 +113,7 @@ const SEARCH_PAGES=[['仪表盘','/'],['发现','/discover'],['媒体库','/medi
 document.addEventListener('click',e=>{
  const a=e.target.closest&&e.target.closest('a[href="/media"]');
  if(!a||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
- e.preventDefault();gotoTeseo()});
+ e.preventDefault();gotoMedia()});
 let statusPromise=null;
 const loadStatus=()=>statusPromise||(statusPromise=api('/api/system-status').catch(()=>null));
 /* Settings list is fetched by shell (drive dots) and again by
@@ -123,23 +123,23 @@ let settingsPromise=null;
 const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings').catch(()=>[]));
 const invalidateSettings=()=>{settingsPromise=null};
 
-/* 媒体库 = Teseo (2026-12-15「直接把媒体库换成
+/* 媒体库 = Tesea (2026-12-15「直接把媒体库换成
    teseo」): every media-library entry — sidebar, dashboard,
-   search, /media bookmarks — jumps to Teseo same-page with a
+   search, /media bookmarks — jumps to Tesea same-page with a
    one-time SSO token (60s, single-use; in-app webviews swallow
-   window.open('_blank')). teseo_url setting overrides the
+   window.open('_blank')). media_url setting overrides the
    same-host :8320 default; any failure falls back to the plain
    link. Tesea keeps no poster wall of its own: collections /
-   recommendations / resume live in Teseo, so a local wall
+   recommendations / resume live in Tesea, so a local wall
    could only show empty placeholders. */
-const teseoBase=()=>`${location.protocol}//${location.hostname}:8320`;
-async function gotoTeseo(target){
+const mediaBase=()=>`${location.protocol}//${location.hostname}:8320`;
+async function gotoMedia(target){
  let base=(target||'').replace(/\/+$/,'');
  if(!base){
-  base=teseoBase();
+  base=mediaBase();
   try{const entries=await Promise.race([loadSettings(),
     new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),1500))]);
-   const tu=(entries||[]).find(e=>e.key==='teseo_url');
+   const tu=(entries||[]).find(e=>e.key==='media_url');
    if(tu&&tu.value)base=String(tu.value).replace(/\/+$/,'')}catch(_){}}
  let url=base+'/';
  try{const r=await Promise.race([
@@ -151,21 +151,21 @@ async function gotoTeseo(target){
 
 /* Nav link builder shared by the desktop topnav, the mobile
    drawer and (for 媒体库） the bottom tab bar. 媒体库 jumps to
-   Teseo same-page via gotoTeseo (see above). */
+   Tesea same-page via gotoMedia (see above). */
 function navLink(p,label,href,icon){
  const a=el('a',navActive(p)?'active':'',
   `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`);
- if(href==='teseo:'){
-  a.href=teseoBase()+'/';
-  a.dataset.teseoLink=''; /* teseo_url setting may override href */
-  a.title='打开媒体库（Teseo，免登录）';
+ if(href==='media:'){
+  a.href=mediaBase()+'/';
+  a.dataset.mediaLink=''; /* media_url setting may override href */
+  a.title='打开媒体库（Tesea，免登录）';
   a.onclick=e=>{
    if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
    e.preventDefault();
    if(a.dataset.busy)return;a.dataset.busy='1';
    const lab=a.querySelector('.nav-label');
    if(lab)lab.textContent='打开中…';
-   gotoTeseo(a.href)};
+   gotoMedia(a.href)};
  }else{a.href=href;a.title=label}
  return a;
 }
@@ -278,7 +278,7 @@ async function shell(title,opts={}){
  /* mobile bottom tab bar: primary destinations + 更多 drawer */
  const tabbar=el('nav','tabbar');tabbar.setAttribute('aria-label','底部导航');
  const tabDefs=[['','仪表盘','/',ICON.grid],['subs','订阅','/subs',ICON.bell],
-  ['teseo','媒体库','teseo:',ICON.film],['records','记录','/records',ICON.swap]];
+  ['media','媒体库','media:',ICON.film],['records','记录','/records',ICON.swap]];
  let tabActive=false;
  for(const[p,label,href,icon]of tabDefs){
   const a=navLink(p,label,href,icon);a.className='tab-item'+(navActive(p)?' active':'');
@@ -402,8 +402,8 @@ async function shell(title,opts={}){
    d.parentElement.title+='：'+(set?'已设置':'未设置')});
   document.querySelectorAll('[data-drive-dot]').forEach(sd=>{
    sd.className='dot '+(anyMissing?'dot-warn':'dot-ok')});
-  const tu=byKey.teseo_url&&byKey.teseo_url.value;
-  if(tu)document.querySelectorAll('[data-teseo-link]').forEach(a=>a.href=tu);
+  const tu=byKey.media_url&&byKey.media_url.value;
+  if(tu)document.querySelectorAll('[data-media-link]').forEach(a=>a.href=tu);
  }).catch(()=>{});
  return body;
 }

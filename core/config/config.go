@@ -28,6 +28,10 @@ type Config struct {
 	AdminAddr string
 	// MediaAddr is the listen address of the Emby-compatible media server.
 	MediaAddr string
+	// WebAddr is the media web UI (formerly Teseo :8320).
+	WebAddr string
+	// Media2Addr is the second Emby listener (formerly :8340).
+	Media2Addr string
 	// LogLevel: debug, info, warn, error.
 	LogLevel string
 	// SecretKeyB64 optionally supplies the settings-encryption key
@@ -46,6 +50,8 @@ type Defaults struct {
 	DatabaseURL string
 	AdminAddr   string
 	MediaAddr   string
+	WebAddr     string
+	Media2Addr  string
 }
 
 // Load reads <PREFIX>_* environment variables over the defaults.
@@ -57,6 +63,8 @@ func Load(prefix string, d Defaults) (Config, error) {
 		DBMaxConns:  10,
 		AdminAddr:   d.AdminAddr,
 		MediaAddr:   d.MediaAddr,
+		WebAddr:     d.WebAddr,
+		Media2Addr:  d.Media2Addr,
 		LogLevel:    "info",
 	}
 	env := func(name string) string { return os.Getenv(prefix + "_" + name) }
@@ -79,6 +87,12 @@ func Load(prefix string, d Defaults) (Config, error) {
 	if v := env("MEDIA_ADDR"); v != "" {
 		c.MediaAddr = v
 	}
+	if v := env("WEB_ADDR"); v != "" {
+		c.WebAddr = v
+	}
+	if v := env("MEDIA2_ADDR"); v != "" {
+		c.Media2Addr = v
+	}
 	if v := env("LOG_LEVEL"); v != "" {
 		c.LogLevel = strings.ToLower(v)
 	}
@@ -96,8 +110,15 @@ func Load(prefix string, d Defaults) (Config, error) {
 	default:
 		return c, fmt.Errorf("%s_LOG_LEVEL %q: want debug/info/warn/error", prefix, c.LogLevel)
 	}
-	if c.AdminAddr == c.MediaAddr {
-		return c, fmt.Errorf("admin and media addresses must differ (both %s)", c.AdminAddr)
+	seen := map[string]bool{}
+	for _, a := range []string{c.AdminAddr, c.MediaAddr, c.WebAddr, c.Media2Addr} {
+		if a == "" {
+			continue
+		}
+		if seen[a] {
+			return c, fmt.Errorf("listen addresses must differ (duplicate %s)", a)
+		}
+		seen[a] = true
 	}
 	if err := validateDatabaseURL(prefix, c.DatabaseURL); err != nil {
 		return c, err
