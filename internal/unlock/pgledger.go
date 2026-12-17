@@ -95,26 +95,62 @@ func (l *PGLedger) Complete(ctx context.Context, source, resourceKey string, res
 		Link: res.Link, PanType: res.PanType,
 		PointsBefore: res.PointsBefore, PointsAfter: res.PointsAfter,
 	})
-	_, err := l.Pool.Exec(ctx, `
+	// Status guard: only a pending row may complete. Points keep
+	// the claimed/gate price when the measured cost is unknown
+	// (effectiveCompletePoints), never dropping a paid row to 0.
+	tag, err := l.Pool.Exec(ctx, `
 UPDATE unlock_ledger SET status='unlocked', points=$3, detail=$4::jsonb, updated_at=now()
-WHERE source=$1 AND resource_key=$2`, source, resourceKey, res.PointsCost, string(raw))
-	return err
+WHERE source=$1 AND resource_key=$2 AND status='pending'`,
+		source, resourceKey, effectiveCompletePoints(res, price), string(raw))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	existing, ok, err := l.Get(ctx, source, resourceKey)
+	if err != nil {
+		return err
+	}
+	if ok && existing.Status == StatusUnlocked && existing.Link == res.Link {
+		return nil // idempotent repeat of the same completion
+	}
+	return fmt.Errorf("%w: %s/%s status=%q", ErrLedgerStateConflict,
+		source, resourceKey, existing.Status)
 }
 
 func (l *PGLedger) Fail(ctx context.Context, source, resourceKey, errMsg string) error {
 	raw, _ := json.Marshal(ledgerDetail{Error: errMsg})
-	_, err := l.Pool.Exec(ctx, `
+	// Status guard: only pending may fail; an unlocked row must
+	// never be flipped to failed (that would allow a re-claim and
+	// a possible double spend, and erase the stored link).
+	tag, err := l.Pool.Exec(ctx, `
 UPDATE unlock_ledger SET status='failed', detail=$3::jsonb, updated_at=now()
-WHERE source=$1 AND resource_key=$2`, source, resourceKey, string(raw))
-	return err
+WHERE source=$1 AND resource_key=$2 AND status='pending'`,
+		source, resourceKey, string(raw))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	existing, ok, err := l.Get(ctx, source, resourceKey)
+	if err != nil {
+		return err
+	}
+	if ok && existing.Status == StatusFailed {
+		return nil // idempotent repeat
+	}
+	return fmt.Errorf("%w: %s/%s status=%q", ErrLedgerStateConflict,
+		source, resourceKey, existing.Status)
 }
 
-// CountSince counts by claimed/updated time (see Ledger doc).
+// CountSince counts paid rows by claimed/updated time (see Ledger doc).
 func (l *PGLedger) CountSince(ctx context.Context, since time.Time) (int, error) {
 	var n int
 	err := l.Pool.QueryRow(ctx, `
 SELECT count(*) FROM unlock_ledger
-WHERE updated_at >= $1 AND status IN ('pending','unlocked','charged_no_link')`, since).Scan(&n)
+WHERE updated_at >= $1 AND points > 0 AND status IN ('pending','unlocked','charged_no_link')`, since).Scan(&n)
 	return n, err
 }
 
@@ -157,12 +193,12 @@ func (l *PGLedger) ClaimWithBudget(ctx context.Context, e Entry,
 	var today int
 	if err := tx.QueryRow(ctx, `
 SELECT count(*) FROM unlock_ledger
-WHERE updated_at >= $1 AND status IN ('pending','unlocked','charged_no_link')`,
+WHERE updated_at >= $1 AND points > 0 AND status IN ('pending','unlocked','charged_no_link')`,
 		since).Scan(&today); err != nil {
 		return false, Entry{}, Decision{}, err
 	}
 	usage.Today = today
-	dec := EvaluateGate(gate, usage, manual)
+	dec := EvaluateGateForPrice(gate, usage, manual, e.Points)
 	if !dec.Allowed {
 		if err := tx.Commit(ctx); err != nil {
 			return false, Entry{}, Decision{}, err

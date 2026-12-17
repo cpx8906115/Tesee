@@ -12,8 +12,9 @@ import (
 )
 
 // RE0 restricted （操作行为异常）: search enters a persisted
-// cooldown, counts as waiting (no fail_streak), and later rounds
-// skip the source entirely until expiry/re-login.
+// cooldown and later rounds skip the source entirely until
+// expiry/re-login. With every source unavailable the search
+// returns an error, never an empty success (2026-12-17 audit).
 func TestRE0SearchCooldown(t *testing.T) {
 	ctx := context.Background()
 	var hits atomic.Int32
@@ -35,15 +36,8 @@ func TestRE0SearchCooldown(t *testing.T) {
 		Title: "大夏守墓人", TmdbID: 999, MediaType: MediaTV, Season: 1,
 		TotalEpisodes: 10})
 
-	if _, err := f.engine.CheckOne(ctx, sub.ID); err != nil {
-		t.Fatalf("restricted search should be waiting, not error: %v", err)
-	}
-	got, err := f.engine.Get(ctx, sub.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.FailStreak != 0 {
-		t.Fatalf("fail_streak = %d, want 0 (restriction is not sub failure)", got.FailStreak)
+	if _, err := f.engine.CheckOne(ctx, sub.ID); err == nil {
+		t.Fatal("all sources restricted must error, not empty success")
 	}
 	if v, _ := f.settings.Get(ctx, sourceCooldownKey(unlock.SourceRE0), ""); v == "" {
 		t.Fatal("cooldown not persisted")
@@ -52,9 +46,10 @@ func TestRE0SearchCooldown(t *testing.T) {
 	if first == 0 {
 		t.Fatal("RE0 never searched")
 	}
-	// Second round: source skipped, no new upstream hits.
-	if _, err := f.engine.CheckOne(ctx, sub.ID); err != nil {
-		t.Fatal(err)
+	// Second round: source in cooldown, skipped with no new
+	// upstream hits, still an error (not empty success).
+	if _, err := f.engine.CheckOne(ctx, sub.ID); err == nil {
+		t.Fatal("all sources in cooldown must error, not empty success")
 	}
 	if hits.Load() != first {
 		t.Fatalf("cooldown source searched again: hits %d -> %d", first, hits.Load())

@@ -22,13 +22,13 @@ func (s *Service) Versions(ctx context.Context, it *Item) ([]Item, error) {
 	q := `
 SELECT id, name, path, source_path, is_strm, file_size, added_at
 FROM items
-WHERE type=$1 AND id<>$2 AND tmdb_id=$3 AND tmdb_id>0`
+WHERE type=$1 AND id<>$2 AND tmdb_id=$3 AND tmdb_id>0 AND missing_rounds=0`
 	args := []any{it.Type, it.ID, it.TmdbID}
 	if it.TmdbID <= 0 {
 		q = `
 SELECT id, name, path, source_path, is_strm, file_size, added_at
 FROM items
-WHERE type=$1 AND id<>$2 AND name=$3 AND year=$4`
+WHERE type=$1 AND id<>$2 AND name=$3 AND year=$4 AND missing_rounds=0`
 		args = []any{it.Type, it.ID, it.Name, it.Year}
 	}
 	if it.Type == ItemEpisode {
@@ -70,7 +70,7 @@ func (s *Service) NextEpisode(ctx context.Context, it *Item) (*Item, error) {
 SELECT e.id FROM items e
 JOIN items s ON s.id=e.series_id
 JOIN items cur ON cur.id=$1
-WHERE e.type='episode'
+WHERE e.type='episode' AND e.missing_rounds=0
   AND ((cur.tmdb_id>0 AND s.type='series'
 		AND s.library_id=cur.library_id AND s.tmdb_id=cur.tmdb_id)
 	OR (cur.tmdb_id=0 AND e.series_id=cur.id))
@@ -92,7 +92,7 @@ func (s *Service) streamItem(ctx context.Context, id int64) (*Item, error) {
 	err := s.pool.QueryRow(ctx, `
 SELECT id, type, path, COALESCE(source_path,''),
        COALESCE(series_id,0), season_no, episode_no
-FROM items WHERE id=$1`, id).Scan(&it.ID, &it.Type, &it.Path,
+FROM items WHERE id=$1 AND missing_rounds=0`, id).Scan(&it.ID, &it.Type, &it.Path,
 		&it.SourcePath, &it.SeriesID, &it.SeasonNo, &it.EpisodeNo)
 	if err != nil {
 		return nil, err

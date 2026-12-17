@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -52,6 +52,16 @@ func QBArchiver(ctx context.Context, st *store.Store, settings *store.Settings) 
 }
 
 func chooseTask(tasks []Task, cfg *config, contentPath, file string) *Task {
+	// Disabled tasks never archive: disabling every task must
+	// actually stop qB archiving (previously the fallback picked
+	// tasks[0] even when disabled).
+	enabled := tasks[:0:0]
+	for _, t := range tasks {
+		if t.Enabled {
+			enabled = append(enabled, t)
+		}
+	}
+	tasks = enabled
 	if cfg.qbTaskID > 0 {
 		for i := range tasks {
 			if tasks[i].ID == cfg.qbTaskID {
@@ -83,11 +93,6 @@ func chooseTask(tasks []Task, cfg *config, contentPath, file string) *Task {
 		if under(file) ||
 			(contentPath != "" && under(contentPath)) ||
 			(cfg.qbDownload != "" && watch == cfg.qbDownload) {
-			return &tasks[i]
-		}
-	}
-	for i := range tasks {
-		if tasks[i].Enabled {
 			return &tasks[i]
 		}
 	}

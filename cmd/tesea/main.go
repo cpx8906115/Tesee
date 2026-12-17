@@ -192,12 +192,43 @@ func run() error {
 			if err != nil {
 				return err
 			}
+			if res.TransferStatus == "pending" {
+				return fmt.Errorf("%w: %s", subs.ErrCandidateDeferred, res.Message)
+			}
+			if res.TransferStatus == "failed" {
+				// Unlocked-but-not-transferred must not mark the
+				// radar candidate done; a later round retries the
+				// transfer reusing the ledger link.
+				return fmt.Errorf("radar transfer failed: %s", res.Message)
+			}
 			switch res.Status {
-			case tgbot.StatusTransferred, tgbot.StatusUnlocked, "":
+			case tgbot.StatusTransferred:
 				return nil
+			case tgbot.StatusUnlocked:
+				// Only a completed (or not-applicable) transfer
+				// counts; ""/unknown statuses are not success.
+				if res.TransferStatus == "ok" {
+					return nil
+				}
+				if res.TransferStatus == "" {
+					// Unlocked link of an unsupported pan (magnet/
+					// ed2k): nothing executed it, so defer rather
+					// than mark the candidate done.
+					return fmt.Errorf("%w: unlocked %s link not executed", subs.ErrCandidateDeferred, res.Pan)
+				}
+				return fmt.Errorf("radar transfer: %s", res.Message)
 			case tgbot.StatusNeedsConfirm, tgbot.StatusGateClosed,
-				tgbot.StatusGatePaused, tgbot.StatusPending,
+				tgbot.StatusGatePaused,
 				tgbot.StatusNotConfigured, tgbot.StatusUnsupported:
+				// Deferred before any spend: a paid candidate
+				// waiting for confirmation / gate must not
+				// head-of-line block a free candidate behind it.
+				return fmt.Errorf("%w: %s", subs.ErrCandidateDeferredPreSpend, res.Message)
+			case tgbot.StatusPending:
+				// Ledger/transfer pending: something may already
+				// have been spent or be in flight — stop the
+				// round (plain deferred), never try the next
+				// candidate for the same episodes.
 				return fmt.Errorf("%w: %s", subs.ErrCandidateDeferred, res.Message)
 			default:
 				return fmt.Errorf("radar transfer: %s", res.Message)

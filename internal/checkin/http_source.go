@@ -55,7 +55,8 @@ type HTTPSource struct {
 	Body        string
 	ContentType string
 
-	// AlreadyPatterns default to 已签到 / already. Setting the field
+	// AlreadyPatterns default to explicit already-checked-in
+	// phrases. Setting the field
 	// replaces the defaults entirely.
 	AlreadyPatterns []string
 	// FailurePatterns: any match fails the attempt (e.g. 未登录,
@@ -87,7 +88,12 @@ func (h *HTTPSource) Name() string { return h.SourceName }
 const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 	"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-var defaultAlreadyPatterns = []string{"已签到", "already"}
+// Explicit phrases only: bare "already" matched expired/used
+// errors and reported a successful check-in that never happened.
+var defaultAlreadyPatterns = []string{
+	"已签到", "已经签到", "今日已签", "今天已签", "签到过了", "重复签到",
+	"already checked in", "already signed in", "already signed",
+}
 
 func (h *HTTPSource) Checkin(ctx context.Context) (Result, error) {
 	if h.URL == "" {

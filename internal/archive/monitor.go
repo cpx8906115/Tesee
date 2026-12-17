@@ -305,6 +305,9 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 			"checked", sum.Checked, "throttled", sum.Throttled,
 			"skipped", sum.Skipped)
 	}
+	if firstErr == nil && sum.Failed > 0 && sum.Archived == 0 {
+		firstErr = fmt.Errorf("archive poll: 本轮 %d 个文件归档全部失败", sum.Failed)
+	}
 	return sum, firstErr
 }
 
@@ -538,6 +541,9 @@ func (m *QBMonitor) Run(ctx context.Context) (QBSummary, error) {
 		m.log().Debug("qb archive monitor finished (idle)",
 			"checked", sum.Checked, "completed", sum.Completed,
 			"throttled", sum.Throttled, "skipped", sum.Skipped)
+	}
+	if firstErr == nil && sum.Failed > 0 && sum.Archived == 0 && sum.Partial == 0 {
+		firstErr = fmt.Errorf("qb archive: 本轮 %d 个任务归档全部失败", sum.Failed)
 	}
 	return sum, firstErr
 }

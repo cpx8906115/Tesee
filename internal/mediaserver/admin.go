@@ -238,7 +238,7 @@ func (s *Service) registerItemAdmin(reg, regAdmin routeReg) {
 	reg("GET /api/media/items/{id}", func(w http.ResponseWriter, r *http.Request) {
 		it, err := s.GetItem(r.Context(), pathID(r, "id"), userID(r))
 		if err != nil {
-			httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 			return
 		}
 		it.PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=780", it.ID)
@@ -253,7 +253,7 @@ func (s *Service) registerItemAdmin(reg, regAdmin routeReg) {
 	reg("GET /api/media/items/{id}/similar", func(w http.ResponseWriter, r *http.Request) {
 		items, err := s.SimilarItems(r.Context(), pathID(r, "id"), userID(r), qint(r, 20, "limit"))
 		if errors.Is(err, ErrNotFound) {
-			httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 			return
 		}
 		if err != nil {
@@ -319,6 +319,7 @@ func SlimListItems(items []Item, keepOverview bool) {
 			items[i].Overview = ""
 		}
 		items[i].SourcePath = ""
+		items[i].Path = ""
 		items[i].BackdropPath = ""
 		items[i].PosterPath = ""
 		items[i].SortName = ""

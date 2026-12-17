@@ -43,7 +43,7 @@ func TestBudgetClaimAtomicConcurrent(t *testing.T) {
 			defer wg.Done()
 			_, err := svc.Unlock(context.Background(), client, Candidate{
 				Source: SourceHDHaven, Slug: fmt.Sprintf("slug-%d", i),
-				Title: "t", NeedsUnlock: true,
+				Title: "t", NeedsUnlock: true, Points: 5,
 			}, Options{Usage: Usage{Today: 0, ThisRun: 0}})
 			if err == nil {
 				okCount.Add(1)
@@ -76,7 +76,7 @@ func TestCountSinceByUpdatedAt(t *testing.T) {
 	if n, _ := ledger.CountSince(ctx, midnight); n != 0 {
 		t.Fatalf("failed old row counted: %d", n)
 	}
-	if claimed, _, err := ledger.Claim(ctx, Entry{Source: "re0", ResourceKey: "k"}); err != nil || !claimed {
+	if claimed, _, err := ledger.Claim(ctx, Entry{Source: "re0", ResourceKey: "k", Points: 5}); err != nil || !claimed {
 		t.Fatalf("reclaim: %v %v", claimed, err)
 	}
 	if n, _ := ledger.CountSince(ctx, midnight); n != 1 {

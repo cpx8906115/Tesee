@@ -436,12 +436,15 @@ func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (Trans
 	}
 	var pending []Entry
 	var expectedNames []string
+	var alreadyNames []string
 	for _, e := range rootFiles {
 		if e.Name != "" {
 			expectedNames = append(expectedNames, e.Name)
 		}
 		if e.ID != "" && !already(e) {
 			pending = append(pending, e)
+		} else if e.Name != "" {
+			alreadyNames = append(alreadyNames, e.Name)
 		}
 	}
 	if len(pending) == 0 {
@@ -460,30 +463,57 @@ func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (Trans
 		c.headers("", formCT), formBody(form))
 	if err != nil {
 		// receive is not idempotent: check whether it landed anyway.
-		if landed := c.verifyLanded(ctx, targetCID, expectedNames); len(landed) > 0 {
+		// Only a FULL identity-verified landing of the pending set
+		// counts as success; a partial landing is reported failed,
+		// never OK.
+		landed := c.verifyLanded(ctx, targetCID, pending)
+		if len(landed) == len(pending) && len(landed) > 0 {
 			return TransferResult{OK: true, Status: "ok", Detail: "转存成功（异常后核对确认）",
-				TargetDir: targetText, LandedNames: landed}, nil
+				TargetDir: targetText, LandedNames: append(alreadyNames, landed...)}, nil
+		}
+		if len(landed) > 0 {
+			return TransferResult{OK: false, Status: "failed",
+				Detail:      fmt.Sprintf("转存异常且仅部分文件已落盘（%d/%d）：%v", len(landed), len(pending), err),
+				TargetDir:   targetText,
+				LandedNames: append(alreadyNames, landed...)}, nil
 		}
 		return TransferResult{}, err
 	}
 	if !p115StateOK(payload) {
 		return TransferResult{}, c.snapError(payload, receiveCode)
 	}
-	landed := c.verifyLanded(ctx, targetCID, expectedNames)
-	if len(landed) == len(expectedNames) && len(landed) > 0 {
+	landed := c.verifyLanded(ctx, targetCID, pending)
+	if len(landed) == len(pending) && len(landed) > 0 {
 		return TransferResult{OK: true, Status: "ok", Detail: "转存成功",
-			TargetDir: targetText, LandedNames: landed}, nil
+			TargetDir: targetText, LandedNames: append(alreadyNames, landed...)}, nil
 	}
 	if len(landed) > 0 {
 		return TransferResult{OK: false, Status: "failed",
-			Detail:      fmt.Sprintf("部分文件已落盘（%d/%d）", len(landed), len(expectedNames)),
+			Detail:      fmt.Sprintf("部分文件已落盘（%d/%d）", len(landed), len(pending)),
 			TargetDir:   targetText,
-			LandedNames: landed}, nil
+			LandedNames: append(alreadyNames, landed...)}, nil
 	}
 	return TransferResult{}, newError("115", KindUnknown, "115 转存后未在目标目录确认到文件（可重试）")
 }
 
-func (c *P115) verifyLanded(ctx context.Context, targetCID string, expected []string) []string {
+// landedMatch reports whether a target-dir entry IS the expected
+// share entry, not merely a same-name file: SHA1 must match when
+// known, else size must match when both are known. Name-only is
+// the last resort when the share snap carried neither.
+func landedMatch(want, have Entry) bool {
+	if want.Name == "" || have.Name != want.Name {
+		return false
+	}
+	if want.SHA1 != "" {
+		return strings.EqualFold(have.SHA1, want.SHA1)
+	}
+	if want.Size > 0 && have.Size > 0 {
+		return have.Size == want.Size
+	}
+	return true
+}
+
+func (c *P115) verifyLanded(ctx context.Context, targetCID string, expected []Entry) []string {
 	delay := c.cfg.VerifyDelay
 	if delay == 0 {
 		delay = 500 * time.Millisecond
@@ -492,14 +522,13 @@ func (c *P115) verifyLanded(ctx context.Context, targetCID string, expected []st
 	for attempt := 0; attempt < 3; attempt++ {
 		items, err := c.ListDir(ctx, targetCID, PriorityBatch)
 		if err == nil {
-			names := map[string]bool{}
-			for _, item := range items {
-				names[item.Name] = true
-			}
 			landed = landed[:0]
-			for _, n := range expected {
-				if names[n] {
-					landed = append(landed, n)
+			for _, want := range expected {
+				for _, item := range items {
+					if landedMatch(want, item) {
+						landed = append(landed, want.Name)
+						break
+					}
 				}
 			}
 			if len(landed) == len(expected) {

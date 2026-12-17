@@ -45,7 +45,6 @@ async function itemPage(){
     ${(it.genres||[]).length?`<div class="media-genres">${it.genres.map(g=>`<span class="badge badge-muted">${esc(g)}</span>`).join('')}</div>`:''}
     ${it.overview?`<p class="media-overview">${esc(it.overview)}</p>`:''}
     <div class="btn-row" id="ops"></div>
-    ${it.path?`<p class="muted small" style="word-break:break-all;margin:12px 0 0">${esc(it.path)}</p>`:''}
    </div>
   </div></div>`;
  body.append(wrap);
@@ -54,8 +53,8 @@ async function itemPage(){
   const play=el('button','btn btn-primary',it.position_ticks?'继续播放':'播放');
   play.onclick=()=>location.href='/play?id='+it.id;ops.append(play)}
  const playedBtn=el('button','btn',it.played?'标为未看':'标为已看');
- playedBtn.onclick=async()=>{await api(`/api/media/items/${it.id}/played`,
-  {method:'POST',body:JSON.stringify({played:!it.played})});location.reload()};
+ onBusy(playedBtn,async()=>{await api(`/api/media/items/${it.id}/played`,
+  {method:'POST',body:JSON.stringify({played:!it.played})});location.reload()});
  ops.append(playedBtn);
  const scrape=el('button','btn','重新刮削');
  scrape.onclick=async()=>{scrape.disabled=true;
@@ -63,7 +62,12 @@ async function itemPage(){
   catch(e){toastError(e.message);scrape.disabled=false}};
  ops.append(scrape);
  if(it.type==='series'||it.type==='season'){
-  const kids=await api(`/api/media/items?parent_id=${it.id}&limit=500&sort=episode`).catch(()=>({items:[]}));
+  let kids={items:[],total:0};
+  try{for(let off=0;;off+=500){
+   const pg=await api(`/api/media/items?parent_id=${it.id}&limit=500&offset=${off}&sort=episode`);
+   kids.items.push(...(pg.items||[]));kids.total=pg.total??kids.items.length;
+   if(!pg.items||pg.items.length<500||kids.items.length>=kids.total)break}}
+  catch(e){body.append(errorState(e.message,()=>location.reload()));return}
   const card=el('div','card');
   card.innerHTML=`<h2>${it.type==='series'?'季集':'集'}（${kids.total??kids.items.length}）</h2>`;
   const list=el('ol','media-episodes');
@@ -98,9 +102,6 @@ async function playPage(){
  const versionsRow=el('div','version-row');card.append(versionsRow);
  const bar=el('div','toolbar');bar.style.marginTop='10px';
  bar.innerHTML=`<select id="audio" title="音轨" aria-label="音轨"><option value="">音轨</option></select>
-  <button class="media-ctl-btn" id="subMinus" title="字幕提前 0.5 秒">字幕 −0.5</button>
-  <span class="muted small" id="subOff">偏移 0s</span>
-  <button class="media-ctl-btn" id="subPlus" title="字幕延后 0.5 秒">字幕 +0.5</button>
   <button class="media-ctl-btn" id="chapPrev">上一章</button>
   <button class="media-ctl-btn" id="chapNext">下一章</button>
   <label class="small muted" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="autoNext" checked> 自动连播</label>
@@ -109,20 +110,14 @@ async function playPage(){
  const actions=el('div','btn-row');
  actions.innerHTML=`<a class="btn" href="/item?id=${it.id}">条目详情</a><a class="btn" href="/media">媒体库首页</a>`;
  card.append(actions);body.append(card);
- const versions=await api(`/api/media/items/${it.id}/versions`).catch(()=>[it]);
+ let versions;try{versions=await api(`/api/media/items/${it.id}/versions`)}
+ catch(e){versions=[it];toastError('版本列表加载失败：'+e.message)}
  versions.forEach((v,i)=>{
   const b=el('button','media-version-btn'+(v.id===it.id?' is-active':''),
    esc((i===0?'当前 · ':'')+((v.path||'').split('/').pop()||v.name)+(v.file_size?' · '+fmtSize(v.file_size):'')));
   b.setAttribute('aria-pressed',String(v.id===it.id));
   b.onclick=()=>{if(v.id!==it.id)location.href='/play?id='+v.id};
   versionsRow.append(b)});
- let subOffset=0;
- const applyOffset=()=>{bar.querySelector('#subOff').textContent='偏移 '+subOffset.toFixed(1)+'s';
-  for(const t of video.textTracks){if(!t.cues)continue;
-   for(const cue of t.cues){if(cue._orig==null){cue._orig=[cue.startTime,cue.endTime]}
-    cue.startTime=cue._orig[0]+subOffset;cue.endTime=cue._orig[1]+subOffset}}};
- bar.querySelector('#subMinus').onclick=()=>{subOffset-=0.5;applyOffset()};
- bar.querySelector('#subPlus').onclick=()=>{subOffset+=0.5;applyOffset()};
  const chapters=it.chapters||[];
  const seekChap=dir=>{if(!chapters.length){toast('无章节信息');return}
   const t=video.currentTime;
@@ -130,8 +125,12 @@ async function playPage(){
   if(target)video.currentTime=target.start};
  bar.querySelector('#chapPrev').onclick=()=>seekChap(-1);
  bar.querySelector('#chapNext').onclick=()=>seekChap(1);
+ let startReported=false;
+ const reportStart=()=>{if(startReported)return;startReported=true;report('start')};
+ video.addEventListener('seeked',reportStart,{once:true});
  video.addEventListener('loadedmetadata',()=>{
   if(it.position_ticks)video.currentTime=it.position_ticks/1e7;
+  else reportStart();
   const sel=bar.querySelector('#audio');
   const tracks=video.audioTracks;
   if(tracks&&tracks.length){sel.innerHTML='';
@@ -140,7 +139,8 @@ async function playPage(){
   }else sel.innerHTML='<option value="">音轨（浏览器不支持切换）</option>'});
  const report=event=>api(`/api/media/items/${it.id}/progress`,{method:'POST',
   body:JSON.stringify({position_ticks:Math.floor(video.currentTime*1e7),event})}).catch(()=>{});
- report('start');
+ /* start is reported from loadedmetadata/seeked above: firing
+    it now would send position 0 and (pre-fix) erase resume. */
  let last=0;
  video.addEventListener('timeupdate',()=>{const now=Date.now();
   bar.querySelector('#stat').textContent=
@@ -148,7 +148,11 @@ async function playPage(){
    (video.duration?` / ${Math.floor(video.duration/60)}:${String(Math.floor(video.duration%60)).padStart(2,'0')}`:'');
   if(now-last>10000){last=now;report('progress')}});
  video.addEventListener('pause',()=>report('progress'));
- video.addEventListener('ended',async()=>{await report('stopped');
+ let ended=false;
+ video.addEventListener('ended',async()=>{if(ended)return;ended=true;
+  await report('stopped');
+  await api(`/api/media/items/${it.id}/played`,{method:'POST',
+   body:JSON.stringify({played:true})}).catch(()=>{});
   if(!bar.querySelector('#autoNext').checked)return;
   try{const next=await api(`/api/media/items/${it.id}/next`);
    location.href='/play?id='+next.id}catch(e){toast('已是最后一集')}});
@@ -171,12 +175,13 @@ async function librariesPage(){
   <input id="root" placeholder="根路径" style="flex:1;min-width:160px">
   <button class="btn btn-primary" id="create">创建</button></div>`;
  body.append(form);
- form.querySelector('#create').onclick=async()=>{try{
+ onBusy(form.querySelector('#create'),async()=>{
   await api('/api/libraries',{method:'POST',body:JSON.stringify({
    name:form.querySelector('#name').value.trim(),type:form.querySelector('#type').value,
-   root:form.querySelector('#root').value.trim()})});location.reload()}catch(e){toastError(e.message)}};
- const libs=await api('/api/libraries').catch(()=>[]);
- const list=el('div','list');body.append(list);
+   root:form.querySelector('#root').value.trim()})});location.reload()});
+ const list=el('div','list');list.innerHTML=loadingState();body.append(list);
+ let libs=[];try{libs=await api('/api/libraries');list.innerHTML=''}
+ catch(e){list.innerHTML='';list.append(errorState(e.message,()=>location.reload()))}
  for(const lib of libs){
   const roots=(lib.roots||[]).map(r=>r.path);
   const c=recCard(`${lib.name}（${lib.item_count||0}）`,
@@ -189,23 +194,25 @@ async function librariesPage(){
      toast('试扫完成（未写入）：'+roots.map(x=>x.error?`${x.path} ${x.error}`:
       `发现 ${x.seen} · 新增 ${x.new} · 变更 ${x.changed} · 未变 ${x.unchanged} · 预估缺失 ${x.would_missing}（将删 ${x.would_delete}）${x.note?' · '+x.note:''}`).join('；')||'无根');
     }catch(e){toastError(e.message)}}),
-   opBtn('加根',async()=>{const p=prompt('根路径');if(!p)return;
+   opBtn('加根',async()=>{const p=await promptModal('根路径');if(!p)return;
      try{await api(`/api/libraries/${lib.id}/roots`,{method:'POST',body:JSON.stringify({path:p})});location.reload()}
      catch(e){toastError(e.message)}}),
-   opBtn('删除',async()=>{if(!confirm(`删除库「${lib.name}」？条目一并删除`))return;
+   opBtn('删除',async()=>{if(!await confirmModal(`删除库「${lib.name}」？条目一并删除`))return;
      try{await api('/api/libraries/'+lib.id,{method:'DELETE'});location.reload()}catch(e){toastError(e.message)}},'btn-danger')],
    roots.join(' · '));
   list.append(c)}
- if(!libs.length)list.innerHTML=emptyState('暂无媒体库');
- const runs=await api('/api/scan-runs?limit=20').catch(()=>[]);
+ if(!libs.length&&!list.querySelector('.empty-state'))list.innerHTML=emptyState('暂无媒体库');
+ let runs=[];try{runs=await api('/api/scan-runs?limit=20')}catch(e){runs=null}
  const activity=sectionCard('播放活动');
- const plays=await api('/api/records?kind=play&limit=10').catch(()=>[]);
+ let plays=[];try{plays=await api('/api/records?kind=play&limit=10')}catch(e){plays=null}
  const al=el('div','list');
+ if(plays===null)al.append(errorState('播放活动加载失败',()=>location.reload()));
  (plays||[]).forEach(r=>al.append(recCard(r.title||'—',
   `${statusTag(r.status)}<span>${fmtTime(r.created_at)}</span>`)));
- if(!(plays||[]).length)al.innerHTML=emptyState('暂无播放活动',true);
+ if(plays&&!plays.length)al.innerHTML=emptyState('暂无播放活动',true);
  activity.append(al);body.append(activity);
- if(runs.length){const card=el('div','card');card.innerHTML='<h2>扫描记录</h2>';
+ if(runs===null)body.append(errorState('扫描记录加载失败',()=>location.reload()));
+ if(runs&&runs.length){const card=el('div','card');card.innerHTML='<h2>扫描记录</h2>';
   const l=el('div','list');
   runs.forEach(r=>l.append(recCard(`库 ${r.library_id}`,
    `${statusTag(r.status)}<span>发现 ${r.seen} · 新增 ${r.added} · 移除 ${r.removed} · 缺失 ${r.missing||0}</span><span>${fmtTime(r.started_at)}</span>${r.error?`<span>${esc(r.error)}</span>`:''}`)));

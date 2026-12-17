@@ -3,6 +3,7 @@ package subs
 import (
 	"errors"
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/imagex"
 	"net/http"
 	"strconv"
 	"time"
@@ -61,6 +62,14 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 		}
 		httpx.WriteJSON(w, http.StatusCreated, sub)
 	})
+	reg("DELETE /api/subs", func(w http.ResponseWriter, r *http.Request) {
+		n, err := e.DeleteAll(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+	})
 	reg("DELETE /api/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := e.Delete(r.Context(), pathID(r)); err != nil {
 			writeErr(w, err)
@@ -90,8 +99,50 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 		}
 		httpx.WriteJSON(w, http.StatusOK, sub)
 	})
+	reg("GET /api/subs/hot/status", func(w http.ResponseWriter, r *http.Request) {
+		st, err := e.HotStatus(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, st)
+	})
+	reg("GET /api/subs/hot/poster", func(w http.ResponseWriter, r *http.Request) {
+		// Same-origin TMDB poster proxy (imagex validates the
+		// bare-filename path; not an open proxy).
+		imagex.ServeFile(w, r, r.URL.Query().Get("path"), nil)
+	})
+	reg("GET /api/subs/hot/list", func(w http.ResponseWriter, r *http.Request) {
+		items, err := e.HotList(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+	reg("POST /api/subs/hot/subscribe", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			TmdbID    int64  `json:"tmdb_id"`
+			MediaType string `json:"media_type"`
+		}
+		if !httpx.DecodeJSON(w, r, &body) {
+			return
+		}
+		sub, err := e.HotSubscribeManual(r.Context(), body.TmdbID, body.MediaType)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, sub)
+	})
 	reg("POST /api/subs/run", func(w http.ResponseWriter, r *http.Request) {
 		res, err := e.RunOnce(r.Context())
+		if errors.Is(err, ErrAllFailed) {
+			// All-failed aggregate: structured result + error,
+			// never a 200 fake success.
+			httpx.WriteJSON(w, http.StatusBadGateway, res)
+			return
+		}
 		if err != nil {
 			writeErr(w, err)
 			return

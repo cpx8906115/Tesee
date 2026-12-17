@@ -391,10 +391,11 @@ func TestRunOnceFailureBackoffAndIsolation(t *testing.T) {
 	if got, _ := f.engine.Get(ctx, good.ID); got.FailStreak != 0 {
 		t.Fatalf("good sub streak=%d", got.FailStreak)
 	}
-	// Second failure: streak 2, 1h.
+	// Second failure: streak 2, 1h. (Only the bad sub is due,
+	// so the round is all-failed and returns ErrAllFailed.)
 	f.now = f.now.Add(30 * time.Minute)
-	if _, err := f.engine.RunOnce(ctx); err != nil {
-		t.Fatal(err)
+	if _, err := f.engine.RunOnce(ctx); !errors.Is(err, ErrAllFailed) {
+		t.Fatalf("second failure err=%v, want ErrAllFailed", err)
 	}
 	got, _ = f.engine.Get(ctx, bad.ID)
 	if got.FailStreak != 2 || got.NextCheckAt == nil ||
@@ -458,7 +459,7 @@ func TestOnCandidateOfferedOnceAndErrorBacksOff(t *testing.T) {
 	})
 	sub2 := f2.mustCreate(t, Subscription{Title: "某电影", MediaType: MediaMovie, Year: 2026})
 	res, err = f2.engine.RunOnce(ctx)
-	if err != nil || res.Failed != 1 {
+	if !errors.Is(err, ErrAllFailed) || res.Failed != 1 {
 		t.Fatalf("callback failure res=%+v err=%v", res, err)
 	}
 	got, _ := f2.engine.Get(ctx, sub2.ID)
@@ -487,8 +488,14 @@ func TestDailyBriefDedup(t *testing.T) {
 			if failSend {
 				return errors.New("tg down")
 			}
-			if !strings.Contains(text, "某某传") || !strings.Contains(text, "缺 7 集") {
+			// Summary always present; the per-sub line only
+			// while its candidate is fresh (<24h).
+			if !strings.Contains(text, "跟进中 1 部") || !strings.Contains(text, "缺集共 7") {
 				t.Errorf("brief text:\n%s", text)
+			}
+			if strings.Contains(text, "新候选 1 个") &&
+				(!strings.Contains(text, "某某传") || !strings.Contains(text, "缺 7 集")) {
+				t.Errorf("brief fresh line:\n%s", text)
 			}
 			return nil
 		},
@@ -570,5 +577,79 @@ func TestRegisterAdmin(t *testing.T) {
 	}
 	if rec := do("DELETE", "/api/subs/"+strconv.FormatInt(sub.ID, 10), ""); rec.Code != 200 {
 		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Brief length cap: many fresh-candidate lines must fit under
+// Telegram's 4096-char limit with an omitted-count note.
+func TestCapBrief(t *testing.T) {
+	lines := make([]string, 730)
+	for i := range lines {
+		lines[i] = "• 《某部很长很长的剧集名字》 S01 缺 12 集（E1–E12 等） · 新候选 3 个（最佳 90 分，hdhaven，0 积分）"
+	}
+	text := capBrief("📺 订阅简报 2026-12-17\n跟进中 730 部，缺集共 9000，新候选 2190 个\n近 24 小时有新候选：", lines)
+	if n := len([]rune(text)); n > briefMaxRunes || n > 4096 {
+		t.Fatalf("brief too long: %d runes", n)
+	}
+	if !strings.Contains(text, "其余 ") || !strings.Contains(text, "未列") {
+		t.Fatalf("missing omitted note:\n%s", text[len(text)-200:])
+	}
+	short := capBrief("头", []string{"• 《甲》"})
+	if short != "头\n• 《甲》" {
+		t.Fatalf("short brief mangled: %q", short)
+	}
+}
+
+// Create deduplicates by work+season and reactivates a paused row
+// instead of inserting a duplicate.
+func TestCreateDedup(t *testing.T) {
+	f := newFixture(t, Options{})
+	ctx := context.Background()
+	a := f.mustCreate(t, Subscription{Title: "某剧", TmdbID: 42, MediaType: MediaTV,
+		Season: 2, TotalEpisodes: 10, Status: StatusFollowing})
+	b, err := f.engine.Create(ctx, Subscription{Title: "某剧（别名）", TmdbID: 42,
+		MediaType: MediaTV, Season: 2, TotalEpisodes: 10, Status: StatusFollowing})
+	if err != nil || b.ID != a.ID {
+		t.Fatalf("duplicate tmdb create: %+v err=%v want id %d", b, err, a.ID)
+	}
+	// Different season is a different subscription.
+	c := f.mustCreate(t, Subscription{Title: "某剧", TmdbID: 42, MediaType: MediaTV,
+		Season: 3, TotalEpisodes: 10, Status: StatusFollowing})
+	if c.ID == a.ID {
+		t.Fatal("different season deduplicated")
+	}
+	// Title identity when tmdb_id=0 (case/space-insensitive).
+	d := f.mustCreate(t, Subscription{Title: "无 ID 片", MediaType: MediaMovie, Year: 2020})
+	e2, err := f.engine.Create(ctx, Subscription{Title: " 无 id 片 ", MediaType: MediaMovie, Year: 2020})
+	if err != nil || e2.ID != d.ID {
+		t.Fatalf("duplicate title create: %+v err=%v want id %d", e2, err, d.ID)
+	}
+	// Paused row + following request reactivates the same row.
+	if _, err := f.engine.SetStatus(ctx, a.ID, StatusPaused); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.engine.Create(ctx, Subscription{Title: "某剧", TmdbID: 42,
+		MediaType: MediaTV, Season: 2, Status: StatusFollowing})
+	if err != nil || r.ID != a.ID || r.Status != StatusFollowing {
+		t.Fatalf("reactivate: %+v err=%v", r, err)
+	}
+	subs, err := f.engine.List(ctx, "")
+	if err != nil || len(subs) != 3 {
+		t.Fatalf("subs=%d err=%v, want 3", len(subs), err)
+	}
+}
+
+// RunOnce with every due subscription failing returns ErrAllFailed.
+func TestRunOnceAllFailed(t *testing.T) {
+	f := newFixture(t, Options{
+		LibraryEpisodes: func(context.Context, int64, int) ([]int, error) {
+			return nil, errors.New("library down")
+		},
+	})
+	f.mustCreate(t, Subscription{Title: "甲", TmdbID: 1, MediaType: MediaTV,
+		Season: 1, TotalEpisodes: 5, Status: StatusFollowing})
+	res, err := f.engine.RunOnce(context.Background())
+	if !errors.Is(err, ErrAllFailed) || res.Failed != 1 || res.Error == "" {
+		t.Fatalf("all-fail run: res=%+v err=%v", res, err)
 	}
 }

@@ -196,6 +196,7 @@ var whitelist = map[string]spec{
 	"jying_host":                 {validate: httpURLOrEmpty},
 	// Subscriptions / radar / candidate scoring.
 	"subs_poll_interval_sec":            {validate: intRange(60, 86400)},
+	"hot_auto_subscribe_min_rating":     {validate: floatRange(0, 10)},
 	"radar_channels":                    {validate: maxLen(8192)},
 	"radar_poll_interval_sec":           {validate: intRange(60, 86400)},
 	"candidate_score_weight_resolution": {validate: intRange(0, 1000)},
@@ -204,6 +205,7 @@ var whitelist = map[string]spec{
 	"candidate_score_weight_subtitle":   {validate: intRange(0, 1000)},
 	"candidate_source_priority":         {validate: maxLen(256)},
 	// PT.
+	"pt_enabled":     {validate: bool01},
 	"pt_free_first":  {validate: bool01},
 	"pt_min_seeders": {validate: intRange(0, 100000)},
 	// Check-in / briefing.
@@ -260,7 +262,7 @@ var boolKeys = map[string]bool{
 	"scan_warm_115_cache": true,
 	"qb_archive_enabled":  true, "checkin_enabled": true,
 	"p115_checkin_enabled": true, "re0_checkin_enabled": true,
-	"pt_free_first": true, "prefetch_next_episode": true,
+	"pt_enabled": true, "pt_free_first": true, "prefetch_next_episode": true,
 	"archive_api_115": true, "archive_api_guangya": true,
 	"tg_notify_enabled": true, "tg_notify_daily_briefing": true,
 	"media_missing_delete_paused": true,

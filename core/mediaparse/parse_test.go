@@ -79,6 +79,12 @@ func TestParseNameBlindSpots(t *testing.T) {
 		{"Show S01E01E02.mkv", 1, 1, 2},
 		{"Show S01E03-E04.mkv", 1, 3, 4},
 		{"Show E05-E06.mkv", 1, 5, 6},
+		// Quality/year tails are not episode ranges (phantom eps).
+		{"Show S01E01-720p.mkv", 1, 1, 0},
+		{"Show S01E01-1080p.WEB-DL.mkv", 1, 1, 0},
+		{"Show E01-2160p.mkv", 1, 1, 0},
+		{"Show S01E01-2024.mkv", 1, 1, 0},
+		{"Show S01E01-E12.mkv", 1, 1, 12},
 		// 第N集 disagrees with SxxExx: SxxExx wins.
 		{"醉梦.2026.S01E01.第12集.2160p.mkv", 1, 1, 0},
 		{"依然的喜事 第2季 第19集.mkv", 2, 19, 0},

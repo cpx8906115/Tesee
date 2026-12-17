@@ -36,7 +36,7 @@ async function dashboard(){
   sys.querySelector('.drawer-body').innerHTML=`<div class="sys-sections">
    ${sysSection(ICON.cpu,'主机',
      sysRow('负载',loadPct+'%',true)+meter(loadPct,pctLevel(loadPct))+
-     sysRow('Load',`${s.load1.toFixed(2)} · ${s.cpus} 核`)+
+     sysRow('负载均值',`${(+s.load1||0).toFixed(2)} · ${s.cpus||0} 核`)+
      sysRow('内存',`${fmtSize(s.mem_used)} / ${fmtSize(s.mem_total)} · ${memPct}%`)+
      meter(memPct,pctLevel(memPct))+
      sysRow('运行时间',fmtDur(s.uptime_sec)),pctLevel(Math.max(loadPct,memPct)))}
@@ -46,14 +46,14 @@ async function dashboard(){
      sysRow('可用',fmtSize(s.disk_total-s.disk_used)),pctLevel(diskPct))}
    ${sysSection(ICON.film,'媒体',
      sysRow('条目',`电影 ${it.movie||0} · 剧集 ${it.series||0} · 集 ${it.episode||0}`,true)+
-     sysRow('订阅',`${s.subs_following}/${s.subs_total}`)+
-     sysRow('PT 站',s.pt_sites)+
-     sysRow('今日解锁',s.unlocks_today))}
+     sysRow('订阅',`${s.subs_following??0}/${s.subs_total??0}`)+
+     sysRow('PT 站',s.pt_sites??0)+
+     sysRow('今日解锁',s.unlocks_today??0))}
    ${sysSection(ICON.bolt,'Tesea',
      sysRow('版本','v'+esc(s.version))+
      sysRow('运行时长',fmtDur(s.uptime_sec))+
      sysRow('写路径',s.cloud_write?'开':'关')+
-     sysRow('今日播放',`${s.today_play??0} · 命中率 —`))}
+     sysRow('今日播放',`${s.today_play??0}`))}
   </div>`;
   const total=(it.movie||0)+(it.series||0)+(it.episode||0);
   biz.querySelector('#biz-strip').innerHTML=`
@@ -65,7 +65,7 @@ async function dashboard(){
     <span class="biz-sub">待处理 · 写路径${s.cloud_write?'开':'关'}</span></a>
    <a class="biz-item" href="/records?kind=play"><span class="biz-item-head"><span class="dot dot-ok"></span><span class="biz-name">播放</span></span>
     <span class="biz-num">${s.today_play??0}</span>
-    <span class="biz-sub">今日播放 · 命中率 —</span></a>
+    <span class="biz-sub">今日播放</span></a>
    <a class="biz-item" href="/media"><span class="biz-item-head"><span class="dot dot-ok"></span><span class="biz-name">媒体库</span></span>
     <span class="biz-num">${total}</span>
     <span class="biz-sub">电影 ${it.movie||0} · 剧集 ${it.series||0} · 集 ${it.episode||0}</span></a>`;
@@ -101,9 +101,10 @@ async function dashboard(){
   if(retry){const b=el('button','btn btn-sm','重试');b.onclick=loadMore;wallStatus.append(b)}};
  const loadMore=async()=>{if(loading||done)return;loading=true;setWallStatus('正在加载…');
   try{const d=await api(`/api/media/items?limit=36&sort=added_desc${cursor?'&cursor='+encodeURIComponent(cursor):''}`);cursor=d.next_cursor||'';
-   for(const it of d.items){if(seen.has(it.id))continue;seen.add(it.id);wall.append(posterCard(it))}
-   offset+=d.items.length;
-   if(offset>=d.total||!d.items.length){done=true;
+   const items=d.items||[];
+   for(const it of items){if(seen.has(it.id))continue;seen.add(it.id);wall.append(posterCard(it))}
+   offset+=items.length;
+   if(offset>=(d.total||0)||!items.length){done=true;
     if(!seen.size)wall.innerHTML=emptyState('媒体库暂无海报',true)}
    setWallStatus(done&&seen.size?'已加载全部':'');
   }catch(e){setWallStatus('加载失败',true)}loading=false};

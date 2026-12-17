@@ -58,8 +58,9 @@ type Entry struct {
 //   - Complete marks the row unlocked with link and points.
 //   - Fail marks the row failed with the error message.
 //   - CountSince counts pending+unlocked rows claimed/updated
-//     at/after since (the daily gate budget; zero-point unlocks
-//     count too). Updated time, not creation time: a failed row
+//     at/after since (the daily gate budget; only points>0 rows
+//     count — zero-point unlocks do not consume the daily quota).
+//     Updated time, not creation time: a failed row
 //     re-claimed today counts today even if first created days
 //     ago, so the daily cap cannot be bypassed via old rows.
 type Ledger interface {
@@ -109,13 +110,45 @@ type NeedsConfirmError struct {
 	Points  int
 	Cap     int
 	Balance *int
+	// PriceUnknown: upstream gave no price; confirming spends an
+	// unknown amount, so the prompt must say so.
+	PriceUnknown bool
 }
 
 func (e *NeedsConfirmError) Error() string {
+	if e.PriceUnknown {
+		return fmt.Sprintf("%s: %s 解锁价格未知，需确认后解锁",
+			ErrNeedsConfirm, e.Title)
+	}
 	return fmt.Sprintf("%s: %s 解锁需 %d 积分（自动上限 %d）",
 		ErrNeedsConfirm, e.Title, e.Points, e.Cap)
 }
 func (e *NeedsConfirmError) Unwrap() error { return ErrNeedsConfirm }
+
+// ErrLedgerStateConflict: Complete/Fail tried to move a row that is
+// not pending (already unlocked/failed/charged_no_link, or gone).
+// Terminal rows must never flip: a late Fail must not erase an
+// unlocked link, a late Complete must not resurrect a failed row
+// past the re-claim gate. Idempotent repeats of the same terminal
+// outcome (Complete with the same link, Fail on a failed row) are
+// still success, so bounded ledger retries stay safe.
+var ErrLedgerStateConflict = errors.New("unlock ledger row is not pending")
+
+// effectiveCompletePoints is the points value Complete persists.
+// A measured cost wins; an unmeasured paid unlock (price unknown,
+// or balance delta unavailable) keeps the claimed/gate price so
+// the row stays points>0 and CountSince keeps counting it against
+// the daily cap — writing 0 there bypassed the cap for every
+// later unlock that day. already_owned/reused genuinely cost 0.
+func effectiveCompletePoints(res Result, price int) int {
+	if res.Status == "already_owned" || res.Reused {
+		return 0
+	}
+	if res.PointsCost > 0 {
+		return res.PointsCost
+	}
+	return max0(price)
+}
 
 // ErrUnlockPending means a ledger row is pending: a previous attempt
 // may already have spent points, so upstream must not be called again
@@ -197,7 +230,63 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 		return res, nil
 	}
 
-	if dec := EvaluateGate(s.Gate, opts.Usage, opts.Manual); !dec.Allowed {
+	// HDHaven already-owned (is_unlocked, NeedsUnlock=false) but
+	// the search/detail payload carries no link: fetching it via
+	// the unlock endpoint with max_points=0 cannot spend, so it
+	// must not enter the gate / direct-cap confirmation either
+	// (a paid-looking Points price on an owned resource used to
+	// demand confirmation forever). Scoped to HDHaven because
+	// only its endpoint takes the max_points guard; other
+	// sources keep the gated path.
+	if cand.Source == SourceHDHaven && !cand.NeedsUnlock && cand.Link == "" {
+		claimed, existing, err := s.Ledger.Claim(ctx, Entry{
+			Source: cand.Source, ResourceKey: key, Title: cand.Title,
+			PanType: cand.PanType, Points: 0,
+		})
+		if err != nil {
+			return Result{}, err
+		}
+		if !claimed {
+			if reused, done := reuseResult(existing); done {
+				return reused, nil
+			}
+			return Result{}, pendingError(cand.Source, key, existing)
+		}
+		res, err := client.Unlock(ctx, cand, 0)
+		if err != nil {
+			if k := AsError(err).Kind; k == KindNetwork || k == KindUnknown {
+				return Result{}, fmt.Errorf("%w: %s/%s 已拥有链接获取结果不确定（%s），已留 pending 待人工核查",
+					ErrUnlockPending, cand.Source, key, AsError(err).Message)
+			}
+			_ = s.failLedger(ctx, cand.Source, key, AsError(err).Message)
+			return Result{}, err
+		}
+		if res.Link == "" {
+			return Result{}, fmt.Errorf("%w: %s/%s 已拥有但未返回链接，已留 pending 待人工核查",
+				ErrUnlockPending, cand.Source, key)
+		}
+		res.Status = "already_owned"
+		res.PointsCost = 0
+		if err := s.completeLedger(ctx, cand.Source, key, res, 0); err != nil {
+			return res, fmt.Errorf("record already-owned link in ledger: %w", err)
+		}
+		return res, nil
+	}
+
+	// Price unknown is not free: it counts against the daily
+	// budget as paid and never auto-unlocks without confirmation.
+	gatePrice := cand.Points
+	if cand.PriceUnknown && cand.NeedsUnlock {
+		gatePrice = max(gatePrice, 1)
+		if !opts.Confirmed {
+			return Result{}, &NeedsConfirmError{
+				Source: cand.Source, Title: cand.Title,
+				Points: cand.Points, Balance: opts.Balance,
+				PriceUnknown: true,
+			}
+		}
+	}
+	if dec := EvaluateGateForPrice(s.Gate, opts.Usage, opts.Manual, gatePrice); !dec.Allowed {
 		return Result{}, &GateError{Decision: dec}
 	}
 
@@ -229,7 +318,7 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 
 	entry := Entry{
 		Source: cand.Source, ResourceKey: key, Title: cand.Title,
-		PanType: cand.PanType, Points: cand.Points,
+		PanType: cand.PanType, Points: gatePrice,
 	}
 	var claimed bool
 	var existing Entry
@@ -258,18 +347,32 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 
 	res, err := client.Unlock(ctx, cand, points.MaxPoints)
 	if err != nil {
+		// Uncertain outcome (network/timeout/5xx/unclassified):
+		// upstream may already have spent the points and only
+		// the response was lost. Leave the row pending for
+		// manual recovery instead of marking failed, which
+		// would allow a re-claim and possible double spend.
+		// Deterministic refusals (invalid/auth/manual/throttle/
+		// not-configured) prove no spend and may retry.
+		if k := AsError(err).Kind; k == KindNetwork || k == KindUnknown {
+			return Result{}, fmt.Errorf("%w: %s/%s 解锁结果不确定（%s），已留 pending 待人工核查，防双扣",
+				ErrUnlockPending, cand.Source, key, AsError(err).Message)
+		}
 		_ = s.failLedger(ctx, cand.Source, key, AsError(err).Message)
 		return Result{}, err
 	}
 	if res.Link == "" {
-		// Possibly spent but no link: non-terminal, retry relies on
-		// upstream already_owned.
-		e := newError(cand.Source, KindNetwork, "解锁未返回链接（暂时无法确认）")
-		_ = s.failLedger(ctx, cand.Source, key, e.Message)
-		return Result{}, e
+		// Possibly spent but no link: same uncertainty, leave
+		// pending for manual recovery.
+		return Result{}, fmt.Errorf("%w: %s/%s 解锁未返回链接（暂时无法确认），已留 pending 待人工核查，防双扣",
+			ErrUnlockPending, cand.Source, key)
 	}
 	res.PointsCost = pointsCost(res, cand.Points)
-	if err := s.completeLedger(ctx, cand.Source, key, res, cand.Points); err != nil {
+	// gatePrice, not cand.Points: a price-unknown unlock claimed
+	// with gatePrice>=1 must Complete with points>0 even when the
+	// measured cost is unavailable (PointsCost 0), or CountSince
+	// stops counting it and the daily cap is bypassed.
+	if err := s.completeLedger(ctx, cand.Source, key, res, gatePrice); err != nil {
 		// The spend already happened; surface the link anyway and let
 		// the caller log the ledger failure. Returning an error here
 		// would invite a retry that double-spends.

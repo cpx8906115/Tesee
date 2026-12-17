@@ -101,7 +101,7 @@ func (a *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u := a.currentUser(r)
 		if u == nil {
-			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录或登录已失效"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)))
@@ -117,7 +117,7 @@ func (a *Service) RequireAdmin(next http.Handler) http.Handler {
 		u := UserFromContext(r.Context())
 		if u == nil || !u.IsAdmin {
 			httpx.WriteJSON(w, http.StatusForbidden,
-				map[string]string{"error": "admin required"})
+				map[string]string{"error": "需要管理员权限"})
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -151,7 +151,7 @@ func (a *Service) HandleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if n > 0 {
-		httpx.WriteJSON(w, http.StatusConflict, map[string]string{"error": "already set up"})
+		httpx.WriteJSON(w, http.StatusConflict, map[string]string{"error": "已完成初始化"})
 		return
 	}
 	var cred credentials
@@ -160,7 +160,7 @@ func (a *Service) HandleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(strings.TrimSpace(cred.Username)) < 1 || len(cred.Password) < 8 {
 		httpx.WriteJSON(w, http.StatusBadRequest,
-			map[string]string{"error": "username required, password at least 8 characters"})
+			map[string]string{"error": "用户名必填，密码至少 8 位"})
 		return
 	}
 	hash, err := HashPassword(cred.Password)
@@ -187,7 +187,7 @@ func (a *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	key := loginlimit.Key(cred.Username, r)
 	if locked, retryAfter := a.limiter.Locked(key); locked {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-		httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts, try later"})
+		httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试次数过多，请稍后再试"})
 		return
 	}
 	u, err := a.store.UserByName(r.Context(), strings.TrimSpace(cred.Username))
@@ -197,12 +197,12 @@ func (a *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 			[]byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"),
 			[]byte(cred.Password))
 		a.limiter.RecordFailure(key)
-		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(cred.Password)); err != nil {
 		a.limiter.RecordFailure(key)
-		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
 	a.limiter.Clear(key)
@@ -234,7 +234,7 @@ type credentialChange struct {
 func (a *Service) HandleChangeCredentials(w http.ResponseWriter, r *http.Request) {
 	u := UserFromContext(r.Context())
 	if u == nil {
-		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录或登录已失效"})
 		return
 	}
 	var req credentialChange
@@ -245,7 +245,7 @@ func (a *Service) HandleChangeCredentials(w http.ResponseWriter, r *http.Request
 	// (session cache); verify against the fresh user row.
 	fresh, err := a.store.UserByID(r.Context(), u.ID)
 	if err != nil {
-		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录或登录已失效"})
 		return
 	}
 	u = fresh

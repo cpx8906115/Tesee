@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/cpx8906115/Tesee/core/episodemark"
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/episodemark"
 	"sort"
 	"strconv"
 	"strings"
@@ -308,6 +308,9 @@ func (s *Service) freeFirst(ctx context.Context) bool {
 // Search itself is read-only, so a gate-off round is a dry run.
 func (s *Service) CheckSub(ctx context.Context, sub PTSub, opts CheckSubOptions) (CheckSubResult, error) {
 	res := CheckSubResult{SubID: sub.ID, Title: sub.Title, Picks: []Selection{}}
+	if !s.Enabled(ctx) {
+		return res, ErrDisabled
+	}
 	if s.Missing == nil {
 		return res, errors.New("pt: 缺集回调（Missing）未注入")
 	}
@@ -429,18 +432,25 @@ func intervalOr(d, def time.Duration) time.Duration {
 
 // RunDueSubs checks every due subscription sequentially. Push
 // gating rides in opts.Enabled; per-sub failures are collected in
-// their results, not returned as errors.
+// their results, and an all-failed aggregate returns ErrAllFailed
+// so the job does not report fake success.
 func (s *Service) RunDueSubs(ctx context.Context, opts CheckSubOptions) ([]CheckSubResult, error) {
+	if !s.Enabled(ctx) {
+		return []CheckSubResult{}, ErrDisabled
+	}
 	subs, err := s.DueSubs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.runSubs(ctx, subs, opts), nil
+	return s.runSubs(ctx, subs, opts)
 }
 
 // RunAllSubs checks every following subscription now, ignoring
 // next_check_at (manual 立即轮询全部 from the PT page).
 func (s *Service) RunAllSubs(ctx context.Context, opts CheckSubOptions) ([]CheckSubResult, error) {
+	if !s.Enabled(ctx) {
+		return []CheckSubResult{}, ErrDisabled
+	}
 	all, err := s.ListSubs(ctx)
 	if err != nil {
 		return nil, err
@@ -451,19 +461,26 @@ func (s *Service) RunAllSubs(ctx context.Context, opts CheckSubOptions) ([]Check
 			subs = append(subs, sub)
 		}
 	}
-	return s.runSubs(ctx, subs, opts), nil
+	return s.runSubs(ctx, subs, opts)
 }
 
-func (s *Service) runSubs(ctx context.Context, subs []PTSub, opts CheckSubOptions) []CheckSubResult {
+func (s *Service) runSubs(ctx context.Context, subs []PTSub, opts CheckSubOptions) ([]CheckSubResult, error) {
 	out := []CheckSubResult{}
+	failed := 0
 	for _, sub := range subs {
 		res, err := s.CheckSub(ctx, sub, opts)
 		if err != nil && len(res.Errors) == 0 {
 			res.Errors = append(res.Errors, err.Error())
 		}
+		if err != nil {
+			failed++
+		}
 		out = append(out, res)
 	}
-	return out
+	if len(out) > 0 && failed == len(out) {
+		return out, fmt.Errorf("%w: PT 订阅检查全部失败（%d 个）", ErrAllFailed, len(out))
+	}
+	return out, nil
 }
 
 // ledgerClaim takes the per-torrent advisory lock and reports

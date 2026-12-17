@@ -71,11 +71,13 @@ func (a *app) registerJobs() {
 	addJob(a.sched, a.log, scheduler.Job{Name: "radar",
 		Interval: time.Duration(radarInterval) * time.Second, Timeout: 10 * time.Minute,
 		Run: func(ctx context.Context) error { _, err := a.radar.RunOnce(ctx, false); return err }})
+	// 热播榜单为手动订阅（2026-12-17 维护者 定）：无每日自动建单任务。
 	addJob(a.sched, a.log, scheduler.Job{Name: "subs-brief", DailyAt: "09:00",
 		DailyAtFunc: dailyAt("daily_briefing_time", "09:00"), Timeout: 2 * time.Minute,
 		Enabled: settingOn("tg_notify_daily_briefing"),
 		Run:     func(ctx context.Context) error { _, _, err := a.subs.SendDailyBrief(ctx, false); return err }})
 	addJob(a.sched, a.log, scheduler.Job{Name: "pt-subs", Interval: 30 * time.Minute, Timeout: 10 * time.Minute,
+		Enabled: a.pt.Enabled,
 		Run: func(ctx context.Context) error {
 			_, err := a.pt.RunDueSubs(ctx, pt.CheckSubOptions{Enabled: a.cloud.WriteEnabled(ctx)})
 			return err
@@ -108,7 +110,9 @@ func (a *app) registerJobs() {
 		}})
 	addJob(a.sched, a.log, scheduler.Job{Name: "pt-checkin", DailyAt: "07:30",
 		DailyAtFunc: dailyAt("pt_checkin_time", "07:30"), Timeout: 15 * time.Minute,
-		Enabled: a.cloud.WriteEnabled,
+		Enabled: func(ctx context.Context) bool {
+			return a.cloud.WriteEnabled(ctx) && a.pt.Enabled(ctx)
+		},
 		Run: func(ctx context.Context) error {
 			_, err := a.pt.CheckinAll(ctx, a.cloud.WriteEnabled(ctx))
 			return err
@@ -171,17 +175,26 @@ func (a *app) registerJobs() {
 	addJob(a.sched, a.log, scheduler.Job{Name: "gap-totals-refresh",
 		DailyAt: "05:10", Timeout: 30 * time.Minute,
 		Run: func(ctx context.Context) error {
+			fetchedTotal, remaining := 0, 0
+			var lastErrs []string
 			for round := 0; round < 3; round++ {
-				_, remaining, errs, err := a.subs.RefreshGapTotals(ctx, 200)
+				fetched, rem, errs, err := a.subs.RefreshGapTotals(ctx, 200)
 				if err != nil {
 					return err
 				}
+				fetchedTotal += fetched
+				remaining = rem
+				lastErrs = errs
 				if len(errs) > 0 {
 					a.log.Warn("gap-totals-refresh partial", "errs", errs)
 				}
 				if remaining == 0 {
 					break
 				}
+			}
+			if fetchedTotal == 0 && remaining > 0 && len(lastErrs) > 0 {
+				return fmt.Errorf("gap-totals-refresh 全部失败（剩 %d）：%s",
+					remaining, strings.Join(lastErrs, "；"))
 			}
 			return a.subs.SyncSubscriptionTotals(ctx)
 		}})

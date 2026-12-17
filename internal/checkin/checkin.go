@@ -9,8 +9,9 @@
 //     (source, local date). A source that succeeded today is never
 //     called again today, across restarts.
 //   - "Already checked in" is success, however it is reported:
-//     Result.AlreadyDone, or an error/detail containing 已签到 or
-//     "already" (case-insensitive).
+//     Result.AlreadyDone, or an error/detail containing an
+//     explicit already-checked-in phrase (已签到 / already signed
+//     in / ...; bare 已签/already do not count).
 //   - Failures retry at most MaxAttempts times per day (default 3),
 //     at least RetryInterval apart (default 30m). Run makes ONE pass
 //     and sends the brief immediately (a failed source shows 待重试）;
@@ -121,6 +122,12 @@ func (o Outcome) Terminal() bool {
 	}
 	return false
 }
+
+// ErrAllFailed: every attempted source failed this pass. The
+// Summary is still returned; the error keeps the scheduler job
+// from reporting a fake success (retry spacing/cap still apply
+// via the claim, so returning it cannot hammer sources).
+var ErrAllFailed = errors.New("checkin: 本轮签到全部失败")
 
 // Summary is the result of one pass over all sources.
 type Summary struct {
@@ -324,6 +331,22 @@ func (e *Engine) runOnce(ctx context.Context, force bool) (Summary, error) {
 	for _, src := range e.sources {
 		sum.Outcomes = append(sum.Outcomes, e.attempt(ctx, src, date, force))
 	}
+	attempted, failed := 0, 0
+	var msgs []string
+	for _, o := range sum.Outcomes {
+		switch o.Status {
+		case StatusSuccess, StatusAlready:
+			attempted++
+		case StatusFailed:
+			attempted++
+			failed++
+			msgs = append(msgs, o.Source+": "+o.Detail)
+		}
+	}
+	if attempted > 0 && failed == attempted {
+		return sum, fmt.Errorf("%w（%d 个源）：%s",
+			ErrAllFailed, attempted, strings.Join(msgs, "；"))
+	}
 	return sum, nil
 }
 
@@ -367,13 +390,26 @@ func (e *Engine) attempt(ctx context.Context, src Source, date string, force boo
 	already := result.AlreadyDone ||
 		containsAlready(result.Detail) ||
 		(callErr != nil && containsAlready(callErr.Error()))
-	// Skipped (unconfigured/toggled off) records as success so the
-	// day is not retried; Detail carries the reason for the brief.
-	success := callErr == nil || already || result.Skipped
+	// Skipped (unconfigured/toggled off) must NOT record as
+	// success: that was a terminal state, so fixing the login
+	// later the same day could never check in (and the brief
+	// showed ✅). It also must not consume an attempt: the
+	// claimed attempt is refunded.
+	skipped := result.Skipped && callErr == nil && !already
+	success := (callErr == nil && !result.Skipped) || already
 	detail := composeDetail(result, callErr, already)
 
 	bg, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	if ferr := e.store.finish(bg, name, date, success, detail, e.now()); ferr != nil {
+	var ferr error
+	if skipped {
+		ferr = e.store.release(bg, name, date, detail, e.now())
+		if ferr == nil && attempts > 0 {
+			attempts--
+		}
+	} else {
+		ferr = e.store.finish(bg, name, date, success, detail, e.now())
+	}
+	if ferr != nil {
 		// The attempt was consumed at claim time; a lost finish write
 		// means a later pass may retry — safe, but surface it.
 		e.log.Warn("checkin: record finish failed", "source", name, "err", ferr)
@@ -410,17 +446,28 @@ func callSafely(ctx context.Context, src Source) (res Result, err error) {
 	return src.Checkin(ctx)
 }
 
-// containsAlready recognises "already checked in" wording. Spec
-// markers: 已签到 / already; 已签 covers 已签到 variants like
-// "今日已签" without matching a bare 签到成功.
+// alreadyPhrases are the explicit "already checked in" wordings.
+// Bare 已签 / already are NOT enough: 已签约, "already expired"
+// and friends used to count as a successful check-in.
+var alreadyPhrases = []string{
+	"已签到", "已经签到", "今日已签", "今天已签", "已完成签到",
+	"签到过了", "重复签到", "请勿重复",
+	"already checked in", "already checked-in", "already check-in",
+	"already signed in", "already signed", "already checkin",
+}
+
+// containsAlready recognises explicit "already checked in" wording.
 func containsAlready(s string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.Contains(s, "已签") {
-		return true
+	lower := strings.ToLower(s)
+	for _, phrase := range alreadyPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
 	}
-	return strings.Contains(strings.ToLower(s), "already")
+	return false
 }
 
 func composeDetail(result Result, callErr error, already bool) string {
@@ -464,15 +511,20 @@ func (e *Engine) Run(ctx context.Context) (Summary, error) {
 	defer e.runMu.Unlock()
 
 	sum, err := e.runOnce(ctx, false)
-	if err != nil || sum.Disabled {
+	if sum.Disabled {
 		return sum, err
 	}
+	if err != nil && !errors.Is(err, ErrAllFailed) {
+		return sum, err
+	}
+	// All-failed still briefs (待重试 wording) before the job
+	// reports failure.
 	if e.sendBrief != nil {
 		if _, berr := e.sendBriefOnce(ctx, false); berr != nil {
-			return sum, fmt.Errorf("checkin brief: %w", berr)
+			return sum, errors.Join(err, fmt.Errorf("checkin brief: %w", berr))
 		}
 	}
-	return sum, nil
+	return sum, err
 }
 
 // PendingRetry reports whether some source attempted today, failed,
@@ -624,6 +676,13 @@ type recordStore interface {
 		attempts int, claimed bool, existing Record, err error)
 	finish(ctx context.Context, source, date string, success bool,
 		detail string, now time.Time) error
+	// release refunds the claimed attempt (Skipped source: not
+	// configured / toggled off must not burn the daily budget).
+	// updated_at still stamps now, so the retry interval bounds
+	// re-checks of a still-unconfigured source; a manual force
+	// run after fixing the login bypasses the interval.
+	release(ctx context.Context, source, date, detail string,
+		now time.Time) error
 	list(ctx context.Context, date string) ([]Record, error)
 }
 
@@ -675,6 +734,17 @@ func (p *pgStore) finish(ctx context.Context, source, date string, success bool,
 UPDATE checkin_records SET success=$3, detail=$4, updated_at=$5
 WHERE source=$1 AND date=$2`,
 		source, dateArg(date), success, detail, now)
+	return err
+}
+
+func (p *pgStore) release(ctx context.Context, source, date, detail string,
+	now time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+UPDATE checkin_records
+SET success=false, attempts=GREATEST(attempts-1,0), detail=$3,
+    updated_at=$4
+WHERE source=$1 AND date=$2`,
+		source, dateArg(date), detail, now)
 	return err
 }
 
@@ -738,6 +808,22 @@ func (m *memStore) finish(_ context.Context, source, date string, success bool,
 	rec := m.rows[key]
 	rec.Source, rec.Date = source, date
 	rec.Success, rec.Detail, rec.UpdatedAt = success, detail, now
+	m.rows[key] = rec
+	return nil
+}
+
+func (m *memStore) release(_ context.Context, source, date, detail string,
+	now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := source + "\x00" + date
+	rec := m.rows[key]
+	rec.Source, rec.Date = source, date
+	rec.Success = false
+	if rec.Attempts > 0 {
+		rec.Attempts--
+	}
+	rec.Detail, rec.UpdatedAt = detail, now
 	m.rows[key] = rec
 	return nil
 }

@@ -32,7 +32,7 @@ func TestWhitelistCoverage(t *testing.T) {
 		"opensubtitles_api_key", "qb_url", "qb_username", "qb_password",
 		"qb_archive_enabled", "backup_keep", "media_url",
 		"checkin_enabled", "p115_checkin_enabled", "re0_checkin_enabled",
-		"pt_free_first", "archive_api_115", "archive_api_guangya",
+		"pt_enabled", "pt_free_first", "archive_api_115", "archive_api_guangya",
 		"candidate_score_weight_resolution", "candidate_source_priority",
 		"subs_poll_interval_sec", "radar_channels",
 		"radar_poll_interval_sec", "unlock_max_points_per_item",

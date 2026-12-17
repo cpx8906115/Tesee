@@ -38,8 +38,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/core/logx"
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
 )

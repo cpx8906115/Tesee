@@ -62,7 +62,7 @@ func canonicalSeriesPred(alias string) string {
 	own := ownEpisodeCount(alias+".id", "ce")
 	other := ownEpisodeCount("o.id", "oe")
 	return `(` + alias + `.type<>'series' OR ` + alias + `.tmdb_id=0 OR NOT EXISTS (
-		SELECT 1 FROM items o WHERE o.type='series'
+		SELECT 1 FROM items o WHERE o.type='series' AND o.missing_rounds=0
 		AND o.tmdb_id>0 AND o.library_id=` + alias + `.library_id AND o.tmdb_id=` + alias + `.tmdb_id
 		AND o.id<>` + alias + `.id
 		AND (` + other + ` > ` + own + ` OR (` + other + ` = ` + own + ` AND o.id<` + alias + `.id))))`
@@ -83,16 +83,58 @@ func seasonDedupePred(alias string) string {
 	other := seasonOwnEpisodeCount("o", "o.parent_id", "soe")
 	ownShell := ownEpisodeCount(alias+".parent_id", "spe")
 	otherShell := ownEpisodeCount("o.parent_id", "spoe")
+	// Orphan season rows (parent is an old season/folder row or
+	// NULL, tmdb_id often 0) identify their show through their
+	// episodes' series_id. Without this they duplicated the
+	// normal season card of the same number (tmdb=0 orphans
+	// never matched the parent-shell group join above).
+	orphan := `(NOT EXISTS (SELECT 1 FROM items px WHERE px.id=` + alias + `.parent_id AND px.type='series'))`
+	otherOrphan := `(NOT EXISTS (SELECT 1 FROM items px WHERE px.id=o.parent_id AND px.type='series'))`
+	// alias orphan's episodes belong to o's shell group.
+	orphanInOtherGroup := `EXISTS (
+		SELECT 1 FROM items e
+		JOIN items es ON es.id=e.series_id AND es.type='series'
+		JOIN items g ON g.id=o.parent_id AND g.type='series'
+			AND ((es.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=es.library_id AND g.tmdb_id=es.tmdb_id)
+				OR g.id=es.id)
+		WHERE e.parent_id=` + alias + `.id AND e.type='episode' AND e.missing_rounds=0)`
+	// Both orphan, same episode group: fuller direct child set
+	// wins, then lowest id.
+	bothOrphanSameGroup := `EXISTS (
+		SELECT 1 FROM items e1
+		JOIN items es1 ON es1.id=e1.series_id AND es1.type='series'
+		JOIN items e2 ON e2.parent_id=o.id AND e2.type='episode' AND e2.missing_rounds=0
+		JOIN items es2 ON es2.id=e2.series_id AND es2.type='series'
+			AND ((es1.tmdb_id>0 AND es2.tmdb_id>0 AND es2.library_id=es1.library_id AND es2.tmdb_id=es1.tmdb_id)
+				OR es2.id=es1.id)
+		WHERE e1.parent_id=` + alias + `.id AND e1.type='episode' AND e1.missing_rounds=0)`
+	directCount := func(a string) string {
+		return `(SELECT COUNT(DISTINCT e.episode_no) FROM items e
+			WHERE e.parent_id=` + a + `.id AND e.type='episode' AND e.missing_rounds=0)`
+	}
 	return `(` + alias + `.type<>'season' OR NOT EXISTS (
 		SELECT 1 FROM items o
-		JOIN items pi ON pi.id=` + alias + `.parent_id
-		JOIN items g ON g.id=o.parent_id AND g.type='series'
-			AND ((pi.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=pi.library_id AND g.tmdb_id=pi.tmdb_id)
-				OR (pi.tmdb_id=0 AND g.id=pi.id))
-		WHERE o.type='season' AND o.season_no=` + alias + `.season_no AND o.id<>` + alias + `.id
-		AND (` + other + ` > ` + own + `
-			OR (` + other + ` = ` + own + ` AND (` + otherShell + ` > ` + ownShell + `
-				OR (` + otherShell + ` = ` + ownShell + ` AND o.id<` + alias + `.id))))))`
+		WHERE o.type='season' AND o.missing_rounds=0 AND o.season_no=` + alias + `.season_no AND o.id<>` + alias + `.id
+		AND (
+			-- Normal group dedupe (parent shells).
+			(EXISTS (
+				SELECT 1 FROM items pi
+				JOIN items g ON g.id=o.parent_id AND g.type='series'
+					AND ((pi.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=pi.library_id AND g.tmdb_id=pi.tmdb_id)
+						OR (pi.tmdb_id=0 AND g.id=pi.id))
+				WHERE pi.id=` + alias + `.parent_id)
+			AND (` + other + ` > ` + own + `
+				OR (` + other + ` = ` + own + ` AND (` + otherShell + ` > ` + ownShell + `
+					OR (` + otherShell + ` = ` + ownShell + ` AND o.id<` + alias + `.id)))))
+			-- Orphan alias vs normal season of its show: the
+			-- normal card wins (episode union still reaches
+			-- the orphan's episodes by season number).
+			OR (` + orphan + ` AND NOT ` + otherOrphan + ` AND ` + orphanInOtherGroup + `)
+			-- Orphan vs orphan of the same show/season.
+			OR (` + orphan + ` AND ` + otherOrphan + ` AND ` + bothOrphanSameGroup + `
+				AND (` + directCount("o") + ` > ` + directCount(alias) + `
+					OR (` + directCount("o") + ` = ` + directCount(alias) + ` AND o.id<` + alias + `.id)))
+		)))`
 }
 
 // episodeStateRank ranks an episode copy by the user's state:
@@ -119,7 +161,7 @@ func episodeDedupePred(alias, userParam string) string {
 		JOIN items g ON g.id=o.series_id AND g.type='series'
 			AND ((isr.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=isr.library_id AND g.tmdb_id=isr.tmdb_id)
 				OR (isr.tmdb_id=0 AND g.id=isr.id))
-		WHERE o.type='episode' AND o.season_no=` + alias + `.season_no
+		WHERE o.type='episode' AND o.missing_rounds=0 AND o.season_no=` + alias + `.season_no
 		AND o.episode_no=` + alias + `.episode_no AND o.id<>` + alias + `.id
 		AND (` + episodeStateRank("o", userParam) + `, o.file_size, -o.id)
 			> (` + episodeStateRank(alias, userParam) + `, ` + alias + `.file_size, -` + alias + `.id)))`
@@ -157,6 +199,19 @@ func presentationKeyExpr() string {
 			THEN 'series:t:' || i.library_id || ':' || i.tmdb_id
 		WHEN i.type='season' AND par.type='series' AND par.tmdb_id>0
 			THEN 'season:t:' || par.library_id || ':' || par.tmdb_id || ':' || i.season_no
+		WHEN i.type='season' AND (par.id IS NULL OR par.type<>'series')
+			-- Orphan season row: key by its episodes' series
+			-- group (tmdb=0 included), matching seasonDedupePred;
+			-- fall back to its own tmdb id, then its row id.
+			THEN COALESCE((SELECT CASE WHEN es.tmdb_id>0
+				THEN 'season:t:' || es.library_id || ':' || es.tmdb_id || ':' || i.season_no
+				ELSE 'season:s:' || es.id || ':' || i.season_no END
+				FROM items e JOIN items es ON es.id=e.series_id AND es.type='series'
+				WHERE e.parent_id=i.id AND e.type='episode' AND e.missing_rounds=0
+				ORDER BY e.id LIMIT 1),
+				CASE WHEN i.tmdb_id>0
+				THEN 'season:t:' || i.library_id || ':' || i.tmdb_id || ':' || i.season_no
+				ELSE 'season:id:' || i.id END)
 		WHEN i.type='season' AND par.type='series'
 			THEN 'season:s:' || i.parent_id || ':' || i.season_no
 		WHEN i.type='episode' AND i.episode_no>0 AND sr.type='series' AND sr.tmdb_id>0
@@ -182,7 +237,10 @@ func groupEpisodes(epAlias string) string {
 // ONE pass over the merge group's episodes (grouped copies),
 // replacing three correlated subqueries that each re-scanned
 // the group. Semantics identical to the old union counts:
-//   - series: child = distinct seasons among union episodes,
+//   - series: child = distinct presented season rows in the
+//     group (what the player's season list shows; counting
+//     episode season_nos instead mismatched when a season had
+//     episodes but no season row, or an empty season row),
 //     episode = distinct (season, episode, fold-key),
 //     unplayed = distinct episodes with no played copy;
 //   - season: child = episode = distinct episodes of that
@@ -201,8 +259,28 @@ func itemCountsLateral() string {
 LEFT JOIN LATERAL (
 	SELECT
 		CASE WHEN i.type='folder' THEN
-			(SELECT COUNT(*) FROM items c WHERE c.parent_id=i.id)
-		WHEN i.type='series' THEN COUNT(DISTINCT d.season_no)
+			(SELECT COUNT(*) FROM items c WHERE c.parent_id=i.id AND c.missing_rounds=0)
+		WHEN i.type='series' THEN (SELECT COUNT(*) FROM (
+			SELECT DISTINCT season_no FROM (
+				SELECT sn.season_no FROM items sn
+				JOIN items g ON g.id=sn.parent_id AND g.type='series'
+					AND ((i.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=i.library_id AND g.tmdb_id=i.tmdb_id)
+						OR (i.tmdb_id=0 AND g.id=i.id))
+				WHERE sn.type='season' AND sn.missing_rounds=0
+				UNION ALL
+				-- Orphan season rows parenting group episodes
+				-- (parent is an old season/folder row, not a
+				-- shell) present in the season list too, so
+				-- they count here — else ChildCount/SeasonCount
+				-- disagreed with the list and EpisodeCount.
+				SELECT sn.season_no FROM items sn
+				JOIN items e ON e.parent_id=sn.id AND e.type='episode'
+					AND e.missing_rounds=0
+				JOIN items g ON g.id=e.series_id AND g.type='series'
+					AND ((i.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=i.library_id AND g.tmdb_id=i.tmdb_id)
+						OR (i.tmdb_id=0 AND g.id=i.id))
+				WHERE sn.type='season' AND sn.missing_rounds=0
+			) presented) seasons)
 		WHEN i.type='season' THEN COUNT(*)
 		ELSE 0 END AS child_count,
 		CASE WHEN i.type IN ('series','season') THEN COUNT(*)
@@ -270,7 +348,7 @@ func artFallback(col string) string {
 				JOIN items g ON g.id=o.parent_id AND g.type='series'
 					AND ((par.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
 						OR (par.tmdb_id=0 AND g.id=par.id))
-				WHERE o.type='season' AND o.season_no=i.season_no
+				WHERE o.type='season' AND o.missing_rounds=0 AND o.season_no=i.season_no
 					AND o.` + col + `<>'' ORDER BY o.id LIMIT 1),
 			(SELECT g.` + col + ` FROM items g
 				WHERE g.id=i.series_id AND g.` + col + `<>'' LIMIT 1),
@@ -325,7 +403,7 @@ func (s *Service) canonicalizePresentation(ctx context.Context, items []Item) {
 			ids = append(ids, id)
 		}
 		rows, err := s.pool.Query(ctx, `
-SELECT s.id, (SELECT g.id FROM items g WHERE g.type='series' AND (
+SELECT s.id, (SELECT g.id FROM items g WHERE g.type='series' AND g.missing_rounds=0 AND (
 		(s.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=s.library_id AND g.tmdb_id=s.tmdb_id)
 		OR (s.tmdb_id=0 AND g.id=s.id))
 	ORDER BY `+ownEpisodeCount("g.id", "ce")+` DESC, g.id LIMIT 1)
@@ -358,7 +436,7 @@ SELECT sn.id, (SELECT o.id FROM items o
 	JOIN items g ON g.id=o.parent_id AND g.type='series'
 		AND ((pi.tmdb_id>0 AND g.tmdb_id>0 AND g.library_id=pi.library_id AND g.tmdb_id=pi.tmdb_id)
 			OR (pi.tmdb_id=0 AND g.id=pi.id))
-	WHERE o.type='season' AND o.season_no=sn.season_no
+	WHERE o.type='season' AND o.missing_rounds=0 AND o.season_no=sn.season_no
 	ORDER BY `+seasonOwnEpisodeCount("o", "o.parent_id", "soe")+` DESC,
 		`+ownEpisodeCount("o.parent_id", "spoe")+` DESC, o.id LIMIT 1)
 FROM items sn WHERE sn.id=ANY($1) AND sn.type='season'`, ids)

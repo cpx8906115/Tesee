@@ -42,7 +42,7 @@ func TestGatesDefaultPausedAndLedgerDedup(t *testing.T) {
 	}
 	// Ledger claim dedup: second claim of same resource refused.
 	ledger := &unlock.PGLedger{Pool: st.Pool()}
-	ok, _, err := ledger.Claim(ctx, unlock.Entry{Source: "hdhaven", ResourceKey: "slug-1", Title: "t"})
+	ok, _, err := ledger.Claim(ctx, unlock.Entry{Source: "hdhaven", ResourceKey: "slug-1", Title: "t", Points: 5})
 	if err != nil || !ok {
 		t.Fatalf("first claim: %v %v", ok, err)
 	}
@@ -50,7 +50,7 @@ func TestGatesDefaultPausedAndLedgerDedup(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("duplicate claim must be refused: %v %v", ok, err)
 	}
-	if err := ledger.Complete(ctx, "hdhaven", "slug-1", unlock.Result{}, 0); err != nil {
+	if err := ledger.Complete(ctx, "hdhaven", "slug-1", unlock.Result{PointsCost: 5}, 5); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := svc.UnlocksToday(ctx); err != nil || n != 1 {

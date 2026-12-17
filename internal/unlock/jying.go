@@ -321,6 +321,7 @@ func (c *Jying) movieResources(ctx context.Context, movie map[string]any, mediaT
 			title := firstNonEmpty(
 				firstStr(res, "title", "resource_description", "description", "name"), movieTitle)
 			sizeRaw, _ := firstValue(res, "file_size", "size", "size_text")
+			points, priceKnown := firstIntKnown(res, "points", "cost", "price", "point")
 			out = append(out, Candidate{
 				Source:       SourceJying,
 				Slug:         movieID + ":" + rid,
@@ -336,10 +337,11 @@ func (c *Jying) movieResources(ctx context.Context, movie map[string]any, mediaT
 				PanType: GuessJyingPan(
 					firstStr(res, "link", "url", "target"),
 					firstStr(res, "resource_type", "type")),
-				Points:      firstInt(res, 0, "points", "cost", "price", "point"),
-				ResourceID:  rid,
-				Ticket:      firstStr(res, "access_ticket", "ticket"),
-				NeedsUnlock: true,
+				Points:       points,
+				PriceUnknown: !priceKnown,
+				ResourceID:   rid,
+				Ticket:       firstStr(res, "access_ticket", "ticket"),
+				NeedsUnlock:  true,
 			})
 		}
 		hasMore := firstBool(body, false, "has_more")
@@ -469,9 +471,12 @@ func (c *Jying) Unlock(ctx context.Context, cand Candidate, maxPoints int) (Resu
 	if err := c.unlockLimiter.wait(ctx, c.UnlockInterval); err != nil {
 		return Result{}, err
 	}
+	// retryAuth=false: the access POST spends points and is
+	// non-idempotent; an auth failure returns for a later fresh
+	// attempt instead of blindly re-sending the spend.
 	body, err := c.request(ctx, http.MethodPost,
 		"/api/app/resource/"+url.PathEscape(rid)+"/access/", nil,
-		map[string]any{"access_ticket": cand.Ticket}, true)
+		map[string]any{"access_ticket": cand.Ticket}, false)
 	if err != nil {
 		return Result{}, err
 	}

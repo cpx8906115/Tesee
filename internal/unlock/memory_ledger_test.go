@@ -2,6 +2,7 @@ package unlock
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -52,13 +53,16 @@ func (m *MemoryLedger) Complete(_ context.Context, source, resourceKey string, r
 	defer m.mu.Unlock()
 	k := ledgerKey(source, resourceKey)
 	e, ok := m.rows[k]
-	if !ok {
-		e = Entry{Source: source, ResourceKey: resourceKey, CreatedAt: m.now()}
+	if !ok || e.Status != StatusPending {
+		if ok && e.Status == StatusUnlocked && e.Link == res.Link {
+			return nil
+		}
+		return fmt.Errorf("%w: %s/%s status=%q", ErrLedgerStateConflict, source, resourceKey, e.Status)
 	}
 	e.Status = StatusUnlocked
 	e.Link = res.Link
 	e.PanType = res.PanType
-	e.Points = res.PointsCost
+	e.Points = effectiveCompletePoints(res, price)
 	if res.PointsBefore != nil {
 		e.PointsBefore = res.PointsBefore
 	}
@@ -76,8 +80,11 @@ func (m *MemoryLedger) Fail(_ context.Context, source, resourceKey, errMsg strin
 	defer m.mu.Unlock()
 	k := ledgerKey(source, resourceKey)
 	e, ok := m.rows[k]
-	if !ok {
-		e = Entry{Source: source, ResourceKey: resourceKey, CreatedAt: m.now()}
+	if !ok || e.Status != StatusPending {
+		if ok && e.Status == StatusFailed {
+			return nil
+		}
+		return fmt.Errorf("%w: %s/%s status=%q", ErrLedgerStateConflict, source, resourceKey, e.Status)
 	}
 	e.Status = StatusFailed
 	e.Error = errMsg
@@ -91,7 +98,7 @@ func (m *MemoryLedger) CountSince(_ context.Context, since time.Time) (int, erro
 	defer m.mu.Unlock()
 	n := 0
 	for _, e := range m.rows {
-		if (e.Status == StatusPending || e.Status == StatusUnlocked) &&
+		if e.Points > 0 && (e.Status == StatusPending || e.Status == StatusUnlocked || e.Status == StatusChargedNoLink) &&
 			!e.UpdatedAt.Before(since) {
 			n++
 		}
@@ -112,13 +119,13 @@ func (m *MemoryLedger) ClaimWithBudget(_ context.Context, e Entry,
 	}
 	today := 0
 	for _, r := range m.rows {
-		if (r.Status == StatusPending || r.Status == StatusUnlocked) &&
+		if r.Points > 0 && (r.Status == StatusPending || r.Status == StatusUnlocked || r.Status == StatusChargedNoLink) &&
 			!r.UpdatedAt.Before(since) {
 			today++
 		}
 	}
 	usage.Today = today
-	dec := EvaluateGate(gate, usage, manual)
+	dec := EvaluateGateForPrice(gate, usage, manual, e.Points)
 	if !dec.Allowed {
 		return false, Entry{}, dec, nil
 	}

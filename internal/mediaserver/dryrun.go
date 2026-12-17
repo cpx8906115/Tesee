@@ -74,12 +74,12 @@ func (s *Service) DryRunScanLibrary(ctx context.Context, libraryID int64, limit 
 	}
 	out := []DryRunRoot{}
 	for _, root := range lib.Roots {
-		out = append(out, s.dryRunRoot(ctx, root, limit))
+		out = append(out, s.dryRunRoot(ctx, lib, root, limit))
 	}
 	return out, nil
 }
 
-func (s *Service) dryRunRoot(ctx context.Context, root Root, limit int) DryRunRoot {
+func (s *Service) dryRunRoot(ctx context.Context, lib *Library, root Root, limit int) DryRunRoot {
 	start := time.Now()
 	rep := DryRunRoot{RootID: root.ID, Path: root.Path, Enabled: root.Enabled}
 	defer func() { rep.ElapsedMS = time.Since(start).Milliseconds() }()
@@ -174,6 +174,7 @@ func (s *Service) dryRunRoot(ctx context.Context, root Root, limit int) DryRunRo
 	seenPaths := make([]string, 0, len(files))
 	for _, f := range files {
 		seenPaths = append(seenPaths, f.path)
+		seenPaths = append(seenPaths, extraLeafPaths(lib.Type, f.path)...)
 		old, ok := index[f.path]
 		switch {
 		case !ok:
@@ -220,9 +221,11 @@ func (s *Service) dryRunRoot(ctx context.Context, root Root, limit int) DryRunRo
 SELECT path, missing_rounds FROM items i
 WHERE i.root_id=$1
   AND (i.path = $3 OR starts_with(i.path, $4))
-  AND NOT (i.path = ANY($2))
+  AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) sp
+    WHERE sp=i.path)
   AND NOT EXISTS (SELECT 1 FROM items c
-    WHERE c.root_id=$1 AND c.path = ANY($2)
+    WHERE c.root_id=$1 AND EXISTS (SELECT 1 FROM unnest($2::text[]) sp
+      WHERE sp=c.path)
       AND (c.parent_id=i.id OR c.series_id=i.id))
 ORDER BY path`, root.ID, seenPaths, rootPath, prefix)
 	if err != nil {

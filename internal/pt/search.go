@@ -122,6 +122,14 @@ func (s *Service) SearchStreamSites(ctx context.Context, sites []Site, keyword s
 // database. A site-list load failure is delivered as a single
 // SiteResult with Err set.
 func (s *Service) SearchStream(ctx context.Context, keyword string, out chan<- SiteResult) {
+	if !s.Enabled(ctx) {
+		defer close(out)
+		select {
+		case out <- SiteResult{Torrents: []Torrent{}, Err: ErrDisabled.Error()}:
+		case <-ctx.Done():
+		}
+		return
+	}
 	sites, err := s.ListSites(ctx, true)
 	if err != nil {
 		defer close(out)
@@ -137,6 +145,9 @@ func (s *Service) SearchStream(ctx context.Context, keyword string, out chan<- S
 // SearchDetailed aggregates SearchStream: per-site results in
 // arrival order plus the merged, free-first sorted torrent list.
 func (s *Service) SearchDetailed(ctx context.Context, keyword string) ([]Torrent, []SiteResult, error) {
+	if !s.Enabled(ctx) {
+		return []Torrent{}, []SiteResult{}, ErrDisabled
+	}
 	ch := make(chan SiteResult)
 	logx.Go(s.log(), "pt-search-stream", func() { s.SearchStream(ctx, keyword, ch) })
 	var merged []Torrent

@@ -26,7 +26,7 @@ import (
 var startedAt = time.Now()
 
 // Version is stamped at build time via -ldflags.
-var Version = "0.8.6-dev"
+var Version = "0.8.24-dev"
 
 // Deps are the server dependencies.
 type Deps struct {

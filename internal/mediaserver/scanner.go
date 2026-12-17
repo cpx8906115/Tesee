@@ -3,6 +3,7 @@ package mediaserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -48,12 +49,25 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID int64, opts ScanOpt
 		return nil, err
 	}
 	var runs []ScanRun
+	enabled, failed := 0, 0
+	var firstErr error
 	for _, root := range lib.Roots {
 		if !root.Enabled {
 			continue
 		}
+		enabled++
 		run, err := s.scanRoot(ctx, lib, root, opts)
+		if errors.Is(err, ErrRootScanning) ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) {
+			enabled-- // busy/cancelled root skipped, not failed
+			err = nil
+		}
 		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
 			s.log.Warn("scan root failed", "library", lib.Name,
 				"root", root.Path, "err", err)
 		}
@@ -62,6 +76,12 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID int64, opts ScanOpt
 		}
 	}
 	s.invalidateLibStats()
+	if enabled > 0 && failed == enabled {
+		// Every root failed: reporting success hid a dead mount
+		// behind a green scan job.
+		return runs, fmt.Errorf("媒体库「%s」全部 %d 个根目录扫描失败：%w",
+			lib.Name, enabled, firstErr)
+	}
 	return runs, nil
 }
 
@@ -139,7 +159,7 @@ WHERE id=$1`, run.ID, run.Status, run.Seen, run.Added, run.Updated,
 	// reset and missing accounting as EXISTS joins, replacing
 	// the repeated path = ANY($2) binds of a 26k-50k element
 	// array (huge parameter, poor plans) those queries used.
-	seen, changed, err := s.openScanSeen(ctx, root.ID, run.ID, files)
+	seen, changed, err := s.openScanSeen(ctx, lib, root.ID, run.ID, files)
 	if err != nil {
 		return finish("failed", err)
 	}
@@ -452,9 +472,19 @@ func (s *Service) applyMissing(ctx context.Context, root Root,
 	}
 	if seenCount == 0 {
 		var existing int
-		if err := s.pool.QueryRow(ctx,
+		err := s.pool.QueryRow(ctx,
 			`SELECT count(*) FROM items WHERE root_id=$1`,
-			root.ID).Scan(&existing); err == nil && existing > 0 {
+			root.ID).Scan(&existing)
+		if err != nil {
+			// Cannot tell "root legitimately empty" from "bad
+			// mount": skip missing accounting rather than
+			// increment/delete the whole root on a DB error.
+			s.log.Warn("scan existing-items query failed; "+
+				"missing accounting skipped",
+				"root", root.Path, "err", err)
+			return 0, 0, "存量条目查询失败，为防误删本轮未做缺失/删除判定"
+		}
+		if existing > 0 {
 			s.log.Warn("scan saw zero files but root has items; "+
 				"missing accounting skipped (bad mount?)",
 				"root", root.Path, "items", existing)
@@ -584,10 +614,14 @@ UPDATE items p SET updated_at=now() WHERE p.id IN (
 		     WHERE i.root_id=$1 AND i.path=fi.path)`,
 		root.ID)
 
+	// Synthetic emby-import:// season shells carry no filesystem
+	// path; counting them here made every scan warn about paths
+	// "outside the root" that were never files to process.
 	var outside int
 	if err := s.pool.QueryRow(ctx, `
 SELECT count(*) FROM items
-WHERE root_id=$1 AND NOT (path = $2 OR starts_with(path, $3))`,
+WHERE root_id=$1 AND starts_with(path, '/')
+  AND NOT (path = $2 OR starts_with(path, $3))`,
 		root.ID, rootPath, prefix).Scan(&outside); err == nil && outside > 0 {
 		outsideNote := fmt.Sprintf(
 			"%d 条路径不在该根目录下，未处理", outside)
@@ -630,7 +664,28 @@ type scanSeenTable struct {
 // already released and no missing accounting may run: the caller
 // fails the scan, which is the safe direction (an incomplete
 // seen set must never read as "everything deleted").
-func (s *Service) openScanSeen(ctx context.Context, rootID, runID int64,
+// extraLeafPaths returns the synthetic #eN item paths a
+// multi-episode file generates (S01E01E02 -> path#e2), mirroring
+// planIngest's cap. The seen set carries these exact paths so
+// missing accounting protects live extra leaves while stale
+// ones (file renamed to a single episode) converge instead of
+// being prefix-protected forever.
+func extraLeafPaths(libType, path string) []string {
+	if libType == LibraryHomeVideos {
+		return nil
+	}
+	parsed := ParseName(filepath.Base(path))
+	if !parsed.IsEpisode || parsed.EpisodeTo <= parsed.Episode {
+		return nil
+	}
+	var out []string
+	for ep := parsed.Episode + 1; ep <= parsed.EpisodeTo && ep <= parsed.Episode+10; ep++ {
+		out = append(out, fmt.Sprintf("%s#e%d", path, ep))
+	}
+	return out
+}
+
+func (s *Service) openScanSeen(ctx context.Context, lib *Library, rootID, runID int64,
 	files []fileEntry) (*scanSeenTable, []fileEntry, error) {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -683,6 +738,24 @@ ORDER BY t.path`, rootID)
 	}
 	if err := rows.Err(); err != nil {
 		return fail(err)
+	}
+	rows.Close()
+	// Synthetic #eN seen rows (after changed detection, so they
+	// never read as changed files): exact-path protection for
+	// live multi-episode extra leaves only.
+	var extra []string
+	for _, f := range files {
+		extra = append(extra, extraLeafPaths(lib.Type, f.path)...)
+	}
+	if len(extra) > 0 {
+		if _, err := conn.Exec(ctx, `INSERT INTO `+seen.name+`(path,size,mtime_ns,is_strm)
+SELECT p, 0, 0, false FROM unnest($1::text[]) AS p
+ON CONFLICT (path) DO NOTHING`, extra); err != nil {
+			return fail(err)
+		}
+		if _, err := conn.Exec(ctx, `ANALYZE `+seen.name); err != nil {
+			return fail(err)
+		}
 	}
 	return seen, changed, nil
 }

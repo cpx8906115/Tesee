@@ -359,6 +359,9 @@ RETURNING id, created_at`, c.SiteID, date, c.Success, string(raw)).Scan(&c.ID, &
 // failures respect the 3/day + 30min retry gates. Without a store
 // the attendance dance runs unrecorded (tests/演练）.
 func (s *Service) CheckinSite(ctx context.Context, enabled bool, site Site) (Checkin, error) {
+	if !s.Enabled(ctx) {
+		return Checkin{}, ErrDisabled
+	}
 	if !enabled {
 		return Checkin{}, ErrWriteDisabled
 	}
@@ -418,10 +421,19 @@ func (s *Service) CheckinSite(ctx context.Context, enabled bool, site Site) (Che
 	return c, nil
 }
 
+// ErrAllFailed: every site/subscription in an aggregate run
+// failed. The per-item results are still returned; the error
+// keeps the scheduler job from reporting a fake success.
+var ErrAllFailed = errors.New("pt: 全部失败")
+
 // CheckinAll checks in every enabled site sequentially (polite
 // interval between sites). Individual failures are recorded in
-// their Checkin rows, not returned as errors.
+// their Checkin rows; when every site failed the aggregate also
+// returns ErrAllFailed (results still populated).
 func (s *Service) CheckinAll(ctx context.Context, enabled bool) ([]Checkin, error) {
+	if !s.Enabled(ctx) {
+		return nil, ErrDisabled
+	}
 	if !enabled {
 		return nil, ErrWriteDisabled
 	}
@@ -441,6 +453,21 @@ func (s *Service) CheckinAll(ctx context.Context, enabled bool) ([]Checkin, erro
 				Message: err.Error(), CheckedAt: s.now()}
 		}
 		out = append(out, c)
+	}
+	if len(out) > 0 {
+		anySuccess := false
+		var msgs []string
+		for _, c := range out {
+			if c.Success {
+				anySuccess = true
+			} else if c.Message != "" {
+				msgs = append(msgs, c.SiteName+": "+c.Message)
+			}
+		}
+		if !anySuccess {
+			return out, fmt.Errorf("%w: PT 签到全部失败（%d 个站点）：%s",
+				ErrAllFailed, len(out), strings.Join(msgs, "；"))
+		}
 	}
 	return out, nil
 }

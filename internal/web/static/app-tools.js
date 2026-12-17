@@ -6,9 +6,9 @@
 /* ---------- AI assistant ---------- */
 async function aiPage(){
  const body=await shell('助手');if(!body)return;
- const st=await api('/api/ai/status').catch(()=>({}));
+ let st;try{st=await api('/api/ai/status')}catch(e){st={error:e.message}}
  const card=el('div','card');
- card.innerHTML=`<div class="muted small">${st.configured?esc(st.model)+' · '+esc(st.base_url):'未配置：在设置里填写 AI 接口地址 / 模型 / 密钥'}</div>
+ card.innerHTML=`<div class="muted small">${st.error?'状态加载失败：'+esc(st.error):st.configured?esc(st.model||''):'未配置：在设置里填写 AI 接口地址 / 模型 / 密钥'}</div>
   <div id="chat" class="list" style="margin:10px 0"></div>
   <div class="toolbar" style="margin:0"><input id="q" placeholder="问库、订阅、签到…" style="flex:1" ${st.configured?'':'disabled'}>
   <button class="btn btn-primary" id="send" ${st.configured?'':'disabled'}>发送</button></div>`;
@@ -52,8 +52,9 @@ async function backupPage(){
  body.append(bar);
  const list=el('div','list');body.append(list);
  const diffBox=el('div');body.append(diffBox);
- const load=async()=>{
-  const rows=await api('/api/backups').catch(()=>[]);
+ const load=async()=>{list.innerHTML=loadingState();
+  let rows;try{rows=await api('/api/backups')}
+  catch(e){list.innerHTML='';list.append(errorState(e.message,load));return}
   list.innerHTML='';
   rows.forEach(b=>{
    const tables=b.tables?Object.entries(b.tables).reduce((a,[,n])=>a+n,0):0;
@@ -66,7 +67,7 @@ async function backupPage(){
      try{const pv=await api(`/api/backups/${encodeURIComponent(b.name)}/preview`,
        {method:'POST',body:JSON.stringify({mode})});
       renderDiff(pv)}catch(e){diffBox.innerHTML='';toastError(e.message)}}),
-    opBtn('删除',async()=>{if(!confirm('删除备份 '+b.name+'？'))return;
+    opBtn('删除',async()=>{if(!await confirmModal('删除备份 '+b.name+'？'))return;
      await api('/api/backups/'+encodeURIComponent(b.name),{method:'DELETE'});load()},'btn-danger')]))});
   if(!rows.length)list.innerHTML=emptyState('暂无备份')};
  const renderDiff=pv=>{
@@ -75,7 +76,7 @@ async function backupPage(){
   let html=`<h2>差异预览 · ${esc(pv.name)} · ${modeLabel}</h2>`;
   (pv.warnings||[]).forEach(w=>{html+=`<div class="muted small">${esc(w)}</div>`});
   html+='<div class="list" style="margin-top:8px">';
-  for(const t of pv.tables){
+  for(const t of pv.tables||[]){
    if(t.skipped){html+=`<div class="rec"><div class="t">${esc(t.table)}</div><div class="m"><span>跳过：${esc(t.skipped)} · 备份 ${t.backup_rows} 行</span></div></div>`;continue}
    html+=`<div class="rec"><div class="t">${esc(t.table)}</div>
     <div class="m"><span>新增 ${t.insert} · 覆盖 ${t.overwrite} · 相同 ${t.identical} · 仅当前 ${t.current_only}${pv.mode==='overwrite'?'（将删除）':'（保留）'}</span></div>
@@ -84,7 +85,7 @@ async function backupPage(){
   card.innerHTML=html;
   const ops=el('div','btn-row');
   const go=opBtn(`确认${modeLabel}恢复`,async()=>{
-   if(!confirm(`按预览执行${modeLabel}恢复？`))return;
+   if(!await confirmModal(`按预览执行${modeLabel}恢复？`))return;
    go.disabled=true;go.textContent='恢复中…';
    try{const r=await api(`/api/backups/${encodeURIComponent(pv.name)}/restore`,
      {method:'POST',body:JSON.stringify({mode:pv.mode,token:pv.token,confirm:true})});
@@ -105,44 +106,23 @@ async function backupPage(){
 
 /* ---------- discover / tasks / subtitles / recognize / cache / rapid ---------- */
 async function discoverPage(){
- const body=await shell('发现');if(!body)return;
- const list=el('div','list');body.append(list);
- let curType='movie';const load=async type=>{curType=type;
-  list.innerHTML=emptyState('加载中…',true);
-  let d;try{d=await api('/api/discover?type='+type)}
-  catch(e){list.innerHTML=emptyState(e.message,true);return}
-  if(!d.configured){list.innerHTML=emptyState('未配置 TMDB：在设置里填写 TMDB 密钥');return}
-  list.innerHTML='';
-  (d.items||[]).forEach(it=>{
-   const ops=[];
-   if(it.subscribed)ops.push(opBtn('已订阅',()=>{}));
-   else ops.push(opBtn('订阅',async ev=>{try{
-     await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
-      {id:it.tmdb_id,title:it.title,year:it.year,media_type:type})});
-     ev.target.textContent='已订阅';toast('已订阅')}catch(e){toastError(e.message)}},'btn-primary'));
-   list.append(recCard(it.title,
-    `<span>${it.year||''} · ★ ${Number(it.rating||0).toFixed(1)}</span>${it.in_library?'<span class="tag ok">已入库</span>':''}<span>${esc((it.overview||'').slice(0,60))}</span>`,
-    ops))});
-  if(!(d.items||[]).length)list.innerHTML=emptyState('暂无榜单',true)};
- const initial=tabs(body,[['movie','电影'],['tv','剧集']],load,'movie');
- const refresh=opBtn('刷新榜单',()=>load(curType));body.append(refresh);
- body.append(list);load(initial);
+ /* 发现已并入订阅页（2026-12-17）：旧链接重定向，榜单页签经 dtab 保留。 */
+ const dtab=qs.get('tab');
+ location.replace('/subs?tab=discover'+(dtab?'&dtab='+encodeURIComponent(dtab):''));
 }
 async function tasksPage(){
  const body=await shell('归档任务');if(!body)return;
- const bar=el('div','btn-row subnav');
- bar.append(opBtn('新建任务',()=>toast('归档任务创建未实现'),'btn-primary'),
-  opBtn('立即扫描',()=>toast('归档扫描由调度执行')));body.append(bar);
- const rows=await api('/api/archive-tasks').catch(()=>[]);
- const list=el('div','list');body.append(list);
+ const list=el('div','list');list.innerHTML=loadingState();body.append(list);
+ let rows=[];try{rows=await api('/api/archive-tasks');list.innerHTML=''}
+ catch(e){list.innerHTML='';list.append(errorState(e.message,()=>location.reload()))}
  rows.forEach(r=>list.append(recCard(r.title||'—',
   `<span>${esc(r.kind==='transfer'?'待转存':kindLabel(r.kind))}</span>${statusTag(r.status)}<span>${fmtTime(r.created_at)}</span>`,
   null,r.detail||'')));
- if(!rows.length)list.innerHTML=emptyState('暂无归档任务');
+ if(!rows.length&&!list.querySelector('.empty-state'))list.innerHTML=emptyState('暂无归档任务');
 }
 async function subtitlesPage(){
  const body=await shell('字幕补全');if(!body)return;
- const st=await api('/api/subtitles/status').catch(()=>({}));
+ let st;try{st=await api('/api/subtitles/status')}catch(e){st={error:e.message}}
  const bar=el('div','btn-row subnav');
  const subList=el('div','list');
  bar.append(opBtn('扫描缺字幕',async()=>{try{const d=await api('/api/subtitles/scan',{method:'POST'});
@@ -160,9 +140,11 @@ async function subtitlesPage(){
   opBtn('去设置修改字幕配置',()=>location.href='/settings'));body.append(bar);body.append(subList);
  const card=el('div','card');card.innerHTML='<h2>补全记录</h2>';
  const stBox=el('div');card.append(stBox);
- stBox.innerHTML=st.configured
-  ?`<div class="muted small">OpenSubtitles 已配置 · 电影 ${st.movies||0} · 集 ${st.episodes||0}</div>`
-  :`<div class="muted small">搜索免登录可用（试搜不下载）；下载需在设置填写 opensubtitles_api_key</div>`;
+ stBox.innerHTML=st.error
+  ?`<div class="muted small">状态加载失败：${esc(st.error)}</div>`
+  :st.configured
+  ?`<div class="muted small">字幕服务已配置 · 电影 ${st.movies||0} · 集 ${st.episodes||0}</div>`
+  :`<div class="muted small">搜索免登录可用（试搜不下载）；下载需在设置填写字幕服务密钥</div>`;
  body.append(card);
 }
 async function recognizePage(){
@@ -173,10 +155,13 @@ async function recognizePage(){
   <button class="btn btn-primary" id="go">开始识别</button></div>
   <div class="list" id="out" style="margin-top:10px"></div>`;
  body.append(card);
+ const recSeq2=makeSeq();
  const run=async()=>{
   const name=card.querySelector('#name').value.trim();if(!name)return;
-  const out=card.querySelector('#out');out.innerHTML=emptyState('识别中…',true);
+  const my=recSeq2.next();
+  const out=card.querySelector('#out');out.innerHTML=loadingState('识别中…');
   try{const d=await api('/api/recognize',{method:'POST',body:JSON.stringify({name})});
+   if(!recSeq2.current(my))return;
    const p=d.parsed;out.innerHTML='';
    out.append(el('h2','','一、规则解析结果'));
    out.append(recCard(p.title||'（未识别标题）',
@@ -186,18 +171,19 @@ async function recognizePage(){
     `<span class="tag ok">库内匹配</span><span>${esc(itemTypeLabel(m.type))} · ${m.year||''}${m.tmdb_id?' · TMDB '+m.tmdb_id:''}</span>`,
     [opBtn('详情',()=>location.href='/item?id='+m.id)])));
    if(!(d.matches||[]).length)
-    out.append(recCard('库内无匹配','<span>可到订阅页添加</span>',
-     [opBtn('去订阅',()=>location.href='/subs')]));
-  }catch(e){out.innerHTML=emptyState(e.message,true)}};
- card.querySelector('#go').onclick=run;
+    out.append(recCard('库内无匹配','<span>可到发现订阅页添加</span>',
+     [opBtn('去发现订阅',()=>location.href='/subs?tab=discover')]));
+  }catch(e){if(recSeq2.current(my)){out.innerHTML='';out.append(errorState(e.message))}}};
+ onBusy(card.querySelector('#go'),run);
  card.querySelector('#name').addEventListener('keydown',e=>{if(e.key==='Enter')run()});
 }
 async function cachePage(){
  const body=await shell('直链缓存');if(!body)return;
- const d=await api('/api/playback/cache').catch(()=>({total:0,valid:0,rows:[]}));
+ let d;try{d=await api('/api/playback/cache')}
+ catch(e){body.append(errorState(e.message,()=>location.reload()));return}
  const bar=el('div','btn-row subnav');
  bar.append(opBtn('清空缓存',async()=>{
-  if(!confirm(`确认清空全部 ${d.total||0} 条直链缓存？`))return;
+  if(!await confirmModal(`确认清空全部 ${d.total||0} 条直链缓存？`))return;
   try{const r=await api('/api/playback/cache/clear',{method:'POST'});
    toast(`已清空 ${r.cleared} 条`);location.reload()}catch(e){toastError(e.message)}},'btn-danger'));body.append(bar);
  const card=el('div','card');
@@ -212,29 +198,32 @@ async function rapidPage(){
  const tab=qs.get('tab')||'tasks';
  const body=await shell({tasks:'115 秒传任务',account:'115 账号'}[tab]||'115 秒传任务');if(!body)return;
  subnav(body,RAPID_TABS,tab);
- const [st,status]=await Promise.all([
-  api('/api/cloud/status').catch(()=>({})),
-  loadStatus().then(s=>s||{})]);
+ let st,status;
+ try{[st,status]=await Promise.all([api('/api/cloud/status'),
+  loadStatus().then(s=>{if(!s)throw new Error('系统状态不可用');return s})])}
+ catch(e){body.append(errorState(e.message,()=>location.reload()));return}
  const present=st.login_state_present||{};
  const card=el('div','card');
+ const PRESENT_LABEL={p115_cookie:'115 登录态',guangya_session:'光鸭登录态',p123_token:'123 登录态',hdhaven:'HDHaven 登录态',re0:'影巢登录态',jying:'聚影登录态'};
  const rows=Object.entries(present).map(([k,v])=>
   `<div class="drawer-status-row" style="display:flex;justify-content:space-between;padding:3px 0">
-   <span>${esc(k)}</span><span class="dot ${v?'dot-ok':'dot-warn'}"></span></div>`).join('');
+   <span>${esc(PRESENT_LABEL[k]||'登录态')}</span><span class="dot ${v?'dot-ok':'dot-warn'}"></span></div>`).join('');
  card.innerHTML=`<h2>${tab==='account'?'登录状态':'秒传任务'}</h2>${rows||emptyState('暂无',true)}
   <div class="muted small" style="margin-top:8px">写路径${status.cloud_write?'开':'关'} · 今日解锁 ${st.unlocks_today??0}</div>`;
  body.append(card);
  if(tab==='tasks'){const form=sectionCard('新建秒传任务');
   form.innerHTML+='<div class="toolbar" style="margin:0;flex-wrap:wrap"><input id="r-name" placeholder="名称" style="flex:1;min-width:120px"><input id="r-src" placeholder="源目录" style="flex:2;min-width:180px"><input id="r-dst" placeholder="目标路径 /" style="flex:1;min-width:120px"><label class="small"><input type="checkbox" id="r-dry" checked> 预演</label><button class="btn btn-primary" id="r-add">新建并运行</button></div>';
   body.append(form);
-  form.querySelector('#r-add').onclick=async()=>{try{
+  onBusy(form.querySelector('#r-add'),async()=>{
    const r=await api('/api/rapid/tasks',{method:'POST',body:JSON.stringify({
     name:form.querySelector('#r-name').value.trim()||'秒传任务',
     source_dir:form.querySelector('#r-src').value.trim(),
     target_path:form.querySelector('#r-dst').value.trim()||'/',
     dry_run:form.querySelector('#r-dry').checked,run_immediately:true})});
-   toast('已创建并运行');setTimeout(()=>location.reload(),800)}catch(e){toastError(e.message)}};
-  const d=await api('/api/rapid/tasks').catch(()=>({tasks:[]}));
-  const list=el('div','list');body.append(list);
+   toast('已创建并运行');setTimeout(()=>location.reload(),800)});
+  const list=el('div','list');list.innerHTML=loadingState();body.append(list);
+  let d={tasks:[]};try{d=await api('/api/rapid/tasks');list.innerHTML=''}
+  catch(e){list.innerHTML='';list.append(errorState(e.message,()=>location.reload()))}
   (d.tasks||[]).forEach(t=>{const lr=t.latest_run||{};
    const ops=[];
    if(!t.running)ops.push(opBtn('运行',async()=>{try{await api(`/api/rapid/tasks/${t.id}/run`,{method:'POST',body:'{}'});
@@ -244,7 +233,7 @@ async function rapidPage(){
      toast('已重试');setTimeout(()=>location.reload(),800)}catch(e){toastError(e.message)}}));
    list.append(recCard(t.name||'秒传任务',
     `${statusTag(t.running?'running':(lr.status||'idle'))}<span>${esc(t.source_dir||'')} → ${esc(t.target_path||'/')}</span><span>成功 ${lr.rapid_ok||0} · 待上传 ${lr.need_upload||0} · 失败 ${lr.failed||0}</span>`,ops))});
-  if(!(d.tasks||[]).length)list.innerHTML=emptyState('暂无秒传任务',true)}
+  if(!(d.tasks||[]).length&&!list.querySelector('.empty-state'))list.innerHTML=emptyState('暂无秒传任务',true)}
  if(!status.cloud_write&&tab==='tasks')
   body.append(el('div','card',emptyState('写路径未开启，秒传执行不可用',true)));
 }

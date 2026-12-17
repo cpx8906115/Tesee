@@ -310,7 +310,7 @@ func TestMergedSeriesPresentation(t *testing.T) {
 		if it.Id == strconv.FormatInt(m.a, 10) || it.Id == strconv.FormatInt(m.b, 10) {
 			latestHits++
 			if it.Id != strconv.FormatInt(m.a, 10) || it.RecursiveItemCount != 6 {
-				t.Fatalf("latest merged = %+v, want canonical with 6", it)
+				t.Fatalf("latest merged = %+v, want canonical with 6 eps", it)
 			}
 		}
 	}
@@ -380,5 +380,88 @@ func TestMergedSeriesPresentation(t *testing.T) {
 	}
 	if total != 2 || len(items) != 2 {
 		t.Fatalf("tmdb-less shells merged: total=%d, want 2", total)
+	}
+}
+
+// Orphan season row (猎魔人 S3, 2026-12-17): the season pack
+// folder was imported as a season row (season_no=0, later
+// missing), and the real Season 3 row nested under it with
+// parent_id/series_id pointing at that old row, while its
+// episodes carry series_id of the canonical shell. The badge
+// counted all 32 episodes but the season list showed only
+// S1/S2/S4 (24集). The orphan season must present in the
+// season list and in ChildCount, with canonical ids.
+func TestOrphanSeasonPresentation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	libID := f.series.LibraryID
+	root, err := f.svc.AddRoot(ctx, libID, "/orphan-root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tmdb = 71912
+	shell := insertMergeItem(t, f, libID, root.ID, 0, 0, "series", "猎魔人", tmdb, 0, 0, "/w/S01pack", 0)
+	s1 := insertMergeItem(t, f, libID, root.ID, shell, shell, "season", "第 1 季", tmdb, 1, 0, "/w/S01pack/Season 1", 0)
+	for ep := 1; ep <= 2; ep++ {
+		insertMergeItem(t, f, libID, root.ID, s1, shell, "episode",
+			fmt.Sprintf("S1E%d", ep), tmdb, 1, ep,
+			fmt.Sprintf("/w/S01pack/S01E%d.mkv", ep), 100)
+	}
+	// Old imported pack-folder season row, now missing.
+	old := insertMergeItem(t, f, libID, root.ID, shell, shell, "season", "第 3 季", tmdb, 0, 0, "/w/S03pack", 0)
+	if _, err := f.store.Pool().Exec(ctx,
+		`UPDATE items SET missing_rounds=1 WHERE id=$1`, old); err != nil {
+		t.Fatal(err)
+	}
+	orphan := insertMergeItem(t, f, libID, root.ID, old, old, "season", "第 3 季", tmdb, 3, 0, "/w/S03pack/Season 3", 0)
+	for ep := 1; ep <= 3; ep++ {
+		insertMergeItem(t, f, libID, root.ID, orphan, shell, "episode",
+			fmt.Sprintf("S3E%d", ep), tmdb, 3, ep,
+			fmt.Sprintf("/w/S03pack/S03E%d.mkv", ep), 100)
+	}
+
+	detail, err := f.svc.GetItem(ctx, shell, f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.EpisodeCount != 5 || detail.ChildCount != 2 {
+		t.Fatalf("detail ep=%d seasons=%d, want 5/2 (orphan S3 counted)",
+			detail.EpisodeCount, detail.ChildCount)
+	}
+	children, total, err := f.svc.ListItems(ctx, mediaserver.ItemFilter{
+		ParentID: &shell, UserID: f.userID, Limit: 60, Sort: "episode",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(children) != 2 ||
+		children[0].SeasonNo != 1 || children[1].SeasonNo != 3 ||
+		children[1].ID != orphan || children[1].EpisodeCount != 3 {
+		t.Fatalf("children = total %d %+v, want S1+S3(orphan,3eps)", total, children)
+	}
+	if children[1].ParentID != shell || children[1].SeriesID != shell {
+		t.Fatalf("orphan season ids not canonicalized: %+v", children[1])
+	}
+	page, _ := getMergePage(t, f, fmt.Sprintf("/Shows/%d/Seasons", shell))
+	if page.TotalRecordCount != 2 || len(page.Items) != 2 ||
+		page.Items[1].IndexNumber != 3 || page.Items[1].EpisodeCount != 3 {
+		t.Fatalf("emby seasons = %+v, want S1+S3", page)
+	}
+	eps, etotal, err := f.svc.ListItems(ctx, mediaserver.ItemFilter{
+		ParentID: &orphan, UserID: f.userID, Limit: 60, Sort: "episode",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etotal != 3 || len(eps) != 3 {
+		t.Fatalf("orphan season episodes = %d/%+v, want 3", etotal, eps)
+	}
+	// Clients that address episodes by SeasonId must resolve
+	// the orphan season's bogus series_id (old pack row) to
+	// the real shell, not return an empty list.
+	page, _ = getMergePage(t, f, fmt.Sprintf(
+		"/Shows/%d/Episodes?SeasonId=%d", shell, orphan))
+	if page.TotalRecordCount != 3 || len(page.Items) != 3 {
+		t.Fatalf("emby episodes by orphan SeasonId = %+v, want 3", page)
 	}
 }

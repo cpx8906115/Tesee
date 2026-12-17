@@ -1314,7 +1314,9 @@ func (c *RE0) signedRequest(ctx context.Context, method, path string,
 	for {
 		resp, err := c.sendOnceSecure(ctx, method, path, query, body, opts.extraHeaders)
 		if err != nil {
-			if AsError(err).Code == "transport" && transportAttempts < 2 {
+			// Unlock POST is non-idempotent: a transport failure
+			// may mean points already spent — never re-send.
+			if !opts.unlock && AsError(err).Code == "transport" && transportAttempts < 2 {
 				transportAttempts++
 				if serr := c.sleep(ctx, 500*time.Millisecond*time.Duration(transportAttempts)); serr != nil {
 					return nil, serr
@@ -1323,7 +1325,7 @@ func (c *RE0) signedRequest(ctx context.Context, method, path string,
 			}
 			return nil, err
 		}
-		if resp.Status == http.StatusTooManyRequests && throttleAttempts < 2 {
+		if resp.Status == http.StatusTooManyRequests && !opts.unlock && throttleAttempts < 2 {
 			throttleAttempts++
 			retryAfter := toInt(resp.Header.Get("Retry-After"), 0)
 			delay := time.Duration(retryAfter) * time.Second
@@ -1369,10 +1371,15 @@ func (c *RE0) signedRequest(ctx context.Context, method, path string,
 					return nil, err
 				}
 				continue
-			case code == "replay" && !replayRetried:
+			case code == "replay" && !replayRetried && !opts.unlock:
+				// Replay means the original may have been processed;
+				// an unlock is never re-sent on it.
 				replayRetried = true
 				continue
-			case opts.authRequired && opts.allowRecovery:
+			case opts.authRequired && opts.allowRecovery && !opts.unlock:
+				// Auth recovery re-sends the request; for unlock the
+				// 401 is returned instead (ledger Fail allows a later
+				// fresh attempt, no blind resend of a spend).
 				if !authRefreshed {
 					authRefreshed = true
 					if c.refreshAuth(ctx) {

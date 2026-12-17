@@ -8,8 +8,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/core/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 func openPGStore(t *testing.T) (*PGStore, *store.Store) {

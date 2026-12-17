@@ -69,6 +69,15 @@ var (
 	// does NOT back off as a failure: nothing went wrong, execution
 	// is simply not allowed yet (parallel-running record-only mode).
 	ErrCandidateDeferred = errors.New("candidate execution deferred by gate")
+	// ErrCandidateDeferredPreSpend: deferred before any points
+	// were spent (gate closed / needs confirmation / source not
+	// configured). checkOne may then try the next candidate —
+	// a paid candidate waiting for confirmation must not block
+	// a free one behind it. Post-unlock deferrals (transfer
+	// chain down) stay plain ErrCandidateDeferred and stop the
+	// round, so a second candidate is never unlocked for the
+	// same episodes.
+	ErrCandidateDeferredPreSpend = fmt.Errorf("%w (pre-spend)", ErrCandidateDeferred)
 )
 
 // Subscription is one followed movie or TV season.
@@ -401,8 +410,16 @@ func scanSub(row pgx.Row) (Subscription, error) {
 	return s, err
 }
 
-// Create inserts a subscription directly. A following subscription is
-// due immediately (next_check_at = now) unless the caller set one.
+// Create inserts a subscription directly, deduplicated: the same
+// work+season (tmdb_id>0: tmdb/media_type/season; otherwise
+// normalized title/media_type/season/year) returns the existing
+// row instead of creating a duplicate that would double-search
+// and double-offer candidates. A following request reactivates a
+// paused/done row (the user clicking 订阅 again means follow it).
+// The check+insert runs under an advisory lock so concurrent
+// creates (double click, discover re-enable race) cannot both
+// insert. A following subscription is due immediately unless the
+// caller set next_check_at.
 func (e *Engine) Create(ctx context.Context, s Subscription) (Subscription, error) {
 	if err := normalizeSub(&s); err != nil {
 		return Subscription{}, err
@@ -413,13 +430,64 @@ func (e *Engine) Create(ctx context.Context, s Subscription) (Subscription, erro
 	} else if s.Status == StatusFollowing {
 		next = e.now()
 	}
-	return scanSub(e.pool.QueryRow(ctx, `
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		return Subscription{}, err
+	}
+	defer tx.Rollback(ctx)
+	// Lock identity must match the existing-row identity below:
+	// with a TMDB id that is tmdb+media+season only — including
+	// title/year let concurrent creates with different titles
+	// take different locks and insert duplicates.
+	identity := fmt.Sprintf("subs-create:%d:%s:%d:%s:%d",
+		s.TmdbID, s.MediaType, s.Season,
+		strings.ToLower(strings.TrimSpace(s.Title)), s.Year)
+	if s.TmdbID > 0 {
+		identity = fmt.Sprintf("subs-create:%d:%s:%d",
+			s.TmdbID, s.MediaType, s.Season)
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, identity); err != nil {
+		return Subscription{}, err
+	}
+	existing, err := scanSub(tx.QueryRow(ctx, `
+SELECT `+subCols+` FROM subscriptions
+WHERE media_type=$2 AND season=$3
+  AND CASE WHEN $1 > 0 THEN tmdb_id=$1
+           ELSE tmdb_id=0 AND lower(btrim(title))=lower(btrim($4)) AND year=$5 END
+ORDER BY id LIMIT 1`, s.TmdbID, s.MediaType, s.Season, s.Title, s.Year))
+	if err == nil {
+		if s.Status == StatusFollowing && existing.Status != StatusFollowing {
+			existing, err = scanSub(tx.QueryRow(ctx, `
+UPDATE subscriptions SET status='following', fail_streak=0,
+  next_check_at=COALESCE($2, now()), updated_at=now()
+WHERE id=$1 RETURNING `+subCols, existing.ID, next))
+			if err != nil {
+				return Subscription{}, err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Subscription{}, err
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Subscription{}, err
+	}
+	created, err := scanSub(tx.QueryRow(ctx, `
 INSERT INTO subscriptions(title, tmdb_id, media_type, year, season,
 	total_episodes, status, next_check_at)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8)
 RETURNING `+subCols,
 		s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
 		s.TotalEpisodes, s.Status, next))
+	if err != nil {
+		return Subscription{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Subscription{}, err
+	}
+	return created, nil
 }
 
 // CreateFromTMDB builds a subscription from a TMDB search hit the
@@ -532,6 +600,18 @@ func (e *Engine) Delete(ctx context.Context, id int64) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// DeleteAll removes every subscription in one statement
+// (一键清空, 2026-12-17). Candidates cascade; the hot
+// auto-subscribe seen ledger is untouched, so cleared hot
+// titles are not recreated by the next daily sync.
+func (e *Engine) DeleteAll(ctx context.Context) (int64, error) {
+	tag, err := e.pool.Exec(ctx, `DELETE FROM subscriptions`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // --- candidates -------------------------------------------------------------
@@ -739,7 +819,13 @@ type RunResult struct {
 	Deferred   int              `json:"deferred"`   // best candidate gated off (record-only)
 	Failed     int              `json:"failed"`
 	Errors     map[int64]string `json:"errors,omitempty"`
+	Error      string           `json:"error,omitempty"` // set when every checked sub failed
 }
+
+// ErrAllFailed: every subscription checked in a RunOnce failed.
+// The RunResult is still returned; the error keeps the scheduler
+// job (and the manual API) from reporting a fake success.
+var ErrAllFailed = errors.New("subs: 本轮订阅检查全部失败")
 
 // RunOnce checks every due following subscription once: judge missing
 // episodes (complete -> done), otherwise search candidates via the
@@ -808,6 +894,10 @@ ORDER BY next_check_at ASC NULLS FIRST, id ASC LIMIT $2`, e.now(), limit)
 	}
 	if len(res.Errors) == 0 {
 		res.Errors = nil
+	}
+	if res.Checked > 0 && res.Failed == res.Checked {
+		res.Error = fmt.Sprintf("本轮 %d 个订阅检查全部失败", res.Checked)
+		return res, fmt.Errorf("%w（%d 个）", ErrAllFailed, res.Checked)
 	}
 	return res, nil
 }
@@ -936,23 +1026,46 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	if !offerable || e.opts.OnCandidate == nil {
 		return outcomeChecked, len(cands), nil
 	}
-	if err := e.opts.OnCandidate(ctx, sub, best); err != nil {
+	tried := map[int64]bool{}
+	deferredAny := false
+	for attempt := 0; attempt < 50; attempt++ {
+		if attempt > 0 {
+			var err error
+			best, offerable, err = e.bestOfferableExcluding(ctx, sub, missing, tried)
+			if err != nil {
+				return outcomeChecked, len(cands), err
+			}
+			if !offerable {
+				break
+			}
+		}
+		tried[best.ID] = true
+		err := e.opts.OnCandidate(ctx, sub, best)
+		if err == nil {
+			if _, err := e.SetCandidateStatus(ctx, best.ID, CandidateAccepted); err != nil {
+				return outcomeChecked, len(cands), err
+			}
+			return outcomeOffered, len(cands), nil
+		}
+		if errors.Is(err, ErrCandidateDeferredPreSpend) {
+			// Deferred before spending (needs confirmation /
+			// gate / budget): try the next candidate instead
+			// of letting it block the queue.
+			deferredAny = true
+			continue
+		}
 		if errors.Is(err, ErrCandidateDeferred) {
-			// Execution gated off (gate closed/paused):
-			// candidate stays pending for a later run, no failure
-			// backoff — the normal recheck schedule already stands.
+			// Execution gated off post-unlock: candidate stays
+			// pending, no failure backoff, stop the round.
 			return outcomeDeferred, len(cands), nil
 		}
-		// Hand-off failed (e.g. unlock refused): candidate stays
-		// pending, subscription backs off as a failure so the
-		// retry is not immediate.
 		e.recordFailure(ctx, sub, now)
 		return outcomeChecked, len(cands), fmt.Errorf("on candidate: %w", err)
 	}
-	if _, err := e.SetCandidateStatus(ctx, best.ID, CandidateAccepted); err != nil {
-		return outcomeChecked, len(cands), err
+	if deferredAny {
+		return outcomeDeferred, len(cands), nil
 	}
-	return outcomeOffered, len(cands), nil
+	return outcomeChecked, len(cands), nil
 }
 
 // tmdbReturning reports whether the cached TMDB status says
@@ -997,6 +1110,10 @@ WHERE sub_id=$1 AND status='accepted'
 // partial pack already handed off does not trigger a second unlock
 // for the same episodes, while the still-missing tail can).
 func (e *Engine) bestOfferable(ctx context.Context, sub Subscription, missing []int) (Candidate, bool, error) {
+	return e.bestOfferableExcluding(ctx, sub, missing, nil)
+}
+
+func (e *Engine) bestOfferableExcluding(ctx context.Context, sub Subscription, missing []int, exclude map[int64]bool) (Candidate, bool, error) {
 	all, err := e.ListCandidates(ctx, sub.ID, false)
 	if err != nil {
 		return Candidate{}, false, err
@@ -1005,13 +1122,39 @@ func (e *Engine) bestOfferable(ctx context.Context, sub Subscription, missing []
 	for _, ep := range missing {
 		uncovered[ep] = true
 	}
+	hasAccepted := false
 	for _, c := range all {
 		if c.Status == CandidateAccepted || c.Status == CandidateDone {
+			hasAccepted = true
 			if sub.MediaType == MediaMovie {
 				return Candidate{}, false, nil // film already handed off
 			}
+			if c.EpisodeFrom <= 0 {
+				// Accepted whole pack (unknown range): it
+				// covers the season — offering another
+				// candidate would double-unlock it.
+				return Candidate{}, false, nil
+			}
 			for ep := c.EpisodeFrom; ep >= 1 && ep <= c.EpisodeTo; ep++ {
 				delete(uncovered, ep)
+			}
+		}
+	}
+	if sub.MediaType != MediaMovie {
+		if len(missing) > 0 && len(uncovered) == 0 {
+			// Accepted coverage already handles every missing
+			// episode: range0/low-yield fallbacks must not
+			// re-offer a duplicate unlock.
+			return Candidate{}, false, nil
+		}
+		if len(missing) == 0 {
+			if sub.TotalEpisodes > 0 {
+				return Candidate{}, false, nil // known total, nothing missing
+			}
+			if hasAccepted {
+				// Unknown total with an accepted pack: no
+				// basis to offer another one.
+				return Candidate{}, false, nil
 			}
 		}
 	}
@@ -1027,7 +1170,7 @@ func (e *Engine) bestOfferable(ctx context.Context, sub Subscription, missing []
 	var lowYield *Candidate
 	for i := range all { // already score-desc, points-asc
 		c := &all[i]
-		if c.Status != CandidatePending || c.Score < e.minScore() {
+		if c.Status != CandidatePending || c.Score < e.minScore() || exclude[c.ID] {
 			continue
 		}
 		if sub.MediaType == MediaMovie || len(missing) == 0 {
@@ -1075,11 +1218,20 @@ func (e *Engine) advance(ctx context.Context, id int64, checkedAt time.Time, nex
 	if next != nil {
 		nextArg = *next
 	}
-	_, err := e.pool.Exec(ctx, `
+	tag, err := e.pool.Exec(ctx, `
 UPDATE subscriptions SET last_checked_at=$2, next_check_at=$3,
-	fail_streak=$4, status=$5, updated_at=now() WHERE id=$1`,
+	fail_streak=$4, status=$5, updated_at=now()
+WHERE id=$1 AND status='following'`,
 		id, checkedAt, nextArg, failStreak, status)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// Paused/done/deleted while the check ran: do not
+		// resurrect it, and let checkOne stop before offering.
+		return fmt.Errorf("%w: subscription %d no longer following", ErrInvalid, id)
+	}
+	return nil
 }
 
 // recordFailure bumps the streak and schedules the exponential retry.
@@ -1112,9 +1264,10 @@ func (e *Engine) recordWaiting(ctx context.Context, sub Subscription, now time.T
 
 // --- daily brief --------------------------------------------------------------
 
-// BuildBrief renders the daily summary text: following count, missing
-// episodes per subscription, and candidates first seen in the last
-// 24h. It does not send or mark anything.
+// BuildBrief renders the daily summary text: totals over all
+// subscriptions plus one line per subscription with candidates
+// first seen in the last 24h, length-capped for Telegram. It does
+// not send or mark anything.
 func (e *Engine) BuildBrief(ctx context.Context) (string, error) {
 	now := e.now()
 	subs, err := e.List(ctx, StatusFollowing)
@@ -1152,23 +1305,35 @@ ORDER BY score DESC, points ASC`, now.Add(-24*time.Hour))
 		return "", err
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "📺 订阅简报 %s\n", now.In(e.location()).Format("2006-01-02"))
-	if len(subs) == 0 {
-		b.WriteString("暂无跟进中的订阅。")
-		return b.String(), nil
-	}
+	// Summary + only subscriptions with fresh candidates, hard
+	// length cap: listing all ~730 subscriptions overflowed
+	// Telegram's 4096-char limit and the brief failed every retry
+	// (2026-12-17). Totals still cover every subscription.
 	totalMissing, totalFresh := 0, 0
-	lines := make([]string, 0, len(subs))
+	lines := []string{}
 	// Oldest first reads better in a brief than List's newest-first.
 	sort.Slice(subs, func(i, j int) bool { return subs[i].ID < subs[j].ID })
 	for _, sub := range subs {
+		missing, err := e.Missing(ctx, sub)
+		switch {
+		case err != nil:
+		case sub.MediaType == MediaMovie:
+			if len(missing) > 0 {
+				totalMissing++
+			}
+		case sub.TotalEpisodes > 0:
+			totalMissing += len(missing)
+		}
+		fr := freshBySub[sub.ID]
+		if fr == nil {
+			continue
+		}
+		totalFresh += fr.count
 		var sb strings.Builder
 		sb.WriteString("• 《" + sub.Title + "》")
 		if sub.MediaType == MediaTV {
 			fmt.Fprintf(&sb, " S%02d", sub.Season)
 		}
-		missing, err := e.Missing(ctx, sub)
 		switch {
 		case err != nil:
 			sb.WriteString(" 缺集未知")
@@ -1177,27 +1342,48 @@ ORDER BY score DESC, points ASC`, now.Add(-24*time.Hour))
 				sb.WriteString(" 已入库")
 			} else {
 				sb.WriteString(" 等待资源")
-				totalMissing++
 			}
 		case sub.TotalEpisodes <= 0:
 			sb.WriteString(" 跟更中（总集数未知）")
 		case len(missing) == 0:
 			sb.WriteString(" 已齐")
 		default:
-			totalMissing += len(missing)
 			fmt.Fprintf(&sb, " 缺 %d 集（%s）", len(missing), episodeList(missing))
 		}
-		if f := freshBySub[sub.ID]; f != nil {
-			totalFresh += f.count
-			fmt.Fprintf(&sb, " · 新候选 %d 个（最佳 %.0f 分，%s，%d 积分）",
-				f.count, f.best.Score, f.best.Source, f.best.Points)
-		}
+		fmt.Fprintf(&sb, " · 新候选 %d 个（最佳 %.0f 分，%s，%d 积分）",
+			fr.count, fr.best.Score, fr.best.Source, fr.best.Points)
 		lines = append(lines, sb.String())
 	}
-	fmt.Fprintf(&b, "跟进中 %d 部，缺集共 %d，新候选 %d 个\n",
-		len(subs), totalMissing, totalFresh)
-	b.WriteString(strings.Join(lines, "\n"))
-	return b.String(), nil
+	header := fmt.Sprintf("📺 订阅简报 %s\n跟进中 %d 部，缺集共 %d，新候选 %d 个",
+		now.In(e.location()).Format("2006-01-02"), len(subs), totalMissing, totalFresh)
+	if len(lines) == 0 {
+		return header + "\n近 24 小时无新候选。", nil
+	}
+	return capBrief(header+"\n近 24 小时有新候选：", lines), nil
+}
+
+// briefMaxRunes stays safely under Telegram's 4096-char message
+// limit (counted in runes here, the conservative unit for CJK).
+const briefMaxRunes = 3800
+
+// capBrief joins header + lines, dropping trailing lines (with an
+// omitted-count note) until the text fits briefMaxRunes.
+func capBrief(header string, lines []string) string {
+	for keep := len(lines); keep >= 0; keep-- {
+		text := header
+		if keep > 0 {
+			text += "\n" + strings.Join(lines[:keep], "\n")
+		}
+		if omitted := len(lines) - keep; omitted > 0 {
+			text += fmt.Sprintf("\n…其余 %d 部有新候选未列", omitted)
+		}
+		if len([]rune(text)) <= briefMaxRunes {
+			return text
+		}
+	}
+	// Header alone over the cap (pathological): hard-truncate.
+	r := []rune(header)
+	return string(r[:briefMaxRunes])
 }
 
 func episodeList(missing []int) string {

@@ -780,6 +780,8 @@ func (c *RE0) candidateFromItem(item map[string]any, q SearchQuery, mediaType st
 			year, _ = strconv.Atoi(m)
 		}
 	}
+	points, priceKnown := firstIntKnown(item, "unlock_points", "points", "price", "cost", "default_unlock_points")
+	needsUnlock := !isUnlocked && link == ""
 	return Candidate{
 		Source:       SourceRE0,
 		Slug:         slug,
@@ -794,11 +796,12 @@ func (c *RE0) candidateFromItem(item map[string]any, q SearchQuery, mediaType st
 		Uploader:     uploader,
 		PanType: normalizeRE0Pan(
 			firstStr(item, "pan_type", "website", "pan", "provider", "disk_type", "drive_type", "_pan_hint"), link),
-		Points:      firstInt(item, 0, "unlock_points", "points", "price", "cost", "default_unlock_points"),
-		Link:        link,
-		AccessCode:  accessCode,
-		ResourceID:  slug,
-		NeedsUnlock: !isUnlocked && link == "",
+		Points:       points,
+		Link:         link,
+		AccessCode:   accessCode,
+		ResourceID:   slug,
+		NeedsUnlock:  needsUnlock,
+		PriceUnknown: needsUnlock && !priceKnown,
 	}, true
 }
 

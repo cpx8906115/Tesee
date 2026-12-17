@@ -52,10 +52,10 @@ func combinedStreams(it *Item, token string) ([]any, map[int]ExternalSubtitle) {
 // Emby Fields parameter asks for them (list endpoints stay lean
 // otherwise; detail/playback attach unconditionally).
 func (s *Service) attachForRequest(r *http.Request, items []Item) {
-	fields := qget(r, "Fields", "fields")
-	people := strings.Contains(fields, "People")
-	streams := strings.Contains(fields, "MediaStreams") ||
-		strings.Contains(fields, "MediaSources")
+	fields := strings.ToLower(qget(r, "Fields", "fields"))
+	people := strings.Contains(fields, "people")
+	streams := strings.Contains(fields, "mediastreams") ||
+		strings.Contains(fields, "mediasources")
 	if people || streams {
 		s.attachPeopleStreams(r.Context(), items, people, streams)
 	}
@@ -125,10 +125,15 @@ func (s *Service) embyPersons(w http.ResponseWriter, r *http.Request, u *store.U
 		limit = 100
 	}
 	offset := qint(r, 0, "StartIndex")
+	if offset < 0 {
+		offset = 0 // negative OFFSET is a PG error, not a page
+	}
 	where, args := "1=1", []any{}
 	if search != "" {
-		args = append(args, "%"+search+"%")
-		where = "name ILIKE $1"
+		esc := strings.NewReplacer(
+			`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(search)
+		args = append(args, "%"+esc+"%")
+		where = `name ILIKE $1 ESCAPE '\'`
 	}
 	var total int
 	if err := s.pool.QueryRow(r.Context(),

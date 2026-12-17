@@ -127,6 +127,11 @@ func ifNoneMatch(r *http.Request, etag string) bool {
 func (s *StaticAssets) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/static/")
+		if name == "" || strings.HasSuffix(name, "/") {
+			// No directory listings of the asset tree.
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Query().Get("v") == s.Version {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {

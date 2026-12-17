@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/core/testdb"
 )
 
 var shanghai = time.FixedZone("CST", 8*60*60)
@@ -290,8 +290,10 @@ func TestRunBriefsImmediatelyRetriesNonBlocking(t *testing.T) {
 	// Run = one pass + brief now; it must NOT sleep through the
 	// 30m retry rounds (clock untouched, one call per source).
 	sum, err := e.Run(ctx)
-	if err != nil {
-		t.Fatal(err)
+	// All sources failed: brief still sent, but the job reports
+	// failure instead of fake success.
+	if !errors.Is(err, checkin.ErrAllFailed) {
+		t.Fatalf("Run err=%v, want ErrAllFailed", err)
 	}
 	if flaky.callCount() != 1 || dead.callCount() != 1 {
 		t.Fatalf("calls flaky=%d dead=%d, want 1/1",
@@ -313,8 +315,8 @@ func TestRunBriefsImmediatelyRetriesNonBlocking(t *testing.T) {
 		t.Fatalf("retry inside interval called source: %d", flaky.callCount())
 	}
 	clock.advance(2 * time.Minute)
-	if _, err := e.RunOnce(ctx, false); err != nil {
-		t.Fatal(err)
+	if _, err := e.RunOnce(ctx, false); !errors.Is(err, checkin.ErrAllFailed) {
+		t.Fatalf("retry all-fail err=%v, want ErrAllFailed", err)
 	}
 	clock.advance(31 * time.Minute)
 	sum, err = e.RunOnce(ctx, false)
@@ -457,8 +459,8 @@ func TestDBPersistenceAcrossRestart(t *testing.T) {
 		{res: checkin.Result{Points: 10, Detail: "签到成功"}},
 	}}
 	e1 := newDBEngine(src)
-	sum, err := e1.RunOnce(ctx, false) // attempt 1 fails
-	if err != nil || sum.Outcomes[0].Attempts != 1 {
+	sum, err := e1.RunOnce(ctx, false) // attempt 1 fails (all-failed => error)
+	if !errors.Is(err, checkin.ErrAllFailed) || sum.Outcomes[0].Attempts != 1 {
 		t.Fatalf("first pass = %+v, %v", sum, err)
 	}
 
@@ -531,5 +533,25 @@ func TestDBConcurrentClaimSingleCall(t *testing.T) {
 	wg.Wait()
 	if src.callCount() != 1 {
 		t.Fatalf("source called %d times under concurrency, want 1", src.callCount())
+	}
+}
+
+// Aggregate all-fail must return ErrAllFailed (job fake success),
+// while a partial failure stays a nil-error pass.
+func TestRunOnceAllFailedReturnsError(t *testing.T) {
+	clock := morningClock()
+	fail := func(name string) *mockSource {
+		return &mockSource{name: name, results: []mockResult{{err: errors.New("boom")}}}
+	}
+	e := newEngine(clock, fail("a"), fail("b"))
+	sum, err := e.RunOnce(context.Background(), false)
+	if !errors.Is(err, checkin.ErrAllFailed) || len(sum.Outcomes) != 2 {
+		t.Fatalf("all-fail: err=%v outcomes=%+v", err, sum.Outcomes)
+	}
+	clock2 := morningClock()
+	ok := &mockSource{name: "ok", results: []mockResult{{res: checkin.Result{Detail: "签到成功"}}}}
+	e2 := newEngine(clock2, ok, fail("b"))
+	if _, err := e2.RunOnce(context.Background(), false); err != nil {
+		t.Fatalf("partial failure must not error the pass: %v", err)
 	}
 }

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/core/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 func openLedger(t *testing.T) (*PGLedger, *store.Store) {

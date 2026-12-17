@@ -36,7 +36,7 @@ type Store struct {
 // append a new one. Applied versions are recorded in schema_migrations.
 //
 // Baseline decision (2026-12-16 B组评估, retained as evidence): the
-// v1..v24 list is NOT squashed into a fresh-install baseline.
+// v1..v26 list is NOT squashed into a fresh-install baseline.
 // Public installs upgrade from intermediate schema versions, so the
 // incremental chain must stay anyway; a baseline would duplicate
 // ~700 lines of DDL that can only drift from it, in exchange for
@@ -1092,6 +1092,45 @@ DROP INDEX IF EXISTS idx_archive_stability_updated;
 DROP INDEX IF EXISTS idx_subtitle_completion_created;
 DROP INDEX IF EXISTS idx_pt_download_ledger_created;
 DROP INDEX IF EXISTS idx_unlock_pending;
+`,
+	// v25 (2026-12-17 热播自动订阅): dedup ledger so a hot
+	// title the user deleted (or already owns complete) is not
+	// recreated every morning for the same season.
+	`
+CREATE TABLE hot_auto_subscribe_seen (
+    tmdb_id    BIGINT NOT NULL,
+    media_type TEXT NOT NULL,
+    season     INTEGER NOT NULL DEFAULT 0,
+    title      TEXT NOT NULL DEFAULT '',
+    action     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tmdb_id, media_type, season)
+);
+`,
+	// v26 (2026-12-17 审计修复): subscription dedup backstop.
+	// Create() deduplicates under an advisory lock; these unique
+	// indexes make it structural. Skipped (not failed) when a
+	// legacy install already holds duplicates — deleting user
+	// subscriptions is an operator decision, not a migration's.
+	`
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM subscriptions WHERE tmdb_id > 0
+    GROUP BY tmdb_id, media_type, season HAVING count(*) > 1
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_subs_unique_tmdb
+      ON subscriptions(tmdb_id, media_type, season) WHERE tmdb_id > 0;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM subscriptions WHERE tmdb_id = 0
+    GROUP BY lower(btrim(title)), media_type, season, year HAVING count(*) > 1
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_subs_unique_title
+      ON subscriptions(lower(btrim(title)), media_type, season, year)
+      WHERE tmdb_id = 0;
+  END IF;
+END $$;
 `,
 }
 

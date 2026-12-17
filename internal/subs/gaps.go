@@ -632,13 +632,14 @@ WHERE status='following' AND next_check_at > $1`, now)
 		next := start.Add(time.Duration(gapBatchOffset(i, firstBatch, batchPerWindow)) * window)
 		// Re-check inside the insert: a concurrent manual
 		// subscription for the same season must not duplicate.
+		// No status filter: a paused/done row for the season
+		// must not gain a duplicate following row.
 		tag, err := tx.Exec(ctx, `
 INSERT INTO subscriptions(title,tmdb_id,media_type,year,season,
   total_episodes,status,next_check_at)
 SELECT $1,$2,'tv',$3,$4,$5,'following',$6
 WHERE NOT EXISTS (SELECT 1 FROM subscriptions
-  WHERE tmdb_id=$2 AND season=$4 AND media_type='tv'
-    AND status='following')`,
+  WHERE tmdb_id=$2 AND season=$4 AND media_type='tv')`,
 			r.Title, r.TmdbID, r.Year, r.Season, r.Total, next)
 		if err != nil {
 			return created, rows, err

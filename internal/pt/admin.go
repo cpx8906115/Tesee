@@ -50,6 +50,10 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 	// Progressive search (NDJSON, one
 	// SiteResult per line as each site answers).
 	handle("GET /api/pt/search/stream", func(w http.ResponseWriter, r *http.Request) {
+		if !s.Enabled(r.Context()) {
+			httpx.WriteJSON(w, http.StatusLocked, map[string]string{"error": ErrDisabled.Error()})
+			return
+		}
 		keyword := r.URL.Query().Get("q")
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -89,7 +93,7 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 			req.Site = &site
 		}
 		result, err := s.Push(ctx, s.WriteEnabled(ctx), req)
-		if errors.Is(err, ErrWriteDisabled) {
+		if errors.Is(err, ErrWriteDisabled) || errors.Is(err, ErrDisabled) {
 			httpx.WriteJSON(w, http.StatusLocked, map[string]string{"error": err.Error()})
 			return
 		}
@@ -121,6 +125,11 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 	handle("POST /api/pt/subs/run", func(w http.ResponseWriter, r *http.Request) {
 		results, err := s.RunAllSubs(r.Context(),
 			CheckSubOptions{Enabled: s.WriteEnabled(r.Context())})
+		if errors.Is(err, ErrAllFailed) {
+			httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
+				"results": results, "error": err.Error()})
+			return
+		}
 		writeResult(w, results, err)
 	})
 }
@@ -128,6 +137,9 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 func writeResult(w http.ResponseWriter, v any, err error) {
 	if err != nil {
 		status := http.StatusInternalServerError
+		if errors.Is(err, ErrDisabled) {
+			status = http.StatusLocked
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			status = http.StatusNotFound
 		}

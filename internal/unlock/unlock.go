@@ -61,6 +61,26 @@ type Candidate struct {
 	ResourceID   string
 	Ticket       string // 聚影 access_ticket
 	NeedsUnlock  bool
+	// PriceUnknown: the upstream payload carried no price field, so
+	// Points==0 is a parse default, NOT a free unlock. Such a
+	// candidate must never auto-unlock as "0 分" (it would bypass
+	// the direct caps and the daily budget); it needs explicit
+	// confirmation and counts as paid.
+	PriceUnknown bool
+}
+
+// SplitLinks splits a possibly multi-line unlock result into its
+// individual links (trimmed, empties dropped). Every execution
+// path must transfer each line; transferring only the first (or
+// the whole blob as one URL) silently loses the rest.
+func SplitLinks(link string) []string {
+	var out []string
+	for _, ln := range strings.Split(link, "\n") {
+		if ln = strings.TrimSpace(ln); ln != "" {
+			out = append(out, ln)
+		}
+	}
+	return out
 }
 
 // IsFree reports whether the candidate costs nothing and needs no
@@ -412,6 +432,48 @@ func firstInt(m map[string]any, def int, keys ...string) int {
 		return toInt(v, def)
 	}
 	return def
+}
+
+// parseIntStrict parses a JSON value as a non-negative integer
+// price. Anything unparsable (non-numeric string, bool, object,
+// negative, fractional) is NOT a known price: treating it as 0
+// made an unparsable price look free and bypassed the paid
+// confirmation + daily budget.
+func parseIntStrict(v any) (int, bool) {
+	switch t := v.(type) {
+	case float64:
+		if t < 0 || t != float64(int64(t)) {
+			return 0, false
+		}
+		return int(t), true
+	case int:
+		return t, t >= 0
+	case int64:
+		return int(t), t >= 0
+	case json.Number:
+		n, err := t.Int64()
+		return int(n), err == nil && n >= 0
+	case string:
+		s := strings.TrimSpace(t)
+		n, err := strconv.Atoi(s)
+		return n, err == nil && n >= 0
+	}
+	return 0, false
+}
+
+// firstIntKnown is firstInt plus field presence AND parsability:
+// ok=false means no key carried a parsable price (price unknown,
+// not price 0). A later key with a parsable value still wins over
+// an earlier unparsable one.
+func firstIntKnown(m map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil && v != "" {
+			if n, ok := parseIntStrict(v); ok {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func toBool(v any, def bool) bool { return boolx.ParseAny(v, def) }

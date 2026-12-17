@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/testdb"
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/core/testdb"
 )
 
 // --- mock cloud drive -------------------------------------------------
@@ -630,8 +630,13 @@ func TestChooseTaskAndMode(t *testing.T) {
 		{ID: 1, WatchDir: "/downloads", Enabled: false},
 		{ID: 2, WatchDir: "/CloudNAS/115open/sylink", Enabled: true},
 	}
-	if got := chooseTask(tasks, cfg, "/downloads/x", "/downloads/x/f.mkv"); got.ID != 1 {
-		t.Fatalf("prefix choose = %d", got.ID)
+	// Disabled tasks never archive, even on a watch-dir match.
+	if got := chooseTask(tasks, cfg, "/downloads/x", "/downloads/x/f.mkv"); got.ID != 2 {
+		t.Fatalf("prefix choose = %d, want enabled fallback 2", got.ID)
+	}
+	if got := chooseTask([]Task{{ID: 9, WatchDir: "/downloads", Enabled: false}},
+		cfg, "/downloads/x", "/downloads/x/f.mkv"); got != nil {
+		t.Fatalf("all-disabled choose = %+v, want nil", got)
 	}
 	if got := chooseTask(tasks, cfg, "/elsewhere", "/elsewhere/f.mkv"); got.ID != 2 {
 		t.Fatalf("enabled choose = %d", got.ID)
@@ -702,5 +707,32 @@ func TestPollSourcesFromPG(t *testing.T) {
 	res, err := archiver(ctx, archive.Torrent{Name: "示例电影"}, file)
 	if err != nil || res.Status == archive.StatusSuccess {
 		t.Fatalf("qb no-key = %+v err=%v", res, err)
+	}
+}
+
+// Landing validation is fail-closed: a failed/empty library-root
+// load refuses plans instead of disabling validation.
+func TestPlanCoveredFailClosed(t *testing.T) {
+	plan := archive.Plan{StrmPath: "/vol1/media/剧集/某剧/某剧 S01E01.strm"}
+	// No pool (unit tests): validation off.
+	if !(&config{}).planCoveredByRoot(plan) {
+		t.Fatal("no-pool config must keep validation off")
+	}
+	// Root load failed: refuse.
+	if (&config{rootsLoaded: true, rootsErr: true}).planCoveredByRoot(plan) {
+		t.Fatal("rootsErr must refuse landing plans")
+	}
+	// Roots loaded, plan inside: covered; outside: refused.
+	c := &config{rootsLoaded: true, libraryRoots: []string{"/vol1/media/剧集"}}
+	if !c.planCoveredByRoot(plan) {
+		t.Fatal("plan under root refused")
+	}
+	outside := archive.Plan{StrmPath: "/vol1/elsewhere/x.strm"}
+	if c.planCoveredByRoot(outside) {
+		t.Fatal("plan outside roots covered")
+	}
+	// Nothing lands: covered even when roots failed.
+	if !(&config{rootsErr: true}).planCoveredByRoot(archive.Plan{}) {
+		t.Fatal("empty plan must be covered")
 	}
 }

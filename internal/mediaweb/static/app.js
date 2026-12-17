@@ -204,6 +204,9 @@ async function enterApp() {
   $('#auth-view').hidden = true;
   $('#app').hidden = false;
   $('#side-username').textContent = me.username || '';
+  const isAdmin = !!me.is_admin;
+  const scanAll = $('#scan-all'); if (scanAll) scanAll.hidden = !isAdmin;
+  const teseaLink = $('#tesea-link'); if (teseaLink) teseaLink.hidden = !isAdmin;
   $('#side-avatar').textContent = (String(me.username || 'T').trim()[0] || 'T');
   await loadSidebarLibraries();
   route();
@@ -562,7 +565,7 @@ async function pageHome(alive) {
         <span class="lib-index">${String(li + 1).padStart(2, '0')}</span>
         <div class="lib-body"><div style="flex:1;min-width:0">
           <div class="lib-name">${esc(lib.name)}</div>
-          <div class="lib-type">${esc(lib.type || '媒体库')}</div></div>
+          <div class="lib-type">${esc(libTypeLabel(lib.type))}</div></div>
           <span class="count-badge">${esc(lib.item_count != null ? lib.item_count : 0)}</span>
         </div></article>`;
     }).join('')}</div>`);
@@ -749,8 +752,17 @@ async function pageLibrary(id, alive) {
 
 /* ---------------- detail ---------------- */
 async function fetchChildren(id) {
-  const data = await apiGet(`/api/media/items?parent_id=${encodeURIComponent(id)}&limit=500`);
-  return remember((data && data.items) || []);
+  /* Page through all children (sort=episode): a single
+     limit=500 silently truncated long seasons. */
+  const out = [];
+  for (let off = 0; ; off += 500) {
+    const data = await apiGet(`/api/media/items?parent_id=${encodeURIComponent(id)}&sort=episode&limit=500&offset=${off}`);
+    const items = (data && data.items) || [];
+    out.push(...items);
+    const total = data && data.total != null ? data.total : out.length;
+    if (!items.length || items.length < 500 || out.length >= total) break;
+  }
+  return remember(out);
 }
 async function pageDetail(id, alive) {
   view.innerHTML = loadingHTML();
@@ -958,14 +970,37 @@ async function toggleFavorite(it, btn) {
 /* ---------------- favorites / collections / search ---------------- */
 async function pageFavorites(alive) {
   view.innerHTML = `<div class="page-head"><h1>我的收藏</h1></div>${loadingHTML()}`;
-  const data = await apiGet('/api/home');
-  if (!alive()) return;
-  const items = remember((data && data.favorites) || []);
-  view.innerHTML = `<div class="page-head"><h1>我的收藏</h1>
-      <span class="sub">${items.length ? `共 ${items.length} 项` : ''}</span></div>` +
-    (items.length
-      ? `<div class="grid">${items.map((it) => cardHTML(it)).join('')}</div>`
-      : emptyHTML('还没有收藏', '在影片详情页点「收藏」，就会出现在这里。'));
+  const pageSize = 60;
+  let offset = 0, total = 0, loading = false, cursor = '';
+  const items = [];
+  async function loadMore() {
+    if (loading || (total && offset >= total)) return;
+    loading = true;
+    try {
+      const data = await apiGet(`/api/favorites?limit=${pageSize}` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''));
+      if (!alive()) return;
+      total = (data && data.total) || 0;
+      const batch = remember((data && data.items) || []);
+      items.push(...batch);
+      offset += batch.length; cursor = (data && data.next_cursor) || '';
+      render();
+    } catch (ex) {
+      if (alive()) view.innerHTML = errorHTML(ex.message);
+    } finally { loading = false; }
+  }
+  function render() {
+    view.innerHTML = `<div class="page-head"><h1>我的收藏</h1>
+        <span class="sub">${total ? `共 ${total} 项` : ''}</span></div>` +
+      (items.length
+        ? `<div class="grid">${items.map((it) => cardHTML(it)).join('')}</div>` +
+          (offset < total
+            ? `<div style="text-align:center;margin:18px 0"><button class="btn" id="fav-more">加载更多（${offset}/${total}）</button></div>`
+            : '')
+        : emptyHTML('还没有收藏', '在影片详情页点「收藏」，就会出现在这里。'));
+    const btn = $('#fav-more', view);
+    if (btn) btn.addEventListener('click', () => { btn.disabled = true; loadMore(); });
+  }
+  await loadMore();
 }
 /* Collection origin, tolerant of whichever field the backend sends. */
 function collectionSource(c) {
@@ -1216,7 +1251,7 @@ function settingsCardHTML(res) {
     const entry = byKey.get(f.key);
     const secret = f.secret || !!(entry && entry.secret);
     const value = entry && !secret ? String(entry.value == null ? '' : entry.value) : '';
-    const configured = secret && entry && String(entry.value || '').trim() !== '';
+    const configured = secret && entry && (entry.has_value || String(entry.value || '').trim() !== '');
     let control;
     if (f.type === 'select') {
       const cur = value || (f.options[0] && f.options[0][0]) || '';
@@ -1578,7 +1613,7 @@ function apiKeysCardHTML(res) {
     <div class="user-list">${rows}</div>
     <form id="key-new" class="inline-form lib-new">
       <input class="txt grow" id="key-new-name" type="text" maxlength="64" required
-             placeholder="应用名称，如 MoviePilot" aria-label="应用名称" autocomplete="off">
+             placeholder="应用名称，如 external-tool" aria-label="应用名称" autocomplete="off">
       <button class="btn btn-primary btn-sm" type="submit">新建密钥</button>
     </form>
     <p class="set-note" id="key-new-result" role="status"></p>
@@ -1646,7 +1681,7 @@ function bindAutoGenerate() {
 
 /* ---------------- player ---------------- */
 const playerEl = $('#player'), video = $('#player-video');
-let playing = null, progressTimer = null, idleTimer = null, seekDone = false;
+let playing = null, progressTimer = null, idleTimer = null, seekDone = false, endedReported = false;
 async function resolvePlayable(it) {
   if (isPlayable(it)) return it;
   if (it.type !== 'series' && it.type !== 'season') return null;
@@ -1682,7 +1717,7 @@ async function playItem(it) {
   openPlayer(target);
 }
 function openPlayer(it) {
-  playing = it; seekDone = false;
+  playing = it; seekDone = false; endedReported = false;
   $('#player-error').hidden = true;
   $('#player-title').textContent = it.series_name && it.type === 'episode' ? it.series_name : it.name;
   $('#player-sub').textContent = it.type === 'episode'
@@ -1706,6 +1741,9 @@ function reportProgress(event, keepalive) {
   if (!playing || !video) return;
   const secs = Number.isFinite(video.currentTime) ? video.currentTime : 0;
   if (event === 'progress' && secs <= 0) return;
+  /* Before the resume seek lands currentTime is 0: a stop/pause
+     then must not overwrite the saved resume point. */
+  if (!seekDone && secs <= 0) return;
   const body = JSON.stringify({
     position_ticks: Math.round(secs * TICKS), event,
   });
@@ -1717,7 +1755,7 @@ function reportProgress(event, keepalive) {
 }
 function closePlayer() {
   if (playerEl.hidden) return;
-  reportProgress('stop', true);
+  if (!endedReported) reportProgress('stop', true);
   clearInterval(progressTimer); progressTimer = null;
   video.pause(); video.removeAttribute('src'); video.load();
   playing = null;
@@ -1741,7 +1779,19 @@ video.addEventListener('loadedmetadata', () => {
 video.addEventListener('pause', () => { if (!video.ended) reportProgress('pause'); pokeIdle(); });
 video.addEventListener('play', pokeIdle);
 video.addEventListener('ended', () => {
+  if (endedReported) return;
+  endedReported = true;
   reportProgress('stop', true);
+  /* Mark played explicitly: runtime=0 items never cross the
+     backend 90% threshold and would stay in continue-watching. */
+  if (playing) {
+    fetch(`/api/media/items/${encodeURIComponent(playing.id)}/played`, {
+      method: 'POST', credentials: 'same-origin', keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ played: true }),
+    }).catch(() => {});
+    playing.played = true; playing.position_ticks = 0;
+  }
   toast('播放结束');
   closePlayer();
 });

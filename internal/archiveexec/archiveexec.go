@@ -54,8 +54,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
@@ -221,8 +221,15 @@ type config struct {
 	// whose STRM/target lands outside every root are refused
 	// (category_rules drift put 国产剧 under 电视剧/国产剧 while
 	// the 光鸭 root is 剧集 — files archived but never ingested).
-	// Empty = validation off (unit tests).
+	// Empty = validation off ONLY when no pool is wired (unit
+	// tests). With a pool, a failed/empty root load is
+	// fail-closed: plans are refused rather than archived
+	// outside every library root.
 	libraryRoots []string
+	// rootsLoaded/rootsErr record the load outcome so a DB
+	// error cannot silently disable plan validation.
+	rootsLoaded bool
+	rootsErr    bool
 	// verifyDelay between landing checks (tests shrink it).
 	verifyDelay time.Duration
 }
@@ -466,32 +473,56 @@ func (c *config) orphanSink() archive.OrphanSink {
 }
 
 // loadLibraryRoots reads enabled roots for plan validation.
+// Fail-closed: any load error (or zero enabled roots with a
+// pool wired) leaves rootsErr set and planCoveredByRoot refuses
+// every landing plan until roots load cleanly.
 func (c *config) loadLibraryRoots(ctx context.Context) {
 	if c.pool == nil {
 		return
 	}
+	c.rootsLoaded = true
 	rows, err := c.pool.Query(ctx,
 		`SELECT path FROM library_roots WHERE enabled`)
 	if err != nil {
-		c.log().Warn("archive: load library roots failed, plan validation off", "err", err)
+		c.rootsErr = true
+		c.log().Warn("archive: load library roots failed, refusing archive plans (fail-closed)", "err", err)
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var path string
-		if err := rows.Scan(&path); err == nil && path != "" {
+		if err := rows.Scan(&path); err != nil {
+			c.rootsErr = true
+			c.log().Warn("archive: scan library root failed, refusing archive plans (fail-closed)", "err", err)
+			return
+		}
+		if path != "" {
 			c.libraryRoots = append(c.libraryRoots, path)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		c.rootsErr = true
+		c.log().Warn("archive: load library roots failed, refusing archive plans (fail-closed)", "err", err)
+		return
+	}
+	if len(c.libraryRoots) == 0 {
+		c.rootsErr = true
+		c.log().Warn("archive: no enabled library roots, refusing archive plans (fail-closed)")
 	}
 }
 
 // planCoveredByRoot reports whether the plan's STRM (preferred)
 // or target path sits under an enabled library root, mount
-// aliases normalized. No roots loaded = covered (validation
-// off); no STRM/target = covered (nothing lands).
+// aliases normalized. No pool wired (unit tests) = covered
+// (validation off); a failed/empty root load with a pool =
+// NOT covered (fail-closed); no STRM/target = covered
+// (nothing lands).
 func (c *config) planCoveredByRoot(plan archive.Plan) bool {
+	if c.rootsErr {
+		return plan.StrmPath == "" && plan.TargetPath == ""
+	}
 	if len(c.libraryRoots) == 0 {
-		return true
+		return c.pool == nil || !c.rootsLoaded
 	}
 	for _, candidate := range []string{plan.StrmPath, plan.TargetPath} {
 		if candidate == "" {
@@ -516,6 +547,10 @@ func (c *config) planCoveredByRoot(plan archive.Plan) bool {
 // outside every library root (startup/save-time surface; the
 // per-plan check in the executors is the hard gate).
 func (c *config) validateTaskRules(tasks []Task) {
+	if c.rootsErr {
+		c.log().Warn("archive: library roots unavailable; all archive plans will be refused until fixed")
+		return
+	}
 	if len(c.libraryRoots) == 0 {
 		return
 	}

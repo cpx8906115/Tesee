@@ -91,8 +91,8 @@ func (s *Service) Gates(ctx context.Context) Gates {
 	return g
 }
 
-// UnlocksToday counts today's ledger rows (local date) for the
-// daily gate; zero-point unlocks count too, mirroring Tesee.
+// UnlocksToday counts today's paid ledger rows (local date) for
+// the daily gate; zero-point unlocks do not consume the quota.
 // Delegates to the single ledger implementation (unlock.PGLedger).
 func (s *Service) UnlocksToday(ctx context.Context) (int, error) {
 	loc, err := time.LoadLocation("Asia/Shanghai")

@@ -268,7 +268,7 @@ func TestMissingEnumErrorSkipsAccounting(t *testing.T) {
 	_ = os.Remove(gone)
 
 	ctx := context.Background()
-	seen, _, err := f.svc.openScanSeen(ctx, f.root.ID, 990001,
+	seen, _, err := f.svc.openScanSeen(ctx, &Library{ID: f.libID}, f.root.ID, 990001,
 		[]fileEntry{{path: keep}})
 	if err != nil {
 		t.Fatal(err)

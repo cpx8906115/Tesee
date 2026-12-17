@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
-	"github.com/cpx8906115/Tesee/core/testdb"
 )
 
 // previewPage renders a minimal t.me/s page with the given posts
@@ -411,5 +411,32 @@ func TestCleanupLegacyKeysPG(t *testing.T) {
 	channels = svc.Channels(ctx)
 	if len(channels) != 2 || channels[0].Name != "chan_a" || channels[1].Name != "chan_b" {
 		t.Fatalf("adopted channels = %+v", channels)
+	}
+}
+
+// Every attempted channel failing returns ErrAllFailed with the
+// summary populated (no fake job success).
+func TestRunOnceAllChannelsFailed(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.DSN(t), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	settings, err := store.NewSettings(st, "", filepath.Join(t.TempDir(), "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	if err := settings.Set(ctx, KeyChannels, `["chan_a"]`); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(Options{Settings: settings, Client: &Client{BaseURL: srv.URL}})
+	sum, err := svc.RunOnce(ctx, true)
+	if !errors.Is(err, ErrAllFailed) || sum.Channels != 1 || sum.Error == "" {
+		t.Fatalf("all-fail radar: sum=%+v err=%v", sum, err)
 	}
 }

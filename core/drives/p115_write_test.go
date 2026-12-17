@@ -490,3 +490,24 @@ func TestP115OSSStaleSTSRefresh(t *testing.T) {
 		t.Fatalf("token=%d put=%d, want 2/2", tokenCalls.Load(), putCalls.Load())
 	}
 }
+
+// verifyLanded identity: a same-name different file is NOT landed.
+func TestLandedMatchIdentity(t *testing.T) {
+	want := Entry{Name: "a.mkv", Size: 100, SHA1: "AAA"}
+	if landedMatch(want, Entry{Name: "a.mkv", Size: 100, SHA1: "BBB"}) {
+		t.Fatal("same name, different SHA1 counted as landed")
+	}
+	if !landedMatch(want, Entry{Name: "a.mkv", Size: 999, SHA1: "aaa"}) {
+		t.Fatal("same SHA1 (case-insensitive) not landed")
+	}
+	wantNoSHA := Entry{Name: "a.mkv", Size: 100}
+	if landedMatch(wantNoSHA, Entry{Name: "a.mkv", Size: 200}) {
+		t.Fatal("same name, different size counted as landed")
+	}
+	if !landedMatch(wantNoSHA, Entry{Name: "a.mkv", Size: 100}) {
+		t.Fatal("same name+size not landed")
+	}
+	if landedMatch(want, Entry{Name: "b.mkv", SHA1: "AAA"}) {
+		t.Fatal("different name counted as landed")
+	}
+}

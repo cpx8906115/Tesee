@@ -31,6 +31,10 @@ import (
 
 // Setting keys.
 const (
+	// KeyEnabled is the master PT switch (search, subscription
+	// polling, check-in and push). Default on; set to 0 to pause
+	// the whole PT module without deleting sites/subscriptions.
+	KeyEnabled = "pt_enabled"
 	// KeyWriteEnabled gates every PT write path (push, check-in).
 	KeyWriteEnabled = "cloud_write_enabled"
 	// KeyMinSeeders is the default seeders floor for subscriptions.
@@ -46,6 +50,9 @@ func CookieKey(siteID int64) string { return fmt.Sprintf("pt_site_cookie_%d", si
 // ErrWriteDisabled is returned by write paths while the caller-side
 // gate (cloud_write_enabled) is off.
 var ErrWriteDisabled = errors.New("pt: write paths disabled (cloud_write_enabled=0)")
+
+// ErrDisabled is returned while the master PT switch is off.
+var ErrDisabled = errors.New("PT 已关闭（可在 PT 页面重新开启）")
 
 // ErrAlreadyPushed marks a torrent qBittorrent already has (HTTP
 // 409 on add); callers treat it as success.
@@ -186,6 +193,31 @@ func (s *Service) log() *slog.Logger {
 		return s.Logger
 	}
 	return slog.Default()
+}
+
+// Enabled reports the master PT switch (pt_enabled, default on).
+// A nil Settings (pure parsing/search tests) counts as enabled.
+func (s *Service) Enabled(ctx context.Context) bool {
+	if s.Settings == nil {
+		return true
+	}
+	v, err := s.Settings.Get(ctx, KeyEnabled, "1")
+	if err != nil {
+		// Fail closed: a settings read failure must not resurrect
+		// PT while the master switch is off (暂时关闭).
+		s.log().Warn("pt: settings read failed, treating PT as disabled", "err", err)
+		return false
+	}
+	// Garbage stored value fails closed too: only an explicit
+	// truthy spelling enables PT (unset already defaulted to
+	// "1" above, so first-run behaviour is unchanged).
+	if !boolx.Parse(v, false) {
+		if v != "" && v != "0" {
+			s.log().Warn("pt: pt_enabled value not truthy, treating PT as disabled", "value", v)
+		}
+		return false
+	}
+	return true
 }
 
 // WriteEnabled reports the cloud_write_enabled gate.

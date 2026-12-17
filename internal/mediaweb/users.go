@@ -55,11 +55,11 @@ func (d Deps) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 	body.Username = strings.TrimSpace(body.Username)
 	if !validUsername(body.Username) {
-		httpx.WriteJSON(w, 400, map[string]string{"error": "username required (max 64 chars)"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "用户名必填（最多 64 个字符）"})
 		return
 	}
 	if len(body.Password) < 8 {
-		httpx.WriteJSON(w, 400, map[string]string{"error": "password at least 8 characters"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "密码至少 8 位"})
 		return
 	}
 	hash, err := auth.HashPassword(body.Password)
@@ -69,7 +69,7 @@ func (d Deps) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := d.Store.CreateUserWithRole(r.Context(), body.Username, hash, body.IsAdmin)
 	if errors.Is(err, store.ErrUsernameTaken) {
-		httpx.WriteJSON(w, 409, map[string]string{"error": "username taken"})
+		httpx.WriteJSON(w, 409, map[string]string{"error": "用户名已被占用"})
 		return
 	}
 	if err != nil {
@@ -96,7 +96,7 @@ func (d Deps) updateUser(w http.ResponseWriter, r *http.Request) {
 	if body.Username != nil {
 		name := strings.TrimSpace(*body.Username)
 		if !validUsername(name) {
-			httpx.WriteJSON(w, 400, map[string]string{"error": "username required (max 64 chars)"})
+			httpx.WriteJSON(w, 400, map[string]string{"error": "用户名必填（最多 64 个字符）"})
 			return
 		}
 		upd.Username = &name
@@ -104,7 +104,7 @@ func (d Deps) updateUser(w http.ResponseWriter, r *http.Request) {
 	passwordChanged := false
 	if body.Password != nil && *body.Password != "" {
 		if len(*body.Password) < 8 {
-			httpx.WriteJSON(w, 400, map[string]string{"error": "password at least 8 characters"})
+			httpx.WriteJSON(w, 400, map[string]string{"error": "密码至少 8 位"})
 			return
 		}
 		hash, err := auth.HashPassword(*body.Password)
@@ -119,13 +119,13 @@ func (d Deps) updateUser(w http.ResponseWriter, r *http.Request) {
 	u, err := d.Store.UpdateUser(r.Context(), id, upd)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		httpx.WriteJSON(w, 404, map[string]string{"error": "user not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "用户不存在"})
 		return
 	case errors.Is(err, store.ErrUsernameTaken):
-		httpx.WriteJSON(w, 409, map[string]string{"error": "username taken"})
+		httpx.WriteJSON(w, 409, map[string]string{"error": "用户名已被占用"})
 		return
 	case errors.Is(err, store.ErrLastAdmin):
-		httpx.WriteJSON(w, 409, map[string]string{"error": "cannot demote the last admin"})
+		httpx.WriteJSON(w, 409, map[string]string{"error": "不能降级最后一位管理员"})
 		return
 	case err != nil:
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -150,11 +150,11 @@ func (d Deps) deleteUser(w http.ResponseWriter, r *http.Request) {
 	err := d.Store.DeleteUser(r.Context(), id, uid(r))
 	switch {
 	case errors.Is(err, store.ErrDeleteSelf):
-		httpx.WriteJSON(w, 400, map[string]string{"error": "cannot delete yourself"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "不能删除自己"})
 	case errors.Is(err, store.ErrLastAdmin):
-		httpx.WriteJSON(w, 409, map[string]string{"error": "cannot delete the last admin"})
+		httpx.WriteJSON(w, 409, map[string]string{"error": "不能删除最后一位管理员"})
 	case errors.Is(err, store.ErrNotFound):
-		httpx.WriteJSON(w, 404, map[string]string{"error": "user not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "用户不存在"})
 	case err != nil:
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 	default:

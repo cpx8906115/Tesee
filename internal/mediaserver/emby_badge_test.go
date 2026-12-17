@@ -6,8 +6,10 @@ import (
 )
 
 // Players draw the poster episode badge from
-// UserData.UnplayedItemCount and totals from
-// RecursiveItemCount; ChildCount is seasons for a series.
+// UserData.UnplayedItemCount and the total from
+// RecursiveItemCount, which is the episode (leaf) count
+// alone — adding seasons inflated the badge （猎魔人
+// 36 vs 32集）. ChildCount/SeasonCount are seasons.
 func TestItemDTOEpisodeBadgeFields(t *testing.T) {
 	s := &Service{}
 	r := httptest.NewRequest("GET", "/emby/Users/u/Items", nil)
@@ -15,7 +17,8 @@ func TestItemDTOEpisodeBadgeFields(t *testing.T) {
 		EpisodeCount: 23, UnplayedCount: 20}
 	dto := s.itemDTO(r, series, "sid")
 	if dto["ChildCount"] != 2 || dto["SeasonCount"] != 2 ||
-		dto["RecursiveItemCount"] != 23 || dto["EpisodeCount"] != 23 ||
+		dto["RecursiveItemCount"] != 23 ||
+		dto["RecursiveUnplayedItemCount"] != 20 || dto["EpisodeCount"] != 23 ||
 		dto["UnplayedItemCount"] != 20 {
 		t.Fatalf("series badge fields: %v", dto)
 	}
@@ -27,7 +30,7 @@ func TestItemDTOEpisodeBadgeFields(t *testing.T) {
 		EpisodeCount: 10, UnplayedCount: 0, SeasonNo: 1}
 	dto = s.itemDTO(r, season, "sid")
 	ud, _ = dto["UserData"].(map[string]any)
-	if dto["RecursiveItemCount"] != 10 || ud["UnplayedItemCount"] != 0 ||
+	if dto["RecursiveItemCount"] != 10 || dto["RecursiveUnplayedItemCount"] != 0 || ud["UnplayedItemCount"] != 0 ||
 		ud["Played"] != true {
 		t.Fatalf("season badge fields: %v / %v", dto, ud)
 	}

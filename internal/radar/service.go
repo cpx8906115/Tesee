@@ -105,7 +105,12 @@ type Summary struct {
 	Note       string          `json:"note,omitempty"`
 	Errors     []string        `json:"errors,omitempty"`
 	Results    []ChannelResult `json:"results,omitempty"`
+	Error      string          `json:"error,omitempty"` // set when every attempted channel failed
 }
+
+// ErrAllFailed: every attempted channel failed/unavailable. The
+// Summary is still returned; the error keeps the job honest.
+var ErrAllFailed = errors.New("radar: 全部频道扫描失败")
 
 // Options bundles the service dependencies. Subs may be nil
 // (fetch + notify only, nothing enters the candidate flow);
@@ -475,7 +480,7 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 		}
 	}
 	if len(enabled) == 0 {
-		sum.Note = "未配置雷达频道（radar_channels=[]），雷达未运行"
+		sum.Note = "未配置雷达频道，雷达未运行"
 		return sum, nil
 	}
 	var following []subs.Subscription
@@ -563,6 +568,19 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 	if len(matchedPosts) > 0 && s.notify != nil {
 		if err := s.notify(ctx, matchedText(matchedPosts)); err != nil {
 			s.log.Warn("radar matched notify failed", "err", err)
+		}
+	}
+	if sum.Channels > 0 {
+		okChannels := 0
+		for _, r := range sum.Results {
+			if !r.Skipped && r.Status == StatusOK {
+				okChannels++
+			}
+		}
+		if okChannels == 0 {
+			sum.Error = fmt.Sprintf("全部 %d 个频道扫描失败", sum.Channels)
+			return sum, fmt.Errorf("%w（%d 个频道）: %s",
+				ErrAllFailed, sum.Channels, strings.Join(sum.Errors, "；"))
 		}
 	}
 	return sum, nil
@@ -795,6 +813,10 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux,
 	// never a fake success.
 	reg("POST /api/radar/run", func(w http.ResponseWriter, r *http.Request) {
 		sum, err := s.RunOnce(r.Context(), true)
+		if errors.Is(err, ErrAllFailed) {
+			httpx.WriteJSON(w, http.StatusBadGateway, sum)
+			return
+		}
 		if errors.Is(err, ErrAlreadyRunning) {
 			httpx.WriteJSON(w, http.StatusConflict,
 				map[string]string{"error": "雷达扫描正在进行"})

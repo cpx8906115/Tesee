@@ -67,6 +67,9 @@ type PushResult struct {
 // write gate (cloud_write_enabled); when false it returns
 // ErrWriteDisabled before any network or qB traffic.
 func (s *Service) Push(ctx context.Context, enabled bool, req PushRequest) (PushResult, error) {
+	if !s.Enabled(ctx) {
+		return PushResult{}, ErrDisabled
+	}
 	if !enabled {
 		return PushResult{}, ErrWriteDisabled
 	}

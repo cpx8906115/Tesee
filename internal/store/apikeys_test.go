@@ -14,7 +14,7 @@ func TestAPIKeyLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k, token, err := st.CreateAPIKey(ctx, u.ID, "MoviePilot")
+	k, token, err := st.CreateAPIKey(ctx, u.ID, "external-tool")
 	if err != nil || len(token) != 32 {
 		t.Fatalf("create: %v token len %d", err, len(token))
 	}

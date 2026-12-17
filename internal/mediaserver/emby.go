@@ -140,7 +140,12 @@ func extractToken(r *http.Request) string {
 			return v
 		}
 	}
-	if auth := r.Header.Get("Authorization"); auth != "" {
+	for _, h := range []string{"Authorization",
+		"X-Emby-Authorization", "X-MediaBrowser-Authorization"} {
+		auth := r.Header.Get(h)
+		if auth == "" {
+			continue
+		}
 		if m := embyTokenRe.FindStringSubmatch(auth); m != nil {
 			return m[1]
 		}
@@ -362,6 +367,7 @@ func (s *Service) embyViews(w http.ResponseWriter, r *http.Request, u *store.Use
 			"Name": lib.Name, "ServerId": sid, "Id": libraryViewID(lib.ID),
 			"Type": "CollectionFolder", "IsFolder": true,
 			"CollectionType": lib.Type,
+			"ChildCount":     lib.ItemCount,
 			"ImageTags":      map[string]any{},
 			"UserData":       emptyUserData(),
 		}
@@ -387,8 +393,12 @@ func (s *Service) embyVirtualFolders(w http.ResponseWriter, r *http.Request, u *
 	out := []any{}
 	for _, lib := range libs {
 		locations := []string{}
-		for _, root := range lib.Roots {
-			locations = append(locations, root.Path)
+		if u != nil && u.IsAdmin {
+			// Real filesystem paths are admin-only; other
+			// users get the folder without its locations.
+			for _, root := range lib.Roots {
+				locations = append(locations, root.Path)
+			}
 		}
 		out = append(out, map[string]any{
 			"Name": lib.Name, "Locations": locations,
@@ -417,6 +427,15 @@ var embyTypeReverse = map[string]string{
 	"Movie": ItemMovie, "Series": ItemSeries, "Season": ItemSeason,
 	"Episode": ItemEpisode, "Video": ItemVideo, "Folder": ItemFolder,
 }
+
+// Clients send IncludeItemTypes in varying case (episode/Episode).
+var embyTypeReverseLower = func() map[string]string {
+	out := map[string]string{}
+	for k, v := range embyTypeReverse {
+		out[strings.ToLower(k)] = v
+	}
+	return out
+}()
 
 func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any {
 	dto := map[string]any{
@@ -477,22 +496,30 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 	if it.BackdropPath != "" {
 		dto["BackdropImageTags"] = []string{imageTag(it.BackdropPath, it.UpdatedAt)}
 	}
-	if it.ChildCount > 0 {
+	if it.ChildCount > 0 || it.Type == ItemSeries || it.Type == ItemSeason {
 		dto["ChildCount"] = it.ChildCount
 	}
 	// Episode-count badge fields (Emby BaseItemDto): players
 	// (SenPlayer/Infuse/Emby clients) draw the poster badge
 	// from UserData.UnplayedItemCount (see userDataDTO) and
-	// read totals from RecursiveItemCount; ChildCount alone
-	// is seasons for a series, so it never showed episodes.
-	if (it.Type == ItemSeries || it.Type == ItemSeason) && it.EpisodeCount > 0 {
+	// read the total from RecursiveItemCount, which for a
+	// series/season is the EPISODE (leaf) count — verified
+	// against live Jellyfin semantics (RecursiveItemCount =
+	// total episodes, watched = Recursive - Unplayed).
+	// Adding the season count (0.8.16) inflated every series
+	// badge by its season count （猎魔人 36 vs 32集）.
+	// ChildCount/SeasonCount carry the season count instead.
+	// Counts are sent even when zero so a player never falls
+	// back to a stale/ChildCount badge.
+	if it.Type == ItemSeries || it.Type == ItemSeason {
+		if it.Type == ItemSeries {
+			dto["SeasonCount"] = it.ChildCount
+		}
 		dto["RecursiveItemCount"] = it.EpisodeCount
+		dto["RecursiveUnplayedItemCount"] = it.UnplayedCount
 		dto["EpisodeCount"] = it.EpisodeCount
 		dto["LeafCount"] = it.EpisodeCount
 		dto["UnplayedItemCount"] = it.UnplayedCount
-		if it.Type == ItemSeries && it.ChildCount > 0 {
-			dto["SeasonCount"] = it.ChildCount
-		}
 	}
 	switch it.Type {
 	case ItemEpisode:
@@ -507,8 +534,12 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 		}
 	case ItemSeason:
 		dto["IndexNumber"] = it.SeasonNo
-		if it.SeriesID > 0 {
-			dto["SeriesId"] = strconv.FormatInt(it.SeriesID, 10)
+		seriesID := it.SeriesID
+		if seriesID == 0 {
+			seriesID = it.ParentID
+		}
+		if seriesID > 0 {
+			dto["SeriesId"] = strconv.FormatInt(seriesID, 10)
 			dto["SeriesName"] = it.SeriesName
 		}
 	}
@@ -563,11 +594,13 @@ func userDataDTO(it *Item) map[string]any {
 		"Played":                it.Played,
 		"PlayedPercentage":      pct,
 	}
-	if (it.Type == ItemSeries || it.Type == ItemSeason) && it.EpisodeCount > 0 {
+	if it.Type == ItemSeries || it.Type == ItemSeason {
 		d["UnplayedItemCount"] = it.UnplayedCount
-		d["PlayedPercentage"] = float64(it.EpisodeCount-it.UnplayedCount) /
-			float64(it.EpisodeCount) * 100
-		d["Played"] = it.UnplayedCount == 0
+		if it.EpisodeCount > 0 {
+			d["PlayedPercentage"] = float64(it.EpisodeCount-it.UnplayedCount) /
+				float64(it.EpisodeCount) * 100
+			d["Played"] = it.UnplayedCount == 0
+		}
 	}
 	if it.LastPlayedAt != nil {
 		d["LastPlayedDate"] = embyTime(*it.LastPlayedAt)
@@ -667,21 +700,34 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 	parent := qget(r, "ParentId", "parentId")
 	recursive := qbool(r, "Recursive")
 	if parent != "" {
-		if libID, ok := parseLibraryViewID(parent); ok {
+		if libID, ok := parseLibraryViewID(parent); ok && libID > 0 {
 			f.LibraryID = libID
 			if !recursive {
 				zero := int64(0)
 				f.ParentID = &zero
 			}
-		} else if pid, err := strconv.ParseInt(parent, 10, 64); err == nil {
+		} else if pid, err := strconv.ParseInt(parent, 10, 64); err == nil && pid > 0 {
 			f.ParentID = &pid
+			// ParentId=<series>&Recursive=true&IncludeItemTypes=Episode
+			// is how some clients pull a series' episodes.
+			f.Recursive = recursive
+		} else {
+			// Invalid ParentId: empty result, never the whole
+			// library (a typo'd id used to dump everything).
+			s.itemsResponse(w, r, []Item{}, 0, 0)
+			return
 		}
 	}
 	if types := qget(r, "IncludeItemTypes"); types != "" {
 		for _, t := range strings.Split(types, ",") {
-			if mapped, ok := embyTypeReverse[strings.TrimSpace(t)]; ok {
+			if mapped, ok := embyTypeReverseLower[strings.ToLower(strings.TrimSpace(t))]; ok {
 				f.Types = append(f.Types, mapped)
 			}
+		}
+		if len(f.Types) == 0 {
+			// All requested types unknown: empty, not unfiltered.
+			s.itemsResponse(w, r, []Item{}, 0, 0)
+			return
 		}
 	}
 	f.Search = qget(r, "SearchTerm", "searchTerm")
@@ -708,19 +754,19 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 		})
 		return
 	}
-	filters := qget(r, "Filters")
-	if strings.Contains(filters, "IsPlayed") {
+	filters := strings.ToLower(qget(r, "Filters"))
+	if strings.Contains(filters, "isplayed") {
 		t := true
 		f.Played = &t
 	}
-	if strings.Contains(filters, "IsUnplayed") {
+	if strings.Contains(filters, "isunplayed") {
 		t := false
 		f.Played = &t
 	}
-	if strings.Contains(filters, "IsFavorite") {
+	if strings.Contains(filters, "isfavorite") {
 		f.Favorite = true
 	}
-	if strings.Contains(filters, "IsResumable") {
+	if strings.Contains(filters, "isresumable") {
 		f.Resume = true
 	}
 	switch qget(r, "SortBy") {
@@ -761,12 +807,12 @@ func (s *Service) embyItemDetail(w http.ResponseWriter, r *http.Request, u *stor
 	}
 	id, err := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
 	if err != nil {
-		httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
 	it, err := s.GetItem(r.Context(), id, u.ID)
 	if err != nil {
-		httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
 	// Lazy scrape: browsing an unscraped item kicks TMDB in the
@@ -842,8 +888,11 @@ func (s *Service) embyLatest(w http.ResponseWriter, r *http.Request, u *store.Us
 		Types:     []string{ItemMovie, ItemSeries, ItemVideo},
 	}
 	if parent := qget(r, "ParentId"); parent != "" {
-		if libID, ok := parseLibraryViewID(parent); ok {
+		if libID, ok := parseLibraryViewID(parent); ok && libID > 0 {
 			f.LibraryID = libID
+		} else {
+			httpx.WriteJSON(w, 200, []any{})
+			return
 		}
 	}
 	items, _, err := s.listPage(r, f)
@@ -875,7 +924,13 @@ func (s *Service) embyNextUp(w http.ResponseWriter, r *http.Request, u *store.Us
 	limit, start := pageParams(r, 20)
 	var seriesID int64
 	if v := qget(r, "SeriesId", "seriesId"); v != "" {
-		seriesID, _ = strconv.ParseInt(v, 10, 64)
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed <= 0 {
+			// Invalid SeriesId: empty, not every series' next-up.
+			s.itemsResponse(w, r, []Item{}, 0, start)
+			return
+		}
+		seriesID = parsed
 	}
 	// Merge-group aware (merge.go): started/next-up are computed
 	// per (library, tmdb) group, an episode counts played when
@@ -893,8 +948,9 @@ WITH grp AS (
   FROM items i
   JOIN grp g ON g.series_id=i.series_id
   JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1
-  WHERE i.type='episode'
-    AND (ps.played OR ps.position_ticks > 0 OR ps.play_count > 0)
+  WHERE i.type='episode' AND i.missing_rounds=0 AND i.episode_no>0
+    AND i.season_no > 0
+    AND (ps.played OR ps.position_ticks > 0)
   GROUP BY g.gkey
 ), cand AS (
   SELECT i.id, g.gkey, st.last_activity, i.season_no, i.episode_no,
@@ -904,12 +960,12 @@ WITH grp AS (
   FROM items i
   JOIN grp g ON g.series_id=i.series_id
   JOIN started st ON st.gkey=g.gkey
-  WHERE i.type='episode' AND i.season_no > 0
+  WHERE i.type='episode' AND i.missing_rounds=0 AND i.season_no > 0 AND i.episode_no > 0
     AND NOT EXISTS (
       SELECT 1 FROM items x
       JOIN grp gx ON gx.series_id=x.series_id AND gx.gkey=g.gkey
       JOIN play_states px ON px.item_id=x.id AND px.user_id=$1 AND px.played
-      WHERE x.type='episode' AND x.season_no=i.season_no
+      WHERE x.type='episode' AND x.missing_rounds=0 AND x.season_no=i.season_no
         AND x.episode_no=i.episode_no)
     AND ($4::bigint = 0 OR g.gkey = (SELECT gkey FROM grp WHERE series_id=$4))
 ), next_up AS (
@@ -947,7 +1003,11 @@ LEFT JOIN (
 }
 
 func (s *Service) embySeasons(w http.ResponseWriter, r *http.Request, u *store.User) {
-	seriesID, _ := strconv.ParseInt(r.PathValue("seriesId"), 10, 64)
+	seriesID, err := strconv.ParseInt(r.PathValue("seriesId"), 10, 64)
+	if err != nil || seriesID <= 0 {
+		s.itemsResponse(w, r, nil, 0, 0)
+		return
+	}
 	limit, start := pageParams(r, 100)
 	items, total, err := s.listPage(r, ItemFilter{
 		UserID: u.ID, ParentID: &seriesID, Types: []string{ItemSeason},
@@ -967,26 +1027,63 @@ func (s *Service) embySeasons(w http.ResponseWriter, r *http.Request, u *store.U
 // season number. Limit=0 returns an empty page with the real
 // total; StartIndex echoes the applied offset.
 func (s *Service) embyEpisodes(w http.ResponseWriter, r *http.Request, u *store.User) {
-	seriesID, _ := strconv.ParseInt(r.PathValue("seriesId"), 10, 64)
+	seriesID, err := strconv.ParseInt(r.PathValue("seriesId"), 10, 64)
+	if err != nil || seriesID <= 0 {
+		s.itemsResponse(w, r, nil, 0, 0)
+		return
+	}
 	limit, start := pageParams(r, 500)
 	f := ItemFilter{
 		UserID: u.ID, SeriesID: seriesID, Types: []string{ItemEpisode},
 		Sort: "episode", Limit: limit, Offset: start,
 	}
 	if v := qget(r, "Season", "season"); v != "" {
-		if season, err := strconv.Atoi(v); err == nil && season >= 0 {
-			f.SeasonNo, f.SeasonSet = season, true
+		season, err := strconv.Atoi(v)
+		if err != nil || season < 0 {
+			s.itemsResponse(w, r, []Item{}, 0, start)
+			return
 		}
+		f.SeasonNo, f.SeasonSet = season, true
 	}
-	if v := qget(r, "SeasonId", "seasonId"); v != "" && !f.SeasonSet {
-		if seasonItemID, err := strconv.ParseInt(v, 10, 64); err == nil {
+	if v := qget(r, "SeasonId", "seasonId"); v != "" {
+		seasonItemID, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || seasonItemID <= 0 {
+			s.itemsResponse(w, r, []Item{}, 0, start)
+			return
+		}
+		if !f.SeasonSet {
 			var seasonNo int
 			var ownerSeries int64
+			// Orphan season rows carry series_id pointing at
+			// the old pack-folder season row, not a series
+			// （猎魔人 S3): using it verbatim as SeriesID
+			// matched no episodes. Resolve through that
+			// row's tmdb identity to a real series shell.
 			err := s.pool.QueryRow(r.Context(),
-				`SELECT season_no, COALESCE(series_id,0) FROM items
-				 WHERE id=$1 AND type='season'`, seasonItemID).
+				`SELECT sn.season_no, COALESCE((
+				   SELECT g.id FROM items g
+				   WHERE g.type='series' AND (
+				     (o.type='series' AND g.id=o.id)
+				     OR (o.tmdb_id>0 AND g.tmdb_id=o.tmdb_id
+				         AND g.library_id=o.library_id))
+				   ORDER BY g.id LIMIT 1),
+				  (SELECT e.series_id FROM items e
+				   JOIN items es ON es.id=e.series_id AND es.type='series'
+				   WHERE e.parent_id=sn.id AND e.type='episode'
+				   ORDER BY e.id LIMIT 1),0)
+				 FROM items sn
+				 LEFT JOIN items o
+				   ON o.id=COALESCE(sn.series_id,sn.parent_id)
+				 WHERE sn.id=$1 AND sn.type='season'`, seasonItemID).
 				Scan(&seasonNo, &ownerSeries)
 			if err != nil {
+				s.itemsResponse(w, r, []Item{}, 0, start)
+				return
+			}
+			// Ownership: the season must belong to the requested
+			// series group. A SeasonId from another show must
+			// not leak its episodes under this series.
+			if ownerSeries > 0 && !s.sameSeriesGroup(r.Context(), ownerSeries, seriesID) {
 				s.itemsResponse(w, r, []Item{}, 0, start)
 				return
 			}
@@ -1004,12 +1101,31 @@ func (s *Service) embyEpisodes(w http.ResponseWriter, r *http.Request, u *store.
 	s.itemsResponse(w, r, items, total, start)
 }
 
+// sameSeriesGroup reports whether two series shell ids present
+// as one show (same id, or same library+tmdb group).
+func (s *Service) sameSeriesGroup(ctx context.Context, a, b int64) bool {
+	if a == b {
+		return true
+	}
+	var ok bool
+	err := s.pool.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM items x JOIN items y ON y.id=$2
+  WHERE x.id=$1 AND x.type='series' AND y.type='series'
+    AND x.tmdb_id>0 AND x.library_id=y.library_id AND x.tmdb_id=y.tmdb_id)`,
+		a, b).Scan(&ok)
+	return err == nil && ok
+}
+
 func (s *Service) embyCounts(w http.ResponseWriter, r *http.Request, u *store.User) {
 	counts, _ := s.Stats(r.Context())
+	var boxSets int
+	_ = s.pool.QueryRow(r.Context(),
+		`SELECT count(*) FROM collections`).Scan(&boxSets)
 	httpx.WriteJSON(w, 200, map[string]any{
 		"MovieCount": counts[ItemMovie], "SeriesCount": counts[ItemSeries],
 		"EpisodeCount": counts[ItemEpisode], "VideoCount": counts[ItemVideo],
-		"FolderCount": counts[ItemFolder], "BoxSetCount": 0,
+		"FolderCount": counts[ItemFolder], "BoxSetCount": boxSets,
 		"ItemCount": counts[ItemMovie] + counts[ItemSeries] +
 			counts[ItemEpisode] + counts[ItemVideo],
 	})
@@ -1066,7 +1182,7 @@ func (s *Service) playbackInfoItem(ctx context.Context, id int64) (*Item, error)
 	err := s.pool.QueryRow(ctx, `
 SELECT id, COALESCE(parent_id,0), COALESCE(series_id,0), type, name,
        path, COALESCE(source_path,''), is_strm, file_size, runtime_ticks
-FROM items WHERE id=$1`, id).Scan(&it.ID, &it.ParentID, &it.SeriesID,
+FROM items WHERE id=$1 AND missing_rounds=0`, id).Scan(&it.ID, &it.ParentID, &it.SeriesID,
 		&it.Type, &it.Name, &it.Path, &it.SourcePath, &it.IsStrm,
 		&it.FileSize, &it.RuntimeTicks)
 	if err != nil {
@@ -1113,7 +1229,7 @@ func (s *Service) embySessionPlaying(event string) embyHandlerFunc {
 		}
 		it, err := s.GetItem(r.Context(), id, u.ID)
 		if err != nil {
-			httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 			return
 		}
 		if event == "start" {

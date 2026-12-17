@@ -164,7 +164,11 @@ func (c *HDHaven) countCall() error {
 }
 
 // request performs one API call with throttling, daily cap, and
-// bounded retries on transport errors / 429 only. The returned map
+// bounded retries on transport errors / 429 only — except the
+// unlock POST (unlock=true), which is non-idempotent: a transport
+// error or 429 after the request may already have spent points,
+// so it is sent exactly once and the ledger pending state guards
+// any later attempt. The returned map
 // is the unwrapped "data" payload (list payloads become
 // {"items": [...], "pages": n, ...}).
 func (c *HDHaven) request(ctx context.Context, method, path string,
@@ -205,6 +209,9 @@ func (c *HDHaven) request(ctx context.Context, method, path string,
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if unlock {
+				return nil, err // non-idempotent: never re-send
+			}
 			if attempt < 2 {
 				if serr := sleepCtx(ctx, time.Duration(attempt+1)*time.Second); serr != nil {
 					return nil, serr
@@ -213,7 +220,7 @@ func (c *HDHaven) request(ctx context.Context, method, path string,
 			}
 			return nil, err
 		}
-		if resp.Status == http.StatusTooManyRequests && attempt < 2 {
+		if resp.Status == http.StatusTooManyRequests && !unlock && attempt < 2 {
 			wait := 2 * time.Second
 			if ra, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && ra > 0 {
 				wait = min(time.Duration(ra)*time.Second, 30*time.Second)
@@ -418,6 +425,8 @@ func hdhavenCandidate(item map[string]any, q SearchQuery) (Candidate, bool) {
 		sizeText = formatSize(sizeBytes)
 	}
 	user := asMap(item["user"])
+	points, priceKnown := firstIntKnown(item, "unlock_points", "unlockPoints", "points")
+	needsUnlock := !firstBool(item, false, "is_unlocked")
 	return Candidate{
 		Source:       SourceHDHaven,
 		Slug:         CanonicalHDHavenSlug(slug),
@@ -431,9 +440,10 @@ func hdhavenCandidate(item map[string]any, q SearchQuery) (Candidate, bool) {
 		SizeText:     sizeText,
 		Uploader:     firstStr(user, "nickname", "username"),
 		PanType:      NormalizePan(firstStr(item, "pan_type", "pan"), ""),
-		Points:       firstInt(item, 0, "unlock_points", "unlockPoints", "points"),
+		Points:       points,
 		ResourceID:   CanonicalHDHavenSlug(slug),
-		NeedsUnlock:  !firstBool(item, false, "is_unlocked"),
+		NeedsUnlock:  needsUnlock,
+		PriceUnknown: needsUnlock && !priceKnown,
 	}, true
 }
 
@@ -551,10 +561,15 @@ func (c *HDHaven) Unlock(ctx context.Context, cand Candidate, maxPoints int) (Re
 	if slug == "" {
 		return Result{}, newError(SourceHDHaven, KindInvalid, "HDHaven 候选缺少 slug，无法解锁")
 	}
-	if maxPoints < 0 {
+	if !cand.NeedsUnlock {
+		// Already owned: fetch the link with a hard 0 cap so
+		// upstream can never charge for it, whatever the list
+		// price says.
+		maxPoints = 0
+	} else if maxPoints < 0 {
 		maxPoints = cand.Points
 	}
-	if cand.Points > maxPoints {
+	if cand.NeedsUnlock && cand.Points > maxPoints {
 		e := newError(SourceHDHaven, KindInvalid, "资源价格超过预算上限，未扣分")
 		e.Code = "PRICE_EXCEEDS_LIMIT"
 		return Result{}, e

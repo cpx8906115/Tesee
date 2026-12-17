@@ -6,6 +6,7 @@ package subs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -166,7 +167,7 @@ func TestWiringSearchSourceIsolation(t *testing.T) {
 	f2.mustCreate(t, Subscription{
 		Title: "复仇者联盟5", TmdbID: 123, MediaType: MediaMovie, Year: 2026})
 	res, err = f2.engine.RunOnce(ctx)
-	if err != nil || res.Failed != 1 {
+	if !errors.Is(err, ErrAllFailed) || res.Failed != 1 {
 		t.Fatalf("all-fail search: res=%+v err=%v", res, err)
 	}
 }

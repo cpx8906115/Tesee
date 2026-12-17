@@ -207,6 +207,8 @@ type SearchResult struct {
 	ReleaseDate   string   `json:"release_date"`
 	FirstAirDate  string   `json:"first_air_date"`
 	VoteAverage   float64  `json:"vote_average"`
+	VoteCount     int      `json:"vote_count"`
+	Adult         bool     `json:"adult"`
 	Popularity    float64  `json:"popularity"`
 	GenreIDs      []int    `json:"genre_ids"`
 	OriginCountry []string `json:"origin_country"`
@@ -369,6 +371,17 @@ func (c *Client) Search(ctx context.Context, mediaType, title string, year int) 
 		q.Del("year")
 		err = c.get(ctx, "/search/"+mediaType, q, &out)
 	}
+	return out.Results, err
+}
+
+// List fetches one TMDB list endpoint (trending/discover) as
+// search-shaped results. Path is caller-chosen ("/trending/tv/week",
+// "/discover/tv"); query carries filters/sort/page.
+func (c *Client) List(ctx context.Context, path string, query url.Values) ([]SearchResult, error) {
+	var out struct {
+		Results []SearchResult `json:"results"`
+	}
+	err := c.get(ctx, path, query, &out)
 	return out.Results, err
 }
 

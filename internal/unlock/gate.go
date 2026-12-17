@@ -31,7 +31,7 @@ func DefaultGateConfig() GateConfig {
 
 // Usage is the current consumption against the gate budgets.
 type Usage struct {
-	Today   int // unlocks already done today (pending+unlocked ledger rows)
+	Today   int // paid unlocks done today (pending+unlocked rows, points>0)
 	ThisRun int // unlocks already done in this run
 }
 
@@ -50,6 +50,16 @@ type Decision struct {
 // runs; a manual unlock still respects the daily count and the
 // paused configuration.
 func EvaluateGate(cfg GateConfig, usage Usage, manual bool) Decision {
+	// Unknown price counts as paid (conservative legacy verdict).
+	return EvaluateGateForPrice(cfg, usage, manual, 1)
+}
+
+// EvaluateGateForPrice is EvaluateGate for a candidate of known
+// price: a zero-point unlock does not consume the daily budget
+// (2026-12-17 维护者: 0 分解锁不占每日名额), so an exhausted
+// daily budget does not block it. The paused configuration
+// (auto off / a max == 0) and the per-run budget still apply.
+func EvaluateGateForPrice(cfg GateConfig, usage Usage, manual bool, price int) Decision {
 	if !cfg.AutoUnlock {
 		return Decision{Paused: true, Reason: "自动解锁已关闭"}
 	}
@@ -62,7 +72,7 @@ func EvaluateGate(cfg GateConfig, usage Usage, manual bool) Decision {
 	if !manual && usage.ThisRun >= cfg.PerRunMax {
 		return Decision{Reason: "本轮解锁预算已满"}
 	}
-	if usage.Today >= cfg.DailyMax {
+	if price > 0 && usage.Today >= cfg.DailyMax {
 		return Decision{Reason: fmt.Sprintf("今日解锁预算已达上限（%d）", cfg.DailyMax)}
 	}
 	return Decision{Allowed: true}

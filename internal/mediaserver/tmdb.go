@@ -211,7 +211,7 @@ func shellBaseTitle(path string, genericNo int) (string, int) {
 // none. No donor, no change — a real show TMDB has no poster
 // for keeps its own name.
 func (s *Service) inheritGenericSeasonShell(ctx context.Context, id int64, preScrape bool) bool {
-	it, err := s.GetItem(ctx, id, 0)
+	it, err := s.getItemAny(ctx, id, 0)
 	if err != nil || it.Type != ItemSeries {
 		return false
 	}
@@ -288,19 +288,19 @@ WHERE series_id=$1 AND type='episode' AND poster_path=''`,
 //   - a failed fetch never overwrites good existing metadata;
 //   - locked fields are never overwritten.
 func (s *Service) scrapeWithInner(ctx context.Context, client *TMDBClient, id int64) error {
-	it, err := s.GetItem(ctx, id, 0)
+	it, err := s.getItemAny(ctx, id, 0)
 	if err != nil {
 		return err
 	}
 	if (it.Type == ItemEpisode || it.Type == ItemSeason) && it.SeriesID > 0 && it.SeriesID != it.ID {
-		it, err = s.GetItem(ctx, it.SeriesID, 0)
+		it, err = s.getItemAny(ctx, it.SeriesID, 0)
 		if err != nil {
 			return err
 		}
 		// Dual-root shells can point series_id at another season
 		// row; follow one more hop to the real series.
 		if it.Type == ItemSeason && it.SeriesID > 0 && it.SeriesID != it.ID {
-			it, err = s.GetItem(ctx, it.SeriesID, 0)
+			it, err = s.getItemAny(ctx, it.SeriesID, 0)
 			if err != nil {
 				return err
 			}

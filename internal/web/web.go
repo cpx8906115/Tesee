@@ -63,12 +63,12 @@ var pages = map[string]string{
 	"/":          "仪表盘",
 	"/login":     "登录",
 	"/setup":     "首次设置",
-	"/discover":  "发现",
+	"/discover":  "发现订阅",
 	"/media":     "媒体库",
 	"/item":      "详情",
 	"/play":      "播放",
 	"/libraries": "媒体库管理",
-	"/subs":      "订阅",
+	"/subs":      "发现订阅",
 	"/pt":        "PT",
 	"/checkin":   "签到",
 	"/tasks":     "归档任务",
@@ -109,7 +109,7 @@ func fingerprintAssets() []string {
 	for _, name := range jsAssets {
 		out = append(out, "static/"+name)
 	}
-	return append(out, "static/app.css", "static/sw.js",
+	return append(out, "static/app.css", "static/sw.js", "templates/shell.html",
 		"static/manifest.webmanifest", "static/icons/favicon-32.png",
 		"static/icons/apple-touch-icon.png", "static/icons/icon-192.png",
 		"static/icons/icon-512.png", "static/icons/icon-maskable-512.png")
@@ -139,9 +139,10 @@ func Register(mux *http.ServeMux, d Deps) {
 			"Version": d.Version, "AssetV": assetV, "Scripts": jsAssets,
 		})
 		shellBytes := shell.Bytes()
+		shellETag := staticAssets.ETag("shell" + p)
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write(shellBytes)
+			httpx.ServeETagged(w, r, shellETag,
+				"text/html; charset=utf-8", "no-cache", shellBytes)
 		})
 	}
 	// PWA: manifest and service worker at root scope (the worker

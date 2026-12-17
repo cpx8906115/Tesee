@@ -76,8 +76,7 @@ func TestItemCountsLateralEquivalence(t *testing.T) {
 		}
 	}
 
-	// List path (deferred join + lateral) agrees, and
-	// SkipEpisodeCounts zeroes without the lateral.
+	// List path (deferred join + lateral) agrees.
 	items, _, err := f.svc.ListItems(ctx, mediaserver.ItemFilter{
 		Types: []string{mediaserver.ItemSeries}, Search: "牧神记",
 		UserID: f.userID, Limit: 10,
@@ -90,14 +89,6 @@ func TestItemCountsLateralEquivalence(t *testing.T) {
 		t.Fatalf("list counts %d/%d/%d, want 2/7/6",
 			items[0].ChildCount, items[0].EpisodeCount, items[0].UnplayedCount)
 	}
-	items, _, err = f.svc.ListItems(ctx, mediaserver.ItemFilter{
-		Types: []string{mediaserver.ItemSeries}, Search: "牧神记",
-		UserID: f.userID, Limit: 10, SkipEpisodeCounts: true,
-	})
-	if err != nil || len(items) != 1 || items[0].EpisodeCount != 0 {
-		t.Fatalf("skip counts: %v %+v", err, items)
-	}
-
 	// Stats distinct-key series count: fixture series + merged
 	// group counted once despite two shells.
 	stats, err := f.svc.Stats(ctx)

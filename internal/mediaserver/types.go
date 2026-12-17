@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -259,6 +260,10 @@ func (s *Service) invalidateLibStats() {
 // acquireRootLock takes the per-root scan lock. With wait=false it
 // fails fast when another pass holds it; with wait=true it blocks
 // until the lock frees or ctx ends.
+// ErrRootScanning: fail-fast scan found the root busy — a skip,
+// not a scan failure.
+var ErrRootScanning = errors.New("root already scanning")
+
 func (s *Service) acquireRootLock(ctx context.Context, rootID int64, wait bool) (func(), error) {
 	s.scanMu.Lock()
 	if s.scanLocks == nil {
@@ -280,7 +285,7 @@ func (s *Service) acquireRootLock(ctx context.Context, rootID int64, wait bool) 
 		select {
 		case ch <- struct{}{}:
 		default:
-			return nil, fmt.Errorf("root %d is already scanning", rootID)
+			return nil, fmt.Errorf("root %d is already scanning: %w", rootID, ErrRootScanning)
 		}
 	}
 	return func() { <-ch }, nil
@@ -378,21 +383,21 @@ SELECT l.id,l.name,l.type,l.created_at,l.updated_at,
 FROM libraries l
 LEFT JOIN (SELECT library_id, SUM(n) AS n FROM (
              SELECT library_id, COUNT(*) AS n FROM items
-              WHERE type IN ('movie','video') GROUP BY library_id
+              WHERE type IN ('movie','video') AND missing_rounds=0 GROUP BY library_id
              UNION ALL
              SELECT d.library_id, COUNT(*) FROM (
                SELECT DISTINCT library_id, tmdb_id FROM items
-                WHERE type='series' AND tmdb_id>0) d
+                WHERE type='series' AND tmdb_id>0 AND missing_rounds=0) d
               WHERE EXISTS (SELECT 1 FROM items e
                 JOIN items g ON g.id=e.series_id
-                WHERE e.type='episode' AND g.type='series'
+                WHERE e.type='episode' AND e.missing_rounds=0 AND g.type='series'
                   AND g.library_id=d.library_id AND g.tmdb_id=d.tmdb_id)
               GROUP BY d.library_id
              UNION ALL
              SELECT s.library_id, COUNT(*) FROM items s
-              WHERE s.type='series' AND s.tmdb_id=0
+              WHERE s.type='series' AND s.tmdb_id=0 AND s.missing_rounds=0
                 AND EXISTS (SELECT 1 FROM items e
-                  WHERE e.series_id=s.id AND e.type='episode')
+                  WHERE e.series_id=s.id AND e.type='episode' AND e.missing_rounds=0)
               GROUP BY s.library_id
            ) x GROUP BY library_id) c ON c.library_id=l.id
 ORDER BY l.id`)
@@ -474,7 +479,12 @@ func (s *Service) DeleteLibrary(ctx context.Context, id int64) error {
 
 func (s *Service) AddRoot(ctx context.Context, libraryID int64, path string) (*Root, error) {
 	path = strings.TrimSpace(path)
-	if path == "" {
+	if path != "" {
+		// Canonicalise (trailing slash, //, ./) so root-prefix
+		// comparisons in the scanner cannot miss.
+		path = filepath.Clean(path)
+	}
+	if path == "" || path == "." {
 		return nil, fmt.Errorf("root path required")
 	}
 	var root Root
@@ -536,27 +546,17 @@ COALESCE(ps.play_count,0),` + groupFavorite() + `,ps.last_played_at,
 COALESCE(sr.name,''),i.tmdb_collection_id,i.tmdb_collection_name`
 
 // itemCols returns the select list; skipEpisodeCounts zeroes
-// the three lateral counts (pair with itemJoins(true), which
+// the three lateral counts (pair with itemJoins(), which
 // drops the lateral entirely).
-func itemCols(skipEpisodeCounts bool) string {
-	if !skipEpisodeCounts {
-		return itemColsBase
-	}
-	return strings.Replace(itemColsBase,
-		"cnt.child_count,cnt.episode_count,cnt.unplayed_count", "0,0,0", 1)
-}
+func itemCols() string { return itemColsBase }
 
 // itemJoins is the FROM tail for itemCols selects. $USER is
 // replaced by the caller with the play-state user parameter.
-func itemJoins(skipEpisodeCounts bool) string {
-	joins := `
+func itemJoins() string {
+	return `
 FROM items i
 LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$USER
-LEFT JOIN items sr ON sr.id=i.series_id`
-	if !skipEpisodeCounts {
-		joins += itemCountsLateral()
-	}
-	return joins
+LEFT JOIN items sr ON sr.id=i.series_id` + itemCountsLateral()
 }
 
 func scanItem(rows pgx.Rows) (*Item, error) {
@@ -585,6 +585,9 @@ type ItemFilter struct {
 	LibraryID int64
 	ParentID  *int64 // nil = any; 0 = top level of the library
 	SeriesID  int64
+	// Recursive: ParentID names a series and episodes of the
+	// whole merge group match too (not just direct children).
+	Recursive bool
 	// SeasonNo filters episodes by season when SeasonSet
 	// (season 0 = specials is a real filter, distinct from
 	// unset). Pushed into SQL so Emby Episodes?Season=N
@@ -609,10 +612,6 @@ type ItemFilter struct {
 	// SkipTotal skips the COUNT(*) (Latest/cover/search callers
 	// discard total); returned total is then len(items).
 	SkipTotal bool
-	// SkipEpisodeCounts zeroes episode/unplayed counts. Emby
-	// list/detail paths must NOT skip: players render the
-	// poster badge from UserData.UnplayedItemCount.
-	SkipEpisodeCounts bool
 }
 
 // listOrder maps a sort name to its ORDER BY. Every order ends in
@@ -666,7 +665,13 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	// Empty series shells (dual-root duplicates whose episodes
 	// hang under the sibling series) never surface in lists.
 	where := []string{"i.missing_rounds=0",
-		"(i.type <> 'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0))"}
+		"(i.type <> 'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0))",
+		// Parent-less empty season shells (4 in 国漫） belong
+		// to no series; recursive season queries surfaced
+		// them as stray 第 1 季 cards with a 0 badge.
+		// Orphan seasons WITH episodes still present via
+		// the ParentId union branch below.
+		"(i.type <> 'season' OR i.parent_id IS NOT NULL OR EXISTS (SELECT 1 FROM items e WHERE e.parent_id=i.id AND e.type='episode' AND e.missing_rounds=0))"}
 	// countParts mirrors where minus the merge dedupe
 	// predicates: the no-ParentId count folds duplicate copies
 	// by presentation key (DISTINCT) instead of ranking them
@@ -719,13 +724,32 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			// collapse the copies). IN form keeps the planner
 			// on the parent/series indexes (the OR form
 			// seq-scanned items).
-			args = append(args, *f.ParentID)
-			n := len(args)
+			args = append(args, *f.ParentID, f.Recursive)
+			n := len(args) - 1
 			both(fmt.Sprintf(`(i.parent_id IN (
 					SELECT g.id FROM items g JOIN items p ON p.id=$%d
 					WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
 					AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
 					UNION SELECT $%d)
+				OR (i.type='season' AND EXISTS (
+					-- Orphan season row: its parent is an old
+					-- season/folder row, not a series shell
+					-- (猎魔人 S3 / 塔尔萨之王 S2,S3: season
+					-- pack folder imported as a season, the
+					-- real Season N row nested under it), but
+					-- it parents episodes of this series
+					-- group. Without this branch the season
+					-- list dropped it while EpisodeCount
+					-- included its episodes (32集 badge vs
+					-- 24集 in the season list).
+					SELECT 1 FROM items e
+					WHERE e.parent_id=i.id AND e.type='episode'
+					AND e.missing_rounds=0
+					AND e.series_id IN (
+						SELECT g.id FROM items g JOIN items p ON p.id=$%d
+						WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
+						AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+						UNION SELECT $%d)))
 				OR (i.type='episode'
 					AND i.season_no = (SELECT season_no FROM items WHERE id=$%d AND type='season')
 					AND i.series_id IN (
@@ -733,7 +757,12 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 						JOIN items p ON p.id=$%d
 						JOIN items ps ON ps.id=p.parent_id
 						WHERE p.type='season' AND ps.tmdb_id>0 AND g.type='series'
-						AND g.library_id=ps.library_id AND g.tmdb_id=ps.tmdb_id)))`, n, n, n, n))
+						AND g.library_id=ps.library_id AND g.tmdb_id=ps.tmdb_id))
+				OR ($%d AND i.type='episode' AND i.series_id IN (
+					SELECT g.id FROM items g JOIN items p ON p.id=$%d
+					WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
+					AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+					UNION SELECT $%d)))`, n, n, n, n, n, n, n+1, n, n))
 		}
 	}
 	if f.SeriesID > 0 {
@@ -873,13 +902,13 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	args = append(args, f.Limit, offset)
 	outerJoins := strings.ReplaceAll(
-		strings.TrimPrefix(itemJoins(f.SkipEpisodeCounts), "\nFROM items i"),
+		strings.TrimPrefix(itemJoins(), "\nFROM items i"),
 		"$USER", "$1")
 	pageSQL = fmt.Sprintf(
 		"SELECT %s FROM (SELECT i.id FROM items i%s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d) pg"+
 			" JOIN items i ON i.id=pg.id%s"+
 			" ORDER BY %s",
-		strings.ReplaceAll(itemCols(f.SkipEpisodeCounts), "$USER", "$1"),
+		strings.ReplaceAll(itemCols(), "$USER", "$1"),
 		innerJoin, pageWhere, order, len(args)-1, len(args),
 		outerJoins, order)
 	return countSQL, pageSQL, countArgs, args, nil
@@ -937,10 +966,10 @@ func (s *Service) GetItemsByIDs(ctx context.Context, ids []int64, userID int64) 
 	if len(ids) > 1000 {
 		ids = ids[:1000]
 	}
-	joins := strings.ReplaceAll(itemJoins(false), "$USER", "$2")
+	joins := strings.ReplaceAll(itemJoins(), "$USER", "$2")
 	rows, err := s.pool.Query(ctx,
-		"SELECT "+strings.ReplaceAll(itemCols(false), "$USER", "$2")+" "+joins+
-			" WHERE i.id = ANY($1)", ids, userID)
+		"SELECT "+strings.ReplaceAll(itemCols(), "$USER", "$2")+" "+joins+
+			" WHERE i.id = ANY($1) AND i.missing_rounds=0", ids, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -984,10 +1013,27 @@ func cjkChars(search string) ([]string, bool) {
 	return chars, len(chars) > 0
 }
 
+// GetItem returns a live item; a missing item (file gone,
+// awaiting deletion rounds) is not directly reachable — lists
+// already hide it, and detail/stream must not resurrect it.
 func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) {
-	joins := strings.ReplaceAll(itemJoins(false), "$USER", "$2")
+	return s.getItem(ctx, id, userID, false)
+}
+
+// getItemAny is the internal variant for scrape/metadata repair,
+// which may legitimately touch a missing row.
+func (s *Service) getItemAny(ctx context.Context, id, userID int64) (*Item, error) {
+	return s.getItem(ctx, id, userID, true)
+}
+
+func (s *Service) getItem(ctx context.Context, id, userID int64, includeMissing bool) (*Item, error) {
+	joins := strings.ReplaceAll(itemJoins(), "$USER", "$2")
+	where := " WHERE i.id=$1"
+	if !includeMissing {
+		where += " AND i.missing_rounds=0"
+	}
 	rows, err := s.pool.Query(ctx,
-		"SELECT "+strings.ReplaceAll(itemCols(false), "$USER", "$2")+" "+joins+" WHERE i.id=$1", id, userID)
+		"SELECT "+strings.ReplaceAll(itemCols(), "$USER", "$2")+" "+joins+where, id, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -1070,21 +1116,21 @@ SELECT COUNT(*) FROM (
 	UNION ALL
 	SELECT DISTINCT 0, s.id
 	FROM items s
-	WHERE s.type='series' AND s.tmdb_id=0 AND s.missing_rounds=0
+	WHERE s.type='series' AND s.tmdb_id=0 AND s.missing_rounds=0 AND s.missing_rounds=0
 	  AND EXISTS (SELECT 1 FROM items e
 	    WHERE e.series_id=s.id AND e.type='episode'
 	      AND e.missing_rounds=0)) d`).Scan(&n); err == nil {
 		out[ItemSeries] = n
 	}
+	// Season total = distinct presentation keys, exactly what
+	// the season list presents (orphan seasons key by their
+	// episodes' series group, tmdb=0 included).
 	if err := s.pool.QueryRow(ctx, `
-SELECT COUNT(*) FROM (
-	SELECT DISTINCT s.library_id, s.tmdb_id, sn.season_no
-	FROM items sn JOIN items s ON s.id=sn.parent_id
-	WHERE sn.type='season' AND sn.missing_rounds=0 AND s.type='series' AND s.tmdb_id>0
-	UNION ALL
-	SELECT DISTINCT 0, sn.parent_id, sn.season_no
-	FROM items sn LEFT JOIN items s ON s.id=sn.parent_id
-	WHERE sn.type='season' AND sn.missing_rounds=0 AND COALESCE(s.tmdb_id,0)=0) d`).Scan(&n); err == nil {
+SELECT COUNT(*) FROM (SELECT DISTINCT `+presentationKeyExpr()+` AS k
+FROM items i
+LEFT JOIN items par ON par.id=i.parent_id
+LEFT JOIN items sr ON sr.id=i.series_id
+WHERE i.type='season' AND i.missing_rounds=0) d`).Scan(&n); err == nil {
 		out[ItemSeason] = n
 	}
 	if err := s.pool.QueryRow(ctx, `

@@ -635,3 +635,59 @@ func TestServiceFreeLinkNoUpstreamNoGate(t *testing.T) {
 		t.Fatalf("free link recorded then reused: %+v err=%v", res, err)
 	}
 }
+
+// Zero-point unlocks do not consume the daily quota (2026-12-17):
+// an exhausted daily budget blocks paid candidates only; the
+// paused configuration still blocks everything.
+func TestGateZeroPointExemptFromDailyBudget(t *testing.T) {
+	open := GateConfig{AutoUnlock: true, DailyMax: 2, PerRunMax: 1}
+	if dec := EvaluateGateForPrice(open, Usage{Today: 2}, false, 0); !dec.Allowed {
+		t.Fatalf("zero-point blocked by daily budget: %+v", dec)
+	}
+	if dec := EvaluateGateForPrice(open, Usage{Today: 2}, true, 0); !dec.Allowed {
+		t.Fatalf("manual zero-point blocked: %+v", dec)
+	}
+	if dec := EvaluateGateForPrice(open, Usage{Today: 2}, false, 5); dec.Allowed {
+		t.Fatalf("paid allowed past daily budget: %+v", dec)
+	}
+	paused := GateConfig{AutoUnlock: true, DailyMax: 0, PerRunMax: 1}
+	if dec := EvaluateGateForPrice(paused, Usage{}, false, 0); dec.Allowed || !dec.Paused {
+		t.Fatalf("zero-point must stay paused when daily max is 0: %+v", dec)
+	}
+	// Per-run budget still applies to zero-point auto unlocks.
+	if dec := EvaluateGateForPrice(open, Usage{ThisRun: 1}, false, 0); dec.Allowed {
+		t.Fatalf("zero-point bypassed per-run budget: %+v", dec)
+	}
+}
+
+// Price unknown (no price field upstream) must not auto-unlock as
+// a free 0-point candidate: it needs confirmation, and even then
+// counts against the daily budget as paid.
+func TestPriceUnknownNeedsConfirm(t *testing.T) {
+	ctx := context.Background()
+	client := &fakeClient{source: SourceRE0, res: Result{Link: "l", Status: "ok"}}
+	cand := Candidate{Source: SourceRE0, Slug: "u1", Title: "片",
+		Points: 0, NeedsUnlock: true, PriceUnknown: true}
+	svc := &Service{Ledger: NewMemoryLedger(), Gate: openGate()}
+	_, err := svc.Unlock(ctx, client, cand, Options{Direct: true})
+	var confirmErr *NeedsConfirmError
+	if !errors.As(err, &confirmErr) || !confirmErr.PriceUnknown {
+		t.Fatalf("want price-unknown NeedsConfirm, got %v", err)
+	}
+	if client.calls.Load() != 0 {
+		t.Fatal("upstream called for unconfirmed unknown price")
+	}
+	// Daily budget exhausted: unknown price is paid, so blocked
+	// even though Points==0 (a real 0-point unlock would pass).
+	_, err = svc.Unlock(ctx, client, cand, Options{Direct: true, Confirmed: true,
+		Usage: Usage{Today: openGate().DailyMax}})
+	var gateErr *GateError
+	if !errors.As(err, &gateErr) {
+		t.Fatalf("want daily-budget GateError, got %v", err)
+	}
+	// Confirmed with budget: proceeds.
+	res, err := svc.Unlock(ctx, client, cand, Options{Direct: true, Confirmed: true})
+	if err != nil || res.Link != "l" || client.calls.Load() != 1 {
+		t.Fatalf("confirmed unlock: %+v err=%v calls=%d", res, err, client.calls.Load())
+	}
+}

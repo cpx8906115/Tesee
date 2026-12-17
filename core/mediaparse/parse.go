@@ -122,13 +122,30 @@ func ParseName(name string) Parsed {
 
 // multiTail resolves the optional second episode of a
 // multi-episode marker; 0 unless it extends past the first.
+// Quality/year tails are NOT episodes: "S01E01-720p" used to
+// parse as episodes 1..720 and spawn phantom episode rows.
+// A real multi-episode span is also bounded (scanner caps
+// extra leaves at +10; a wider "range" is a release tag).
 func multiTail(a, b string, first int) int {
 	for _, g := range []string{a, b} {
-		if g != "" {
-			if n, err := strconv.Atoi(g); err == nil && n > first {
-				return n
-			}
+		if g == "" {
+			continue
 		}
+		n, err := strconv.Atoi(g)
+		if err != nil || n <= first {
+			continue
+		}
+		switch n {
+		case 480, 720, 1080, 2160, 4320: // resolution tags
+			continue
+		}
+		if n >= 1900 && n <= 2099 { // year tag
+			continue
+		}
+		if n-first > 50 {
+			continue
+		}
+		return n
 	}
 	return 0
 }

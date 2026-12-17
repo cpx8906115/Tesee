@@ -224,9 +224,14 @@ func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClie
 	}
 	clients.configured[unlock.SourceJying] = jyingToken != ""
 
+	// Hash every construction parameter: a change to any of them
+	// (RE0 session/username/password, HDHaven base, ...) must
+	// rebuild the cached clients, not silently keep the old ones.
 	sum := sha1.Sum([]byte(strings.Join([]string{
-		appKey, accessToken, re0Cookie, jyingToken,
-		clients.RE0.BaseURL, clients.Jying.BaseURL,
+		appKey, accessToken, clients.HDHaven.BaseURL,
+		re0Session, re0Cookie, clients.RE0.Username,
+		clients.RE0.Password, clients.RE0.BaseURL,
+		jyingToken, clients.Jying.BaseURL,
 	}, "\x00")))
 	clients.Hash = hex.EncodeToString(sum[:])
 	return clients
@@ -267,7 +272,7 @@ func cookieFromRE0Session(raw string) string {
 type PGLedger = unlock.PGLedger
 
 // UnlockUsage computes today's gate usage from the ledger (local
-// date boundary, zero-point unlocks count, as in Tesee).
+// date boundary; only paid unlocks count toward the daily quota).
 func UnlockUsage(ctx context.Context, ledger unlock.Ledger, loc *time.Location, thisRun int) (unlock.Usage, error) {
 	if loc == nil {
 		if l, err := time.LoadLocation("Asia/Shanghai"); err == nil {
@@ -379,9 +384,10 @@ func (w *cloudWiring) startCooldown(ctx context.Context, source, hash, reason st
 // other sources; only when every configured source fails does the
 // search fail (subscription backs off). No configured source means
 // "waiting", not an error. A restricted source (RE0 风控） enters
-// a persisted search cooldown and counts as waiting, not as a
-// subscription failure — its fail_streak must not grow for an
-// account-level restriction.
+// a persisted search cooldown. When every configured source is in
+// cooldown / restricted / failed, the search returns an error —
+// never an empty success, which used to clear the fail streak and
+// report "no resource yet" for a search that never ran.
 func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error) {
 	clients := w.clientsFor(ctx)
 	sources := clients.Sources()
@@ -398,33 +404,37 @@ func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, mi
 	}
 	var out []CandidateInput
 	var failures []string
-	attempted := 0
+	succeeded := 0
 	for _, source := range sources {
 		if until := w.cooldownUntil(ctx, source, clients.Hash); !until.IsZero() {
 			w.log.Debug("subs source in search cooldown, skipping",
 				"source", source, "until", until.Format("01-02 15:04"))
+			failures = append(failures, source+": 搜索冷却中（至 "+
+				until.Format("01-02 15:04")+"）")
 			continue
 		}
-		attempted++
 		cands, err := clients.Client(source).Search(ctx, query)
 		if err != nil {
 			if unlock.IsSourceRestricted(err) {
 				w.startCooldown(ctx, source, clients.Hash, err.Error())
-				continue // waiting, not a subscription failure
+				failures = append(failures, source+": 来源受限（风控），已进入搜索冷却")
+				continue
 			}
 			w.log.Warn("subs candidate search failed", "source", source,
 				"sub", sub.ID, "err", err)
 			failures = append(failures, source+": "+err.Error())
 			continue
 		}
+		succeeded++
 		for _, cand := range cands {
 			if in, ok := candidateInput(cand); ok {
 				out = append(out, in)
 			}
 		}
 	}
-	if attempted > 0 && len(failures) == attempted {
-		return nil, fmt.Errorf("candidate sources all failed: %s", strings.Join(failures, "; "))
+	if succeeded == 0 {
+		return nil, fmt.Errorf("candidate sources all unavailable: %s",
+			strings.Join(failures, "; "))
 	}
 	return out, nil
 }
@@ -439,6 +449,7 @@ type candidateDetail struct {
 	Link         string `json:"link,omitempty"`
 	AccessCode   string `json:"access_code,omitempty"`
 	NeedsUnlock  bool   `json:"needs_unlock,omitempty"`
+	PriceUnknown bool   `json:"price_unknown,omitempty"`
 	SizeBytes    int64  `json:"size_bytes,omitempty"`
 	Resolution   string `json:"resolution,omitempty"`
 	EpisodeRange string `json:"episode_range,omitempty"`
@@ -458,7 +469,7 @@ func candidateInput(cand unlock.Candidate) (CandidateInput, bool) {
 	detail, _ := json.Marshal(candidateDetail{
 		Slug: cand.Slug, ResourceID: cand.ResourceID, Ticket: cand.Ticket,
 		PanType: cand.PanType, Link: cand.Link, AccessCode: cand.AccessCode,
-		NeedsUnlock: cand.NeedsUnlock, SizeBytes: cand.SizeBytes,
+		NeedsUnlock: cand.NeedsUnlock, PriceUnknown: cand.PriceUnknown, SizeBytes: cand.SizeBytes,
 		Resolution: cand.Resolution, EpisodeRange: cand.EpisodeRange,
 		TMDBID: cand.TMDBID, MediaType: cand.MediaType,
 	})
@@ -480,7 +491,7 @@ func unlockCandidate(cand Candidate) unlock.Candidate {
 		EpisodeRange: d.EpisodeRange, Resolution: d.Resolution,
 		SizeBytes: d.SizeBytes, PanType: d.PanType, Points: cand.Points,
 		Link: d.Link, AccessCode: d.AccessCode, ResourceID: d.ResourceID,
-		Ticket: d.Ticket, NeedsUnlock: d.NeedsUnlock,
+		Ticket: d.Ticket, NeedsUnlock: d.NeedsUnlock, PriceUnknown: d.PriceUnknown,
 	}
 	if uc.Slug == "" && uc.ResourceID == "" {
 		uc.Slug = cand.ResourceKey
@@ -492,7 +503,7 @@ func unlockCandidate(cand Candidate) unlock.Candidate {
 // closed it defers without touching upstream or the ledger.
 func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Candidate) error {
 	if !WriteEnabled(ctx, w.settings) {
-		return ErrCandidateDeferred
+		return ErrCandidateDeferredPreSpend
 	}
 	if cand.Source == "radar" {
 		return w.onRadarCandidate(ctx, sub, cand)
@@ -502,7 +513,7 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 	if client == nil || !clients.Configured(cand.Source) {
 		w.log.Warn("subs unlock deferred: source not configured",
 			"source", cand.Source, "sub", sub.ID)
-		return ErrCandidateDeferred
+		return ErrCandidateDeferredPreSpend
 	}
 	ledger := &PGLedger{Pool: w.pool}
 	w.mu.Lock()
@@ -526,7 +537,7 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 			// （风控） must not be hammered by streak retries.
 			w.log.Info("subs unlock deferred by gate", "source", cand.Source,
 				"sub", sub.ID, "reason", err.Error())
-			return ErrCandidateDeferred
+			return ErrCandidateDeferredPreSpend
 		default:
 			return err
 		}
@@ -538,9 +549,11 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 		w.log.Warn("subs unlock succeeded, ledger record failed",
 			"source", cand.Source, "sub", sub.ID, "err", err)
 	}
-	w.mu.Lock()
-	w.thisRun++
-	w.mu.Unlock()
+	if !res.Reused && res.Status != "already_owned" {
+		w.mu.Lock()
+		w.thisRun++
+		w.mu.Unlock()
+	}
 	w.log.Info("subs candidate unlocked", "source", cand.Source, "sub", sub.ID,
 		"pan", res.PanType, "points_cost", res.PointsCost, "status", res.Status)
 	// Execute the unlocked link, or the subscription never
@@ -552,33 +565,42 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 	if res.Link == "" {
 		return nil
 	}
-	switch pan := unlock.NormalizePan(res.PanType, res.Link); pan {
-	case "115", "guangya", "123":
-		if w.shareTransfer == nil {
-			w.log.Warn("subs unlocked share link not transferred: chain not wired",
-				"sub", sub.ID, "pan", pan)
-			return ErrCandidateDeferred
-		}
-		if err := w.shareTransfer(ctx, cand.Title, res.Link, pan, ""); err != nil {
-			if errors.Is(err, ErrCandidateDeferred) {
-				return err
+	// Multi-line results: execute every line, succeed only when
+	// all of them did. Partial success stays pending; the retry
+	// reuses the ledger link and the transfer/qB idempotency
+	// anchors make re-executing landed lines harmless.
+	for _, link := range unlock.SplitLinks(res.Link) {
+		switch pan := unlock.NormalizePan(res.PanType, link); pan {
+		case "115", "guangya", "123":
+			if w.shareTransfer == nil {
+				w.log.Warn("subs unlocked share link not transferred: chain not wired",
+					"sub", sub.ID, "pan", pan)
+				return ErrCandidateDeferred
 			}
-			return fmt.Errorf("transfer unlocked link: %w", err)
-		}
-		w.log.Info("subs unlocked link transferred", "sub", sub.ID, "pan", pan)
-	case "magnet":
-		if w.magnetAdd == nil {
-			w.log.Warn("subs unlocked magnet not added: qB not wired", "sub", sub.ID)
+			if err := w.shareTransfer(ctx, cand.Title, link, pan, ""); err != nil {
+				if errors.Is(err, ErrCandidateDeferred) {
+					// Post-unlock deferral: never PreSpend,
+					// or checkOne would unlock the next
+					// candidate for the same episodes.
+					return ErrCandidateDeferred
+				}
+				return fmt.Errorf("transfer unlocked link: %w", err)
+			}
+			w.log.Info("subs unlocked link transferred", "sub", sub.ID, "pan", pan)
+		case "magnet":
+			if w.magnetAdd == nil {
+				w.log.Warn("subs unlocked magnet not added: qB not wired", "sub", sub.ID)
+				return ErrCandidateDeferred
+			}
+			if err := w.magnetAdd(ctx, link); err != nil {
+				return fmt.Errorf("add unlocked magnet to qB: %w", err)
+			}
+			w.log.Info("subs unlocked magnet added to qB", "sub", sub.ID)
+		default:
+			w.log.Warn("subs unlocked link has unsupported pan type",
+				"sub", sub.ID, "pan", res.PanType)
 			return ErrCandidateDeferred
 		}
-		if err := w.magnetAdd(ctx, res.Link); err != nil {
-			return fmt.Errorf("add unlocked magnet to qB: %w", err)
-		}
-		w.log.Info("subs unlocked magnet added to qB", "sub", sub.ID)
-	default:
-		w.log.Warn("subs unlocked link has unsupported pan type",
-			"sub", sub.ID, "pan", res.PanType)
-		return ErrCandidateDeferred
 	}
 	return nil
 }
@@ -597,13 +619,13 @@ func (w *cloudWiring) onRadarCandidate(ctx context.Context, sub Subscription, ca
 	if w.shareTransfer == nil {
 		w.log.Warn("subs radar candidate deferred: share transfer not wired",
 			"sub", sub.ID)
-		return ErrCandidateDeferred
+		return ErrCandidateDeferredPreSpend
 	}
 	uc := unlockCandidate(cand)
 	if uc.Link == "" {
 		w.log.Warn("subs radar candidate deferred: no link in detail",
 			"sub", sub.ID)
-		return ErrCandidateDeferred
+		return ErrCandidateDeferredPreSpend
 	}
 	if err := w.shareTransfer(ctx, cand.Title, uc.Link, uc.PanType, uc.AccessCode); err != nil {
 		if errors.Is(err, ErrCandidateDeferred) {

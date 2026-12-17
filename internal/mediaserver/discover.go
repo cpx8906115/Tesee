@@ -194,7 +194,7 @@ WITH target_people AS (
     + LEAST(i.community_rating, 10) / 5 AS score
   FROM items i
   LEFT JOIN shared sh ON sh.item_id = i.id
-  WHERE i.type = $2 AND i.parent_id IS NULL AND i.id <> $1
+  WHERE i.type = $2 AND i.parent_id IS NULL AND i.id <> $1 AND i.missing_rounds=0
     AND ($5 = 0 OR i.tmdb_id <> $5)
     AND `+canonicalSeriesPred("i")+`
 )

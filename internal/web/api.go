@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -176,7 +177,8 @@ SELECT
   (SELECT count(*) FROM pt_sites WHERE enabled),
   (SELECT count(*) FROM unlock_ledger, day
     WHERE updated_at >= day.lo AND updated_at < day.lo + interval '1 day'
-      AND status IN ('pending','unlocked')),
+      AND points > 0
+      AND status IN ('pending','unlocked','charged_no_link')),
   (SELECT count(*) FROM play_records, day
     WHERE event='start'
       AND created_at >= day.lo AND created_at < day.lo + interval '1 day'),
@@ -359,11 +361,20 @@ func (d Deps) logs(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 500 {
 		limit = n
 	}
-	lim := strconv.Itoa(limit)
+	// Fetch deeper than the page size so same-cause merging below
+	// still fills the page (one fault repeating every minute used
+	// to occupy the whole 100-row window).
+	fetch := limit * 5
+	if fetch > 500 {
+		fetch = 500
+	}
+	lim := strconv.Itoa(fetch)
 	jobWhere := `WHERE status NOT IN ('success','skipped')
   OR (finished_at IS NOT NULL AND finished_at-started_at > interval '60 seconds')`
+	scanWhere := `WHERE status <> 'done' OR COALESCE(error,'') <> ''`
 	if r.URL.Query().Get("include_routine") == "1" {
 		jobWhere = ""
+		scanWhere = ""
 	}
 	q := `
 SELECT * FROM (SELECT id,'job',job,status,error,started_at FROM job_runs
@@ -372,6 +383,7 @@ SELECT * FROM (SELECT id,'job',job,status,error,started_at FROM job_runs
 UNION ALL
 SELECT * FROM (SELECT id,'scan','库 '||library_id,status,
   '发现 '||seen||' · 新增 '||added||' · 移除 '||removed||' · 缺失 '||missing||' '||COALESCE(error,''),started_at FROM scan_runs
+  ` + scanWhere + `
   ORDER BY started_at DESC LIMIT ` + lim + `) b2
 UNION ALL
 SELECT * FROM (SELECT id,'checkin',source,CASE WHEN success THEN 'ok' ELSE 'failed' END,
@@ -384,24 +396,62 @@ SELECT * FROM (SELECT c.id,'pt-checkin',COALESCE(s.name,''),
   LEFT JOIN pt_sites s ON s.id=c.site_id
   ORDER BY c.created_at DESC LIMIT ` + lim + `) b4
 ORDER BY 6 DESC LIMIT ` + lim
-	// Column names differ per table; verify at runtime and degrade.
 	rows, err := d.Store.Pool().Query(r.Context(), q)
 	if err != nil {
-		httpx.WriteJSON(w, 200, []recordRow{})
+		slog.Default().Warn("logs query failed", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "日志查询失败"})
 		return
 	}
-	defer logRowsClose("logs", rows)
+	defer rows.Close()
 	out := []recordRow{}
 	for rows.Next() {
 		var rec recordRow
 		if err := rows.Scan(&rec.ID, &rec.Kind, &rec.Title, &rec.Status,
 			&rec.Detail, &rec.CreatedAt); err != nil {
 			slog.Default().Warn("record scan failed", "err", err)
-			break
+			httpx.WriteJSON(w, 500, map[string]string{"error": "日志查询失败"})
+			return
 		}
 		out = append(out, rec)
 	}
-	httpx.WriteJSON(w, 200, out)
+	if err := rows.Err(); err != nil {
+		slog.Default().Warn("logs rows incomplete", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "日志查询失败"})
+		return
+	}
+	httpx.WriteJSON(w, 200, mergeLogRows(out, limit))
+}
+
+// mergeLogRows collapses same-cause rows (kind+title+status+detail)
+// into the newest one with a ×N suffix, preserving order, then
+// truncates to limit.
+func mergeLogRows(rows []recordRow, limit int) []recordRow {
+	type key struct{ kind, title, status, detail string }
+	counts := map[key]int{}
+	order := []recordRow{}
+	seen := map[key]int{}
+	for _, r := range rows {
+		k := key{r.Kind, r.Title, r.Status, r.Detail}
+		counts[k]++
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = len(order)
+		order = append(order, r)
+	}
+	for k, n := range counts {
+		if n > 1 {
+			i := seen[k]
+			if order[i].Detail != "" {
+				order[i].Detail += " "
+			}
+			order[i].Detail += "（×" + strconv.Itoa(n) + "）"
+		}
+	}
+	if len(order) > limit {
+		order = order[:limit]
+	}
+	return order
 }
 
 // schedulerStatus lists registered jobs with last-success and
@@ -494,7 +544,7 @@ FROM qb_archive_state ORDER BY updated_at DESC LIMIT 200`)
 func (d Deps) versions(w http.ResponseWriter, r *http.Request) {
 	it, err := d.Media.GetItem(r.Context(), pathID(r), 0)
 	if err != nil {
-		httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
 	vs, err := d.Media.Versions(r.Context(), it)
@@ -508,7 +558,7 @@ func (d Deps) versions(w http.ResponseWriter, r *http.Request) {
 func (d Deps) nextEpisode(w http.ResponseWriter, r *http.Request) {
 	it, err := d.Media.GetItem(r.Context(), pathID(r), 0)
 	if err != nil {
-		httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
 	next, err := d.Media.NextEpisode(r.Context(), it)
@@ -523,7 +573,7 @@ func (d Deps) progress(w http.ResponseWriter, r *http.Request) {
 	u := auth.UserFromContext(r.Context())
 	it, err := d.Media.GetItem(r.Context(), pathID(r), u.ID)
 	if err != nil {
-		httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
 	var body struct {
@@ -688,10 +738,18 @@ func (d Deps) discover(w http.ResponseWriter, r *http.Request) {
 	}
 	inLibSet, subSet := map[int64]bool{}, map[int64]bool{}
 	if len(ids) > 0 {
+		// Match by media_type+tmdb_id: TMDB movie/tv id spaces
+		// overlap, an id-only match flagged the wrong work.
+		itemType := "series"
+		if mediaType == "movie" {
+			itemType = "movie"
+		}
 		if rows, err := d.Store.Pool().Query(ctx, `
-SELECT tmdb_id, TRUE, FALSE FROM items WHERE tmdb_id = ANY($1)
+SELECT tmdb_id, TRUE, FALSE FROM items
+WHERE tmdb_id = ANY($1) AND type = $2 AND missing_rounds = 0
 UNION
-SELECT tmdb_id, FALSE, TRUE FROM subscriptions WHERE tmdb_id = ANY($1)`, ids); err == nil {
+SELECT tmdb_id, FALSE, TRUE FROM subscriptions
+WHERE tmdb_id = ANY($1) AND media_type = $3`, ids, itemType, mediaType); err == nil {
 			for rows.Next() {
 				var id int64
 				var inLib, subbed bool
@@ -726,7 +784,7 @@ SELECT tmdb_id, FALSE, TRUE FROM subscriptions WHERE tmdb_id = ANY($1)`, ids); e
 		inLib, subbed := inLibSet[it.ID], subSet[it.ID]
 		poster := ""
 		if it.PosterPath != "" {
-			poster = "https://image.tmdb.org/t/p/w342" + it.PosterPath
+			poster = "/api/subs/hot/poster?w=342&path=" + url.QueryEscape(it.PosterPath)
 		}
 		out = append(out, item{it.ID, title, year, it.VoteAverage,
 			it.Overview, poster, inLib, subbed})
@@ -747,19 +805,26 @@ SELECT * FROM (SELECT id,'transfer',title,status,drive || ' ' || target_path,cre
   ORDER BY created_at DESC LIMIT 200) b3
 ORDER BY 6 DESC LIMIT 200`)
 	if err != nil {
-		httpx.WriteJSON(w, 200, []recordRow{})
+		slog.Default().Warn("archive tasks query failed", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "归档任务查询失败"})
 		return
 	}
-	defer logRowsClose("archiveTasks", rows)
+	defer rows.Close()
 	out := []recordRow{}
 	for rows.Next() {
 		var rec recordRow
 		if err := rows.Scan(&rec.ID, &rec.Kind, &rec.Title, &rec.Status,
 			&rec.Detail, &rec.CreatedAt); err != nil {
 			slog.Default().Warn("record scan failed", "err", err)
-			break
+			httpx.WriteJSON(w, 500, map[string]string{"error": "归档任务查询失败"})
+			return
 		}
 		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Default().Warn("archive tasks rows incomplete", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "归档任务查询失败"})
+		return
 	}
 	httpx.WriteJSON(w, 200, out)
 }

@@ -306,26 +306,67 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 		b.WriteString("（已拥有，未扣分）")
 	}
 	b.WriteString("\n" + res.Link)
-	// Transfer the share link right away, Tesee-style. Only the
-	// first line if the unlock returned several.
-	pan := unlock.NormalizePan(res.PanType, res.Link)
-	base.Pan = pan
-	first := strings.TrimSpace(strings.Split(res.Link, "\n")[0])
-	if pan == Kind115 || pan == KindGuangya || pan == Kind123 {
-		tres, terr := w.transfer(ctx, pan, first, cand.Title, opts.recordSource)
-		base.TargetDir = tres.TargetDir
-		base.LandedNames = tres.LandedNames
-		if terr != nil {
-			base.TransferStatus = "failed"
+	// Transfer the share link(s) right away, Tesee-style. A
+	// multi-line result transfers every line and succeeds only
+	// when all of them did; a pending line is deferred, never
+	// success (radar/subs callers key off Status).
+	lines := unlock.SplitLinks(res.Link)
+	if len(lines) > 0 {
+		base.Pan = unlock.NormalizePan(res.PanType, lines[0])
+	}
+	supported := 0
+	for _, link := range lines {
+		pan := unlock.NormalizePan(res.PanType, link)
+		if pan != Kind115 && pan != KindGuangya && pan != Kind123 {
+			continue
+		}
+		supported++
+		tres, terr := w.transfer(ctx, pan, link, cand.Title, opts.recordSource)
+		if base.TargetDir == "" {
+			base.TargetDir = tres.TargetDir
+		}
+		base.LandedNames = append(base.LandedNames, tres.LandedNames...)
+		if tres.Status == StatusPending || tres.TransferStatus == "pending" {
+			base.OK = false
+			base.Status = StatusPending
+			base.TransferStatus = "pending"
+			b.WriteString("\n" + tres.Message)
+			continue
+		}
+		if terr != nil || tres.TransferStatus == "failed" ||
+			tres.Status == StatusTransferFailed {
+			// Unlocked but NOT transferred is not success: radar /
+			// subscription callers key off Status, and reporting
+			// StatusUnlocked here marked the candidate done with
+			// nothing landed. The link stays in the message so a
+			// retry reuses the ledger (no double spend).
+			if base.Status != StatusPending {
+				base.OK = false
+				base.Status = StatusTransferFailed
+				base.TransferStatus = "failed"
+			}
+			if terr == nil {
+				terr = fmt.Errorf("%s", firstNonEmpty(tres.Message, "转存未完成"))
+			}
 			if opts.stashPending {
 				b.WriteString("\n转存失败：" + terr.Error() + "（可把上面链接发我重试）")
 			} else {
 				b.WriteString("\n转存失败：" + terr.Error() + "（可重试转存，不会重复扣分）")
 			}
-		} else {
-			base.TransferStatus = tres.TransferStatus
-			b.WriteString("\n" + tres.Message)
+			continue
 		}
+		if base.Status == StatusUnlocked {
+			base.TransferStatus = "ok"
+		}
+		b.WriteString("\n" + tres.Message)
+	}
+	if supported > 0 && supported < len(lines) && base.Status == StatusUnlocked {
+		// Some lines are pans this chain cannot execute: not all
+		// of the unlock landed, so do not report success.
+		base.OK = false
+		base.Status = StatusTransferFailed
+		base.TransferStatus = "failed"
+		b.WriteString("\n部分链接为不支持的网盘，未全部转存")
 	}
 	base.Message = b.String() + ledgerWarn
 	return base, nil
@@ -435,9 +476,27 @@ func (w *linkWiring) transferShare(ctx context.Context, pan, link string) (drive
 		if access == "" && refresh == "" {
 			return drives.TransferResult{}, fmt.Errorf("光鸭未登录")
 		}
+		settings := w.settings
 		return drives.NewGuangya(drives.GuangyaConfig{
 			Config:      drives.Config{MinInterval: minInterval},
 			AccessToken: access, RefreshToken: refresh,
+			// Persist rotated tokens (same as archiveexec):
+			// without this the next transfer presents a dead
+			// refresh token after a rotation.
+			OnTokens: func(access, refresh string, _ int64) {
+				if settings == nil {
+					return
+				}
+				bg, cancel := context.WithTimeout(
+					context.Background(), 10*time.Second)
+				defer cancel()
+				if access != "" {
+					_ = settings.SetSecret(bg, "guangya_access_token", access)
+				}
+				if refresh != "" {
+					_ = settings.SetSecret(bg, "guangya_refresh_token", refresh)
+				}
+			},
 		}).TransferShare(ctx, link, target)
 	case Kind123:
 		token := w.secret(ctx, "p123_token")
@@ -547,7 +606,9 @@ WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw)
 // finishTransfer finalizes a claimed row with bounded retries on
 // a detached context: the transfer already happened upstream, so
 // a cancelled request must not leave the row pending (which
-// would block legitimate retries as "in progress" forever).
+// would block legitimate retries as "in progress" forever). The
+// status='pending' guard keeps a late finish from overwriting a
+// row another channel already finalized/reclaimed.
 func (w *linkWiring) finishTransfer(ctx context.Context, id int64,
 	target, status, detail string, landed []string) {
 	var err error
@@ -555,7 +616,7 @@ func (w *linkWiring) finishTransfer(ctx context.Context, id int64,
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_, err = w.store.Pool().Exec(bg, `
 UPDATE transfer_records SET status=$2, target_path=$3, detail=$4::jsonb,
-  updated_at=now() WHERE id=$1`, id, status, target,
+  updated_at=now() WHERE id=$1 AND status='pending'`, id, status, target,
 			mustJSON(map[string]any{"detail": detail, "landed": landed}))
 		cancel()
 		if err == nil {

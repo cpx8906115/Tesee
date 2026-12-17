@@ -2,6 +2,7 @@ package mediaserver
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +33,9 @@ func (s *Service) RecordPlayStartAsync(ctx context.Context, userID, itemID int64
 // Deduped within 60s per (user,item): Range requests and the
 // session-start + stream-GET pair previously each wrote a record
 // and bumped play_count, inflating both.
+// RecordPlayStart logs a playback start. The 30-minute dedup
+// window keeps seek-triggered stream re-GETs (each seek restarts
+// the HTTP stream) from recounting one viewing many times.
 func (s *Service) RecordPlayStart(ctx context.Context, userID, itemID int64, client string) {
 	s.execLog(ctx, `
 WITH ins AS (
@@ -40,7 +44,7 @@ WITH ins AS (
   WHERE NOT EXISTS (
     SELECT 1 FROM play_records
     WHERE user_id=$1 AND item_id=$2 AND event='start'
-      AND created_at > now() - interval '60 seconds')
+      AND created_at > now() - interval '30 minutes')
   RETURNING 1)
 INSERT INTO play_states(user_id,item_id,play_count,last_played_at,updated_at)
 SELECT $1,$2,1,now(),now() WHERE EXISTS (SELECT 1 FROM ins)
@@ -64,7 +68,20 @@ const progressWriteInterval = 30 * time.Second
 // finished item must return it to continue-watching / the unplayed
 // badge instead of leaving played=true with a resume point nobody
 // surfaces (Resume filters NOT played).
+var ErrInvalidProgress = errors.New("invalid progress")
+
 func (s *Service) UpdateProgress(ctx context.Context, userID int64, it *Item, positionTicks int64, event, client string) error {
+	switch event {
+	case "start", "progress", "pause", "paused", "stop", "stopped":
+	default:
+		return ErrInvalidProgress
+	}
+	if positionTicks < 0 {
+		return ErrInvalidProgress
+	}
+	if it.RuntimeTicks > 0 && positionTicks > it.RuntimeTicks {
+		positionTicks = it.RuntimeTicks
+	}
 	played := false
 	if it.RuntimeTicks > 0 && positionTicks >= it.RuntimeTicks*9/10 {
 		played = true
@@ -73,14 +90,22 @@ func (s *Service) UpdateProgress(ctx context.Context, userID int64, it *Item, po
 	if event == "progress" && !played && !s.claimProgressWrite(userID, it.ID) {
 		return nil // throttled; next report after the interval lands
 	}
+	// Terminal/start events reporting position 0 must not erase
+	// an existing resume point: players fire start/stop before
+	// the resume seek lands (currentTime still 0), which used to
+	// wipe continue-watching. The 90%-played crossing above is
+	// exempt (played=true, resume clears). A genuine seek-to-0
+	// arrives as 'progress' and still lands.
+	preserveResume := positionTicks == 0 && !played && event != "progress"
 	_, err := s.pool.Exec(ctx, `
 INSERT INTO play_states(user_id,item_id,position_ticks,played,last_played_at,updated_at)
 VALUES($1,$2,$3,$4,now(),now())
 ON CONFLICT(user_id,item_id) DO UPDATE SET
-  position_ticks=EXCLUDED.position_ticks,
+  position_ticks=CASE WHEN $5 AND play_states.position_ticks>0
+    THEN play_states.position_ticks ELSE EXCLUDED.position_ticks END,
   played=EXCLUDED.played OR (play_states.played AND EXCLUDED.position_ticks=0),
   last_played_at=now(),updated_at=now()`,
-		userID, it.ID, positionTicks, played)
+		userID, it.ID, positionTicks, played, preserveResume)
 	if err != nil {
 		return err
 	}
@@ -349,7 +374,7 @@ func (s *Service) imageItem(ctx context.Context, id int64) (*Item, error) {
 	err := s.pool.QueryRow(ctx, `
 SELECT i.id, COALESCE(i.series_id,0), i.path,
 `+artFallback("poster_path")+`, `+artFallback("backdrop_path")+`
-FROM items i WHERE i.id=$1`, id).
+FROM items i WHERE i.id=$1 AND i.missing_rounds=0`, id).
 		Scan(&it.ID, &it.SeriesID, &it.Path, &it.PosterPath, &it.BackdropPath)
 	if err != nil {
 		return nil, err

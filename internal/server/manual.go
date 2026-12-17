@@ -124,6 +124,9 @@ func (d Deps) manualCheckin(w http.ResponseWriter, r *http.Request) {
 
 	if scope == "cloud" || scope == "all" {
 		sum, err := d.Checkin.RunOnce(ctx, body.Force)
+		if errors.Is(err, checkin.ErrAllFailed) {
+			err = nil // render per-source outcomes; ok=false below
+		}
 		switch {
 		case errors.Is(err, checkin.ErrRunning):
 			httpx.WriteJSON(w, http.StatusConflict,
@@ -162,7 +165,20 @@ func (d Deps) manualCheckin(w http.ResponseWriter, r *http.Request) {
 
 	if scope == "pt" || scope == "all" {
 		results, err := d.PT.CheckinAll(ctx, true)
+		if errors.Is(err, pt.ErrAllFailed) {
+			err = nil // render per-site rows; ok=false below
+		}
+		if errors.Is(err, pt.ErrDisabled) && scope == "all" {
+			// PT master switch off: cloud check-in still counts.
+			out["pt"] = []pt.Checkin{}
+			err = nil
+		}
 		if err != nil {
+			if errors.Is(err, pt.ErrDisabled) {
+				httpx.WriteJSON(w, http.StatusLocked,
+					map[string]string{"error": err.Error()})
+				return
+			}
 			if errors.Is(err, pt.ErrWriteDisabled) {
 				httpx.WriteJSON(w, http.StatusLocked,
 					map[string]string{"error": "云盘写路径未开启（cloud_write_enabled=0），未做任何处理"})
@@ -256,7 +272,7 @@ func (d Deps) manualDownloadAdd(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "status": "added", "category": archive.TeseeCategory,
-			"message": "已添加下载（分类 tesee）"})
+			"message": "已添加下载"})
 	case errors.Is(err, pt.ErrAlreadyPushed), errors.Is(err, archive.ErrTorrentExists):
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "status": "already", "category": archive.TeseeCategory,

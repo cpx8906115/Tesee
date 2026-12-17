@@ -156,7 +156,7 @@ func TestLoginLockout(t *testing.T) {
 	rec = httptest.NewRecorder()
 	a.HandleLogin(rec, loginReq("nobody", "whatever123"))
 	if rec.Code != http.StatusUnauthorized ||
-		!strings.Contains(rec.Body.String(), "invalid username or password") {
+		!strings.Contains(rec.Body.String(), "用户名或密码错误") {
 		t.Fatalf("unknown user: %d %s", rec.Code, rec.Body)
 	}
 }

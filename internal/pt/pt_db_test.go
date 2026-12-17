@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/core/testdb"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 func openTestService(t *testing.T) *Service {
@@ -268,5 +268,81 @@ func TestRegisterAdminSmoke(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/pt/push", strings.NewReader(body)))
 	if rec.Code != http.StatusLocked {
 		t.Fatalf("push gate %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMasterSwitchOffBlocksAllPTActivity(t *testing.T) {
+	svc := openTestService(t)
+	ctx := context.Background()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, loggedInMark)
+	}))
+	defer srv.Close()
+	if _, err := svc.CreateSite(ctx, "开关站", srv.URL, true, "uid=1"); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.Enabled(ctx) {
+		t.Fatal("PT should default to enabled")
+	}
+	if err := svc.Settings.Set(ctx, KeyEnabled, "0"); err != nil {
+		t.Fatal(err)
+	}
+	if svc.Enabled(ctx) {
+		t.Fatal("pt_enabled=0 still enabled")
+	}
+	if _, err := svc.CheckinAll(ctx, true); !errors.Is(err, ErrDisabled) {
+		t.Errorf("CheckinAll err=%v, want ErrDisabled", err)
+	}
+	if _, err := svc.Search(ctx, "x"); !errors.Is(err, ErrDisabled) {
+		t.Errorf("Search err=%v, want ErrDisabled", err)
+	}
+	if _, err := svc.Push(ctx, true, PushRequest{DownloadURL: "magnet:?xt=urn:btih:x"}); !errors.Is(err, ErrDisabled) {
+		t.Errorf("Push err=%v, want ErrDisabled", err)
+	}
+	if _, err := svc.RunDueSubs(ctx, CheckSubOptions{Enabled: true}); !errors.Is(err, ErrDisabled) {
+		t.Errorf("RunDueSubs err=%v, want ErrDisabled", err)
+	}
+	if _, err := svc.RunAllSubs(ctx, CheckSubOptions{Enabled: true}); !errors.Is(err, ErrDisabled) {
+		t.Errorf("RunAllSubs err=%v, want ErrDisabled", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("disabled PT touched site %d times", hits.Load())
+	}
+	// Sites/subscriptions data is untouched and re-enabling works.
+	if sites, err := svc.ListSites(ctx, false); err != nil || len(sites) != 1 {
+		t.Errorf("sites=%v err=%v", sites, err)
+	}
+	if err := svc.Settings.Set(ctx, KeyEnabled, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.Enabled(ctx) {
+		t.Fatal("pt_enabled=1 not re-enabled")
+	}
+	// Garbage stored value fails closed.
+	if err := svc.Settings.Set(ctx, KeyEnabled, "banana"); err != nil {
+		t.Fatal(err)
+	}
+	if svc.Enabled(ctx) {
+		t.Fatal("pt_enabled=banana still enabled (must fail closed)")
+	}
+}
+
+// CheckinAll with every site failing returns ErrAllFailed with
+// the per-site rows still populated (no fake job success).
+func TestCheckinAllAllFailed(t *testing.T) {
+	svc := openTestService(t)
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, loggedInMark+"签到页结构变了")
+	}))
+	defer srv.Close()
+	if _, err := svc.CreateSite(ctx, "失败站", srv.URL, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	out, err := svc.CheckinAll(ctx, true)
+	if !errors.Is(err, ErrAllFailed) || len(out) != 1 || out[0].Success {
+		t.Fatalf("all-fail checkin: out=%+v err=%v", out, err)
 	}
 }

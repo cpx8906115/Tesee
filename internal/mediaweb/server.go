@@ -6,6 +6,7 @@ package mediaweb
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	"log/slog"
@@ -92,6 +93,7 @@ func WebHandler(d Deps) http.Handler {
 	d.Media.RegisterAdmin(mux, d.Auth.RequireAuth, d.Auth.RequireAdmin)
 
 	reg("GET /api/home", d.home)
+	reg("GET /api/favorites", d.favorites)
 	reg("GET /api/search", d.search)
 	reg("POST /api/media/items/{id}/favorite", d.favorite)
 	reg("GET /api/media/items/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +105,7 @@ func WebHandler(d Deps) http.Handler {
 		d.Media.StreamItem(w, r, id, 0)
 	})
 	reg("POST /api/media/items/{id}/progress", d.progress)
+	reg("POST /api/media/items/{id}/played", d.played)
 	// Collections: reads for every account; auto-generate is the
 	// only write (manual CRUD had no UI and was removed 2026-12-16
 	// B组; existing manual rows stay readable).
@@ -129,7 +132,7 @@ func WebHandler(d Deps) http.Handler {
 	// immutable caching for fingerprinted requests and ETag/304
 	// revalidation for unversioned ones.
 	staticAssets := httpx.NewStaticAssets(staticFS,
-		[]string{"static/app.js", "static/app.css"},
+		[]string{"static/app.js", "static/app.css", "static/index.html"},
 		[]string{"app.js", "app.css"})
 	assetV := staticAssets.Version
 	mux.Handle("GET /static/", staticAssets.Handler())
@@ -255,6 +258,44 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// favorites pages the user's favorites independently of the
+// home shelf (which caps at 24): limit/offset with real total.
+func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
+	limit, offset := 60, 0
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = min(n, 200)
+		}
+	}
+	if v := r.URL.Query().Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	items, total, err := d.Media.ListItems(r.Context(), mediaserver.ItemFilter{
+		Favorite: true, Sort: "added_desc", Limit: limit, Offset: offset,
+		Cursor: r.URL.Query().Get("cursor"),
+		UserID: uid(r),
+	})
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	if items == nil {
+		items = []mediaserver.Item{}
+	}
+	fillURLs(items)
+	mediaserver.SlimListItems(items, false)
+	nextCursor := ""
+	if len(items) > 0 && len(items) >= limit {
+		nextCursor = mediaserver.CursorFor("added_desc", &items[len(items)-1])
+	}
+	httpx.WriteJSON(w, 200, map[string]any{
+		"items": items, "total": total, "limit": limit, "offset": offset,
+		"next_cursor": nextCursor,
+	})
+}
+
 // search: name/sort_name substring (ListItems) + pinyin-initials
 // matching over top-level titles (in-memory index, 5min cache;
 // titles arrive via the 15min sync, and name search covers the gap).
@@ -317,6 +358,7 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 		items = items[:limit]
 	}
 	fillURLs(items)
+	mediaserver.SlimListItems(items, false)
 	httpx.WriteJSON(w, 200, map[string]any{"items": items, "total": total})
 }
 
@@ -345,7 +387,7 @@ func (d Deps) pinyinSearch(ctx context.Context, q string, limit int) []int64 {
 		pinyinMu.RUnlock()
 		if idx == nil || stale {
 			rows, err := d.Store.Pool().Query(ctx,
-				`SELECT id, name FROM items i WHERE i.parent_id IS NULL AND i.type IN ('movie','series','video') AND `+
+				`SELECT id, name FROM items i WHERE i.parent_id IS NULL AND i.missing_rounds=0 AND i.type IN ('movie','series','video') AND `+
 					mediaserver.CanonicalSeriesSQL("i"))
 			if err != nil {
 				slog.Default().Warn("pinyin index query failed", "err", err)
@@ -419,7 +461,7 @@ func (d Deps) progress(w http.ResponseWriter, r *http.Request) {
 	}
 	it, err := d.Media.GetItem(r.Context(), id, uid(r))
 	if err != nil {
-		httpx.WriteJSON(w, 404, map[string]string{"error": "item not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
 	event := body.Event
@@ -427,10 +469,32 @@ func (d Deps) progress(w http.ResponseWriter, r *http.Request) {
 		event = "progress"
 	}
 	if err := d.Media.UpdateProgress(r.Context(), uid(r), it, body.PositionTicks, event, r.UserAgent()); err != nil {
+		if errors.Is(err, mediaserver.ErrInvalidProgress) {
+			httpx.WriteJSON(w, 400, map[string]string{"error": "播放进度无效"})
+			return
+		}
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
 	httpx.WriteJSON(w, 200, map[string]any{"ok": true})
+}
+
+// played marks an item played/unplayed. The player calls it on
+// 'ended' so runtime=0 items (no 90% crossing possible) still
+// leave continue-watching.
+func (d Deps) played(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	var body struct {
+		Played bool `json:"played"`
+	}
+	if !httpx.DecodeJSON(w, r, &body) {
+		return
+	}
+	if err := d.Media.SetPlayed(r.Context(), uid(r), id, body.Played); err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "服务器内部错误"})
+		return
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"ok": true, "played": body.Played})
 }
 
 // --- collections ---

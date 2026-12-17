@@ -22,11 +22,42 @@ function toast(m,kind){const root=$('#toast-root');if(!root)return;
  setTimeout(()=>{t.classList.add('is-leaving');setTimeout(()=>t.remove(),220)},
   kind==='error'?4200:2600)}
 const toastError=m=>toast(m,'error');
-async function api(path,opt={}){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opt});
+async function api(path,opt={}){
+ const{timeout=30000,signal:outerSignal,...rest}=opt;
+ const ctl=new AbortController();let timedOut=false;
+ const timer=timeout>0?setTimeout(()=>{timedOut=true;ctl.abort()},timeout):null;
+ if(outerSignal){if(outerSignal.aborted)ctl.abort();
+  else outerSignal.addEventListener('abort',()=>ctl.abort(),{once:true})}
+ let r;try{r=await fetch(path,{headers:{'Content-Type':'application/json'},...rest,signal:ctl.signal})}
+ catch(e){if(timedOut)throw new Error('请求超时，请重试');throw e}
+ finally{if(timer)clearTimeout(timer)}
  if(r.status===401&&page!=='login'&&page!=='setup'){location.href='/login';throw new Error('未登录')}
  const txt=await r.text();let data=null;try{data=JSON.parse(txt)}catch(e){}
- if(!r.ok)throw new Error((data&&data.error)||('HTTP '+r.status));return data}
-const fmtTime=s=>{if(!s)return'—';const d=new Date(s);if(isNaN(d))return String(s);
+ if(!r.ok){const err=new Error((data&&data.error)||('HTTP '+r.status));
+  err.status=r.status;err.data=data;throw err}
+ return data}
+/* three-state helpers: loading / error(+retry) / empty are
+   distinct; a failed fetch must never render as empty/default. */
+const loadingState=(t='加载中…')=>emptyState(t,true);
+function errorState(msg,retry){
+ const wrap=el('div','empty-state empty-state-sm');
+ wrap.append(el('p','empty-state-title','加载失败：'+String(msg||'未知错误')));
+ if(retry){const b=el('button','btn btn-sm','重试');b.type='button';
+  b.onclick=()=>{b.disabled=true;Promise.resolve().then(retry).catch(e=>toastError(e.message))};
+  wrap.append(b)}
+ return wrap}
+const makeSeq=()=>{let n=0;return{next:()=>++n,current:v=>v===n,invalidate:()=>++n}};
+/* busy(): plain-button async handler wrapper — disables while
+   running (double-click guard), surfaces errors as toast,
+   restores unless handler marked btn.dataset.done. */
+function onBusy(btn,fn){btn.onclick=async e=>{
+ if(btn.disabled||btn.dataset.busy)return;
+ btn.dataset.busy='1';btn.disabled=true;btn.setAttribute('aria-busy','true');
+ try{await fn(e)}catch(err){toastError(err.message)}
+ finally{delete btn.dataset.busy;btn.removeAttribute('aria-busy');
+  if(!btn.dataset.done)btn.disabled=false}};
+ return btn}
+const fmtTime=s=>{if(!s)return'—';const d=new Date(s);if(isNaN(d))return'—';
  const p=n=>String(n).padStart(2,'0');return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`};
 const fmtSize=b=>{b=+b||0;if(!b)return'—';const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(b>=100?0:1)+' '+u[i]};
 const fmtDur=sec=>{sec=+sec||0;const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
@@ -64,10 +95,9 @@ const ICON={
 const NAV=[
  ['overview','概览',[
    ['','仪表盘','/',ICON.grid],
-   ['discover','发现','/discover',ICON.compass],
    ['media','媒体库','media:',ICON.film]]],
  ['tesee','追更',[
-   ['subs','订阅','/subs',ICON.bell],
+   ['subs','发现订阅','/subs?tab=discover',ICON.compass],
    ['pt','PT','/pt',ICON.download],
    ['checkin','签到','/checkin',ICON.calendar],
    ['records','记录','/records',ICON.swap]]],
@@ -86,7 +116,7 @@ const NAV=[
    ['ai','助手','/ai',ICON.sparkles],
    ['logs','全局日志','/logs',ICON.file]]],
 ];
-const CRUMB={'':'概览',discover:'概览',media:'概览',item:'概览',libraries:'播放',
+const CRUMB={'':'概览',discover:'追更',media:'概览',item:'概览',libraries:'播放',
  subs:'追更',pt:'追更',checkin:'追更',records:'追更',tasks:'归档',downloads:'归档',
  subtitles:'归档',recognize:'归档',cache:'播放',play:'播放',rapid:'工具',ai:'工具',
  backup:'工具',logs:'工具',settings:''};
@@ -97,8 +127,8 @@ function navActive(p){
  if(p==='media')return page==='media'||page==='item';
  return p===page;
 }
-const SEARCH_PAGES=[['仪表盘','/'],['发现','/discover'],['媒体库','/media'],
- ['订阅','/subs'],['PT','/pt'],['签到','/checkin'],['记录','/records'],
+const SEARCH_PAGES=[['仪表盘','/'],['发现订阅','/subs?tab=discover'],['媒体库','/media'],
+ ['我的订阅','/subs'],['PT','/pt'],['签到','/checkin'],['记录','/records'],
  ['归档任务','/tasks'],['历史','/records?kind=archive'],['下载','/downloads'],
  ['字幕补全','/subtitles'],['识别测试','/recognize'],
  ['播放记录','/records?kind=play'],['直链缓存','/cache'],
@@ -115,12 +145,18 @@ document.addEventListener('click',e=>{
  if(!a||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
  e.preventDefault();gotoMedia()});
 let statusPromise=null;
-const loadStatus=()=>statusPromise||(statusPromise=api('/api/system-status').catch(()=>null));
+const loadStatus=()=>statusPromise||(statusPromise=api('/api/system-status')
+ .catch(()=>{statusPromise=null;return null}));
 /* Settings list is fetched by shell (drive dots) and again by
    settings/checkin/subs pages; share one in-flight/result promise
    per page load. Invalidated after a settings save. */
 let settingsPromise=null;
-const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings').catch(()=>[]));
+/* Settings load failure must NOT resolve to []: pages would
+   render default switch states (e.g. PT shown on) that the
+   operator could save over the real values. Reject instead;
+   callers render an error state. Cache clears so retry works. */
+const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings')
+ .catch(e=>{settingsPromise=null;throw e}));
 const invalidateSettings=()=>{settingsPromise=null};
 
 /* 媒体库入口：同主机 8320 同页直跳。会话 cookie 按主机作用域
@@ -155,7 +191,9 @@ function navLink(p,label,href,icon){
    if(a.dataset.busy)return;a.dataset.busy='1';
    const lab=a.querySelector('.nav-label');
    if(lab)lab.textContent='打开中…';
-   gotoMedia(a.href)};
+   gotoMedia(a.href);
+   setTimeout(()=>{delete a.dataset.busy;
+    const l2=a.querySelector('.nav-label');if(l2)l2.textContent=label},3000)};
  }else{a.href=href;a.title=label}
  return a;
 }
@@ -191,6 +229,20 @@ async function shell(title,opts={}){
  const me=await api('/api/auth/me').catch(()=>null);
  if(!me){location.href='/login';return null}
  const app=$('#app');app.innerHTML='';
+ if(!me.is_admin&&!['media','item','play'].includes(page)){
+  /* Non-admin: management pages/APIs are admin-only; showing
+     the full nav only produced 403 pages. Point at the media
+     web UI instead (same-page jump, Feiniu browser safe). */
+  const card=el('div','card');
+  card.innerHTML='<h2>媒体库</h2>';
+  card.append(el('p','muted','当前账号（'+esc(me.username||'')+'）为普通用户，管理功能仅管理员可用。请在媒体库中浏览和播放。'));
+  const row=el('div','btn-row');
+  const go=el('button','btn btn-primary','打开媒体库');
+  go.onclick=()=>gotoMedia();
+  const out=el('button','btn','退出登录');
+  out.onclick=async()=>{await api('/api/auth/logout',{method:'POST'}).catch(()=>{});location.href='/login'};
+  row.append(go,out);card.append(row);app.append(card);
+  return null}
  const layout=el('div','layout');
  const group=CRUMB[page]??'';
  /* header: brand bar + horizontal topnav (desktop). On mobile
@@ -216,7 +268,7 @@ async function shell(title,opts={}){
    <div class="global-search-results" id="global-search-results" role="listbox" aria-label="搜索结果" hidden></div>
   </div>
   <div class="topbar-badges">
-   <a class="tb-badge tb-play" href="/records?kind=play" title="今日播放"><span class="tb-label">今日播放</span><span class="tb-value" data-bind="today-play">0</span><span class="tb-label">命中率</span><span class="tb-value">—</span></a>
+   <a class="tb-badge tb-play" href="/records?kind=play" title="今日播放"><span class="tb-label">今日播放</span><span class="tb-value" data-bind="today-play">0</span></a>
    <a class="tb-badge tb-pending" id="tb-pending" href="/" title="待处理计数（归档失败/待转存/待解锁）"><span class="tb-label">待处理</span><span class="tb-value" data-bind="pending">0</span></a>
    <div class="tb-drives" role="group" aria-label="网盘登录状态">
     <a class="tb-drive" href="/settings" title="115 网盘"><span class="dot dot-muted" data-drive="p115_cookie"></span><span>115</span></a>
@@ -241,7 +293,7 @@ async function shell(title,opts={}){
    <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="${iconURL('icon-192.png')}" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">sea</span></span></a>
   </div>
   <div class="drawer-status" aria-label="状态概览">
-   <div class="drawer-status-row"><span>今日播放</span><strong><span data-bind="today-play">0</span> · 命中率 —</strong></div>
+   <div class="drawer-status-row"><span>今日播放</span><strong data-bind="today-play">0</strong></div>
    <div class="drawer-status-row"><span>待处理</span><strong data-bind="pending">0</strong></div>
   </div>`;
  side.append(buildNav('drawer'));
@@ -267,7 +319,7 @@ async function shell(title,opts={}){
  content.append(main,footer);
  /* mobile bottom tab bar: primary destinations + 更多 drawer */
  const tabbar=el('nav','tabbar');tabbar.setAttribute('aria-label','底部导航');
- const tabDefs=[['','仪表盘','/',ICON.grid],['subs','订阅','/subs',ICON.bell],
+ const tabDefs=[['','仪表盘','/',ICON.grid],['subs','发现订阅','/subs?tab=discover',ICON.compass],
   ['media','媒体库','media:',ICON.film],['records','记录','/records',ICON.swap]];
  let tabActive=false;
  for(const[p,label,href,icon]of tabDefs){
@@ -406,7 +458,7 @@ function subnav(body,defs,current){const bar=el('div','btn-row subnav');
  for(const[v,label,href]of defs){const a=el('a','btn btn-sm'+(v===current?' btn-primary':''),label);
   a.href=href;if(v===current)a.setAttribute('aria-current','page');bar.append(a)}
  body.append(bar);return bar}
-const SUBS_TABS=[['subs','订阅','/subs'],['rules','规则','/subs?tab=rules'],
+const SUBS_TABS=[['discover','发现','/subs?tab=discover'],['subs','我的订阅','/subs'],['rules','规则','/subs?tab=rules'],
  ['scan','缺集扫描','/subs?tab=scan'],['radar','雷达','/subs?tab=radar'],
  ['settings','追更设置','/subs?tab=settings']];
 const PT_TABS=[['search','搜索','/pt'],['subs','订阅','/pt?tab=subs'],
@@ -424,9 +476,14 @@ function recCard(title,meta,ops,path){const c=el('div','rec');
    requests. Handlers that disable themselves still work;
    re-enable happens after settle either way. */
 const opBtn=(label,fn,cls)=>{const b=el('button','btn btn-sm'+(cls?' '+cls:''),label);
+ b.type='button';
  b.onclick=async e=>{if(b.disabled||b.dataset.busy)return;
-  b.dataset.busy='1';b.disabled=true;
-  try{await fn(e)}finally{delete b.dataset.busy;b.disabled=false}};
+  b.dataset.busy='1';b.disabled=true;b.setAttribute('aria-busy','true');
+  try{await fn(e)}catch(err){toastError(err.message)}
+  finally{delete b.dataset.busy;b.removeAttribute('aria-busy');
+   /* dataset.done: one-shot action completed (e.g. 已订阅） —
+      stay disabled instead of re-arming a duplicate submit. */
+   if(!b.dataset.done)b.disabled=false}};
  return b};
 const STATUS_LABEL={ok:'正常',done:'完成',success:'完成',failed:'失败',error:'失败',
  pending:'待处理',following:'追更中',paused:'已暂停',completed:'已完成',
@@ -437,13 +494,22 @@ const STATUS_LABEL={ok:'正常',done:'完成',success:'完成',failed:'失败',e
  checking:'检查中',partial:'部分完成',missing:'缺失',open:'待处理',
  inflight:'进行中',dismissed:'已关闭',repaired:'已修复',cleaned:'已清理',
  not_found:'未找到',vetoed:'已否决',pushed:'已推送',added:'已添加',
- already:'已存在',charged_no_link:'已扣·无链接',direct:'302 直链',
+ already:'已存在',direct:'302 直链',
  proxy:'代理转发',fallback:'直链失败回退',valid:'有效',expired:'已过期',
- disabled:'已禁用',enabled:'已启用',unknown:'未知'};
+ disabled:'已禁用',enabled:'已启用',unknown:'未知',
+ cancelled:'已取消',timeout:'超时',pause:'暂停',stop:'停止',dry_run:'试运行',
+ skipped_conflict:'冲突跳过',throttled:'已节流',unmatched:'未匹配',
+ planned:'已规划',gate_closed:'门控关闭',gate_paused:'门控暂停',
+ not_configured:'未配置',unsupported:'不支持',invalid_link:'链接无效',
+ parse_failed:'解析失败',unlock_failed:'解锁失败',
+ transfer_failed:'转存失败',skipped_success:'今日已完成',
+ skipped_wait:'等待重试',skipped_exhausted:'今日次数已满',
+ needs_login:'需登录',accepted:'已接受',reused:'复用链接',
+ charged_no_link:'已扣·无链接'};
 /* Unknown statuses render 未知状态， never the raw English code
    (raw value stays in title for debugging). */
 const statusTag=s=>{const ok=['ok','done','success','unlocked','following','completed','archived','transferred','start','valid','enabled','pushed','added'].includes(s);
- const bad=['failed','error','rejected','unavailable','expired','missing'].includes(s);
+ const bad=['failed','error','rejected','unavailable','expired','missing','timeout'].includes(s);
  return `<span class="tag ${ok?'ok':bad?'bad':'warn'}"${s&&!STATUS_LABEL[s]?` title="${esc(s)}"`:''}>${esc(STATUS_LABEL[s]||(s?'未知状态':'—'))}</span>`};
 const LIB_TYPE_LABEL={movies:'电影',tvshows:'剧集',homevideos:'家庭视频',mixed:'混合',music:'音乐'};
 const libTypeLabel=t=>LIB_TYPE_LABEL[t]||'其他';
@@ -509,3 +575,42 @@ async function authPage(setup){
   }catch(err){toastError(err.message)}});
 }
 
+
+/* ---------- modal (single instance, queued) ----------
+   Replaces native confirm/prompt: concurrent opens queue
+   instead of stacking/overwriting; Esc/overlay cancels;
+   focus returns to the opener; body scroll locks while open. */
+let modalQueue=Promise.resolve();
+function showModal({title,message,input=false,initial='',okLabel='确定',cancelLabel='取消',danger=false}){
+ const run=()=>new Promise(resolve=>{
+  const opener=document.activeElement;
+  const overlay=el('div','modal-overlay');
+  const card=el('div','modal-card');
+  card.setAttribute('role','dialog');card.setAttribute('aria-modal','true');
+  card.innerHTML=`<h2 class="modal-title">${esc(title||'确认')}</h2>`+
+   (message?`<p class="modal-msg">${esc(message)}</p>`:'');
+  let field=null;
+  if(input){field=el('input','modal-input');field.type='text';field.value=initial||'';
+   field.setAttribute('aria-label',title||'输入');card.append(field)}
+  const row=el('div','btn-row modal-actions');
+  const cancel=el('button','btn btn-sm',cancelLabel);cancel.type='button';
+  const ok=el('button','btn btn-sm '+(danger?'btn-danger':'btn-primary'),okLabel);ok.type='button';
+  row.append(cancel,ok);card.append(row);overlay.append(card);
+  document.body.append(overlay);document.body.classList.add('modal-open');
+  const done=v=>{overlay.remove();document.body.classList.remove('modal-open');
+   document.removeEventListener('keydown',onKey,true);
+   if(opener&&opener.focus)opener.focus();resolve(v)};
+  const onKey=e=>{if(e.key==='Escape'){e.preventDefault();done(input?null:false)}
+   else if(e.key==='Enter'&&input){e.preventDefault();done(field.value)}};
+  document.addEventListener('keydown',onKey,true);
+  overlay.addEventListener('click',e=>{if(e.target===overlay)done(input?null:false)});
+  cancel.onclick=()=>done(input?null:false);
+  ok.onclick=()=>done(input?field.value:true);
+  (field||ok).focus();if(field)field.select();
+ });
+ const result=modalQueue.then(run,run);
+ modalQueue=result.then(()=>{},()=>{});
+ return result}
+const confirmModal=(message,opts={})=>showModal({title:opts.title||'确认',message,
+ okLabel:opts.okLabel||'确定',danger:!!opts.danger});
+const promptModal=(title,initial='')=>showModal({title,input:true,initial});

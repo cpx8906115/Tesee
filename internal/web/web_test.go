@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -77,6 +78,28 @@ func getJSON(t *testing.T, c *http.Client, url string, v any) int {
 var jsSplitFiles = []string{
 	"app-core.js", "app-dashboard.js", "app-media.js", "app-subs.js",
 	"app-records.js", "app-settings.js", "app-tools.js", "app-router.js",
+}
+
+// Classic scripts share one global scope: a duplicate top-level
+// function definition silently overwrites the earlier one
+// (discover's posterCard clobbered the media posterCard, making
+// the dashboard wall render undefined cards, 2026-12-17).
+func TestNoDuplicateJSFunctionDefs(t *testing.T) {
+	re := regexp.MustCompile(`(?m)^(?:async )?function ([A-Za-z_$][A-Za-z0-9_$]*)`)
+	seen := map[string]string{}
+	for _, f := range jsSplitFiles {
+		b, err := os.ReadFile(filepath.Join("static", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllSubmatch(b, -1) {
+			name := string(m[1])
+			if prev, dup := seen[name]; dup {
+				t.Errorf("function %s defined in both %s and %s", name, prev, f)
+			}
+			seen[name] = f
+		}
+	}
 }
 
 func TestPagesAndStatic(t *testing.T) {
@@ -358,7 +381,7 @@ func TestUIParityAssets(t *testing.T) {
 		last = i
 	}
 	// Full Tesee nav entry set, in order.
-	entries := []string{"仪表盘", "发现", "媒体库", "订阅", "PT", "签到", "记录",
+	entries := []string{"仪表盘", "媒体库", "发现订阅", "PT", "签到", "记录",
 		"归档任务", "历史", "下载", "字幕补全", "识别测试", "播放记录",
 		"直链缓存", "媒体库管理", "115 秒传", "助手", "全局日志"}
 	navStart := strings.Index(js, "const NAV=")
@@ -381,9 +404,9 @@ func TestUIParityAssets(t *testing.T) {
 		"discoverPage", "tasksPage", "subtitlesPage", "recognizePage",
 		"cachePage", "rapidPage",
 		// secondary menus + content parity with Tesee
-		"SUBS_TABS", "缺集扫描", "雷达", "追更设置", "PT_TABS", "站点设置",
+		"SUBS_TABS", "发现订阅", "我的订阅", "renderDiscover", "/subs?tab=discover", "缺集扫描", "雷达", "追更设置", "PT_TABS", "站点设置",
 		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传任务", "115 账号",
-		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存", "转存重试队列",
+		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存",
 		"添加下载", "任务列表", "服务状态", "播放活动",
 		"gotoMedia", "正在打开媒体库…",
 		"补全记录", "一、规则解析结果", "二、TMDB 匹配结果",
