@@ -173,11 +173,17 @@ func TestUnknownTTLAndExpireCap(t *testing.T) {
 	}
 }
 
-func TestFailureNotCached(t *testing.T) {
+// Failures negative-cache briefly (unknown kind = 15s tier):
+// an immediate retry is served the cached failure, and only
+// after the tier expires does a retry re-resolve. (Invalidate
+// / credential change drop negatives immediately.)
+func TestFailureNegativeCachedBriefly(t *testing.T) {
 	p115 := &mockDrive{err: errors.New("115 登录已失效")}
+	now := time.Now()
 	r := NewWithOptions(Options{
 		Settings: &fakeSettings{}, Logger: quiet(),
 		Drives: map[string]DriveResolver{Drive115: p115},
+		Now:    func() time.Time { return now },
 	})
 	ctx := context.Background()
 	src := "/CloudNAS/115open/A.mkv"
@@ -188,8 +194,12 @@ func TestFailureNotCached(t *testing.T) {
 	p115.mu.Lock()
 	p115.err = nil
 	p115.mu.Unlock()
+	if d := r.Resolve(ctx, src, "UA"); d.Action != ActionFailed || !d.CacheHit || p115.callCount() != 1 {
+		t.Fatalf("negative hit: %+v calls=%d", d, p115.callCount())
+	}
+	now = now.Add(16 * time.Second)
 	if d := r.Resolve(ctx, src, "UA"); d.Action != ActionRedirect || p115.callCount() != 2 {
-		t.Fatalf("retry after failure: %+v calls=%d", d, p115.callCount())
+		t.Fatalf("retry after tier: %+v calls=%d", d, p115.callCount())
 	}
 }
 
@@ -282,5 +292,53 @@ func TestDriveRebuildOnSecretChange(t *testing.T) {
 	access, refresh := parseGuangyaSession(`{"access_token":"a","refresh_token":"r"}`)
 	if access != "a" || refresh != "r" {
 		t.Fatalf("session parse: %q %q", access, refresh)
+	}
+}
+
+// Negative cache tiers: a failed play resolution is cached
+// briefly by kind so player retry loops do not re-walk the
+// drive; prefetch failures never negative-cache (the imminent
+// play must retry for real).
+func TestNegativeCacheTiers(t *testing.T) {
+	notFound := &drives.Error{Kind: drives.KindNotFound, Provider: "115", Message: "gone"}
+	gy := &mockDrive{err: notFound}
+	now := time.Now()
+	r := NewWithOptions(Options{
+		Settings: &fakeSettings{}, Logger: quiet(),
+		Drives: map[string]DriveResolver{DriveGuangya: gy},
+		Now:    func() time.Time { return now },
+	})
+	ctx := context.Background()
+	src := "/CloudNAS/光鸭云盘/媒体/A.mkv"
+	if d := r.Resolve(ctx, src, "UA"); d.Action != ActionFailed || gy.callCount() != 1 {
+		t.Fatalf("first resolve: %+v calls=%d", d, gy.callCount())
+	}
+	if d := r.Resolve(ctx, src, "UA"); d.Action != ActionFailed || !d.CacheHit || gy.callCount() != 1 {
+		t.Fatalf("negative hit: %+v calls=%d", d, gy.callCount())
+	}
+	now = now.Add(6 * time.Minute) // past the 5m not_found tier
+	if d := r.Resolve(ctx, src, "UA"); d.Action != ActionFailed || gy.callCount() != 2 {
+		t.Fatalf("after tier expiry: %+v calls=%d", d, gy.callCount())
+	}
+	// Tier table sanity.
+	if negativeTTL(&drives.Error{Kind: drives.KindThrottle}) != time.Minute ||
+		negativeTTL(&drives.Error{Kind: drives.KindNetwork}) != 15*time.Second ||
+		negativeTTL(errors.New("boom")) != 15*time.Second {
+		t.Fatal("negative tiers changed")
+	}
+	// Prefetch failure does not block the real play.
+	gy2 := &mockDrive{err: notFound}
+	r2 := NewWithOptions(Options{
+		Settings: &fakeSettings{}, Logger: quiet(),
+		Drives: map[string]DriveResolver{DriveGuangya: gy2},
+	})
+	r2.Prefetch(ctx, src, "UA")
+	deadline := time.Now().Add(2 * time.Second)
+	for gy2.callCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let the fetch publish
+	if d := r2.Resolve(ctx, src, "UA"); d.Action != ActionFailed || gy2.callCount() != 2 {
+		t.Fatalf("play after prefetch failure: %+v calls=%d", d, gy2.callCount())
 	}
 }

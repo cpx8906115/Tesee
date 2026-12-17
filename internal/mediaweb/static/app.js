@@ -6,7 +6,7 @@ const view = $('#view');
 const TICKS = 1e7;
 
 const state = {
-  me: null, libraries: [], setupRequired: false, scanEnabled: true,
+  me: null, libraries: [], setupRequired: false,
   routeSeq: 0, heroTimer: null, observer: null,
   items: new Map(), // id -> last seen item (favorite sync)
 };
@@ -225,31 +225,11 @@ $('#auth-form').addEventListener('submit', async (e) => {
   } catch (ex) { fail(ex.message || '操作失败，请重试'); }
   finally { btn.disabled = false; }
 });
-/* Tesea 管理 jump: same host, port 8220, one-time SSO token so no
-   second login; plain link fallback (middle-click / SSO off). */
+/* 管理入口：同主机 8220 同页直跳（会话 cookie 不分端口，
+   登录态直接有效；同页是因为飞牛 App 内置浏览器吞新标签）。 */
 (() => {
   const a = $('#tesea-link');
-  if (!a) return;
-  const base = `${location.protocol}//${location.hostname}:8220`;
-  a.href = base + '/';
-  /* Same-page navigation: in-app webviews (Feiniu app) silently
-     swallow window.open('_blank'), which made the entry look dead
-     (same fix as Tesea's media-library entry). */
-  a.addEventListener('click', async (e) => {
-    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    if (a.dataset.busy) return; a.dataset.busy = '1';
-    const label = a.querySelector('span:last-child');
-    if (label) label.textContent = '打开中…';
-    let url = base + '/';
-    try {
-      const r = await Promise.race([
-        apiPost('/api/auth/sso-token', {}),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))]);
-      if (r && r.token) url = `${base}/sso?token=${encodeURIComponent(r.token)}`;
-    } catch (_) { /* SSO not configured/slow: plain link */ }
-    location.assign(url);
-  });
+  if (a) a.href = `${location.protocol}//${location.hostname}:8220/`;
 })();
 $('#logout-btn').addEventListener('click', async () => {
   try { await apiPost('/api/auth/logout', {}); } catch (e) { /* cookie may already be gone */ }
@@ -311,12 +291,6 @@ $('#sidebar').addEventListener('touchend', (e) => {
 }, { passive: true });
 $('#sidebar').addEventListener('click', (e) => { if (e.target.closest('a')) closeSidebar(); });
 
-/* Sync mode (scan off): hide every scan entry; media arrives via
-   Tesea sync, so a scan button only ever errors. */
-function applyScanVisibility() {
-  const btn = $('#scan-all');
-  if (btn) btn.hidden = !state.scanEnabled;
-}
 /* scan: async so the request does not block for the whole scan.
    quiet suppresses the per-library toast (scan-all merges them). */
 async function scanLibrary(lib, btn, quiet) {
@@ -336,18 +310,12 @@ async function scanLibrary(lib, btn, quiet) {
 /* One merged toast for the whole batch; a disabled-scan error
    stops the loop instead of failing every library in turn. */
 async function scanAllLibraries() {
-  if (!state.scanEnabled) { toast('本机扫描已关闭（同步模式，媒体由 Tesea 扫描后同步）', true); return 0; }
   if (!state.libraries.length) { toast('暂无媒体库可扫描', true); return 0; }
   let ok = 0; const failed = [];
   for (const lib of state.libraries) {
     if (await scanLibrary(lib, null, true)) ok++;
     else {
       failed.push(lib.name);
-      if (/本机扫描已关闭/.test(scanLibrary.lastError || '')) {
-        state.scanEnabled = false; applyScanVisibility();
-        toast('本机扫描已关闭（同步模式，媒体由 Tesea 扫描后同步）', true);
-        return ok;
-      }
     }
   }
   if (ok) toast(`已开始扫描 ${ok} 个媒体库`);
@@ -544,7 +512,6 @@ async function pageHome(alive) {
     resume = remember(data.resume || []), recent = remember(data.recent || []),
     favorites = remember(data.favorites || []);
   if (libs.length) { state.libraries = libs; renderSidebarLibraries(); }
-  if (typeof data.scan_enabled === 'boolean') { state.scanEnabled = data.scan_enabled; applyScanVisibility(); }
   if (!libs.length && !recent.length && !hero.length) {
     view.innerHTML = emptyHTML('媒体库还是空的', '在设置中确认媒体库目录后，扫描媒体库即可开始。') +
       '<div style="text-align:center"><a class="btn btn-primary" href="#/settings">前往设置</a></div>';
@@ -1102,9 +1069,6 @@ const SETTING_FIELDS = [
   { key: 'tmdb_base_url', label: 'TMDB 接口地址', type: 'text',
     placeholder: 'https://api.themoviedb.org/3', hint: '一般无需修改；使用反代时填反代地址' },
   { key: 'tmdb_rate_ms', label: 'TMDB 请求间隔（毫秒）', type: 'number', min: 0, placeholder: '250' },
-  { key: 'media_scan_enabled', label: '本机扫描', type: 'select',
-    options: [['1', '开启'], ['0', '关闭（同步模式）']],
-    hint: '关闭后不在本机扫描，媒体靠 Tesea 同步；独立部署请保持开启' },
   { key: 'media_auto_scan_hours', label: '自动扫描间隔（小时）', type: 'number', min: 0,
     placeholder: '24', hint: '填 0 关闭自动扫描；重启后生效' },
   { key: 'collection_auto_backfill', label: '合集自动生成（后台）', type: 'select',
@@ -1163,8 +1127,6 @@ async function pageSettings(alive) {
   if (!alive()) return;
   if (!settingsRes.e) {
     const entries = Array.isArray(settingsRes.v) ? settingsRes.v : ((settingsRes.v && settingsRes.v.settings) || []);
-    const se = entries.find((e) => e && e.key === 'media_scan_enabled');
-    if (se) { state.scanEnabled = String(se.value) !== '0'; applyScanVisibility(); }
   }
 
   view.innerHTML = `
@@ -1177,18 +1139,17 @@ async function pageSettings(alive) {
         <div id="set-libs">${state.libraries.length
           ? state.libraries.map(libManageHTML).join('')
           : '<p class="set-note">暂无媒体库，在下方新建第一个媒体库。</p>'}</div>
-        ${state.scanEnabled ? `<form id="lib-new" class="inline-form lib-new">
+        <form id="lib-new" class="inline-form lib-new">
           <input class="txt grow" id="lib-new-name" type="text" maxlength="64"
                  placeholder="新媒体库名称" aria-label="新媒体库名称" required>
           <select class="txt" id="lib-new-type" aria-label="媒体库类型">${libTypeOptions('movies')}</select>
           <input class="txt grow2" id="lib-new-root" type="text"
                  placeholder="根目录路径（可选，如 /media/电影）" aria-label="根目录路径">
           <button class="btn btn-primary btn-sm" type="submit">新建媒体库</button>
-        </form>` : ''}
-        ${state.libraries.length && state.scanEnabled ? `<div class="set-actions">
+        </form>
+        ${state.libraries.length ? `<div class="set-actions">
           <button class="btn btn-sm" id="set-scan-all">${icon('refresh')}扫描全部媒体库</button>
         </div>` : ''}
-        ${state.scanEnabled ? '' : '<p class="set-note">同步模式：本机扫描已关闭，媒体库由 Tesea 同步（只读，增删改请在 Tesea 操作）。</p>'}
       </section>
       ${usersRes.e && usersRes.e.status === 403 ? '' : usersCardHTML(usersRes)}
       ${apiKeysCardHTML(keysRes)}
@@ -1201,12 +1162,12 @@ async function pageSettings(alive) {
         </div>
         <p class="set-note" id="col-autogen-result" role="status"></p>
       </section>
-      ${state.scanEnabled ? `<section class="set-card wide">
+      <section class="set-card wide">
         <h2>扫描记录
           <button class="btn btn-sm set-head-btn" id="runs-refresh" type="button">${icon('refresh')}刷新</button>
         </h2>
         <div id="scan-runs">${scanRunsHTML(runsRes)}</div>
-      </section>` : ''}
+      </section>
     </div>`;
 
   bindAccount();
@@ -1318,18 +1279,6 @@ function bindSettingsForm(res) {
 
 function libManageHTML(lib) {
   const roots = Array.isArray(lib.roots) ? lib.roots : [];
-  if (!state.scanEnabled) {
-    return `<div class="lib-manage" data-lib-row="${esc(lib.id)}">
-      <div class="inline-form">
-        <span class="user-name">${esc(lib.name)}</span>
-        <span class="chip">${esc(libTypeLabel(lib.type))}</span>
-        <span class="chip">${esc(lib.item_count != null ? lib.item_count : 0)} 项</span>
-      </div>
-      <div class="root-list">${roots.length ? roots.map((r) => `
-        <div class="root-row"><span class="root-path">${esc(r.path)}</span></div>`).join('')
-        : '<p class="set-note">未配置目录。</p>'}</div>
-    </div>`;
-  }
   return `<div class="lib-manage" data-lib-row="${esc(lib.id)}">
     <form class="inline-form" data-lib-edit="${esc(lib.id)}">
       <input class="txt grow" type="text" maxlength="64" required
@@ -1354,7 +1303,7 @@ function libManageHTML(lib) {
              aria-label="根目录路径">
       <button class="btn btn-sm" type="submit">添加目录</button>
       <span class="spacer"></span>
-      ${state.scanEnabled ? `<button class="btn btn-sm" type="button" data-scan="${esc(lib.id)}">${icon('refresh')}扫描</button>` : ''}
+      <button class="btn btn-sm" type="button" data-scan="${esc(lib.id)}">${icon('refresh')}扫描</button>
       <button class="btn btn-sm btn-danger-ghost" type="button"
               data-lib-del="${esc(lib.id)}" data-name="${esc(lib.name)}">删除媒体库</button>
     </form>

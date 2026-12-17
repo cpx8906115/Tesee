@@ -1,0 +1,399 @@
+// Package settingsapi is the single settings write surface shared
+// by the admin UI (:8220) and the media web UI (:8320). Before the
+// 2026-12-16 B-group unification the two ports disagreed: 8220
+// accepted any key from any authenticated user, 8320 was
+// admin-only with a small whitelist. Now both mount these
+// handlers behind RequireAdmin and PUT is whitelist-only — keys
+// are exactly the ones code (or the settings UIs) reads, so
+// internal state keys (server_id, sched_*, tg_update_offset,
+// radar_state, ...) and dead legacy keys are rejected with 400.
+// Whether a key is stored encrypted is decided here, not by the
+// client: the body's legacy "secret" flag is ignored.
+package settingsapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/internal/store"
+)
+
+type spec struct {
+	secret   bool
+	validate func(string) error // nil = any value; empty = default
+}
+
+func intRange(min, max int) func(string) error {
+	return func(v string) error {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return nil
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < min || n > max {
+			return fmt.Errorf("must be an integer %d-%d", min, max)
+		}
+		return nil
+	}
+}
+
+func floatRange(min, max float64) func(string) error {
+	return func(v string) error {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return nil
+		}
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil || n < min || n > max {
+			return fmt.Errorf("must be a number %g-%g", min, max)
+		}
+		return nil
+	}
+}
+
+// bool01 accepts the spellings boolx.Parse understands; the
+// handler normalizes the stored value to canonical "1"/"0".
+func bool01(v string) error {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "0", "1", "true", "false", "yes", "no", "on", "off", "y", "n", "t", "f":
+		return nil
+	}
+	return fmt.Errorf("must be 0 or 1")
+}
+
+func enumOf(values ...string) func(string) error {
+	return func(v string) error {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v == "" {
+			return nil
+		}
+		for _, want := range values {
+			if v == want {
+				return nil
+			}
+		}
+		return fmt.Errorf("must be one of %s", strings.Join(values, "|"))
+	}
+}
+
+func jsonArrayOrEmpty(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal([]byte(v), &arr); err != nil {
+		return fmt.Errorf("must be a JSON array")
+	}
+	return nil
+}
+
+func httpURLOrEmpty(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("must be an http(s) URL")
+	}
+	return nil
+}
+
+func maxLen(n int) func(string) error {
+	return func(v string) error {
+		if len([]rune(v)) > n {
+			return fmt.Errorf("too long (max %d chars)", n)
+		}
+		return nil
+	}
+}
+
+var hhmmRe = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
+
+func timeHHMM(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" || hhmmRe.MatchString(v) {
+		return nil
+	}
+	return fmt.Errorf("must be HH:MM")
+}
+
+// whitelist: every user-configurable key read by Tesea code or
+// written by either settings UI. Imported legacy keys stay
+// readable via GET but are not writable. Keep in sync when adding
+// a setting (grep the key name across internal/ + cmd/ + core/).
+var whitelist = map[string]spec{
+	// Media / TMDB / playback.
+	"server_name":                        {validate: maxLen(64)},
+	"media_url":                          {validate: httpURLOrEmpty},
+	"tmdb_api_key":                       {secret: true},
+	"tmdb_base_url":                      {validate: httpURLOrEmpty},
+	"tmdb_language":                      {validate: maxLen(16)},
+	"tmdb_rate_ms":                       {validate: intRange(0, 10000)},
+	"media_auto_scan_hours":              {validate: intRange(0, 720)},
+	"media_missing_delete_paused":        {validate: bool01},
+	"media_missing_min_interval_minutes": {validate: intRange(0, 10080)},
+	"scan_warm_guangya_cache":            {validate: bool01},
+	"scan_warm_115_cache":                {validate: bool01},
+	"prefetch_next_episode":              {validate: bool01},
+	"collection_auto_backfill":           {validate: bool01},
+	"mappings_json":                      {validate: jsonArrayOrEmpty},
+	"ua_strategy":                        {validate: enumOf("client", "fixed")},
+	"ua_fixed":                           {validate: maxLen(512)},
+	"url_cache_expire":                   {validate: intRange(0, 31536000)},
+	"drive_min_interval_sec":             {validate: floatRange(0, 60)},
+	"media_p115_mount_prefix":            {validate: maxLen(512)},
+	"media_p115_api_bases":               {validate: maxLen(2048)},
+	"media_guangya_mount_prefix":         {validate: maxLen(512)},
+	"media_guangya_api_bases":            {validate: maxLen(2048)},
+	// Cloud drives / archive.
+	"cloud_write_enabled":          {validate: bool01},
+	"p115_cookie":                  {secret: true},
+	"guangya_session":              {secret: true},
+	"guangya_access_token":         {secret: true},
+	"guangya_refresh_token":        {secret: true},
+	"p123_token":                   {secret: true},
+	"p123_username":                {validate: maxLen(128)},
+	"p115_target_dir":              {validate: maxLen(512)},
+	"guangya_target_dir":           {validate: maxLen(512)},
+	"p123_target_dir":              {validate: maxLen(512)},
+	"archive_api_115":              {validate: bool01},
+	"archive_api_guangya":          {validate: bool01},
+	"archive_confidence_threshold": {validate: floatRange(0, 1)},
+	"qb_url":                       {validate: httpURLOrEmpty},
+	"qb_username":                  {validate: maxLen(128)},
+	"qb_password":                  {secret: true},
+	"qb_archive_enabled":           {validate: bool01},
+	"qb_poll_interval_sec":         {validate: intRange(5, 86400)},
+	"qb_archive_retry_max":         {validate: intRange(0, 100)},
+	"qb_archive_task_id":           {validate: intRange(0, 1<<31-1)},
+	"qb_download_dir":              {validate: maxLen(1024)},
+	// Unlock sources / gates. 0 caps mean paused, never unlimited.
+	"auto_unlock":                {validate: bool01},
+	"unlock_daily_max":           {validate: intRange(0, 10000)},
+	"unlock_max_per_run":         {validate: intRange(0, 10000)},
+	"unlock_max_points_per_item": {validate: intRange(0, 1000000)},
+	"unlock_min_balance_reserve": {validate: intRange(0, 1000000)},
+	"hdhaven_direct_max_points":  {validate: intRange(0, 1000000)},
+	"re0_direct_max_points":      {validate: intRange(0, 1000000)},
+	"hdhaven_app_key":            {secret: true},
+	"hdhaven_access_token":       {secret: true},
+	"hdhaven_api_base":           {validate: httpURLOrEmpty},
+	"re0_session":                {secret: true},
+	"re0_cookie":                 {secret: true},
+	"re0_username":               {validate: maxLen(128)},
+	"re0_password":               {secret: true},
+	"re0_api_base":               {validate: httpURLOrEmpty},
+	"jying_token":                {secret: true},
+	"jying_host":                 {validate: httpURLOrEmpty},
+	// Subscriptions / radar / candidate scoring.
+	"subs_poll_interval_sec":            {validate: intRange(60, 86400)},
+	"radar_channels":                    {validate: maxLen(8192)},
+	"radar_poll_interval_sec":           {validate: intRange(60, 86400)},
+	"candidate_score_weight_resolution": {validate: intRange(0, 1000)},
+	"candidate_score_weight_size":       {validate: intRange(0, 1000)},
+	"candidate_score_weight_source":     {validate: intRange(0, 1000)},
+	"candidate_score_weight_subtitle":   {validate: intRange(0, 1000)},
+	"candidate_source_priority":         {validate: maxLen(256)},
+	// PT.
+	"pt_free_first":  {validate: bool01},
+	"pt_min_seeders": {validate: intRange(0, 100000)},
+	// Check-in / briefing.
+	"checkin_enabled":      {validate: bool01},
+	"p115_checkin_enabled": {validate: bool01},
+	"re0_checkin_enabled":  {validate: bool01},
+	"checkin_time":         {validate: timeHHMM},
+	"pt_checkin_time":      {validate: timeHHMM},
+	"daily_briefing_time":  {validate: timeHHMM},
+	// Telegram.
+	"tg_bot_token":             {secret: true},
+	"tg_admin_id":              {validate: maxLen(512)},
+	"tg_chat_id":               {validate: maxLen(128)},
+	"tg_allowed_user_ids":      {validate: maxLen(512)},
+	"tg_poll_enabled":          {validate: bool01},
+	"tg_notify_enabled":        {validate: bool01},
+	"tg_notify_daily_briefing": {validate: bool01},
+	// AI / subtitles.
+	"ai_base_url":            {validate: httpURLOrEmpty},
+	"ai_model":               {validate: maxLen(128)},
+	"ai_api_key":             {secret: true},
+	"opensubtitles_api_key":  {secret: true},
+	"opensubtitles_username": {validate: maxLen(128)},
+	"opensubtitles_password": {secret: true},
+	"subtitle_provider":      {validate: maxLen(64)},
+	"subtitle_languages":     {validate: maxLen(256)},
+	"subtitle_daily_max":     {validate: intRange(0, 100000)},
+	"subtitle_interval_sec":  {validate: intRange(0, 86400)},
+	// System.
+	"backup_keep":        {validate: intRange(0, 1000)},
+	"log_retention_days": {validate: intRange(0, 3650)},
+}
+
+// ptSiteCookieRe matches the per-site PT login cookie keys
+// (pt.CookieKey); the PT admin API normally writes them, the
+// settings surface only needs to not reject the pattern.
+var ptSiteCookieRe = regexp.MustCompile(`^pt_site_cookie_\d+$`)
+
+func lookup(key string) (spec, bool) {
+	if sp, ok := whitelist[key]; ok {
+		return sp, true
+	}
+	if ptSiteCookieRe.MatchString(key) {
+		return spec{secret: true}, true
+	}
+	return spec{}, false
+}
+
+// boolKeys are normalized to canonical "1"/"0" on save so every
+// reader (boolx) and both settings UIs agree on the value.
+var boolKeys = map[string]bool{
+	"cloud_write_enabled": true, "auto_unlock": true,
+	"tg_poll_enabled": true, "scan_warm_guangya_cache": true,
+	"scan_warm_115_cache": true,
+	"qb_archive_enabled":  true, "checkin_enabled": true,
+	"p115_checkin_enabled": true, "re0_checkin_enabled": true,
+	"pt_free_first": true, "prefetch_next_episode": true,
+	"archive_api_115": true, "archive_api_guangya": true,
+	"tg_notify_enabled": true, "tg_notify_daily_briefing": true,
+	"media_missing_delete_paused": true,
+	"collection_auto_backfill":    true,
+}
+
+// ListHandler serves GET /api/settings: every stored key, secret
+// values masked (store.List). Mount behind RequireAdmin.
+func ListHandler(settings *store.Settings) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		entries, err := settings.List(r.Context())
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
+			return
+		}
+		if entries == nil {
+			entries = []store.Entry{}
+		}
+		httpx.WriteJSON(w, http.StatusOK, entries)
+	}
+}
+
+// PutHandler serves PUT /api/settings/{key} for whitelisted keys
+// only. Secret keys: an empty value leaves the stored secret
+// unchanged (masked-form resubmit); {"clear":true} deletes.
+// Plain keys: an empty value deletes the key so the built-in
+// default applies again (storing "" broke e.g. tmdb_base_url,
+// whose default only applies when unset). Mount behind
+// RequireAdmin.
+func PutHandler(settings *store.Settings) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := r.PathValue("key")
+		sp, ok := lookup(key)
+		if !ok {
+			httpx.WriteJSON(w, http.StatusBadRequest,
+				map[string]string{"error": "unknown setting key: " + key})
+			return
+		}
+		var body struct {
+			Value  string `json:"value"`
+			Secret bool   `json:"secret"` // legacy, ignored: whitelist decides
+			Clear  bool   `json:"clear"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		ctx := r.Context()
+		if body.Clear {
+			if err := settings.Delete(ctx, key); err != nil {
+				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": true})
+			return
+		}
+		if sp.validate != nil {
+			if err := sp.validate(body.Value); err != nil {
+				httpx.WriteJSON(w, http.StatusBadRequest,
+					map[string]string{"error": key + " " + err.Error()})
+				return
+			}
+		}
+		value := strings.TrimSpace(body.Value)
+		var err error
+		switch {
+		case sp.secret && value == "":
+			// Never wipe a token because a form was saved untouched.
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "unchanged": true})
+			return
+		case sp.secret:
+			err = settings.SetSecret(ctx, key, value)
+		case value == "":
+			err = settings.Delete(ctx, key)
+		default:
+			if boolKeys[key] {
+				if boolx.Parse(value, false) {
+					value = "1"
+				} else {
+					value = "0"
+				}
+			}
+			err = settings.Set(ctx, key, value)
+		}
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+// legacyKeys are pre-unification spellings still possibly present
+// in imported databases. Readers only consult the canonical key;
+// UnifyLegacyKeys (startup, idempotent) adopts a legacy value
+// when the canonical key is unset, then deletes the legacy row,
+// so the two spellings cannot drift apart and no login state is
+// lost by dropping the old read fallbacks.
+var legacyKeys = []struct {
+	legacy, canonical string
+	secret            bool
+}{
+	{"hdhaven_token", "hdhaven_access_token", true},
+	{"juying_cookie", "jying_token", true},
+	{"tg_admin_ids", "tg_admin_id", false},
+	{"subs_interval_sec", "subs_poll_interval_sec", false},
+}
+
+// UnifyLegacyKeys folds legacyKeys into their canonical spellings
+// (canonical always wins). Returns how many legacy rows were
+// removed.
+func UnifyLegacyKeys(ctx context.Context, settings *store.Settings) (int, error) {
+	removed := 0
+	for _, lk := range legacyKeys {
+		legacy, _ := settings.Get(ctx, lk.legacy, "")
+		if strings.TrimSpace(legacy) == "" {
+			continue
+		}
+		if cur, _ := settings.Get(ctx, lk.canonical, ""); strings.TrimSpace(cur) == "" {
+			var err error
+			if lk.secret {
+				err = settings.SetSecret(ctx, lk.canonical, legacy)
+			} else {
+				err = settings.Set(ctx, lk.canonical, legacy)
+			}
+			if err != nil {
+				return removed, err
+			}
+		}
+		if err := settings.Delete(ctx, lk.legacy); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}

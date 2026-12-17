@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/httpx"
-	"github.com/cpx8906115/Tesee/internal/logx"
 	"net/http"
 	"strconv"
 	"time"
@@ -27,19 +27,22 @@ func pathID(r *http.Request, name string) int64 {
 }
 
 // RegisterAdmin mounts /api/libraries, /api/media/* on mux behind
-// the given auth wrapper.
+// the given auth wrappers (shared by :8220 and :8320): ordinary
+// media reads (libraries list, items, people, posters) behind
+// auth; library/scan/scrape writes and scan-run history behind
+// adminAuth.
 type routeReg func(pattern string, fn http.HandlerFunc)
 
-func (s *Service) RegisterAdmin(mux *http.ServeMux, auth func(http.Handler) http.Handler, adminAuth ...func(http.Handler) http.Handler) {
+// Both wrappers are required: silently falling back to the
+// plain auth wrapper for admin routes (the old variadic form)
+// would expose library/scan writes to any logged-in user if a
+// caller forgot the second argument.
+func (s *Service) RegisterAdmin(mux *http.ServeMux, auth, adminAuth func(http.Handler) http.Handler) {
 	reg := func(pattern string, fn http.HandlerFunc) {
 		mux.Handle(pattern, auth(fn))
 	}
-	admin := auth
-	if len(adminAuth) > 0 && adminAuth[0] != nil {
-		admin = adminAuth[0]
-	}
 	regAdmin := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, admin(fn))
+		mux.Handle(pattern, adminAuth(fn))
 	}
 	s.registerLibraryAdmin(reg, regAdmin)
 	s.registerItemAdmin(reg, regAdmin)
@@ -51,6 +54,14 @@ func (s *Service) registerLibraryAdmin(reg, regAdmin routeReg) {
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return
+		}
+		// The list itself is an ordinary media read (sidebar on
+		// both web surfaces), but root paths are management
+		// detail: only admins see them.
+		if u := auth.UserFromContext(r.Context()); u == nil || !u.IsAdmin {
+			for i := range libs {
+				libs[i].Roots = nil
+			}
 		}
 		httpx.WriteJSON(w, 200, libs)
 	})
@@ -158,7 +169,9 @@ func (s *Service) registerLibraryAdmin(reg, regAdmin routeReg) {
 		}
 		httpx.WriteJSON(w, 200, runs)
 	})
-	reg("GET /api/scan-runs", func(w http.ResponseWriter, r *http.Request) {
+	// Scan history is operational detail; both UIs only fetch
+	// it from admin pages.
+	regAdmin("GET /api/scan-runs", func(w http.ResponseWriter, r *http.Request) {
 		runs, err := s.ListScanRuns(r.Context(), qint(r, 50, "limit"))
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})

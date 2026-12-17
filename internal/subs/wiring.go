@@ -22,7 +22,7 @@ package subs
 //     without it RE0 calls carry only cookies and will typically
 //     fail auth — the source then degrades per-source (logged,
 //     other sources still searched) instead of failing the round.
-//   - 聚影：    jying_token (juying_cookie accepted as fallback),
+//   - 聚影：    jying_token,
 //     jying_host overrides the host. A rotated token reported by
 //     the client is persisted back to jying_token.
 
@@ -43,7 +43,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/unlock"
 )
@@ -67,8 +67,7 @@ const (
 	KeyJyingHost          = "jying_host"
 )
 
-// WriteEnabled reports the cloud_write_enabled gate (default off:
-// parallel running, Tesee executes writes).
+// WriteEnabled reports the cloud_write_enabled gate.
 func WriteEnabled(ctx context.Context, settings *store.Settings) bool {
 	if settings == nil {
 		return false
@@ -175,18 +174,12 @@ func (c *UnlockClients) Sources() []string {
 func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClients {
 	appKey := settingStr(ctx, settings, KeyHDHavenAppKey)
 	accessToken := settingStr(ctx, settings, KeyHDHavenAccessToken)
-	if accessToken == "" {
-		accessToken = settingStr(ctx, settings, "hdhaven_token")
-	}
 	re0Session := settingStr(ctx, settings, KeyRE0Session)
 	re0Cookie := settingStr(ctx, settings, KeyRE0Cookie)
 	if re0Cookie == "" {
 		re0Cookie = cookieFromRE0Session(re0Session)
 	}
 	jyingToken := settingStr(ctx, settings, KeyJyingToken)
-	if jyingToken == "" {
-		jyingToken = settingStr(ctx, settings, "juying_cookie")
-	}
 
 	clients := &UnlockClients{configured: map[string]bool{}}
 	clients.HDHaven = unlock.NewHDHaven(appKey, accessToken)

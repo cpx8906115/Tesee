@@ -16,18 +16,10 @@ var defaults = core.Defaults{
 	Media2Addr:  ":8340",
 }
 
-// Default returns this app's defaults (beside Tesee/Tesea/Teseo
-// without port conflicts; compose overrides via the environment).
-func Default() Config {
-	return Config{
-		DataDir:     "./data",
-		DatabaseURL: defaults.DatabaseURL,
-		DBMaxConns:  10,
-		AdminAddr:   defaults.AdminAddr,
-		MediaAddr:   defaults.MediaAddr,
-		LogLevel:    "info",
-	}
-}
+// Default returns this app's defaults (single app, four
+// ports; compose overrides via the environment). Single
+// source: core.Default over the defaults above.
+func Default() Config { return core.Default(defaults) }
 
 // Load reads TESEA_* configuration from the environment.
 func Load() (Config, error) { return core.Load("TESEA", defaults) }

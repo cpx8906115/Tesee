@@ -1,5 +1,5 @@
 // Package auth is the tesea shim over core/auth (shared
-// bcrypt/session/SSO/limiter implementation). This app's session
+// bcrypt/session/limiter implementation). This app's session
 // cookie is "tesea_session".
 package auth
 

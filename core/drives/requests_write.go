@@ -1,5 +1,3 @@
-//go:build !drives_readonly
-
 package drives
 
 // Write-path request bodies; see requests.go for the contract.

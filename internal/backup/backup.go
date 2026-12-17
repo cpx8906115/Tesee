@@ -18,8 +18,8 @@
 //     insert the backup; current-only rows are removed. A
 //     pre-restore backup is taken first.
 //
-// sessions and direct_url_cache data are excluded from backups (live
-// credentials / expiring URLs), and schema_migrations is never
+// sessions data is excluded from backups (live credentials),
+// and schema_migrations is never
 // applied by in-app restore (the running binary owns the schema).
 // Settings secrets stay encrypted in the dump; restoring them needs
 // the same secret key (data/secret.key or TESEA_SECRET_KEY), which is
@@ -56,15 +56,18 @@ const SettingKeep = "backup_keep"
 
 // excludedData tables never carry data in a backup.
 var excludedData = map[string]bool{
-	"sessions":         true, // live session token hashes
-	"direct_url_cache": true, // expiring signed URLs
+	"sessions": true, // live session token hashes
 }
 
 // skippedOnRestore tables are present in the file (for manual psql
 // disaster recovery) but never applied by in-app restore.
 var skippedOnRestore = map[string]string{
-	"sessions":          "live sessions are never restored",
+	"sessions": "live sessions are never restored",
+	// Pre-v22 backups may still carry direct_url_cache /
+	// sso_used_tokens (dropped in schema v22); never apply
+	// them on restore.
 	"direct_url_cache":  "expiring URLs are never restored",
+	"sso_used_tokens":   "SSO tokens are never restored",
 	"schema_migrations": "schema version is owned by the running binary",
 }
 
@@ -381,7 +384,6 @@ func (s *Service) runPgDump(ctx context.Context, bin, out string) error {
 		"--format=plain", "--no-owner", "--no-privileges",
 		"--encoding=UTF8",
 		"--exclude-table-data=public.sessions",
-		"--exclude-table-data=public.direct_url_cache",
 		"--host=" + cfg.Host,
 		"--port=" + strconv.Itoa(int(cfg.Port)),
 		"--username=" + cfg.User,

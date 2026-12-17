@@ -1,18 +1,19 @@
 package httpx
 
-// Shared HTTP middleware (2026-12-15 A组): content-type-aware gzip
-// (ported from Tesea's server, now also on Teseo's media port),
-// panic recovery, and baseline security headers. One copy in core
-// so both apps behave identically.
+// Shared HTTP middleware: content-type-aware gzip, panic
+// recovery, baseline security headers and the access log.
+// One copy in core so all four listeners behave identically.
 
 import (
 	"compress/gzip"
+	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // SecurityHeaders sets baseline hardening headers on every
@@ -63,6 +64,46 @@ func (w *statusWriter) Flush() {
 }
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// ReadFrom preserves io.ReaderFrom (sendfile) for local-file
+// streaming through the access-log wrapper.
+func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
+// AccessLog logs errors and slow requests (>=1s) at Info,
+// routine traffic at Debug; health probes, static assets and
+// routine poster/favicon 404s stay out of the Info log.
+func AccessLog(log *slog.Logger, next http.Handler) http.Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		if r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/static/") {
+			return
+		}
+		ms := time.Since(start).Milliseconds()
+		routine404 := sw.status == http.StatusNotFound &&
+			(strings.HasSuffix(r.URL.Path, "/poster") ||
+				r.URL.Path == "/favicon.ico")
+		if (sw.status >= 400 && !routine404) || ms >= 1000 {
+			log.Info("http", "method", r.Method, "path", r.URL.Path,
+				"status", sw.status, "ms", ms)
+		} else {
+			log.Debug("http", "method", r.Method, "path", r.URL.Path,
+				"status", sw.status, "ms", ms)
+		}
+	})
+}
 
 // Recover turns a handler panic into a logged 500 instead of a
 // dropped connection (net/http's per-connection recovery kills
@@ -239,4 +280,11 @@ func Gzip(next http.Handler) http.Handler {
 		next.ServeHTTP(gw, r)
 		gw.finish()
 	})
+}
+
+// Chain is the standard listener stack shared by all four
+// ports: Recover(SecurityHeaders(AccessLog(Gzip(mux)))).
+// Extracted so the four call sites cannot drift apart.
+func Chain(log *slog.Logger, next http.Handler) http.Handler {
+	return Recover(log, SecurityHeaders(AccessLog(log, Gzip(next))))
 }

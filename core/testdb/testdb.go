@@ -2,9 +2,7 @@
 // PostgreSQL database, so tests exercise the real driver, types and
 // migrations (no mocks, no SQLite stand-in).
 //
-// It reads TESEO_CORE_TEST_DATABASE_URL (falling back to the
-// historical TESEA_/TESEO_ spellings so each app's test-pg.sh and
-// CI keep working unchanged), an admin DSN pointing at any
+// It reads TESEA_TEST_DATABASE_URL, an admin DSN pointing at any
 // database on a disposable PostgreSQL (usually "postgres"), e.g.
 //
 //	postgres://core@127.0.0.1:55433/postgres?sslmode=disable
@@ -32,25 +30,19 @@ import (
 // The database is dropped (WITH FORCE) when the test ends.
 func DSN(t testing.TB) string {
 	t.Helper()
-	admin := os.Getenv("TESEO_CORE_TEST_DATABASE_URL")
+	admin := os.Getenv("TESEA_TEST_DATABASE_URL")
 	if admin == "" {
-		admin = os.Getenv("TESEA_TEST_DATABASE_URL")
-	}
-	if admin == "" {
-		admin = os.Getenv("TESEO_TEST_DATABASE_URL")
-	}
-	if admin == "" {
-		// CI / test-pg set TESEO_CORE_REQUIRE_TEST_DB=1: a missing
+		// CI / test-pg set TESEA_REQUIRE_TEST_DB=1: a missing
 		// DSN there is a broken pipeline, not a skip — DB tests
 		// silently skipping is exactly how假绿 happens.
-		if os.Getenv("TESEO_CORE_REQUIRE_TEST_DB") == "1" {
-			t.Fatal("TESEO_CORE_REQUIRE_TEST_DB=1 but no test database URL set")
+		if os.Getenv("TESEA_REQUIRE_TEST_DB") == "1" {
+			t.Fatal("TESEA_REQUIRE_TEST_DB=1 but no test database URL set")
 		}
-		t.Skip("TESEO_CORE_TEST_DATABASE_URL unset; run `make test-pg` for DB tests")
+		t.Skip("TESEA_TEST_DATABASE_URL unset; run `make test-pg` for DB tests")
 	}
 	u, err := url.Parse(admin)
 	if err != nil {
-		t.Fatalf("TESEO_CORE_TEST_DATABASE_URL: %v", err)
+		t.Fatalf("TESEA_TEST_DATABASE_URL: %v", err)
 	}
 	suffix := make([]byte, 6)
 	if _, err := rand.Read(suffix); err != nil {

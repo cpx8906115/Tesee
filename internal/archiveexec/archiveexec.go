@@ -55,7 +55,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cpx8906115/Tesee/internal/archive"
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
 )

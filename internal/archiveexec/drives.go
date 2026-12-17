@@ -6,7 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/playback"
 )
 
 // cloudDrive is the executor's cloud surface: list, ensure/resolve
@@ -58,8 +59,10 @@ func (c *config) driveFor(kind string) (cloudDrive, error) {
 			return nil, fmt.Errorf("115 未登录（p115_cookie 未配置）")
 		}
 		return p115Drive{client: drives.NewP115(drives.P115Config{
-			Config: drives.Config{MinInterval: minInterval},
-			Cookie: c.p115Cookie})}, nil
+			Config:    drives.Config{MinInterval: minInterval},
+			Cookie:    c.p115Cookie,
+			PathCache: playback.NewPathCacheStore(c.pool, c.log()),
+		})}, nil
 	case DriveGuangya:
 		if c.gyAccess == "" && c.gyRefresh == "" {
 			return nil, fmt.Errorf("光鸭未登录（guangya token 未配置）")
@@ -68,6 +71,7 @@ func (c *config) driveFor(kind string) (cloudDrive, error) {
 		return guangyaDrive{client: drives.NewGuangya(drives.GuangyaConfig{
 			Config:      drives.Config{MinInterval: minInterval},
 			AccessToken: c.gyAccess, RefreshToken: c.gyRefresh,
+			PathCache: playback.NewPathCacheStore(c.pool, c.log()),
 			// Post-cutover Tesea owns this session: persist
 			// rotated tokens so the next run/restart does not
 			// present a dead refresh token.

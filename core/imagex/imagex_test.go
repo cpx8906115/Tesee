@@ -49,11 +49,10 @@ func writeJPEG(t *testing.T, path string, w, h int) []byte {
 }
 
 // testImageCache points the thumbnail cache at a temp dir.
-// (TESEA_ prefix here; envFirst also accepts TESEO_.)
+// (TESEA_ prefix.)
 func testImageCache(t *testing.T) {
 	t.Helper()
 	t.Setenv("TESEA_IMAGE_CACHE_DIR", t.TempDir())
-	t.Setenv("TESEO_IMAGE_CACHE_DIR", "")
 }
 
 func serve(t *testing.T, storedPath, query string,
@@ -322,7 +321,6 @@ func TestResolvePathRelative(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TESEA_IMAGE_DIR", dir)
-	t.Setenv("TESEO_IMAGE_DIR", "")
 	if got := ResolvePath("media-images/emby-x-poster.jpg"); got != want {
 		t.Fatalf("resolve = %q want %q", got, want)
 	}

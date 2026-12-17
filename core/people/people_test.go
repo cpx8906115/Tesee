@@ -124,3 +124,27 @@ func TestNormalizeStreamsTrimsDetailFields(t *testing.T) {
 		t.Fatalf("stream Path leaked: %v", streams[0])
 	}
 }
+
+func TestNormalizeStreamsFixesSwappedDimensions(t *testing.T) {
+	out := NormalizeStreams([]map[string]any{
+		// Legacy Emby import: 2160p stored as 2160x3840.
+		{"Type": "Video", "Codec": "hevc", "Index": float64(0),
+			"Width": float64(2160), "Height": float64(3840),
+			"AspectRatio": "16:9"},
+		// True portrait stays portrait.
+		{"Type": "Video", "Codec": "h264", "Index": float64(0),
+			"Width": float64(1080), "Height": float64(1920),
+			"AspectRatio": "9:16"},
+		// Correct landscape untouched.
+		{"Type": "Video", "Codec": "h264", "Index": float64(0),
+			"Width": float64(3840), "Height": float64(2160),
+			"AspectRatio": "16:9"},
+	})
+	want := [][2]float64{{3840, 2160}, {1080, 1920}, {3840, 2160}}
+	for i, w := range want {
+		if out[i]["Width"] != w[0] || out[i]["Height"] != w[1] {
+			t.Fatalf("out[%d] = %vx%v, want %vx%v",
+				i, out[i]["Width"], out[i]["Height"], w[0], w[1])
+		}
+	}
+}

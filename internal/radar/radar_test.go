@@ -14,7 +14,7 @@ import (
 
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
-	"github.com/cpx8906115/Tesee/internal/testdb"
+	"github.com/cpx8906115/Tesee/core/testdb"
 )
 
 // previewPage renders a minimal t.me/s page with the given posts

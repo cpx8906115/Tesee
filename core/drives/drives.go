@@ -6,13 +6,10 @@
 // from the settings secret store by the upper layer); this package
 // never persists credentials and never logs them.
 //
-// Shared by Tesea and Teseo via the Teseo core packages. Write paths
-// (transfer / rapid upload / cloud-add / move / delete / share
-// listing / status probes) live in *_write.go behind
-// //go:build !drives_readonly: Tesea builds without the tag (full
-// API), Teseo builds with -tags drives_readonly and gets the
-// playback-only read API (list / resolve / direct URL / token
-// refresh) with no write code in the binary.
+// Write paths (transfer / rapid upload / cloud-add / move /
+// delete / share listing / status probes) live in *_write.go;
+// read paths (list / resolve / direct URL / token refresh) in
+// the plain files. Single app, full API, no build tags.
 //
 // Error classification mirrors Tesee: unknown errors are retryable
 // (non-terminal), throttle and auth errors are not retried, and
@@ -298,11 +295,25 @@ func (c *baseClient) sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// sharedTransport is the drives-dedicated transport:
+// DefaultTransport caps idle conns per host at 2, so Guangya
+// wave paging (concurrency 4) + direct-url fetches churned
+// TLS handshakes on every cold resolve. 16 idle/host keeps
+// the wave warm; HTTP/2 attempted for multiplexing.
+var sharedTransport = func() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ForceAttemptHTTP2 = true
+	return tr
+}()
+
 func (c *baseClient) httpClient() *http.Client {
 	if c.cfg.HTTPClient != nil {
 		return c.cfg.HTTPClient
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: 30 * time.Second, Transport: sharedTransport}
 }
 
 func (c *baseClient) backoffs() []time.Duration {
@@ -362,7 +373,7 @@ func (c *baseClient) doRawTimeout(ctx context.Context, method, url string, heade
 	}
 	client := c.httpClient()
 	if timeout > 0 && c.cfg.HTTPClient == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{Timeout: timeout, Transport: sharedTransport}
 	}
 	resp, err := client.Do(req)
 	if err != nil {

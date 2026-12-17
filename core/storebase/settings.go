@@ -1,9 +1,8 @@
-// Package storebase holds the persistence pieces Tesea/Teseo
-// share verbatim: pool open + migration runner, the encrypted
-// settings KV (Tesea superset: write-generation cache guard +
-// GetMany/PresentMany, now both apps), and the SSO token claim.
-// The migration lists themselves stay per-app (schemas diverged
-// at v13; no squash — see stage-3 B scope).
+// Package storebase holds the persistence pieces extracted from
+// the shared core: pool open + migration runner and the
+// encrypted settings KV (write-generation cache guard +
+// GetMany/PresentMany). The migration list itself lives in
+// internal/store.
 package storebase
 
 import (

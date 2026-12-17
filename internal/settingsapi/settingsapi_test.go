@@ -1,0 +1,118 @@
+package settingsapi
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// The whitelist is the contract both web surfaces share: every
+// key either settings UI writes must be present, internal state
+// and dead legacy spellings must not be.
+func TestWhitelistCoverage(t *testing.T) {
+	for _, key := range []string{
+		// :8320 media settings UI
+		"tmdb_api_key", "tmdb_base_url", "tmdb_language", "tmdb_rate_ms",
+		"media_auto_scan_hours", "media_missing_delete_paused",
+		"server_name", "p115_cookie", "guangya_access_token",
+		"guangya_refresh_token", "guangya_session", "mappings_json",
+		"ua_strategy", "ua_fixed", "url_cache_expire",
+		"prefetch_next_episode", "scan_warm_guangya_cache",
+		"scan_warm_115_cache",
+		"collection_auto_backfill",
+		// :8220 settings UI groups + subs keys
+		"cloud_write_enabled", "auto_unlock", "unlock_daily_max",
+		"unlock_max_per_run", "hdhaven_direct_max_points",
+		"re0_direct_max_points", "checkin_time", "pt_checkin_time",
+		"tg_bot_token", "tg_admin_id", "tg_chat_id",
+		"tg_allowed_user_ids", "tg_poll_enabled", "tg_notify_enabled",
+		"tg_notify_daily_briefing", "ai_base_url", "ai_model",
+		"ai_api_key", "p123_token", "p123_username",
+		"opensubtitles_api_key", "qb_url", "qb_username", "qb_password",
+		"qb_archive_enabled", "backup_keep", "media_url",
+		"checkin_enabled", "p115_checkin_enabled", "re0_checkin_enabled",
+		"pt_free_first", "archive_api_115", "archive_api_guangya",
+		"candidate_score_weight_resolution", "candidate_source_priority",
+		"subs_poll_interval_sec", "radar_channels",
+		"radar_poll_interval_sec", "unlock_max_points_per_item",
+		"unlock_min_balance_reserve", "daily_briefing_time",
+		"drive_min_interval_sec", "p115_target_dir", "guangya_target_dir",
+		"p123_target_dir", "hdhaven_api_base", "jying_host",
+		"re0_api_base", "re0_username", "log_retention_days",
+		"media_missing_min_interval_minutes", "hdhaven_app_key",
+		"hdhaven_access_token", "jying_token", "re0_password",
+		"re0_session", "pt_site_cookie_3",
+	} {
+		if _, ok := lookup(key); !ok {
+			t.Errorf("whitelist missing %s", key)
+		}
+	}
+	for _, key := range []string{
+		"server_id", "sched_last_subs-run", "tg_update_offset",
+		"tg_poll_heartbeat", "tg_pending_unlock", "radar_state",
+		"checkin_brief_sent_date", "subs_brief_sent_date",
+		// dead legacy spellings (folded by UnifyLegacyKeys)
+		"hdhaven_token", "juying_cookie", "hdhaven_cookie",
+		"tg_admin_ids", "subs_interval_sec", "radar_channel_names",
+		"pt_cookie_1", "",
+	} {
+		if _, ok := lookup(key); ok {
+			t.Errorf("whitelist must not contain %q", key)
+		}
+	}
+	// Secret classification is server-side.
+	for _, key := range []string{"tmdb_api_key", "tg_bot_token", "p115_cookie", "pt_site_cookie_3"} {
+		if sp, _ := lookup(key); !sp.secret {
+			t.Errorf("%s must be secret", key)
+		}
+	}
+	if sp, _ := lookup("server_name"); sp.secret {
+		t.Error("server_name must not be secret")
+	}
+}
+
+func TestValidators(t *testing.T) {
+	cases := []struct {
+		key, value string
+		ok         bool
+	}{
+		{"unlock_daily_max", "2", true},
+		{"unlock_daily_max", "0", true}, // 0 = paused, valid
+		{"unlock_daily_max", "-1", false},
+		{"unlock_daily_max", "x", false},
+		{"cloud_write_enabled", "1", true},
+		{"cloud_write_enabled", "true", true},
+		{"cloud_write_enabled", "maybe", false},
+		{"checkin_time", "06:30", true},
+		{"checkin_time", "25:00", false},
+		{"tmdb_base_url", "https://api.themoviedb.org/3", true},
+		{"tmdb_base_url", "ftp://x", false},
+		{"drive_min_interval_sec", "0.35", true},
+		{"mappings_json", `[{"a":1}]`, true},
+		{"mappings_json", `{"a":1}`, false},
+		{"ua_strategy", "fixed", true},
+		{"ua_strategy", "random", false},
+		{"server_name", "", true}, // empty = back to default
+	}
+	for _, c := range cases {
+		sp, _ := lookup(c.key)
+		err := sp.validate(c.value)
+		if (err == nil) != c.ok {
+			t.Errorf("%s=%q: err=%v want ok=%v", c.key, c.value, err, c.ok)
+		}
+	}
+}
+
+// Unknown keys are rejected before the store is touched.
+func TestPutUnknownKey(t *testing.T) {
+	h := PutHandler(nil)
+	req := httptest.NewRequest("PUT", "/api/settings/server_id",
+		strings.NewReader(`{"value":"x"}`))
+	req.SetPathValue("key", "server_id")
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown key: %d, want 400", rec.Code)
+	}
+}

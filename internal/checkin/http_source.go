@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/logx"
 )
 
 // HTTPSource is a generic cookie-authenticated HTTP check-in source,

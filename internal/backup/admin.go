@@ -1,22 +1,22 @@
 package backup
 
-// Admin HTTP API, mounted behind cookie auth like the other
+// Admin HTTP API, mounted admin-only like the other
 // RegisterAdmin surfaces. Restore is two-step by construction:
 // POST preview (diff + token) then POST restore with that token.
 
 import (
 	"errors"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
 )
 
-// RegisterAdmin mounts /api/backups* on mux behind requireAuth.
-func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+// RegisterAdmin mounts /api/backups* on mux behind requireAdmin.
+func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 	reg("GET /api/backups", func(w http.ResponseWriter, r *http.Request) {
 		entries, err := s.List(r.Context())

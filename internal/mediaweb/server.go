@@ -4,16 +4,10 @@
 package mediaweb
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"embed"
-	"encoding/hex"
 	"fmt"
 	"github.com/jackc/pgx/v5"
-	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -21,21 +15,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/httpx"
-	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pinyin"
+	"github.com/cpx8906115/Tesee/internal/settingsapi"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
-
-// Version is stamped at build time via -ldflags.
-var Version = "0.8.0-dev"
 
 //go:embed static
 var staticFS embed.FS
 
 type Deps struct {
+	Version  string
 	Store    *store.Store
 	Settings *store.Settings
 	Auth     *auth.Service
@@ -73,7 +66,7 @@ func WebHandler(d Deps) http.Handler {
 	}
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		httpx.WriteJSON(w, 200, map[string]any{"ok": true, "name": "Tesea", "version": Version})
+		httpx.WriteJSON(w, 200, map[string]any{"ok": true, "name": "Tesea", "version": d.Version})
 	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
@@ -86,16 +79,13 @@ func WebHandler(d Deps) http.Handler {
 		httpx.WriteJSON(w, 200, map[string]any{"ok": true, "schema": v})
 	})
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
-		httpx.WriteJSON(w, 200, map[string]string{"name": "Tesea", "version": Version})
+		httpx.WriteJSON(w, 200, map[string]string{"name": "Tesea", "version": d.Version})
 	})
 	mux.HandleFunc("GET /api/auth/status", d.Auth.HandleStatus)
 	mux.HandleFunc("POST /api/auth/setup", d.Auth.HandleSetup)
 	mux.HandleFunc("POST /api/auth/login", d.Auth.HandleLogin)
 	mux.HandleFunc("POST /api/auth/logout", d.Auth.HandleLogout)
 	reg("GET /api/auth/me", d.Auth.HandleMe)
-	// SSO one-time tokens: mint for Tesea, consume Tesea's.
-	reg("POST /api/auth/sso-token", d.Auth.HandleSSOToken)
-	mux.HandleFunc("GET /sso", d.Auth.HandleSSOConsume)
 	reg("POST /api/auth/credentials", d.Auth.HandleChangeCredentials)
 
 	// Media core admin API: libraries/roots/scan/items/poster/backdrop.
@@ -106,14 +96,11 @@ func WebHandler(d Deps) http.Handler {
 	reg("POST /api/media/items/{id}/favorite", d.favorite)
 	reg("GET /api/media/items/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if it, err := d.Media.GetItem(r.Context(), id, uid(r)); err == nil && it.Playable() {
-			d.Media.RecordPlayStart(r.Context(), uid(r), id, r.UserAgent())
-		}
-		d.Media.StreamItem(w, r, id)
+		d.Media.StreamItem(w, r, id, uid(r))
 	})
 	reg("HEAD /api/media/items/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		d.Media.StreamItem(w, r, id)
+		d.Media.StreamItem(w, r, id, 0)
 	})
 	reg("POST /api/media/items/{id}/progress", d.progress)
 	// Collections: reads for every account; auto-generate is the
@@ -122,9 +109,11 @@ func WebHandler(d Deps) http.Handler {
 	reg("GET /api/collections", d.listCollections)
 	regAdmin("POST /api/collections/auto-generate", d.autoGenerateCollections)
 	reg("GET /api/collections/{id}", d.getCollection)
-	// Settings + user management: admin-only.
-	regAdmin("GET /api/settings", d.listSettings)
-	regAdmin("PUT /api/settings/{key}", d.putSetting)
+	// Settings + user management: admin-only. Settings is the
+	// shared whitelist surface (internal/settingsapi), identical
+	// to :8220.
+	regAdmin("GET /api/settings", settingsapi.ListHandler(d.Settings))
+	regAdmin("PUT /api/settings/{key}", settingsapi.PutHandler(d.Settings))
 	regAdmin("GET /api/users", d.listUsers)
 	regAdmin("POST /api/users", d.createUser)
 	regAdmin("PUT /api/users/{id}", d.updateUser)
@@ -133,52 +122,23 @@ func WebHandler(d Deps) http.Handler {
 	regAdmin("POST /api/api-keys", d.createAPIKey)
 	regAdmin("DELETE /api/api-keys/{id}", d.deleteAPIKey)
 
-	// Static SPA (2026-12-15 A组): content-hash fingerprint
-	// (not the version string — a JS-only fix between versions
-	// must bust caches too), precompressed gzip variants built
-	// once at startup (the gzipper no longer recompresses
-	// ~112KB JS/CSS per load on the 0.4-core container), and
-	// ETag/304 revalidation for unversioned requests.
-	assetV, precompressed, rawAssets := staticAssets()
-	sub, _ := fs.Sub(staticFS, "static")
-	fileServer := http.FileServer(http.FS(sub))
-	mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name := strings.TrimPrefix(r.URL.Path, "/static/")
-		if r.URL.Query().Get("v") == assetV {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			w.Header().Set("Cache-Control", "no-cache")
-		}
-		if raw, ok := rawAssets[name]; ok {
-			etag := `"` + assetV + "-" + name + `"`
-			w.Header().Set("ETag", etag)
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			if strings.HasSuffix(name, ".js") {
-				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			} else {
-				w.Header().Set("Content-Type", "text/css; charset=utf-8")
-			}
-			if gz, ok := precompressed[name]; ok &&
-				strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-				w.Header().Set("Content-Encoding", "gzip")
-				w.Header().Add("Vary", "Accept-Encoding")
-				_, _ = w.Write(gz)
-				return
-			}
-			_, _ = w.Write(raw)
-			return
-		}
-		http.StripPrefix("/static/", fileServer).ServeHTTP(w, r)
-	}))
+	// Static SPA: shared static layer (core/httpx, same as the
+	// admin UI) — content-hash fingerprint (not the version
+	// string — a JS-only fix between versions must bust caches
+	// too), precompressed gzip variants built once at startup,
+	// immutable caching for fingerprinted requests and ETag/304
+	// revalidation for unversioned ones.
+	staticAssets := httpx.NewStaticAssets(staticFS,
+		[]string{"static/app.js", "static/app.css"},
+		[]string{"app.js", "app.css"})
+	assetV := staticAssets.Version
+	mux.Handle("GET /static/", staticAssets.Handler())
 	indexHTML, _ := staticFS.ReadFile("static/index.html")
 	indexHTML = []byte(strings.NewReplacer(
 		`"/static/app.css"`, `"/static/app.css?v=`+assetV+`"`,
 		`"/static/app.js"`, `"/static/app.js?v=`+assetV+`"`,
 	).Replace(string(indexHTML)))
-	indexETag := `"` + assetV + `-index"`
+	indexETag := staticAssets.ETag("index")
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
@@ -188,50 +148,23 @@ func WebHandler(d Deps) http.Handler {
 			http.Error(w, "ui not built", 500)
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("ETag", indexETag)
-		if r.Header.Get("If-None-Match") == indexETag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		_, _ = w.Write(indexHTML)
+		httpx.ServeETagged(w, r, indexETag,
+			"text/html; charset=utf-8", "no-cache", indexHTML)
 	})
-	return httpx.Recover(d.Log, httpx.SecurityHeaders(accessLog(d.Log, httpx.Gzip(mux))))
+	return httpx.Chain(d.Log, mux)
 }
 
 // MediaHandler builds the Emby-compatible mux (port 8340 default).
 func MediaHandler(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		httpx.WriteJSON(w, 200, map[string]any{"ok": true, "name": "Tesea", "version": Version})
+		httpx.WriteJSON(w, 200, map[string]any{"ok": true, "name": "Tesea", "version": d.Version})
 	})
 	mux.Handle("/", d.Media.EmbyHandler())
 	// Media port gets the same content-type-aware gzip as
 	// Tesea (2026-12-15 A组): Emby Items JSON compresses,
 	// poster/stream bytes (image/*, Range) pass through.
-	return httpx.Recover(d.Log, httpx.SecurityHeaders(accessLog(d.Log, httpx.Gzip(mux))))
-}
-
-// staticAssets fingerprints + precompresses the SPA JS/CSS.
-func staticAssets() (string, map[string][]byte, map[string][]byte) {
-	raw := map[string][]byte{}
-	gz := map[string][]byte{}
-	h := sha256.New()
-	for _, name := range []string{"app.js", "app.css"} {
-		b, err := staticFS.ReadFile("static/" + name)
-		if err != nil {
-			continue
-		}
-		raw[name] = b
-		h.Write(b)
-		var buf bytes.Buffer
-		w, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-		_, _ = w.Write(b)
-		_ = w.Close()
-		gz[name] = buf.Bytes()
-	}
-	return hex.EncodeToString(h.Sum(nil))[:10], gz, raw
+	return httpx.Chain(d.Log, mux)
 }
 
 type libraryCard struct {
@@ -319,7 +252,6 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, map[string]any{
 		"libraries": cards, "hero": heroOut, "resume": resume,
 		"recent": recent, "favorites": favorites,
-		"scan_enabled": d.Media.ScanEnabled(ctx),
 	})
 }
 
@@ -604,52 +536,4 @@ func (d Deps) getCollection(w http.ResponseWriter, r *http.Request) {
 		"source": c.Source, "tmdb_collection_id": c.TmdbCollectionID,
 		"item_count": c.ItemCount, "items": items,
 	})
-}
-
-// --- middleware / http server ---
-
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
-}
-func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *statusWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
-	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
-		return rf.ReadFrom(src)
-	}
-	return io.Copy(w.ResponseWriter, src)
-}
-
-func accessLog(log *slog.Logger, next http.Handler) http.Handler {
-	if log == nil {
-		return next
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, status: 200}
-		next.ServeHTTP(sw, r)
-		if sw.status >= 400 || time.Since(start) > time.Second {
-			log.Info("http", "method", r.Method, "path", r.URL.Path,
-				"status", sw.status, "ms", time.Since(start).Milliseconds())
-		}
-	})
-}
-
-func NewHTTPServer(addr string, h http.Handler) *http.Server {
-	return &http.Server{
-		Addr:              addr,
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
 }

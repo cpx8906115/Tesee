@@ -1,5 +1,3 @@
-//go:build !drives_readonly
-
 package drives
 
 import (

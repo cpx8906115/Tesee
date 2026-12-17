@@ -123,15 +123,10 @@ let settingsPromise=null;
 const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings').catch(()=>[]));
 const invalidateSettings=()=>{settingsPromise=null};
 
-/* 媒体库 = Tesea (2026-12-15「直接把媒体库换成
-   teseo」): every media-library entry — sidebar, dashboard,
-   search, /media bookmarks — jumps to Tesea same-page with a
-   one-time SSO token (60s, single-use; in-app webviews swallow
-   window.open('_blank')). media_url setting overrides the
-   same-host :8320 default; any failure falls back to the plain
-   link. Tesea keeps no poster wall of its own: collections /
-   recommendations / resume live in Tesea, so a local wall
-   could only show empty placeholders. */
+/* 媒体库入口：同主机 8320 同页直跳。会话 cookie 按主机作用域
+   （不分端口），8220 登录态在 8320 直接有效，无需令牌交换；
+   同页跳转是因为飞牛 App 内置浏览器会吞 window.open('_blank')。
+   media_url 设置可覆盖同主机 :8320 默认地址。 */
 const mediaBase=()=>`${location.protocol}//${location.hostname}:8320`;
 async function gotoMedia(target){
  let base=(target||'').replace(/\/+$/,'');
@@ -141,12 +136,7 @@ async function gotoMedia(target){
     new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),1500))]);
    const tu=(entries||[]).find(e=>e.key==='media_url');
    if(tu&&tu.value)base=String(tu.value).replace(/\/+$/,'')}catch(_){}}
- let url=base+'/';
- try{const r=await Promise.race([
-   api('/api/auth/sso-token',{method:'POST'}),
-   new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),3000))]);
-  if(r&&r.token)url=`${base}/sso?token=${encodeURIComponent(r.token)}`}catch(_){}
- location.assign(url);
+ location.assign(base+'/');
 }
 
 /* Nav link builder shared by the desktop topnav, the mobile
@@ -158,7 +148,7 @@ function navLink(p,label,href,icon){
  if(href==='media:'){
   a.href=mediaBase()+'/';
   a.dataset.mediaLink=''; /* media_url setting may override href */
-  a.title='打开媒体库（Tesea，免登录）';
+  a.title='打开媒体库';
   a.onclick=e=>{
    if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
    e.preventDefault();

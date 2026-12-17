@@ -8,24 +8,21 @@ package web
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"embed"
-	"encoding/hex"
 	"html/template"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/ai"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/backup"
-	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -98,81 +95,36 @@ var jsAssets = []string{
 	"app-records.js", "app-settings.js", "app-tools.js", "app-router.js",
 }
 
-// assetVersion fingerprints the JS/CSS/sw.js assets so a redeploy
-// busts browser + service-worker caches (stale nav bug, 2026-12-14).
-func assetVersion() string {
-	h := sha256.New()
+// fingerprintAssets are hashed (in this order — the order is
+// part of the fingerprint) into the asset version so a redeploy
+// busts browser + service-worker caches (stale nav bug,
+// 2026-12-14). Icons + manifest included (2026-12-15 A组): they
+// are referenced with ?v=<fingerprint> everywhere (shell,
+// manifest, SW precache, JS brand/auth imgs), so an icon change
+// must bust the immutable cache too. The fingerprint /
+// precompression / ETag mechanics are shared with the media web
+// UI in core/httpx (StaticAssets).
+func fingerprintAssets() []string {
+	out := make([]string, 0, len(jsAssets)+8)
 	for _, name := range jsAssets {
-		raw, _ := assets.ReadFile("static/" + name)
-		h.Write(raw)
+		out = append(out, "static/"+name)
 	}
-	// Icons + manifest included (2026-12-15 A组): they are
-	// referenced with ?v=<fingerprint> everywhere (shell,
-	// manifest, SW precache, JS brand/auth imgs), so an icon
-	// change must bust the immutable cache too.
-	for _, name := range []string{"static/app.css", "static/sw.js",
+	return append(out, "static/app.css", "static/sw.js",
 		"static/manifest.webmanifest", "static/icons/favicon-32.png",
 		"static/icons/apple-touch-icon.png", "static/icons/icon-192.png",
-		"static/icons/icon-512.png", "static/icons/icon-maskable-512.png"} {
-		raw, _ := assets.ReadFile(name)
-		h.Write(raw)
-	}
-	return hex.EncodeToString(h.Sum(nil))[:10]
+		"static/icons/icon-512.png", "static/icons/icon-maskable-512.png")
 }
-
-// precompressed holds gzip variants of the big text assets,
-// built once at startup: previously gzipMiddleware compressed
-// the JS/CSS on every request (BestSpeed, still CPU on a
-// 0.8-core container for every page load).
-var precompressed = func() map[string][]byte {
-	out := map[string][]byte{}
-	for _, name := range append(append([]string{}, jsAssets...), "app.css") {
-		raw, err := assets.ReadFile("static/" + name)
-		if err != nil {
-			continue
-		}
-		var buf bytes.Buffer
-		gz, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-		_, _ = gz.Write(raw)
-		_ = gz.Close()
-		out[name] = buf.Bytes()
-	}
-	return out
-}()
 
 // Register mounts static assets, page shells and web APIs on mux.
 func Register(mux *http.ServeMux, d Deps) {
-	assetV := assetVersion()
+	// Shared static layer (core/httpx): fingerprint +
+	// precompressed gzip variants of the big text assets (built
+	// once here instead of recompressing per request) + ETag/304.
+	staticAssets := httpx.NewStaticAssets(assets, fingerprintAssets(),
+		append(append([]string{}, jsAssets...), "app.css"))
+	assetV := staticAssets.Version
 	tmpl := template.Must(template.ParseFS(assets, "templates/shell.html"))
-	static, _ := fs.Sub(assets, "static")
-	mux.Handle("GET /static/", http.StripPrefix("/static/",
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("v") == assetV {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			} else {
-				w.Header().Set("Cache-Control", "no-cache")
-			}
-			name := strings.TrimPrefix(r.URL.Path, "/")
-			etag := `"` + assetV + "-" + name + `"`
-			w.Header().Set("ETag", etag)
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-			if gz, ok := precompressed[name]; ok &&
-				strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-				if strings.HasSuffix(name, ".js") {
-					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-				} else {
-					w.Header().Set("Content-Type", "text/css; charset=utf-8")
-				}
-				w.Header().Set("Content-Encoding", "gzip")
-				w.Header().Add("Vary", "Accept-Encoding")
-				_, _ = w.Write(gz)
-				return
-			}
-			http.FileServerFS(static).ServeHTTP(w, r)
-		})))
+	mux.Handle("GET /static/", staticAssets.Handler())
 	for path, title := range pages {
 		p := path
 		pattern := "GET " + p
@@ -227,10 +179,11 @@ func Register(mux *http.ServeMux, d Deps) {
 	}
 	d.registerAPI(mux)
 
-	// AI assistant + backup APIs (batch 6), behind the same auth.
+	// AI assistant + backup APIs (batch 6): admin-only, like
+	// the rest of the :8220 management surface.
 	if d.Store != nil && d.Settings != nil && d.Auth != nil {
 		// Archive orphan reconciliation (repair/cleanup/dismiss).
-		archiveexec.RegisterOrphanAdmin(mux, d.Auth.RequireAuth,
+		archiveexec.RegisterOrphanAdmin(mux, d.Auth.RequireAdmin,
 			d.Store, d.Settings)
 		aiSvc := d.AI
 		if aiSvc == nil {
@@ -251,7 +204,7 @@ func Register(mux *http.ServeMux, d Deps) {
 			}
 			aiSvc = ai.New(d.Store, d.Settings, opts)
 		}
-		aiSvc.RegisterAdmin(mux, d.Auth.RequireAuth)
+		aiSvc.RegisterAdmin(mux, d.Auth.RequireAdmin)
 
 		backupSvc := d.Backup
 		if backupSvc == nil {
@@ -267,7 +220,7 @@ func Register(mux *http.ServeMux, d Deps) {
 				Dir: dir, Version: d.Version,
 			})
 		}
-		backupSvc.RegisterAdmin(mux, d.Auth.RequireAuth)
+		backupSvc.RegisterAdmin(mux, d.Auth.RequireAdmin)
 
 		// Subtitle completion + 115 rapid upload execution backend
 		// (write-gated inside; see internal/tools).
@@ -275,6 +228,6 @@ func Register(mux *http.ServeMux, d Deps) {
 		if toolsSvc == nil {
 			toolsSvc = tools.New(d.Store, d.Settings, tools.Options{})
 		}
-		toolsSvc.RegisterAdmin(mux, d.Auth.RequireAuth)
+		toolsSvc.RegisterAdmin(mux, d.Auth.RequireAdmin)
 	}
 }

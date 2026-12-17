@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/server"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
 	"github.com/cpx8906115/Tesee/internal/web"
 )
 
@@ -40,7 +40,7 @@ func newWebServer(t *testing.T) (*httptest.Server, *http.Client, *mediaserver.Se
 	authSvc := auth.New(st, false)
 	mux.HandleFunc("POST /api/auth/setup", authSvc.HandleSetup)
 	mux.Handle("GET /api/auth/me", authSvc.RequireAuth(http.HandlerFunc(authSvc.HandleMe)))
-	media.RegisterAdmin(mux, authSvc.RequireAuth)
+	media.RegisterAdmin(mux, authSvc.RequireAuth, authSvc.RequireAdmin)
 	web.Register(mux, web.Deps{Store: st, Settings: settings, Auth: authSvc,
 		Media: media, Version: server.Version, Started: time.Now()})
 	srv := httptest.NewServer(mux)
@@ -99,9 +99,9 @@ func TestPagesAndStatic(t *testing.T) {
 			t.Errorf("%s: %d, %d bytes", p, resp.StatusCode, len(body))
 		}
 	}
-	// Sidebar 媒体库 is the Tesea entry (same host, :8320,
-	// same-page SSO token jump — in-app webviews swallow
-	// window.open('_blank')); no separate Tesea entry, and
+	// Sidebar 媒体库 jumps same-page to the media web UI (same
+	// host, :8320 — in-app webviews swallow window.open('_blank'),
+	// and the host-scoped session cookie carries the login);
 	// library management stays reachable via 媒体库管理 (/libraries).
 	resp2, err := client.Get(srv.URL + "/static/app-core.js")
 	if err != nil {
@@ -110,8 +110,7 @@ func TestPagesAndStatic(t *testing.T) {
 	core, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
 	for _, want := range []string{"'media','媒体库','media:'",
-		"'libraries','媒体库管理','/libraries'", ":8320", "location.assign(url)",
-		"/api/auth/sso-token", "/sso?token="} {
+		"'libraries','媒体库管理','/libraries'", ":8320", "location.assign(base+'/')"} {
 		if !strings.Contains(string(core), want) {
 			t.Errorf("app-core.js missing %q", want)
 		}
@@ -386,7 +385,7 @@ func TestUIParityAssets(t *testing.T) {
 		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传任务", "115 账号",
 		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存", "转存重试队列",
 		"添加下载", "任务列表", "服务状态", "播放活动",
-		"gotoMedia", "正在打开媒体库（Tesea）",
+		"gotoMedia", "正在打开媒体库…",
 		"补全记录", "一、规则解析结果", "二、TMDB 匹配结果",
 		// settings centre form parity
 		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘", "123 云盘",

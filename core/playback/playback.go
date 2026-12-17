@@ -1,26 +1,32 @@
 // Package playback resolves existing STRM sources to signed
-// cloud-drive direct URLs for 302 playback (batch 6 wiring).
+// cloud-drive direct URLs for 302 playback.
 //
 // Stock STRM contents are Tesee-internal mount paths
 // (/CloudNAS/115open/..., /CloudNAS/光鸭云盘/..., plus the /media
 // aliases). They are mapped to (drive, cloud path) by mapping rules
 // (built-in defaults, optionally overridden/extended by the
 // mappings_json setting, same shape as Tesee), then resolved through
-// the batch-3 internal/drives clients: 115 Resolve+DirectURL (URL
+// the core/drives clients: 115 Resolve+DirectURL (URL
 // bound to the fetching UA) and 光鸭 Resolve+DirectURL (UA-free).
 // Login state is read from settings secrets on every resolve
 // (p115_cookie, guangya_access_token / guangya_refresh_token, with a
 // guangya_session JSON fallback) and used read-only: this package
-// never writes to a cloud drive and never persists rotated tokens
-// (during parallel running Tesee owns the same sessions; a Tesea-side
-// refresh rotation is kept in memory only — see Resolver docs).
+// never writes to a cloud drive and never persists rotated
+// tokens (a refresh rotation is kept in memory only; the
+// settings store remains the credential source of truth).
 //
 // Direct URLs are cached in memory with single-flight merging:
 // cache key = drive + cloud path + UA hash (光鸭 keys are UA-free,
 // its signed URLs do not bind UA). TTL is min(link TTL, the
-// url_cache_expire setting, default 86400s); a link with unknown TTL
-// caches for 20 minutes, mirroring Tesee. Media bytes are never
-// proxied here — the caller 302-redirects to Decision.URL.
+// url_cache_expire setting, default 259200s = 3 days); a link with
+// unknown TTL caches for 20 minutes, mirroring Tesee. A hit inside
+// the stale-while-revalidate window (the last slice of the TTL,
+// see refreshLead) serves the still-valid cached URL immediately
+// and refreshes it in the background, single-flight; a failed
+// refresh keeps the old URL until its hard expiry and backs off
+// before the next early attempt instead of negative-caching over
+// a working link. Media bytes are never proxied here — the caller
+// 302-redirects to Decision.URL.
 package playback
 
 import (
@@ -30,6 +36,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -63,7 +70,7 @@ const (
 	KeyMappingsJSON       = "mappings_json"
 	KeyUAStrategy         = "ua_strategy" // client (default) | fixed
 	KeyUAFixed            = "ua_fixed"
-	KeyURLCacheExpire     = "url_cache_expire" // seconds, default 86400
+	KeyURLCacheExpire     = "url_cache_expire" // seconds, default 259200 (3d)
 	KeyPrefetchNext       = "prefetch_next_episode"
 	KeyDriveMinInterval   = "drive_min_interval_sec" // seconds, floor 0.3
 )
@@ -82,8 +89,66 @@ const (
 	// 70s+; the fetch itself continues in the background past the
 	// wait timeout and still populates the cache.
 	defaultFetchTimeout = 90 * time.Second
-	defaultExpire       = 86400 * time.Second
+	// defaultExpire caps the cached TTL when url_cache_expire is
+	// unset: 3 days (was 1). 115 links live ~17 days, so the cap
+	// — not the link — was forcing a cold re-resolve on the play
+	// path every day; SWR early refresh (below) now renews the
+	// entry before the cap bites, and a link the drive reports a
+	// shorter TTL for (光鸭 ~15min) still expires on its own TTL.
+	// An explicit url_cache_expire setting still wins either way.
+	defaultExpire = 3 * 24 * time.Hour
+	// swrRefreshMaxLead caps how early SWR refresh may start, so
+	// a user-raised expire cap (e.g. 30d) does not refresh days
+	// ahead of expiry; swrRefreshMinLead floors it so a short
+	// TTL still leaves room for a slow cold walk to finish
+	// before hard expiry (bounded by half the TTL, see
+	// refreshLead).
+	swrRefreshMaxLead = 12 * time.Hour
+	swrRefreshMinLead = time.Minute
+	// swrBackoffMax caps the exponential retry backoff after a
+	// failed early refresh (base = negativeTTL tier).
+	swrBackoffMax = 30 * time.Minute
 )
+
+// refreshLead is the stale-while-revalidate window at the tail
+// of a cached TTL: the last tenth, floored at swrRefreshMinLead
+// (but never more than half the TTL) and capped at
+// swrRefreshMaxLead. 3d TTL → refresh from 7.2h before expiry;
+// unknown-TTL 20m → 2m; a 10m 光鸭 link → 1m.
+func refreshLead(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return 0
+	}
+	lead := ttl / 10
+	if lead < swrRefreshMinLead {
+		lead = swrRefreshMinLead
+	}
+	if lead > ttl/2 {
+		lead = ttl / 2
+	}
+	if lead > swrRefreshMaxLead {
+		lead = swrRefreshMaxLead
+	}
+	return lead
+}
+
+// refreshBackoff is the wait before the next SWR attempt after
+// fails consecutive early-refresh failures: the negativeTTL tier
+// for the error kind, doubled per failure, capped at
+// swrBackoffMax. Throttle/auth therefore quiet down for minutes
+// (风控口径) while a transient network blip retries in seconds —
+// the old link keeps serving throughout, so backing off costs
+// nothing but freshness.
+func refreshBackoff(err error, fails int) time.Duration {
+	backoff := negativeTTL(err)
+	for i := 1; i < fails && backoff < swrBackoffMax; i++ {
+		backoff *= 2
+	}
+	if backoff > swrBackoffMax {
+		backoff = swrBackoffMax
+	}
+	return backoff
+}
 
 // Settings is the subset of store.Settings used here.
 // *store.Settings satisfies it.
@@ -197,8 +262,12 @@ type Decision struct {
 	Drive       string // 115 | guangya | http | ""
 	CloudPath   string
 	CacheHit    bool
-	PrefetchHit bool  // served from a prefetch (or joined its fetch)
-	Err         error // resolution failure when Action == failed
+	PrefetchHit bool // served from a prefetch (or joined its fetch)
+	// Stale marks a hit inside the SWR window: the URL is still
+	// valid but a background early refresh was due (started, in
+	// flight, or backing off after a failure).
+	Stale bool
+	Err   error // resolution failure when Action == failed
 }
 
 // DriveResolver fetches a signed direct URL for one cloud path.
@@ -238,7 +307,7 @@ type Options struct {
 	// beyond ctx.
 	FetchTimeout time.Duration
 	// DefaultExpire caps cache TTL when url_cache_expire is unset.
-	// 0 = 86400s.
+	// 0 = 259200s (3 days).
 	DefaultExpire time.Duration
 }
 
@@ -246,6 +315,38 @@ type cacheEntry struct {
 	url        string
 	expiresAt  time.Time
 	prefetched bool
+	// refreshAt opens the SWR window: a hit at/after it serves
+	// url immediately and triggers one background early refresh.
+	// retryAt/refreshFails carry the failure backoff: a failed
+	// refresh keeps this entry (never negative-caches over a
+	// still-valid link) and suppresses further early attempts
+	// until retryAt. Zero on negative entries.
+	refreshAt    time.Time
+	retryAt      time.Time
+	refreshFails int
+	// err marks a negative entry: a failed resolution cached
+	// briefly (tiered by error kind, see negativeTTL) so a
+	// player retrying the stream in a loop does not re-walk
+	// the cloud directory on every attempt.
+	err error
+}
+
+// negativeTTL tiers failure caching by kind: definitive
+// absence/invalidity longest, credential problems until a
+// re-login (which rebuilds the client and drops negatives),
+// throttle a full minute of quiet, transient network/unknown
+// just long enough to absorb a retry burst.
+func negativeTTL(err error) time.Duration {
+	switch drives.KindOf(err) {
+	case drives.KindNotFound, drives.KindInvalid:
+		return 5 * time.Minute
+	case drives.KindAuth, drives.KindNotConfigured, drives.KindManual:
+		return time.Minute
+	case drives.KindThrottle:
+		return time.Minute
+	default: // network / unknown / timeout
+		return 15 * time.Second
+	}
 }
 
 type inflightCall struct {
@@ -253,6 +354,7 @@ type inflightCall struct {
 	url      string
 	err      error
 	prefetch bool // fetch was started by a prefetch
+	refresh  bool // SWR early refresh of a still-valid entry
 }
 
 type clientEntry struct {
@@ -334,14 +436,45 @@ func (r *Resolver) setting(ctx context.Context, key, def string) string {
 	return v
 }
 
+// batchSettings is the optional GetMany fast path
+// (*store.Settings implements it): one query for all keys a
+// resolve needs instead of one Get per key on every play
+// (mappings + UA strategy, then secrets + expire cap in
+// fetch). Missing keys are absent from the map.
+type batchSettings interface {
+	GetMany(ctx context.Context, keys []string) (map[string]string, error)
+}
+
+func (r *Resolver) settingsMany(ctx context.Context, keys ...string) map[string]string {
+	out := map[string]string{}
+	if r.settings == nil {
+		return out
+	}
+	if bs, ok := r.settings.(batchSettings); ok {
+		if vals, err := bs.GetMany(ctx, keys); err == nil {
+			return vals
+		}
+	}
+	for _, k := range keys {
+		if v, err := r.settings.Get(ctx, k, ""); err == nil && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // EffectiveUA applies the ua_strategy setting: "client" (default)
 // fetches with the playback client's real UA so the 115 URL binding
 // matches the eventual stream request; "fixed" uses ua_fixed (or
 // the browser UA) — only for clients with unstable UAs, since a
 // mismatch can 403 on 115.
 func (r *Resolver) EffectiveUA(ctx context.Context, clientUA string) string {
-	if strings.EqualFold(strings.TrimSpace(r.setting(ctx, KeyUAStrategy, "client")), "fixed") {
-		if fixed := strings.TrimSpace(r.setting(ctx, KeyUAFixed, "")); fixed != "" {
+	return effectiveUA(r.settingsMany(ctx, KeyUAStrategy, KeyUAFixed), clientUA)
+}
+
+func effectiveUA(vals map[string]string, clientUA string) string {
+	if strings.EqualFold(strings.TrimSpace(vals[KeyUAStrategy]), "fixed") {
+		if fixed := strings.TrimSpace(vals[KeyUAFixed]); fixed != "" {
 			return fixed
 		}
 		return BrowserUA
@@ -368,7 +501,10 @@ var defaultMappings = DefaultMappings()
 // time was pure waste. A settings edit changes the raw value
 // and re-parses exactly once.
 func (r *Resolver) mapSource(ctx context.Context, source string) (MappedPath, bool) {
-	raw := r.setting(ctx, KeyMappingsJSON, "")
+	return r.mapSourceRaw(r.setting(ctx, KeyMappingsJSON, ""), source)
+}
+
+func (r *Resolver) mapSourceRaw(raw, source string) (MappedPath, bool) {
 	r.mapMu.Lock()
 	if !r.mapValid || r.mapRaw != raw {
 		r.mapRaw, r.mapRules, r.mapValid = raw, ParseMappings(raw), true
@@ -426,25 +562,51 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 	if IsHTTPURL(source) {
 		return Decision{Action: ActionRedirect, URL: source, Drive: DriveHTTP, CloudPath: source}
 	}
-	mapped, ok := r.mapSource(ctx, source)
+	vals := r.settingsMany(ctx, KeyMappingsJSON, KeyUAStrategy, KeyUAFixed)
+	mapped, ok := r.mapSourceRaw(vals[KeyMappingsJSON], source)
 	if !ok {
 		return Decision{Action: ActionProxy}
 	}
-	ua := r.EffectiveUA(ctx, clientUA)
+	ua := effectiveUA(vals, clientUA)
 	key := cacheKey(mapped.Drive, mapped.CloudPath, ua)
 
 	r.mu.Lock()
 	if e, hit := r.cache[key]; hit {
-		if r.now().Before(e.expiresAt) {
+		now := r.now()
+		if now.Before(e.expiresAt) {
+			if e.err != nil {
+				r.mu.Unlock()
+				return Decision{Action: ActionFailed, Drive: mapped.Drive,
+					CloudPath: mapped.CloudPath, CacheHit: true, Err: e.err}
+			}
 			prefetchHit := e.prefetched && !prefetch
 			if prefetchHit {
 				e.prefetched = false // consumed once
 				r.cache[key] = e
 			}
+			// SWR early refresh: inside the refresh window the
+			// still-valid URL is served at once and one
+			// background fetch renews it (single-flight via
+			// inflight; a failed refresh backs off in fetch's
+			// publish step). The play never waits for renewal.
+			stale := !e.refreshAt.IsZero() && !now.Before(e.refreshAt)
+			if stale && !now.Before(e.retryAt) {
+				if _, flying := r.inflight[key]; !flying {
+					call := &inflightCall{done: make(chan struct{}),
+						prefetch: prefetch, refresh: true}
+					r.inflight[key] = call
+					go r.fetch(key, mapped, ua, prefetch, call)
+				}
+			}
 			r.mu.Unlock()
 			return Decision{Action: ActionRedirect, URL: e.url, Drive: mapped.Drive,
-				CloudPath: mapped.CloudPath, CacheHit: true, PrefetchHit: prefetchHit}
+				CloudPath: mapped.CloudPath, CacheHit: true,
+				PrefetchHit: prefetchHit, Stale: stale}
 		}
+		// Hard expiry: drop the entry and fall through to the
+		// cold path — joining an SWR refresh still in flight if
+		// there is one, so its result (or failure) is shared
+		// instead of starting a second walk.
 		delete(r.cache, key)
 	}
 	call, flying := r.inflight[key]
@@ -483,12 +645,20 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 		PrefetchHit: flying && call.prefetch && !prefetch}
 }
 
-// fetch runs one cold resolution detached from any single caller,
-// then publishes to the cache and wakes waiters.
+// fetch runs one resolution detached from any single caller,
+// then publishes to the cache and wakes waiters. It serves both
+// cold misses and SWR early refreshes (call.refresh): a refresh
+// that fails — or returns an uncacheable link — while the old
+// entry is still valid keeps the old URL and records the retry
+// backoff on it, so a transient drive failure can never evict a
+// working link or turn into a refresh storm.
 func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool, call *inflightCall) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*defaultFetchTimeout)
 	defer cancel()
-	drv, err := r.drive(ctx, mapped.Drive)
+	vals := r.settingsMany(ctx, KeyDriveMinInterval, KeyP115Cookie,
+		KeyGuangyaAccessToken, KeyGuangyaRefreshTok, KeyGuangyaSession,
+		KeyURLCacheExpire)
+	drv, err := r.driveWith(ctx, mapped.Drive, vals)
 	var direct drives.DirectURL
 	if err == nil {
 		direct, err = drv.ResolveURL(ctx, mapped.CloudPath, ua, prefetch)
@@ -498,6 +668,15 @@ func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool
 	}
 
 	r.mu.Lock()
+	now := r.now()
+	// oldLive: a still-valid positive entry survives this fetch
+	// (the SWR case). It is only consulted when this fetch was
+	// an early refresh — a cold fetch has no live entry by
+	// construction, and an entry invalidated/cleared mid-refresh
+	// must not resurrect.
+	old, hasOld := r.cache[key]
+	oldLive := call.refresh && hasOld && old.err == nil &&
+		now.Before(old.expiresAt)
 	if err == nil {
 		ttl := direct.TTL
 		if ttl == 0 {
@@ -507,18 +686,54 @@ func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool
 		// the safety margin. Caching it for unknownTTLDefault
 		// served an expired URL for minutes; serve it once,
 		// uncached, and re-resolve next play.
-		if expire := r.expireCap(ctx); ttl > expire {
+		if expire := r.expireCapVal(vals[KeyURLCacheExpire]); ttl > expire {
 			ttl = expire
 		}
 		if ttl > 0 {
 			r.cache[key] = cacheEntry{
-				url: direct.URL, expiresAt: r.now().Add(ttl), prefetched: prefetch,
+				url: direct.URL, expiresAt: now.Add(ttl),
+				refreshAt:  now.Add(ttl - refreshLead(ttl)),
+				prefetched: prefetch,
 			}
 			r.sweepCacheLocked()
+		} else if oldLive {
+			// Uncacheable renewal: the old link outlives the
+			// new one, so keep it and back off like a failure
+			// instead of re-refreshing on every hit. Joiners
+			// past hard expiry still get the fresh URL.
+			old.refreshFails++
+			old.retryAt = now.Add(refreshBackoff(
+				&drives.Error{Kind: drives.KindUnknown}, old.refreshFails))
+			r.cache[key] = old
 		}
 		call.url = direct.URL
 	} else {
 		call.err = err
+		switch {
+		case oldLive:
+			// Failed early refresh: keep serving the old link
+			// until hard expiry; only the backoff state moves.
+			old.refreshFails++
+			old.retryAt = now.Add(refreshBackoff(err, old.refreshFails))
+			r.cache[key] = old
+			r.log.Debug("playback swr refresh failed, keeping cached link",
+				"drive", mapped.Drive, "path", mapped.CloudPath,
+				"fails", old.refreshFails, "err", err)
+		case !prefetch:
+			// Negative-cache real play failures (tiered); a
+			// prefetch failure must not block the imminent play
+			// from retrying for real. This also covers a
+			// refresh that outlived the old entry: from hard
+			// expiry on it is a cold failure like any other.
+			r.cache[key] = cacheEntry{
+				expiresAt: now.Add(negativeTTL(err)), err: err,
+			}
+			r.sweepCacheLocked()
+		case hasOld && !now.Before(old.expiresAt):
+			// Prefetch/refresh failure past hard expiry: drop
+			// the dead entry so the next play cold-fetches.
+			delete(r.cache, key)
+		}
 	}
 	if r.inflight[key] == call {
 		delete(r.inflight, key)
@@ -527,8 +742,8 @@ func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool
 	r.mu.Unlock()
 }
 
-func (r *Resolver) expireCap(ctx context.Context) time.Duration {
-	raw := strings.TrimSpace(r.setting(ctx, KeyURLCacheExpire, ""))
+func (r *Resolver) expireCapVal(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
 	if raw != "" {
 		var secs float64
 		if _, err := fmt.Sscanf(raw, "%g", &secs); err == nil && secs > 0 {
@@ -580,6 +795,49 @@ func (r *Resolver) sweepCacheLocked() {
 	}
 }
 
+// CacheEntryInfo is one live direct-URL cache entry for the
+// admin cache page. The signed URL itself is never exposed.
+type CacheEntryInfo struct {
+	Key        string
+	ExpiresAt  time.Time
+	Prefetched bool
+	Negative   bool // cached failure, not a usable URL
+	Stale      bool // inside the SWR early-refresh window
+}
+
+// CacheEntries lists live entries (soonest expiry last),
+// pruning expired ones. Backs the admin 直链缓存 page.
+func (r *Resolver) CacheEntries() []CacheEntryInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	out := make([]CacheEntryInfo, 0, len(r.cache))
+	for k, e := range r.cache {
+		if !now.Before(e.expiresAt) {
+			delete(r.cache, k)
+			continue
+		}
+		out = append(out, CacheEntryInfo{Key: k, ExpiresAt: e.expiresAt, Prefetched: e.prefetched, Negative: e.err != nil,
+			Stale: e.err == nil && !e.refreshAt.IsZero() && !now.Before(e.refreshAt)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresAt.After(out[j].ExpiresAt) })
+	if len(out) > 100 {
+		out = out[:100]
+	}
+	return out
+}
+
+// ClearCache invalidates every cached direct URL (admin
+// 清空缓存); returns how many live entries were dropped.
+// In-flight fetches still land and repopulate their entry.
+func (r *Resolver) ClearCache() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := len(r.cache)
+	r.cache = map[string]cacheEntry{}
+	return n
+}
+
 // CacheLen reports live cache entries (admin/diagnostics).
 func (r *Resolver) CacheLen() int {
 	r.mu.Lock()
@@ -611,15 +869,21 @@ func cacheKey(drive, cloudPath, ua string) string {
 // re-login takes effect without restart, while the client's serial
 // gate / throttling state survives across plays).
 func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error) {
+	return r.driveWith(ctx, name, r.settingsMany(ctx, KeyDriveMinInterval,
+		KeyP115Cookie, KeyGuangyaAccessToken, KeyGuangyaRefreshTok,
+		KeyGuangyaSession))
+}
+
+func (r *Resolver) driveWith(ctx context.Context, name string, vals map[string]string) (DriveResolver, error) {
 	if drv, ok := r.injected[name]; ok && drv != nil {
 		return drv, nil
 	}
-	minInterval := drives.ParseMinInterval(r.setting(ctx, KeyDriveMinInterval, ""))
+	minInterval := drives.ParseMinInterval(vals[KeyDriveMinInterval])
 	var secretMaterial string
 	var build func() DriveResolver
 	switch name {
 	case Drive115:
-		cookie := strings.TrimSpace(r.setting(ctx, KeyP115Cookie, ""))
+		cookie := strings.TrimSpace(vals[KeyP115Cookie])
 		secretMaterial = cookie + "\x00" + minInterval.String()
 		build = func() DriveResolver {
 			return p115Adapter{client: drives.NewP115(drives.P115Config{
@@ -628,10 +892,10 @@ func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error
 			})}
 		}
 	case DriveGuangya:
-		access := strings.TrimSpace(r.setting(ctx, KeyGuangyaAccessToken, ""))
-		refresh := strings.TrimSpace(r.setting(ctx, KeyGuangyaRefreshTok, ""))
+		access := strings.TrimSpace(vals[KeyGuangyaAccessToken])
+		refresh := strings.TrimSpace(vals[KeyGuangyaRefreshTok])
 		if access == "" && refresh == "" {
-			access, refresh = parseGuangyaSession(r.setting(ctx, KeyGuangyaSession, ""))
+			access, refresh = parseGuangyaSession(vals[KeyGuangyaSession])
 		}
 		secretMaterial = access + "\x00" + refresh + "\x00" + minInterval.String()
 		build = func() DriveResolver {
@@ -639,11 +903,10 @@ func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error
 			if r.guangyaCfg != nil {
 				cfg = *r.guangyaCfg
 			}
-			// OnTokens deliberately nil: read-only use. A rotated
-			// refresh token lives in this client only; persisting
-			// it would fight Tesee over the same session during
-			// parallel running. Re-login state comes from settings
-			// on the next rebuild/restart.
+			// OnTokens deliberately nil: read-only use. A
+			// rotated refresh token lives in this client
+			// only; re-login state comes from settings on
+			// the next rebuild/restart.
 			if minInterval > 0 {
 				cfg.MinInterval = minInterval
 			}
@@ -666,6 +929,13 @@ func (r *Resolver) drive(ctx context.Context, name string) (DriveResolver, error
 	}
 	drv := build()
 	r.clients[name] = &clientEntry{secretHash: hash, resolver: drv}
+	// Credential changed (re-login): negative entries for
+	// this drive were judged under the old secret.
+	for k, e := range r.cache {
+		if e.err != nil && strings.HasPrefix(k, name+"|") {
+			delete(r.cache, k)
+		}
+	}
 	return drv, nil
 }
 
@@ -708,6 +978,27 @@ func (a p115Adapter) ResolveURL(ctx context.Context, cloudPath, ua string, _ boo
 		return drives.DirectURL{}, err
 	}
 	return a.client.DirectURL(ctx, fresh, ua, drives.PriorityPlayback)
+}
+
+// WarmPath resolves cloudPath to its pickcode at batch priority,
+// persisting the path and its siblings into the path cache
+// (scan-time preheat, see Warm115). It deliberately does not
+// fetch a signed direct URL: warming needs only the listing, and
+// batch priority keeps the existing 115 start spacing (0.8s
+// default) while playback preempts. A resolve that lands without
+// a pickcode is useless for playback, so it is reported as a
+// failure (counts toward the warm run's circuit breaker) rather
+// than warmed silently.
+func (a p115Adapter) WarmPath(ctx context.Context, cloudPath string) error {
+	ref, err := a.client.Resolve(ctx, cloudPath, drives.PriorityBatch)
+	if err != nil {
+		return err
+	}
+	if ref.Pickcode == "" || ref.FileID == "" {
+		return &drives.Error{Kind: drives.KindInvalid, Provider: Drive115,
+			Message: "115 预热解析缺少 pickcode，无法取直链"}
+	}
+	return nil
 }
 
 type guangyaAdapter struct{ client *drives.Guangya }

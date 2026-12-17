@@ -4,11 +4,9 @@
    order (core first, router last), sharing one global scope;
    concatenation in load order equals the old app.js. */
 /* ---------- media library entry ---------- */
-/* 媒体库已换成 Tesea: /media (dashboard/search/bookmark links)
-   jumps there same-page via SSO instead of rendering a local
-   wall — Tesea has no collections/recommendations of its own,
-   so the old wall's 今日推荐/合集/继续观看 were empty
-   placeholders while Tesea holds the real data. */
+/* /media (dashboard/search/bookmark links) jumps same-page to
+   the media web UI on :8320 instead of rendering a local wall —
+   collections/recommendations/resume live there. */
 async function mediaPage(){
  const me=await api('/api/auth/me').catch(()=>null);
  if(!me){location.href='/login';return}
@@ -16,7 +14,7 @@ async function mediaPage(){
  app.innerHTML='';
  const card=el('div','card');
  card.innerHTML='<h2>媒体库</h2>';
- const note=el('p','muted','正在打开媒体库（Tesea）…');
+ const note=el('p','muted','正在打开媒体库…');
  const manual=el('a','btn btn-primary','打开媒体库');
  manual.href=mediaBase()+'/';
  manual.onclick=e=>{e.preventDefault();gotoMedia(manual.href)};

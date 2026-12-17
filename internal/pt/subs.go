@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/episodemark"
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"sort"
 	"strconv"
 	"strings"

@@ -15,9 +15,9 @@ import (
 
 	"github.com/cpx8906115/Tesee/core/loginlimit"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/httpx"
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -610,6 +610,12 @@ func (s *Service) mediaSourceWith(it *Item, token string, streams []any) map[str
 		"DirectStreamUrl": direct,
 		"MediaStreams":    streams,
 	}
+	// Standard Emby field players use for buffer sizing /
+	// direct-play decisions; probed bitrate was stored but
+	// never surfaced (stream-level BitRate stays trimmed).
+	if it.StreamInfo != nil && it.StreamInfo.Bitrate > 0 {
+		out["Bitrate"] = it.StreamInfo.Bitrate
+	}
 	return out
 }
 
@@ -1034,11 +1040,14 @@ func (s *Service) embyImage(w http.ResponseWriter, r *http.Request, u *store.Use
 
 func (s *Service) embyPlaybackInfo(w http.ResponseWriter, r *http.Request, u *store.User) {
 	id, _ := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
-	it, err := s.GetItem(r.Context(), id, u.ID)
+	it, err := s.playbackInfoItem(r.Context(), id)
 	if err != nil || !it.Playable() {
 		httpx.WriteJSON(w, 404, map[string]string{"error": "item not playable"})
 		return
 	}
+	// Preheat cloud caches for the imminent stream request
+	// (115 path only / Guangya direct URL; background, deduped).
+	s.warmPlaybackInfo(r, it)
 	items := []Item{*it}
 	s.attachPeopleStreams(r.Context(), items, false, true)
 	httpx.WriteJSON(w, 200, map[string]any{
@@ -1047,9 +1056,28 @@ func (s *Service) embyPlaybackInfo(w http.ResponseWriter, r *http.Request, u *st
 	})
 }
 
+// playbackInfoItem loads only the fields mediaSource needs.
+// The full GetItem (lateral counts, art fallback, favorite
+// group probe, play-state join) ran on every PlaybackInfo —
+// the first request of every play — for a response that
+// carries none of it.
+func (s *Service) playbackInfoItem(ctx context.Context, id int64) (*Item, error) {
+	var it Item
+	err := s.pool.QueryRow(ctx, `
+SELECT id, COALESCE(parent_id,0), COALESCE(series_id,0), type, name,
+       path, COALESCE(source_path,''), is_strm, file_size, runtime_ticks
+FROM items WHERE id=$1`, id).Scan(&it.ID, &it.ParentID, &it.SeriesID,
+		&it.Type, &it.Name, &it.Path, &it.SourcePath, &it.IsStrm,
+		&it.FileSize, &it.RuntimeTicks)
+	if err != nil {
+		return nil, err
+	}
+	return &it, nil
+}
+
 func (s *Service) embyStream(w http.ResponseWriter, r *http.Request, u *store.User) {
 	id, _ := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
-	it, err := s.GetItem(r.Context(), id, u.ID)
+	it, err := s.streamItem(r.Context(), id)
 	if err != nil || !it.Playable() {
 		http.Error(w, "item not playable", http.StatusNotFound)
 		return
@@ -1064,7 +1092,7 @@ func (s *Service) embyStream(w http.ResponseWriter, r *http.Request, u *store.Us
 		}
 	}
 	if r.Method == http.MethodGet {
-		s.RecordPlayStart(r.Context(), u.ID, it.ID, r.UserAgent())
+		s.RecordPlayStartAsync(r.Context(), u.ID, it.ID, r.UserAgent())
 	}
 	s.serveStream(w, r, it)
 }

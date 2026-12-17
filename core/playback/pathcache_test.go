@@ -210,3 +210,52 @@ VALUES ('电影/a.mkv','gy-1','a.mkv',10,FALSE,now()+interval '1 day')`); err !=
 		t.Fatalf("scoped delete: 115=%+v guangya=%+v", p115, gy)
 	}
 }
+
+// Regression: settings-backed 115/光鸭 clients built by the
+// Resolver must carry the persistent path cache, so a restart's
+// first play does not re-walk cloud directories.
+func TestResolverInjectsPersistentPathCache(t *testing.T) {
+	store := &fakePathCache{rows: map[string]drives.CachedPath{}}
+	settings := &fakeSettings{kv: map[string]string{
+		KeyP115Cookie:         "UID=1_x; CID=y; SEID=z",
+		KeyGuangyaAccessToken: "fake-access",
+	}}
+	r := NewWithOptions(Options{Settings: settings, PathCache: store})
+	ctx := context.Background()
+	d115, err := r.drive(ctx, Drive115)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := d115.(p115Adapter); !ok || !a.client.PathCacheEnabled() {
+		t.Fatalf("115 client missing persistent path cache: %T", d115)
+	}
+	dgy, err := r.drive(ctx, DriveGuangya)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := dgy.(guangyaAdapter); !ok || !a.client.PathCacheEnabled() {
+		t.Fatalf("guangya client missing persistent path cache: %T", dgy)
+	}
+	if NewPathCacheStore(nil, nil) != nil {
+		t.Fatal("nil pool must yield nil store")
+	}
+}
+
+// CacheEntries/ClearCache back the admin cache page.
+func TestResolverCacheEntriesAndClear(t *testing.T) {
+	now := time.Now()
+	r := NewWithOptions(Options{Now: func() time.Time { return now }})
+	r.cache["115|a.mkv|x"] = cacheEntry{url: "https://cdn/a", expiresAt: now.Add(time.Hour)}
+	r.cache["guangya|b.mkv|"] = cacheEntry{url: "https://cdn/b", expiresAt: now.Add(2 * time.Hour), prefetched: true}
+	r.cache["115|old.mkv|x"] = cacheEntry{url: "https://cdn/old", expiresAt: now.Add(-time.Minute)}
+	if r.CacheLen() != 2 {
+		t.Fatalf("CacheLen = %d, want 2", r.CacheLen())
+	}
+	entries := r.CacheEntries()
+	if len(entries) != 2 || !entries[0].Prefetched {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if n := r.ClearCache(); n != 2 || r.CacheLen() != 0 {
+		t.Fatalf("ClearCache = %d, len after = %d", n, r.CacheLen())
+	}
+}

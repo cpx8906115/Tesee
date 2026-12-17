@@ -1,4 +1,4 @@
-// Package archive is Tesea's archiving engine (batch 3), ported in
+// Package archive is Tesea's archiving engine, ported in
 // behaviour from the Python Tesee archiver / watcher / qB download
 // pipeline:
 //

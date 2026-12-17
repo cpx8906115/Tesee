@@ -24,7 +24,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 )
 
 // DryRunRoot is one root's trial-scan report.
@@ -252,7 +252,7 @@ ORDER BY path`, root.ID, seenPaths, rootPath, prefix)
 }
 
 // RegisterDryRunAdmin mounts POST /api/libraries/{id}/scan/dry-run
-// behind auth. Body (optional): {"limit": 1000}. The response is
+// behind the admin wrapper. Body (optional): {"limit": 1000}. The response is
 // the per-root report; nothing is written by a trial scan.
 func (s *Service) RegisterDryRunAdmin(mux *http.ServeMux,
 	auth func(http.Handler) http.Handler) {

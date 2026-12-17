@@ -3,7 +3,9 @@ package web
 // Read APIs backing the Web UI pages that had no endpoint yet:
 // system status (dashboard compact card), records, global logs,
 // downloads, and web-player helpers (versions/next/stream/progress).
-// All behind cookie auth; write paths stay gated elsewhere.
+// Management reads/writes are admin-only (:8220 surface);
+// ordinary media reads and per-user playback state stay behind
+// plain cookie auth so non-admin accounts keep browsing/playing.
 
 import (
 	"context"
@@ -19,9 +21,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/httpx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 )
 
@@ -35,39 +37,50 @@ func logRowsClose(what string, rows pgx.Rows) {
 }
 
 func (d Deps) registerAPI(mux *http.ServeMux) {
-	authWrap := d.Auth.RequireAuth
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, authWrap(fn))
+		mux.Handle(pattern, d.Auth.RequireAuth(fn))
 	}
-	reg("GET /api/system-status", d.systemStatus)
-	reg("GET /api/records", d.records)
-	reg("POST /api/records/clear", d.clearRecords)
-	reg("POST /api/playback/cache/clear", d.clearPlaybackCache)
-	reg("GET /api/logs", d.logs)
-	reg("POST /api/logs/clear", d.clearLogs)
-	reg("GET /api/scheduler", d.schedulerStatus)
-	reg("GET /api/downloads", d.downloads)
+	regAdmin := func(pattern string, fn http.HandlerFunc) {
+		mux.Handle(pattern, d.Auth.RequireAdmin(fn))
+	}
+	// Admin-only: host/system status, cross-user records and
+	// logs, downloads, scheduler, archive tasks, playback-cache
+	// inspection and unlock-pending recovery.
+	regAdmin("GET /api/system-status", d.systemStatus)
+	regAdmin("GET /api/records", d.records)
+	regAdmin("POST /api/records/clear", d.clearRecords)
+	regAdmin("POST /api/playback/cache/clear", d.clearPlaybackCache)
+	regAdmin("GET /api/logs", d.logs)
+	regAdmin("POST /api/logs/clear", d.clearLogs)
+	regAdmin("GET /api/scheduler", d.schedulerStatus)
+	regAdmin("GET /api/downloads", d.downloads)
+	// Discover (TMDB trending + in-library flags) and recognize
+	// (name parse + library match) are ordinary media reads with
+	// no sensitive payload; non-admin accounts use them normally,
+	// so they stay RequireAuth. Subscribing from discover goes
+	// through the admin-only subs API.
 	reg("GET /api/discover", d.discover)
-	reg("GET /api/archive-tasks", d.archiveTasks)
+	regAdmin("GET /api/archive-tasks", d.archiveTasks)
 	// /api/subtitles/* and /api/rapid/* are registered by
 	// internal/tools (execution backend) from web.Register.
 	reg("POST /api/recognize", d.recognize)
-	reg("GET /api/playback/cache", d.playbackCache)
+	regAdmin("GET /api/playback/cache", d.playbackCache)
 	// Manual unlock-pending recovery (recovery.go); archive
 	// orphan endpoints are registered by internal/archiveexec
 	// from web.Register.
-	reg("GET /api/unlock/pending", d.unlockPending)
-	reg("POST /api/unlock/pending/{id}/resolve", d.unlockResolvePending)
+	regAdmin("GET /api/unlock/pending", d.unlockPending)
+	regAdmin("POST /api/unlock/pending/{id}/resolve", d.unlockResolvePending)
 	if d.Media == nil {
 		return
 	}
+	// Web player: ordinary media read/playback, per-user state.
 	reg("GET /api/media/items/{id}/versions", d.versions)
 	reg("GET /api/media/items/{id}/next", d.nextEpisode)
 	reg("GET /api/media/items/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
-		d.Media.StreamItem(w, r, pathID(r))
+		d.Media.StreamItem(w, r, pathID(r), 0)
 	})
 	reg("HEAD /api/media/items/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
-		d.Media.StreamItem(w, r, pathID(r))
+		d.Media.StreamItem(w, r, pathID(r), 0)
 	})
 	reg("POST /api/media/items/{id}/progress", d.progress)
 	reg("POST /api/media/items/{id}/played", d.played)
@@ -326,14 +339,14 @@ func (d Deps) clearRecords(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, map[string]any{"kind": kind, "cleared": tag.RowsAffected()})
 }
 
-// clearPlaybackCache empties the direct-url cache (local only).
+// clearPlaybackCache empties the in-memory direct-URL cache
+// (Resolver.ClearCache).
 func (d Deps) clearPlaybackCache(w http.ResponseWriter, r *http.Request) {
-	tag, err := d.Store.Pool().Exec(r.Context(), `DELETE FROM direct_url_cache`)
-	if err != nil {
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
+	cleared := 0
+	if d.Media != nil && d.Media.PlaybackResolver() != nil {
+		cleared = d.Media.PlaybackResolver().ClearCache()
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"cleared": tag.RowsAffected()})
+	httpx.WriteJSON(w, 200, map[string]any{"cleared": cleared})
 }
 
 // logs aggregates job runs, scan runs, check-ins (cloud + PT).
@@ -801,40 +814,28 @@ SELECT id,name,type,year,tmdb_id FROM (
 }
 
 func (d Deps) playbackCache(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var total, valid int
-	if err := d.Store.Pool().QueryRow(ctx,
-		`SELECT count(*), count(*) FILTER (WHERE expires_at > now())
-		 FROM direct_url_cache`).Scan(&total, &valid); err != nil {
-		slog.Default().Warn("playback cache count failed", "err", err)
-	}
-	rows, err := d.Store.Pool().Query(ctx, `
-SELECT cache_key, expires_at, created_at FROM direct_url_cache
-ORDER BY created_at DESC LIMIT 100`)
+	// Live in-memory resolver cache (CacheLen/CacheEntries).
+	// Signed URLs are never exposed; keys + expiry only.
 	type row struct {
-		Key       string    `json:"key"`
-		ExpiresAt time.Time `json:"expires_at"`
-		CreatedAt time.Time `json:"created_at"`
-		Valid     bool      `json:"valid"`
+		Key        string    `json:"key"`
+		ExpiresAt  time.Time `json:"expires_at"`
+		Prefetched bool      `json:"prefetched,omitempty"`
+		Negative   bool      `json:"negative,omitempty"`
+		Stale      bool      `json:"stale,omitempty"` // SWR refresh window
+		Valid      bool      `json:"valid"`
 	}
 	out := []row{}
-	if err != nil {
-		slog.Default().Warn("playback cache query failed", "err", err)
-	} else {
-		defer logRowsClose("playbackCache", rows)
-		now := time.Now()
-		for rows.Next() {
-			var v row
-			if err := rows.Scan(&v.Key, &v.ExpiresAt, &v.CreatedAt); err != nil {
-				slog.Default().Warn("playback cache scan failed", "err", err)
-				continue
-			}
-			v.Valid = v.ExpiresAt.After(now)
-			out = append(out, v)
+	total := 0
+	if d.Media != nil && d.Media.PlaybackResolver() != nil {
+		res := d.Media.PlaybackResolver()
+		total = res.CacheLen()
+		for _, e := range res.CacheEntries() {
+			out = append(out, row{Key: e.Key, ExpiresAt: e.ExpiresAt,
+				Prefetched: e.Prefetched, Negative: e.Negative,
+				Stale: e.Stale, Valid: !e.Negative})
 		}
 	}
-	// Signed URLs are never exposed; keys + expiry only.
 	httpx.WriteJSON(w, 200, map[string]any{
-		"total": total, "valid": valid, "rows": out,
+		"total": total, "valid": total, "rows": out,
 	})
 }

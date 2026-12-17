@@ -7,8 +7,8 @@
 // transfers or archives anything itself: execution happens in the
 // injected OnCandidate callback (nil by default = record only), and
 // the wiring layer keeps that callback gated behind
-// cloud_write_enabled during parallel running with Tesee, so no points
-// can be spent twice. Likewise TMDB search, candidate sources and the
+// cloud_write_enabled, so points are never spent while the
+// gate is closed. Likewise TMDB search, candidate sources and the
 // library-episode lookup are injected; this package owns only the
 // subscriptions / sub_candidates tables (migration v4).
 package subs
@@ -263,9 +263,6 @@ type Engine struct {
 	briefMu sync.Mutex
 }
 
-// Service is an alias matching the other packages' naming.
-type Service = Engine
-
 // New builds an engine over the store pool. settings may be nil only
 // if the daily brief is never used.
 //
@@ -273,7 +270,7 @@ type Service = Engine
 // inject Source/OnCandidate, the engine self-wires the production
 // candidate sources (HDHaven/RE0/聚影 search from settings secrets)
 // and the gated unlock hand-off (cloud_write_enabled + unlock gate,
-// both default off/paused, so parallel running stays record-only).
+// both gated, so a closed gate stays record-only).
 // Explicitly injected Source/OnCandidate always win (tests).
 func New(st *store.Store, settings *store.Settings, opts Options) *Engine {
 	e := &Engine{pool: st.Pool(), settings: settings, opts: opts}
@@ -941,7 +938,7 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	}
 	if err := e.opts.OnCandidate(ctx, sub, best); err != nil {
 		if errors.Is(err, ErrCandidateDeferred) {
-			// Execution gated off (parallel running / gate paused):
+			// Execution gated off (gate closed/paused):
 			// candidate stays pending for a later run, no failure
 			// backoff — the normal recheck schedule already stands.
 			return outcomeDeferred, len(cands), nil

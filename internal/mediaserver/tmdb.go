@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/core/tmdb"
-	"github.com/cpx8906115/Tesee/internal/logx"
 )
 
 // The TMDB client (search/details/candidates/confidence) lives in
@@ -85,12 +87,21 @@ func (s *Service) scrapeMany(ctx context.Context, ids []int64) int {
 // scrapeBacklog retries up to limit existing unscraped
 // movie/series rows of one root (tmdb_id=0, status empty/error;
 // needs_review rows wait for a human and are not retried).
-// Called from scanRoot so a failed first scrape is not forever.
+// Imported rows can carry a tmdb_id yet never have been scraped
+// (scrape_status=”): the 诛仙 season-pack shells sat in 国漫 as
+// bare "Season 2"/"Season 3" with no poster because the old
+// backlog only picked tmdb_id=0. Those are picked too — once
+// attempted the status leaves ” (ok/error/needs_review), so a
+// title TMDB genuinely has no poster for is not rescraped on
+// every scan. Called from scanRoot so a failed first scrape is
+// not forever.
 func (s *Service) scrapeBacklog(ctx context.Context, rootID int64, limit int) int {
 	rows, err := s.pool.Query(ctx, `
 SELECT id FROM items
-WHERE root_id=$1 AND type IN ('movie','series') AND tmdb_id=0
-  AND missing_rounds=0 AND scrape_status IN ('','error')
+WHERE root_id=$1 AND type IN ('movie','series')
+  AND missing_rounds=0
+  AND ((tmdb_id=0 AND scrape_status IN ('','error'))
+    OR (scrape_status='' AND (poster_path='' OR name ~ '^Season [0-9]+$')))
 ORDER BY id LIMIT $2`, rootID, limit)
 	if err != nil {
 		s.log.Warn("scrape backlog query failed", "err", err)
@@ -124,13 +135,159 @@ func (s *Service) ScrapeItem(ctx context.Context, id int64) error {
 // already persisted, nothing to apply, not a failure.
 var errNeedsReview = errors.New("tmdb match needs review")
 
-// scrapeWith applies TMDB metadata with Tesee's rules:
+// scrapeWith first tries the season-pack inheritance: a bare
+// "Season N" shell whose path names a show already in the
+// library (诛仙/诛仙.2024.S02) IS that show's season, and its
+// stored tmdb_id is a bogus season-entry id — scraping it
+// applied 《我在养老院里学诛仙》 (tmdb 249261) to 诛仙 S2. With
+// no {tmdb-…} hint in the path vouching for the id, inherit
+// the show's name/poster and skip TMDB. Otherwise scrape,
+// then repair a still-bare shell whatever the outcome was.
+func (s *Service) scrapeWith(ctx context.Context, client *TMDBClient, id int64) error {
+	if s.inheritGenericSeasonShell(ctx, id, true) {
+		s.execLog(ctx, `
+UPDATE items SET scrape_status='ok',scraped_at=now(),updated_at=now()
+WHERE id=$1`, id)
+		return nil
+	}
+	err := s.scrapeWithInner(ctx, client, id)
+	s.inheritGenericSeasonShell(ctx, id, false)
+	return err
+}
+
+var reGenericSeasonName = regexp.MustCompile(`^Season ([0-9]+)$`)
+
+// genericSeasonNo reports whether name is the bare placeholder
+// ("Season 2") an unscraped season-pack shell carries.
+func genericSeasonNo(name string) (int, bool) {
+	m := reGenericSeasonName.FindStringSubmatch(strings.TrimSpace(name))
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	return n, err == nil
+}
+
+// seasonDisplayName is the Chinese season label used everywhere
+// a season is named without a TMDB season name.
+func seasonDisplayName(no int) string {
+	if no <= 0 {
+		return "特别篇"
+	}
+	return fmt.Sprintf("第 %d 季", no)
+}
+
+// shellBaseTitle derives the show title and season number a
+// generic "Season N" shell belongs to from its path:
+// "…/诛仙/诛仙.2024.S02" → （诛仙， 2); a shell that is itself a
+// season dir ("…/太空堡垒卡拉狄加 (2003) {tmdb-71365}/Season 0")
+// takes the parent dir's title.
+func shellBaseTitle(path string, genericNo int) (string, int) {
+	parsed := ParseName(filepath.Base(path))
+	seasonNo := genericNo
+	if parsed.SeasonSet {
+		seasonNo = parsed.Season
+	}
+	if parsed.Title != "" {
+		if _, generic := genericSeasonNo(parsed.Title); !generic {
+			return parsed.Title, seasonNo
+		}
+	}
+	parent := ParseName(filepath.Base(filepath.Dir(path)))
+	if parent.Title != "" {
+		if _, generic := genericSeasonNo(parent.Title); !generic {
+			return parent.Title, seasonNo
+		}
+	}
+	return "", seasonNo
+}
+
+// inheritGenericSeasonShell fixes a series shell still named
+// "Season N" after scraping (imported season pack whose TMDB
+// id is a dead/merged season entry, or never scraped): it
+// inherits the same-library show's name as "剧名 第 N 季" and
+// that season's poster (falling back to the series poster),
+// and pushes the art down to its season/episode rows that have
+// none. No donor, no change — a real show TMDB has no poster
+// for keeps its own name.
+func (s *Service) inheritGenericSeasonShell(ctx context.Context, id int64, preScrape bool) bool {
+	it, err := s.GetItem(ctx, id, 0)
+	if err != nil || it.Type != ItemSeries {
+		return false
+	}
+	genericNo, ok := genericSeasonNo(it.Name)
+	if !ok {
+		return false
+	}
+	if preScrape && (it.TmdbHint > 0 ||
+		ParseName(filepath.Base(it.Path)).TmdbID > 0 ||
+		ParseName(filepath.Base(filepath.Dir(it.Path))).TmdbID > 0) {
+		return false // a path hint vouches for the TMDB id; scrape it
+	}
+	base, seasonNo := shellBaseTitle(it.Path, genericNo)
+	if base == "" {
+		return false
+	}
+	var donorID int64
+	var poster, backdrop, overview string
+	err = s.pool.QueryRow(ctx, `
+SELECT id,poster_path,backdrop_path,overview FROM items
+WHERE type='series' AND library_id=$1 AND id<>$2 AND name=$3
+  AND poster_path<>'' AND missing_rounds=0
+ORDER BY (year=$4 AND year>0) DESC, id LIMIT 1`,
+		it.LibraryID, it.ID, base, it.Year).
+		Scan(&donorID, &poster, &backdrop, &overview)
+	if err != nil {
+		return false
+	}
+	// Prefer the donor's own poster for this season number.
+	var seasonPoster string
+	if err := s.pool.QueryRow(ctx, `
+SELECT poster_path FROM items
+WHERE type='season' AND season_no=$2 AND poster_path<>''
+  AND (parent_id=$1 OR series_id=$1)
+ORDER BY id LIMIT 1`, donorID, seasonNo).Scan(&seasonPoster); err == nil &&
+		seasonPoster != "" {
+		poster = seasonPoster
+	}
+	name := base + " " + seasonDisplayName(seasonNo)
+	s.execLog(ctx, `
+UPDATE items SET name=$2,sort_name=$2,
+  poster_path=CASE WHEN poster_path='' THEN $3 ELSE poster_path END,
+  backdrop_path=CASE WHEN backdrop_path='' THEN $4 ELSE backdrop_path END,
+  overview=CASE WHEN overview='' THEN $5 ELSE overview END,
+  updated_at=now()
+WHERE id=$1`, it.ID, name, poster, backdrop, overview)
+	s.execLog(ctx, `
+UPDATE items SET
+  name=CASE WHEN name='' OR name ~ '^Season [0-9]+$'
+    THEN CASE WHEN season_no>0 THEN '第 '||season_no||' 季' ELSE '特别篇' END
+    ELSE name END,
+  sort_name=CASE WHEN name='' OR name ~ '^Season [0-9]+$'
+    THEN CASE WHEN season_no>0 THEN '第 '||season_no||' 季' ELSE '特别篇' END
+    ELSE sort_name END,
+  poster_path=CASE WHEN poster_path='' THEN $2 ELSE poster_path END,
+  backdrop_path=CASE WHEN backdrop_path='' THEN $3 ELSE backdrop_path END,
+  updated_at=now()
+WHERE series_id=$1 AND type='season'`, it.ID, poster, backdrop)
+	s.execLog(ctx, `
+UPDATE items SET poster_path=$2,
+  backdrop_path=CASE WHEN backdrop_path='' THEN $3 ELSE backdrop_path END,
+  updated_at=now()
+WHERE series_id=$1 AND type='episode' AND poster_path=''`,
+		it.ID, poster, backdrop)
+	s.log.Info("season-pack shell inherited show name/poster",
+		"item", it.ID, "name", name, "donor", donorID)
+	return true
+}
+
+// scrapeWithInner applies TMDB metadata with Tesee's rules:
 //   - a {tmdb-…} hint wins outright (confidence 1.0);
 //   - search picks the best candidate; below 0.5 nothing is applied
 //     (status needs_review, existing metadata untouched);
 //   - a failed fetch never overwrites good existing metadata;
 //   - locked fields are never overwritten.
-func (s *Service) scrapeWith(ctx context.Context, client *TMDBClient, id int64) error {
+func (s *Service) scrapeWithInner(ctx context.Context, client *TMDBClient, id int64) error {
 	it, err := s.GetItem(ctx, id, 0)
 	if err != nil {
 		return err
@@ -264,7 +421,14 @@ func (s *Service) applyMeta(ctx context.Context, it *Item, m *TMDBMeta, conf flo
 		}
 		return newVal
 	}
-	name := pick("name", m.Title, it.Name)
+	// A merged season entry's TMDB title can itself be the bare
+	// "Season N"; never let it replace (or keep) a naked name —
+	// inheritGenericSeasonShell names it from the show instead.
+	title := m.Title
+	if _, generic := genericSeasonNo(title); generic {
+		title = ""
+	}
+	name := pick("name", title, it.Name)
 	overview := pick("overview", m.Overview, it.Overview)
 	poster := pick("poster_path", m.PosterPath, it.PosterPath)
 	backdrop := pick("backdrop_path", m.BackdropPath, it.BackdropPath)
@@ -329,17 +493,17 @@ WHERE series_id=$1 AND type='season'`, it.ID)
 					sp = poster
 				}
 				name := r.name
-				if name == "" || name == fmt.Sprintf("Season %d", r.no) {
+				if _, generic := genericSeasonNo(name); name == "" || generic {
 					// TMDB zh season names are often still
 					// "Season N"; prefer the Chinese form.
-					if sn.Name != "" && sn.Name != fmt.Sprintf("Season %d", r.no) {
-						name = sn.Name
-					} else if r.no > 0 {
-						name = fmt.Sprintf("第 %d 季", r.no)
-					} else if r.no == 0 && sn.Name == "" {
-						name = "特别篇"
-					} else if sn.Name != "" {
-						name = sn.Name
+					if sn.Name != "" {
+						if _, snGeneric := genericSeasonNo(sn.Name); !snGeneric {
+							name = sn.Name
+						} else {
+							name = seasonDisplayName(r.no)
+						}
+					} else {
+						name = seasonDisplayName(r.no)
 					}
 				}
 				s.execLog(ctx, `

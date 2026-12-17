@@ -42,9 +42,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cpx8906115/Tesee/internal/drives"
-	"github.com/cpx8906115/Tesee/internal/httpx"
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 )
 
 type rapidTask struct {

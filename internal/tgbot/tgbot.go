@@ -1,13 +1,13 @@
-// Package tgbot is Tesea's Telegram bot (batch 4): a Bot API
+// Package tgbot is Tesea's Telegram bot: a Bot API
 // client (getUpdates long polling with a persisted offset,
 // sendMessage, sendPhoto by URL), an admin-only link inbox
 // (HDHaven/RE0/聚影/115/光鸭/123 share links handed to an injected
 // handler), rich archive notifications in Tesee's exact format,
 // and daily-brief sending.
 //
-// Polling is OFF by default (setting tg_poll_enabled): during
-// parallel running the live Tesee bot owns the token, and a second
-// getUpdates poller would fight it with HTTP 409 conflicts. Poll
+// Polling is gated by tg_poll_enabled: a second getUpdates
+// poller on the same token would fight with HTTP 409
+// conflicts. Poll
 // returns immediately while disabled, and when enabled it holds a
 // PostgreSQL advisory lock so only one Tesea instance polls.
 package tgbot
@@ -25,8 +25,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -134,7 +134,7 @@ func (b *Bot) LinkService() *LinkService {
 // wiring: the default link handler (HDHaven/RE0 unlock via the
 // gated unlock engine, 115/光鸭/123 share transfer, 确认/取消
 // confirmation flow) is installed here; polling itself stays off
-// until tg_poll_enabled=1 (409 protection during parallel running),
+// until tg_poll_enabled=1 (409 protection),
 // and every write path additionally requires cloud_write_enabled.
 func New(st *store.Store, settings *store.Settings) *Bot {
 	b := &Bot{Store: st, Settings: settings, PollTimeoutSec: 25}
@@ -212,9 +212,6 @@ func (b *Bot) Config(ctx context.Context) (Config, error) {
 		return Config{}, err
 	}
 	adminRaw, _ := b.Settings.Get(ctx, KeyAdminID, "")
-	if adminRaw == "" { // legacy/imported key names
-		adminRaw, _ = b.Settings.Get(ctx, "tg_admin_ids", "")
-	}
 	if adminRaw == "" {
 		adminRaw, _ = b.Settings.Get(ctx, "tg_chat_id", "")
 	}

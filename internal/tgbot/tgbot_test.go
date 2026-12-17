@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 const testToken = "123456:AAEtesttokenfortests0000000000000"

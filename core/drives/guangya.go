@@ -147,8 +147,16 @@ func NewGuangya(cfg GuangyaConfig) *Guangya {
 	if playback == 0 {
 		playback = 100 * time.Millisecond
 	}
+	// Real-endpoint instances share the process-wide guangya
+	// gate (shared_gate.go), playback page concurrency
+	// included; mock/disabled-spacing rigs stay private.
 	gate := newSerialGate(batch, playback)
 	gate.setPlaybackConcurrency(cfg.pageConcurrency())
+	if !privateGate(cfg.Config, len(cfg.Bases) > 0) {
+		gate = gateFor("guangya", batch, playback,
+			cfg.MinInterval != 0, cfg.PlaybackInterval != 0,
+			cfg.pageConcurrency(), cfg.PageConcurrency != 0)
+	}
 	return &Guangya{
 		baseClient:   baseClient{cfg: cfg.Config, provider: "guangya", gate: gate},
 		cfg:          cfg,
@@ -184,6 +192,10 @@ func (c *Guangya) Configured() bool {
 	defer c.mu.Unlock()
 	return c.accessToken != "" || c.refreshToken != ""
 }
+
+// PathCacheEnabled reports whether the persistent path cache
+// is injected (diagnostics/tests).
+func (c *Guangya) PathCacheEnabled() bool { return c.cfg.PathCache != nil }
 
 // DeviceID returns the (possibly generated) device id.
 func (c *Guangya) DeviceID() string {
@@ -287,19 +299,24 @@ func (c *Guangya) fileHeaders(auth, anonymous bool) map[string]string {
 	return headers
 }
 
-// rawRequest runs one gated request; only connect errors retry.
+// rawRequest runs one gated request; only connect errors
+// retry. The gate is taken per attempt and released before
+// the backoff sleep: holding it across 0.5+1+2s of sleeping
+// stalled every other playback/batch request behind a dead
+// connection. Each retry re-acquires, so start spacing and
+// the rate window still count every attempt.
 func (c *Guangya) rawRequest(ctx context.Context, p Priority, method, url string, headers map[string]string, body []byte) (*rawResponse, error) {
-	release, err := c.acquire(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	backoffs := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
 	if c.cfg.RetryBackoffs != nil {
 		backoffs = c.cfg.RetryBackoffs
 	}
 	for attempt := 0; ; attempt++ {
+		release, err := c.acquire(ctx, p)
+		if err != nil {
+			return nil, err
+		}
 		resp, err := c.doRaw(ctx, method, url, headers, body)
+		release()
 		if err == nil {
 			return resp, nil
 		}
@@ -984,11 +1001,7 @@ func (c *Guangya) Resolve(ctx context.Context, cloudPath string, p Priority) (Fi
 				add(path, sib)
 			}
 		}
-		if len(rows) > 0 {
-			putCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = c.cfg.PathCache.PutPaths(putCtx, rows)
-			cancel()
-		}
+		putPathsAsync(c.cfg.PathCache, rows)
 	}
 	return FileRef{Drive: "guangya", CloudPath: normalized,
 		FileID: entry.ID, Name: entry.Name, Size: entry.Size}, nil

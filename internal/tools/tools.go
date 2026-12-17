@@ -6,7 +6,8 @@
 // rapid_tasks/rapid_runs/rapid_history/rapid_states (v12).
 //
 // Gating: every endpoint sits behind the admin cookie auth
-// (RequireAuth, same as the rest of the admin API). Read/scan/list
+// (RequireAdmin, same as the rest of the :8220 admin API).
+// Read/scan/list
 // endpoints are always available; execution endpoints (subtitle
 // fill, rapid run/retry) additionally require
 // cloud_write_enabled=1 and refuse with 423 while it is off, so a
@@ -27,9 +28,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/drives"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -82,6 +83,9 @@ type Options struct {
 	// OpenSubtitlesBaseURL overrides the official API base
 	// (tests point it at an httptest server).
 	OpenSubtitlesBaseURL string
+	// OpenSubtitlesMCPURL overrides the hosted MCP endpoint
+	// (tests point it at an httptest server).
+	OpenSubtitlesMCPURL string
 	// HTTPClient overrides the client used for OpenSubtitles.
 	HTTPClient *http.Client
 	// RapidClientFactory builds the 115 client from the saved
@@ -178,15 +182,16 @@ func truncate(s string, n int) string {
 }
 
 // RegisterAdmin mounts the subtitle + rapid admin APIs. All routes
-// go through requireAuth; execution routes also check the write
+// go through requireAdmin; execution routes also check the write
 // gate inside their handlers (so the refusal can carry context).
-func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 	// Subtitles （字幕补全）.
 	reg("GET /api/subtitles/status", s.subtitleStatus)
 	reg("POST /api/subtitles/scan", s.subtitleScan)
+	reg("POST /api/subtitles/search-preview", s.subtitleSearchPreview)
 	reg("POST /api/subtitles/fill", s.subtitleFill)
 	reg("POST /api/subtitles/fill-batch", s.subtitleFillBatch)
 	// 115 rapid upload （秒传）.

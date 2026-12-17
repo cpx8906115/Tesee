@@ -199,6 +199,21 @@ func NormalizeStreams(raw []map[string]any) []map[string]any {
 		if typ == "Video" {
 			delete(st, "Title")
 			delete(st, "Language")
+			// Legacy Emby-imported rows store Width/Height
+			// swapped (50925/51038 in production: a 2160p
+			// episode arrived as 2160x3840 and players
+			// labelled/buffered it as an 8K portrait stream).
+			// AspectRatio is the ground truth for orientation:
+			// swap only when it contradicts the dimensions,
+			// so true portrait (9:16) content stays portrait.
+			if ratio, ok := aspectRatio(r["AspectRatio"]); ok {
+				w, wok := st["Width"].(float64)
+				h, hok := st["Height"].(float64)
+				if wok && hok && w > 0 && h > 0 &&
+					((ratio > 1 && w < h) || (ratio < 1 && w > h)) {
+					st["Width"], st["Height"] = h, w
+				}
+			}
 		}
 		codec, _ := st["Codec"].(string)
 		st["Codec"] = strings.ToLower(codec)
@@ -244,6 +259,27 @@ func NormalizeStreams(raw []map[string]any) []map[string]any {
 		return out[i]["Index"].(int) < out[j]["Index"].(int)
 	})
 	return out
+}
+
+// aspectRatio parses "16:9" / "2.40:1" / numeric ratios.
+func aspectRatio(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		return t, t > 0
+	case string:
+		a, b, ok := strings.Cut(t, ":")
+		if !ok {
+			f, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
+			return f, err == nil && f > 0
+		}
+		fa, err1 := strconv.ParseFloat(strings.TrimSpace(a), 64)
+		fb, err2 := strconv.ParseFloat(strings.TrimSpace(b), 64)
+		if err1 != nil || err2 != nil || fa <= 0 || fb <= 0 {
+			return 0, false
+		}
+		return fa / fb, true
+	}
+	return 0, false
 }
 
 // Tag is the Emby PrimaryImageTag for a stored image path

@@ -1,6 +1,6 @@
 package mediaserver
 
-// Web-player support endpoints data (batch 5): version picker,
+// Web-player support endpoints data: version picker,
 // next-episode, cookie-authenticated stream + progress. Media bytes
 // are never proxied: local files Range, STRM/URL 302 (serveStream).
 
@@ -83,13 +83,35 @@ ORDER BY e.season_no, e.episode_no, e.file_size DESC, e.id LIMIT 1`,
 	return s.GetItem(ctx, id, 0)
 }
 
+// streamItem loads only the fields stream serving + prefetch
+// need. The full GetItem (child/episode-count subqueries,
+// play-state join) ran twice on the 8320 path (handler check +
+// StreamItem) before the first byte.
+func (s *Service) streamItem(ctx context.Context, id int64) (*Item, error) {
+	var it Item
+	err := s.pool.QueryRow(ctx, `
+SELECT id, type, path, COALESCE(source_path,''),
+       COALESCE(series_id,0), season_no, episode_no
+FROM items WHERE id=$1`, id).Scan(&it.ID, &it.Type, &it.Path,
+		&it.SourcePath, &it.SeriesID, &it.SeasonNo, &it.EpisodeNo)
+	if err != nil {
+		return nil, err
+	}
+	return &it, nil
+}
+
 // StreamItem serves playback for the web player (cookie auth is
 // applied by the caller). 404 when the item is not playable.
-func (s *Service) StreamItem(w http.ResponseWriter, r *http.Request, id int64) {
-	it, err := s.GetItem(r.Context(), id, 0)
+// userID > 0 records the play start asynchronously (GET only;
+// HEAD probes must not write play records).
+func (s *Service) StreamItem(w http.ResponseWriter, r *http.Request, id, userID int64) {
+	it, err := s.streamItem(r.Context(), id)
 	if err != nil || !it.Playable() {
 		http.Error(w, "not playable", http.StatusNotFound)
 		return
+	}
+	if r.Method == http.MethodGet {
+		s.RecordPlayStartAsync(r.Context(), userID, id, r.UserAgent())
 	}
 	s.serveStream(w, r, it)
 }

@@ -8,8 +8,8 @@ package checkin
 // package has no check-in yet).
 //
 // Execution stays behind the engine's Enabled gate, wired to
-// cloud_write_enabled (default off during parallel running: Tesee
-// signs in, Tesea must not double-sign). Per-source toggles mirror
+// cloud_write_enabled (the master cloud-write gate).
+// Per-source toggles mirror
 // Tesee: p115_checkin_enabled / re0_checkin_enabled, default on.
 // A source whose login state is absent reports Skipped instead of
 // failing the day.
@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/unlock"

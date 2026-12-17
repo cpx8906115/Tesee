@@ -5,9 +5,7 @@
 // diverged in three small ways, unified here: Tesea resolved
 // symlinks into the thumbnail cache key, Teseo cached the
 // cache-dir resolution per env value; both behaviours are
-// kept. Env vars accept either app prefix (TESEA_*/TESEO_*,
-// same convention as core/testdb): each deployment sets
-// only its own.
+// kept. Env vars use the TESEA_ prefix.
 package imagex
 
 // Poster/backdrop/person image serving with thumbnail variants.
@@ -288,7 +286,7 @@ func fetchTMDB(ctx context.Context, url, dst string) error {
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("User-Agent", "Tesea/Teseo image cache")
+	httpReq.Header.Set("User-Agent", "Tesea image cache")
 	resp, err := tmdbClient.Do(httpReq)
 	if err != nil {
 		return err
@@ -519,8 +517,7 @@ func TargetDims(w, h int, req SizeReq) (int, int) {
 }
 
 // imageCacheDir resolves (and creates) the thumbnail cache dir:
-// $TESEA_IMAGE_CACHE_DIR / $TESEO_IMAGE_CACHE_DIR, else
-// $TESEA_DATA_DIR / $TESEO_DATA_DIR + /image-cache, else
+// $TESEA_IMAGE_CACHE_DIR, else $TESEA_DATA_DIR + /image-cache, else
 // ./data/image-cache, else a temp dir. "" when nothing is writable.
 // Resolution is cached per env value (was MkdirAll per request);
 // the env key keeps tests that repoint the dir working.
@@ -571,7 +568,7 @@ var pruneState struct {
 // untouched for 90 days go first (cache keys embed the source
 // mtime, so replaced posters orphan their old thumbnails), then
 // oldest-first until the cache fits the size cap
-// (TESEA_/TESEO_IMAGE_CACHE_MAX_MB, default 512, 0 = no cap).
+// (TESEA_IMAGE_CACHE_MAX_MB, default 512, 0 = no cap).
 // Was sync.Once per process: a months-long container generated
 // thumbnails unboundedly between restarts.
 const pruneInterval = 24 * time.Hour
@@ -746,20 +743,14 @@ func flattenOnWhite(src *image.NRGBA) image.Image {
 	return dst
 }
 
-// envFirst reads <PREFIX>_<suffix> for either app prefix
-// (TESEA_ first). Each deployment sets only its own prefix; the
-// other simply reads empty.
+// envFirst reads TESEA_<suffix>.
 func envFirst(suffix string) string {
-	if v := os.Getenv("TESEA_" + suffix); v != "" {
-		return v
-	}
-	return os.Getenv("TESEO_" + suffix)
+	return os.Getenv("TESEA_" + suffix)
 }
 
 // ResolvePath maps a stored relative image path (imported
 // Tesee rows carry "media-images/<file>") to an on-disk file.
-// Candidates: $TESEA_IMAGE_DIR / $TESEO_IMAGE_DIR, /data,
-// $TESEA_DATA_DIR / $TESEO_DATA_DIR, /data/app,
+// Candidates: $TESEA_IMAGE_DIR, /data, $TESEA_DATA_DIR, /data/app,
 // then the path as-is. The Tesee image tree is mounted read-only
 // at /data/media-images in the single-container deployment.
 func ResolvePath(path string) string {

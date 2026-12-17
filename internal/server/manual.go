@@ -2,7 +2,8 @@ package server
 
 // Manual write endpoints (P2): the three Web UI actions that
 // previously only toasted 未实现 — manual check-in, download
-// add, manual link transfer. All behind cookie auth and the
+// add, manual link transfer. Admin-only (:8220 management
+// surface), behind the
 // cloud_write_enabled gate (423 while off, matching pt/cloudsvc);
 // each delegates to the same engine the scheduler/TG bot use, so
 // idempotency and anti-double-spend semantics are identical:
@@ -29,10 +30,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/archive"
-	"github.com/cpx8906115/Tesee/internal/boolx"
 	"github.com/cpx8906115/Tesee/internal/checkin"
-	"github.com/cpx8906115/Tesee/internal/httpx"
 	"github.com/cpx8906115/Tesee/internal/pt"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
@@ -45,7 +46,7 @@ type ManualLinkHandler interface {
 
 func (d Deps) registerManual(mux *http.ServeMux) {
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, d.Auth.RequireAuth(fn))
+		mux.Handle(pattern, d.Auth.RequireAdmin(fn))
 	}
 	reg("POST /api/checkin/run", d.manualCheckin)
 	reg("POST /api/downloads/add", d.manualDownloadAdd)

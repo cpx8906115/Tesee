@@ -81,7 +81,12 @@ TESEA_DATA_DIR=./data ./bin/tesea
 | `TESEA_DB_MAX_CONNS` | `10` | pgx 连接池上限 |
 | `TESEA_DATA_DIR` | `./data` | 密钥、缓存与备份目录（数据库不在这里） |
 | `TESEA_ADMIN_ADDR` | `:8220` | 管理端监听 |
-| `TESEA_MEDIA_ADDR` | `:8240` | 媒体端监听 |
+| `TESEA_MEDIA_ADDR` | `:8240` | Emby 媒体端监听 |
+| `TESEA_WEB_ADDR` | `:8320` | 媒体网页监听 |
+| `TESEA_MEDIA2_ADDR` | `:8340` | 第二 Emby 监听 |
+| `TESEA_IMAGE_CACHE_DIR` | `$TESEA_DATA_DIR/image-cache` | 海报缩略图缓存目录 |
+| `TESEA_IMAGE_CACHE_MAX_MB` | `512` | 缩略图缓存上限（MB），`0` = 不限 |
+| `TESEA_IMAGE_DIR` | 空 | 相对图片路径（如 `media-images/…`）的解析根目录 |
 | `TESEA_LOG_LEVEL` | `info` | debug/info/warn/error |
 | `TESEA_SECRET_KEY` | 空 | 设置加密密钥（base64 32 字节）；空则自动生成 `data/secret.key` |
 | `TESEA_COOKIE_SECURE` | `false` | HTTPS 后开启 |
@@ -146,8 +151,10 @@ CI（`.github/workflows/ci.yml`）在 PostgreSQL 17 service 上跑
 （PR 只构建不推送）。
 
 模块划分：`cmd/tesea` 入口；`internal/` 下 config / store（迁移+设置）/
-auth / mediaserver / drives / unlock / archive / subs / pt / checkin /
-tgbot / scheduler / ai / backup / web。标准库优先
+auth / mediaserver / mediaweb（8320 网页 + 8340 Emby）/ drives / unlock /
+archive / subs / pt / checkin / tgbot / scheduler / ai / backup / web；
+`core/` 为同仓共享包（drives / playback / httpx / imagex 等，见
+`core/README.md`）。标准库优先
 （net/http 方法路由、html/template + embed、log/slog），
 第三方依赖只有 pgx 与 bcrypt。
 

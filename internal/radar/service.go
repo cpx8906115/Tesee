@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 )
@@ -778,11 +778,11 @@ func matchedText(posts []matchedPost) string {
 
 // --- admin API ------------------------------------------------------------------
 
-// RegisterAdmin mounts the radar admin API behind requireAuth.
+// RegisterAdmin mounts the radar admin API behind requireAdmin.
 func (s *Service) RegisterAdmin(mux *http.ServeMux,
-	requireAuth func(http.Handler) http.Handler) {
+	requireAdmin func(http.Handler) http.Handler) {
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 	reg("GET /api/radar", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{

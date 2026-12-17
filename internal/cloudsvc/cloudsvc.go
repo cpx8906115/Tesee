@@ -1,4 +1,4 @@
-// Package cloudsvc wires batch-3 cloud features (drives/unlock/archive)
+// Package cloudsvc wires cloud features (drives/unlock/archive)
 // into the admin API. Write paths are OFF by default during parallel
 // running with Tesee (setting cloud_write_enabled, default "0"):
 // unlock/transfer/archive/qB-upload endpoints refuse to execute until
@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/drives"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/unlock"
 )
@@ -35,7 +35,7 @@ const (
 // SecretKeys are login-state settings, encrypted at rest, never listed.
 var SecretKeys = []string{
 	"p115_cookie", "guangya_session", "p123_token",
-	"hdhaven_cookie", "re0_password", "juying_cookie", "qb_password",
+	"hdhaven_access_token", "re0_password", "jying_token", "qb_password",
 }
 
 type Service struct {
@@ -109,8 +109,8 @@ func (s *Service) UnlocksToday(ctx context.Context) (int, error) {
 // cloud/archive/run, cloud/qb/archive/run) were removed
 // 2026-12-15: real execution lives in the manual endpoints
 // (cloud/transfer, checkin/run) and the scheduler.
-func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
-	mux.Handle("GET /api/cloud/status", requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
+	mux.Handle("GET /api/cloud/status", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		// Presence only: one query, no secret decryption.
 		present, _ := s.settings.PresentMany(ctx, SecretKeys)
@@ -123,7 +123,7 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handle
 			"unlocks_today": today,
 		})
 	})))
-	mux.Handle("POST /api/cloud/test", requireAuth(http.HandlerFunc(s.handleTest)))
+	mux.Handle("POST /api/cloud/test", requireAdmin(http.HandlerFunc(s.handleTest)))
 
 }
 

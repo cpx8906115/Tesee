@@ -22,11 +22,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/playback"
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
-	"github.com/cpx8906115/Tesee/internal/playback"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 // mockGuangya serves get_file_list for a fixed tree and counts
@@ -247,5 +247,113 @@ func TestScanWarmsGuangyaPathCache(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("switch off but cache has %d rows", n)
+	}
+}
+
+// mockScanWarmer is an injected DriveResolver that records
+// WarmPath calls; ResolveURL counts direct-URL fetches (scan
+// warming must never make one).
+type mockScanWarmer struct {
+	mu       sync.Mutex
+	calls    []string
+	urlCalls int
+}
+
+func (m *mockScanWarmer) ResolveURL(_ context.Context, cloudPath, _ string, _ bool) (drives.DirectURL, error) {
+	m.mu.Lock()
+	m.urlCalls++
+	m.mu.Unlock()
+	return drives.DirectURL{URL: "https://cdn.example.com/" + cloudPath, TTL: time.Hour}, nil
+}
+
+func (m *mockScanWarmer) WarmPath(_ context.Context, cloudPath string) error {
+	m.mu.Lock()
+	m.calls = append(m.calls, cloudPath)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockScanWarmer) snapshot() ([]string, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string{}, m.calls...), m.urlCalls
+}
+
+// A scan warms BOTH drives (one representative per directory
+// each), and the 115 switch gates only 115: with
+// scan_warm_115_cache=0 a re-scan still warms Guangya and makes
+// no 115 resolve. Neither run fetches a direct URL.
+func TestScanWarms115AndGuangyaIndependentSwitches(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, testdb.DSN(t), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	settings, err := store.NewSettings(st, "", filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gy := &mockScanWarmer{}
+	p115 := &mockScanWarmer{}
+	svc := mediaserver.New(st, settings, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.SetPlaybackResolver(playback.NewWithOptions(playback.Options{
+		Settings: settings,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Drives: map[string]playback.DriveResolver{
+			playback.DriveGuangya: gy,
+			playback.Drive115:     p115,
+		},
+	}))
+
+	root := filepath.Join(dir, "tv")
+	writeFile(t, filepath.Join(root, "金关 (2026)", "Season 1", "金关 S01E01.strm"),
+		"/CloudNAS/115open/媒体/剧集/金关/S01E01.mkv\n")
+	writeFile(t, filepath.Join(root, "金关 (2026)", "Season 1", "金关 S01E02.strm"),
+		"/CloudNAS/115open/媒体/剧集/金关/S01E02.mkv\n")
+	writeFile(t, filepath.Join(root, "远程片 (2024).strm"),
+		"/media/光鸭云盘/电影/远程片/远程片.mkv\n")
+	lib, err := svc.CreateLibrary(ctx, "剧集", mediaserver.LibraryTVShows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddRoot(ctx, lib.ID, root); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := svc.ScanLibrary(ctx, lib.ID, mediaserver.ScanOptions{}); err != nil ||
+		len(runs) != 1 || runs[0].Status != "done" {
+		t.Fatalf("scan: runs=%+v err=%v", runs, err)
+	}
+	svc.WaitScanWarm()
+	gyCalls, gyURLs := gy.snapshot()
+	p115Calls, p115URLs := p115.snapshot()
+	if len(p115Calls) != 1 || p115Calls[0] != "媒体/剧集/金关/S01E01.mkv" {
+		t.Fatalf("115 warm calls = %v, want one directory representative", p115Calls)
+	}
+	if len(gyCalls) != 1 || gyCalls[0] != "media/电影/远程片/远程片.mkv" {
+		t.Fatalf("guangya warm calls = %v", gyCalls)
+	}
+	if gyURLs != 0 || p115URLs != 0 {
+		t.Fatalf("scan warm fetched direct URLs: guangya=%d 115=%d", gyURLs, p115URLs)
+	}
+
+	// 115 switch off: re-scan warms Guangya again (no persistent
+	// cache injected here) but makes no 115 resolve.
+	if err := settings.Set(ctx, playback.KeyScanWarm115, "0"); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := svc.ScanLibrary(ctx, lib.ID, mediaserver.ScanOptions{}); err != nil ||
+		runs[0].Status != "done" {
+		t.Fatalf("rescan: runs=%+v err=%v", runs, err)
+	}
+	svc.WaitScanWarm()
+	gyCalls, _ = gy.snapshot()
+	p115Calls, _ = p115.snapshot()
+	if len(p115Calls) != 1 {
+		t.Fatalf("115 switch off but warm calls = %v", p115Calls)
+	}
+	if len(gyCalls) != 2 {
+		t.Fatalf("guangya must keep warming with 115 off: calls=%v", gyCalls)
 	}
 }

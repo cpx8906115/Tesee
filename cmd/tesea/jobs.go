@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pt"
@@ -46,15 +46,11 @@ func (a *app) registerJobs() {
 		}
 	}
 	// Subs poll interval (subs_poll_interval_sec, Tesee default
-	// 1800s; legacy subs_interval_sec honoured as fallback; read
-	// at startup like radar/media-scan intervals).
+	// 1800s; read at startup like radar/media-scan intervals).
 	subsInterval := 1800
-	for _, key := range []string{"subs_poll_interval_sec", "subs_interval_sec"} {
-		if v, _ := a.settings.Get(context.Background(), key, ""); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n >= 60 {
-				subsInterval = n
-			}
-			break
+	if v, _ := a.settings.Get(context.Background(), "subs_poll_interval_sec", ""); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 60 {
+			subsInterval = n
 		}
 	}
 	addJob(a.sched, a.log, scheduler.Job{Name: "subs-run",
@@ -247,8 +243,6 @@ DELETE FROM job_runs WHERE started_at < $1
 	}
 	for _, q := range []string{
 		`DELETE FROM sessions WHERE expires_at < now()`,
-		`DELETE FROM sso_used_tokens WHERE expires_at < now()`,
-		`DELETE FROM direct_url_cache WHERE expires_at < now()`,
 		`DELETE FROM guangya_path_cache WHERE expires_at <= now()`,
 		// Retention: vetoed/rejected candidates are
 		// dead weight after 90d (accepted/done are kept:

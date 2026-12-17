@@ -1,7 +1,6 @@
-// Package config loads process-level configuration from environment
-// variables, shared by Tesea/Teseo (extracted 2026-12-15 stage-3 B;
-// the two copies differed only in env prefix, default DSN and
-// ports, now parameters). Business settings (cloud-drive accounts,
+// Package config loads process-level configuration from
+// environment variables (TESEA_* prefix; defaults supplied by
+// internal/config). Business settings (cloud-drive accounts,
 // unlock gates, schedules, ...) live in the settings store, not
 // here; this package only covers process-level wiring.
 package config
@@ -28,9 +27,9 @@ type Config struct {
 	AdminAddr string
 	// MediaAddr is the listen address of the Emby-compatible media server.
 	MediaAddr string
-	// WebAddr is the media web UI (formerly Teseo :8320).
+	// WebAddr is the media web UI (:8320).
 	WebAddr string
-	// Media2Addr is the second Emby listener (formerly :8340).
+	// Media2Addr is the second Emby listener (:8340).
 	Media2Addr string
 	// LogLevel: debug, info, warn, error.
 	LogLevel string
@@ -39,10 +38,6 @@ type Config struct {
 	SecretKeyB64 string
 	// CookieSecure marks session cookies Secure (enable behind HTTPS).
 	CookieSecure bool
-	// SSOSecret is the shared HMAC key for one-time-token SSO with
-	// the peer app (same value both sides, >= 32 chars). Empty
-	// disables SSO; the sidebar falls back to a plain link.
-	SSOSecret string
 }
 
 // Defaults are the per-app values Load starts from.
@@ -54,10 +49,12 @@ type Defaults struct {
 	Media2Addr  string
 }
 
-// Load reads <PREFIX>_* environment variables over the defaults.
-// Error messages name the prefixed variable, as before extraction.
-func Load(prefix string, d Defaults) (Config, error) {
-	c := Config{
+// Default is the single source of process defaults: Load
+// starts from it and the app shim's Default() returns it, so
+// the two cannot drift (healthcheck reads Default().AdminAddr
+// and must agree with the listener Load configures).
+func Default(d Defaults) Config {
+	return Config{
 		DataDir:     "./data",
 		DatabaseURL: d.DatabaseURL,
 		DBMaxConns:  10,
@@ -67,6 +64,12 @@ func Load(prefix string, d Defaults) (Config, error) {
 		Media2Addr:  d.Media2Addr,
 		LogLevel:    "info",
 	}
+}
+
+// Load reads <PREFIX>_* environment variables over the defaults.
+// Error messages name the prefixed variable, as before extraction.
+func Load(prefix string, d Defaults) (Config, error) {
+	c := Default(d)
 	env := func(name string) string { return os.Getenv(prefix + "_" + name) }
 	if v := env("DATA_DIR"); v != "" {
 		c.DataDir = v
@@ -96,7 +99,6 @@ func Load(prefix string, d Defaults) (Config, error) {
 	if v := env("LOG_LEVEL"); v != "" {
 		c.LogLevel = strings.ToLower(v)
 	}
-	c.SSOSecret = env("SSO_SECRET")
 	c.SecretKeyB64 = env("SECRET_KEY")
 	if v := env("COOKIE_SECURE"); v != "" {
 		b, err := strconv.ParseBool(v)

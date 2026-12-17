@@ -59,6 +59,7 @@ func TestP115ResolveEarlyStopAndCache(t *testing.T) {
 		t.Fatalf("cached calls = %d, want 2", calls.Load())
 	}
 	// Fresh client (restart): persistent cache hit incl. pickcode.
+	flushPathCacheWrites()
 	c2 := NewP115(P115Config{Config: fastConfig(mock.URL), Cookie: fake115Cookie, PathCache: store})
 	ref, err = c2.Resolve(context.Background(), "电影/b.mkv", PriorityPlayback)
 	if err != nil || ref.Pickcode != "pick-b" || calls.Load() != 2 {
@@ -134,6 +135,7 @@ func TestP123ResolveEarlyStopAndCache(t *testing.T) {
 	if listCalls.Load() != 2 {
 		t.Fatalf("sibling list calls = %d, want 2", listCalls.Load())
 	}
+	flushPathCacheWrites()
 	c2 := NewP123(P123Config{Config: fastConfig(mock.URL), Token: "Bearer <redacted>", PathCache: store})
 	ref, err = c2.Resolve(context.Background(), "剧集/b.mkv")
 	if err != nil || ref.Etag != "etag-b" || listCalls.Load() != 2 {

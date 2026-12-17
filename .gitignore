@@ -8,3 +8,7 @@ secret.key
 internal/migrate/testdata/secret.key
 internal/migrate/testdata/source.db*
 docs/PLAN.md
+
+# runtime image cache residue (never commit)
+internal/mediaserver/data/
+**/image-cache/

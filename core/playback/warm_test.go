@@ -15,13 +15,19 @@ import (
 // Guangya client does (siblings are the client's job, covered by
 // drives/mediaserver tests).
 type mockWarmer struct {
-	mu    sync.Mutex
-	calls []string
-	errs  map[string]error
-	cache *fakePathCache
+	mu       sync.Mutex
+	calls    []string
+	urlCalls int // direct-URL fetches: warming must never make one
+	errs     map[string]error
+	cache    *fakePathCache
+	drive    string // cache namespace for persisted rows (default guangya)
+	pickcode string // persisted on warmed rows (115)
 }
 
 func (m *mockWarmer) ResolveURL(_ context.Context, cloudPath, _ string, _ bool) (drives.DirectURL, error) {
+	m.mu.Lock()
+	m.urlCalls++
+	m.mu.Unlock()
 	return drives.DirectURL{URL: "https://cdn.example.com/" + cloudPath, TTL: time.Hour}, nil
 }
 
@@ -35,8 +41,10 @@ func (m *mockWarmer) WarmPath(_ context.Context, cloudPath string) error {
 	}
 	if m.cache != nil {
 		_ = m.cache.PutPaths(context.Background(), []drives.CachedPath{{
-			Path:      cloudPath,
-			Entry:     drives.Entry{ID: "id-" + cloudPath, Name: cloudPath},
+			Drive: m.drive,
+			Path:  cloudPath,
+			Entry: drives.Entry{ID: "id-" + cloudPath, Name: cloudPath,
+				Pickcode: m.pickcode},
 			ExpiresAt: time.Now().Add(time.Hour),
 		}})
 	}

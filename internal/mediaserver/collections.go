@@ -14,7 +14,7 @@ import (
 // backfill and a manual trigger must not fetch/sync concurrently.
 var collectionMu sync.Mutex
 
-// TMDB collection auto-generation (batch 2): backfill
+// TMDB collection auto-generation: backfill
 // belongs_to_collection for movies that have a TMDB id but were
 // never checked, then sync source='tmdb' collections from the
 // grouping. Manual collections are never touched.
@@ -161,9 +161,8 @@ WHERE type='movie' AND tmdb_id=$1`, tmdbID)
 					"tmdb_id", tmdbID, "err", err)
 				continue
 			}
-			// No updated_at bump: these are Teseo-only columns the
-			// sync merge never reads, and bumping it only churns
-			// rows the next sync overwrites anyway.
+			// No updated_at bump: collection bookkeeping is
+			// not user-visible activity (Latest ordering).
 			tag, err := s.pool.Exec(ctx, `
 UPDATE items SET tmdb_collection_id=$2, tmdb_collection_name=$3,
   tmdb_collection_checked_at=now()

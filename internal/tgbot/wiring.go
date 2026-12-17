@@ -17,8 +17,8 @@ package tgbot
 //     and an unlocked share link is transferred the same way.
 //   - Every write path requires cloud_write_enabled=1 in addition
 //     to tg_poll_enabled (polling default off, 409 protection):
-//     during parallel running the bot, even if polled, only
-//     identifies links and explains the gate — Tesee executes.
+//     with the gate closed the bot only identifies links
+//     and explains the gate.
 //
 // The same chain backs the admin manual-transfer endpoint
 // (LinkService.Handle, P2): identical gate/cap/ledger/transfer
@@ -43,7 +43,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/cpx8906115/Tesee/internal/drives"
+	"github.com/cpx8906115/Tesee/core/drives"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/unlock"

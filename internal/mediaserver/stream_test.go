@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/playback"
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/drives"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
-	"github.com/cpx8906115/Tesee/internal/playback"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 type mockDrive struct {

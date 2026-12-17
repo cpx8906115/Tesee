@@ -34,6 +34,18 @@ type Store struct {
 
 // migrations are applied in order; never edit a shipped migration,
 // append a new one. Applied versions are recorded in schema_migrations.
+//
+// Baseline decision (2026-12-16 B组评估, retained as evidence): the
+// v1..v24 list is NOT squashed into a fresh-install baseline.
+// Public installs upgrade from intermediate schema versions, so the
+// incremental chain must stay anyway; a baseline would duplicate
+// ~700 lines of DDL that can only drift from it, in exchange for
+// saving a few seconds of DDL on first boot. Squash only becomes
+// safe when upgrades from <current versions are explicitly dropped
+// (a major-version break), at which point the baseline must be
+// generated from a migrated database and equivalence-tested
+// against the incremental chain (tables/columns/defaults/indexes/
+// constraints/triggers/reloptions) before the chain is deleted.
 var migrations = []string{
 	// v1: settings KV, users, sessions.
 	`
@@ -974,6 +986,112 @@ CREATE INDEX IF NOT EXISTS idx_items_collection_unchecked ON items(id)
 CREATE INDEX IF NOT EXISTS idx_items_top_type_rating
   ON items(type, community_rating DESC, added_at DESC)
   WHERE parent_id IS NULL;
+`,
+	// v22 (2026-12-16 B组清理): drop direct_url_cache (nothing has
+	// written it since playback moved to the in-memory resolver
+	// cache; only migrated rows remained) and sso_used_tokens
+	// (SSO removed: one process serves all ports and the session
+	// cookie is host-scoped, so cross-port jumps need no token).
+	// Also drop the v16 cross-app sync machinery: the four
+	// updated_at watermark indexes, the five touch triggers and
+	// touch_updated_at() — one process/one database has no sync
+	// consumer left (grep-verified; write paths that care set
+	// updated_at=now() explicitly). Large zero-scan indexes with
+	// live queries stay (stats window only ~2 days). Finally
+	// delete 35 dead settings keys (zero code references,
+	// including dynamic key construction; the 20 second-tier
+	// suspects stay until individually confirmed).
+	`
+DROP TABLE IF EXISTS direct_url_cache;
+DROP TABLE IF EXISTS sso_used_tokens;
+DROP INDEX IF EXISTS idx_items_updated;
+DROP INDEX IF EXISTS idx_people_updated;
+DROP INDEX IF EXISTS idx_media_streams_updated;
+DROP INDEX IF EXISTS idx_play_states_updated;
+DROP TRIGGER IF EXISTS trg_items_touch ON items;
+DROP TRIGGER IF EXISTS trg_people_touch ON people;
+DROP TRIGGER IF EXISTS trg_libraries_touch ON libraries;
+DROP TRIGGER IF EXISTS trg_media_streams_touch ON media_streams;
+DROP TRIGGER IF EXISTS trg_play_states_touch ON play_states;
+DROP FUNCTION IF EXISTS touch_updated_at();
+DELETE FROM settings WHERE key IN (
+    'checkin_hour', 'checkin_minute', 'daily_briefing_sent_date',
+    'guangya_device_id', 'guangya_smid', 'guangya_token',
+    'guangya_token_expires_at', 'hdhaven_oauth_state',
+    'hdhaven_oauth_verifier', 'jying_login_cooldown_until',
+    'jying_password', 'jying_session', 'license_last_verified_at',
+    'license_last_verify_result', 'maintenance_last_run',
+    'maintenance_last_summary', 'media_auto_scan_last_at',
+    'media_auto_scan_last_result', 'media_auto_scan_next_at',
+    'p115_app_slot', 'p115_check_at', 'p115_check_ok',
+    'p115_login_at', 'p115_min_interval_sec',
+    'p115_offline_daily_max', 'p115_offline_dir', 'p115_userid',
+    'staging_last_result', 'staging_last_run_at',
+    'tg_link_bot_last_message_at', 'tg_link_bot_last_poll_at',
+    'tg_link_bot_recent', 'transfer_delay_sec',
+    'transfer_retry_base_sec', 'transfer_retry_max'
+);
+`,
+	// v23 (2026-12-16 全面优化A): covering partial index for
+	// episode group scans (merge counts / dedupe / own-episode
+	// ranking all probe episodes by series+season+episode with
+	// missing_rounds=0). INCLUDE(id) makes those probes
+	// index-only; the partial predicate keeps missing rows and
+	// non-episodes out.
+	`
+CREATE INDEX IF NOT EXISTS idx_items_episode_group_cover
+  ON items(series_id, season_no, episode_no) INCLUDE (id)
+  WHERE type='episode' AND missing_rounds=0;
+`,
+	// v24 (2026-12-16 B组其余): drop indexes with no remaining
+	// query, audited against every SQL site in the tree (the
+	// zero-scan stats window is only ~2 days, so code reference
+	// is the criterion: an index stays if any query shape can
+	// use it, including FK-cascade and partial-predicate badge
+	// counts). Each drop saves write amplification on its
+	// table's insert path. Dropped:
+	// - idx_transfer_resource(source,resource_key): transfer
+	//   rows are claimed/looked up by idem_key (idx_transfer_idem)
+	//   and listed by idx_transfer_created / counted by
+	//   idx_transfer_pending; no source+resource_key query exists
+	//   (that pair is unlock_ledger's UNIQUE anchor, not this).
+	// - idx_rapid_history_sha1: rapid_history is write-only
+	//   history; no sha1 lookup exists (incremental skip reads
+	//   rapid_states by its PK). idx_rapid_history_task_created
+	//   stays for the task_id FK cascade.
+	// - idx_rapid_states_status: states are read by
+	//   (task_id,rel_path) PK only; no status-only query.
+	// - idx_archive_stability_updated: stability rows are read
+	//   by watch_key PK only; no updated_at scan/retention.
+	// - idx_subtitle_completion_created: actual queries are
+	//   GROUP BY item_id max(created_at) (idx_..._item) and
+	//   status+created range (idx_..._status_created); nothing
+	//   orders/filters by created_at alone.
+	// - idx_pt_download_ledger_created: dedupe/failed-retry use
+	//   idx_..._site_torrent, failed retention uses
+	//   idx_..._failed, sub_id FK uses idx_..._sub; nothing
+	//   orders/filters by created_at.
+	// - idx_unlock_pending(id) WHERE status='pending' AND NOT
+	//   hidden: every pending query (badge count, ListPending,
+	//   stuck-pending housekeeping) predicates
+	//   status IN ('pending','charged_no_link'), which the
+	//   partial predicate does not imply, so the planner can
+	//   never use it. (idx_transfer_pending / idx_archive_failed
+	//   stay: their badge counts match the predicate exactly.)
+	// Large indexes with live queries stay, notably the items
+	// sort/search set (lib/top name/year/rating/added, type+rating,
+	// name/sort_name trigram, name_chars, genres), people
+	// name/trigram, item_people both directions, and the
+	// play_records item/user/event/created set (dedupe probe,
+	// FK cascades, badge range, records page).
+	`
+DROP INDEX IF EXISTS idx_transfer_resource;
+DROP INDEX IF EXISTS idx_rapid_history_sha1;
+DROP INDEX IF EXISTS idx_rapid_states_status;
+DROP INDEX IF EXISTS idx_archive_stability_updated;
+DROP INDEX IF EXISTS idx_subtitle_completion_created;
+DROP INDEX IF EXISTS idx_pt_download_ledger_created;
+DROP INDEX IF EXISTS idx_unlock_pending;
 `,
 }
 

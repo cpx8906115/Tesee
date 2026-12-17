@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 func openStore(t *testing.T) (*store.Store, string) {
@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 21 {
-		t.Fatalf("schema version = %d, %v; want 21", v, err)
+	if err != nil || v != 24 {
+		t.Fatalf("schema version = %d, %v; want 24", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,12 +36,43 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 21 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 24 {
 		t.Fatalf("schema version after reopen = %d", v2)
+	}
+	// v22 dropped the dead direct_url_cache / sso_used_tokens.
+	for _, table := range []string{"direct_url_cache", "sso_used_tokens"} {
+		var exists bool
+		if err := st.Pool().QueryRow(ctx,
+			"SELECT to_regclass('public.' || $1) IS NOT NULL", table).Scan(&exists); err != nil || exists {
+			t.Fatalf("table %s exists=%v err=%v, want dropped", table, exists, err)
+		}
+	}
+	// v22 also dropped the v16 sync watermark indexes, touch
+	// triggers and touch_updated_at() (single app/database: no
+	// sync consumer), plus 35 dead settings keys.
+	var syncLeft int
+	if err := st.Pool().QueryRow(ctx, `
+SELECT
+  (SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname IN
+    ('idx_items_updated','idx_people_updated',
+     'idx_media_streams_updated','idx_play_states_updated'))
++ (SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgname IN
+    ('trg_items_touch','trg_people_touch','trg_libraries_touch',
+     'trg_media_streams_touch','trg_play_states_touch'))
++ (SELECT count(*) FROM pg_proc WHERE proname='touch_updated_at')`).
+		Scan(&syncLeft); err != nil || syncLeft != 0 {
+		t.Fatalf("v22 sync machinery left = %d, %v; want 0", syncLeft, err)
+	}
+	var deadKeys int
+	if err := st.Pool().QueryRow(ctx, `
+SELECT count(*) FROM settings WHERE key IN (
+  'checkin_hour','guangya_token','jying_password','p115_userid',
+  'tg_link_bot_recent','transfer_retry_max')`).Scan(&deadKeys); err != nil || deadKeys != 0 {
+		t.Fatalf("v22 dead settings keys left = %d, %v; want 0", deadKeys, err)
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 21 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 24 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
@@ -186,9 +217,14 @@ func TestIndexSlimmingV15(t *testing.T) {
 		"idx_items_library_type", "idx_items_parent", "idx_items_tmdb",
 		"idx_unlock_created", "idx_import_id_map_target",
 		"idx_media_streams_probed", "idx_items_people_fetch",
+		// v24: no remaining query (code-reference audit).
+		"idx_transfer_resource", "idx_rapid_history_sha1",
+		"idx_rapid_states_status", "idx_archive_stability_updated",
+		"idx_subtitle_completion_created",
+		"idx_pt_download_ledger_created", "idx_unlock_pending",
 	} {
 		if have[dropped] {
-			t.Errorf("index %s should have been dropped in v15", dropped)
+			t.Errorf("index %s should have been dropped", dropped)
 		}
 	}
 	for _, kept := range []string{
@@ -200,10 +236,20 @@ func TestIndexSlimmingV15(t *testing.T) {
 		"idx_play_states_favorite", "idx_play_states_played",
 		"idx_play_states_resume", "idx_play_states_last",
 		"idx_items_name_trgm", "idx_items_name_chars",
-		"idx_sessions_expires", "idx_direct_url_expires",
+		"idx_sessions_expires",
 		"idx_unlock_updated_budget", "idx_unlock_records_created",
 		"idx_file_index_item", "idx_play_states_item",
 		"idx_subtitle_completion_item",
+		// v24 audit kept: live query / FK / exact-predicate badge.
+		"idx_transfer_idem", "idx_transfer_pending",
+		"idx_archive_failed", "idx_rapid_history_task_created",
+		"idx_subtitle_completion_status_created",
+		"idx_pt_download_ledger_site_torrent",
+		"idx_pt_download_ledger_sub", "idx_pt_download_ledger_failed",
+		"idx_items_genres", "idx_items_sort_name_trgm",
+		"idx_items_type_name_year", "idx_people_name_trgm",
+		"idx_play_records_event_created", "idx_play_records_item",
+		"idx_play_records_user", "idx_items_episode_group_cover",
 	} {
 		if !have[kept] {
 			t.Errorf("verified index %s missing after v15", kept)

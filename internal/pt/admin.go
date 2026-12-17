@@ -6,19 +6,19 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/cpx8906115/Tesee/internal/httpx"
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/jackc/pgx/v5"
 )
 
-// RegisterAdmin mounts the PT admin API behind requireAuth,
+// RegisterAdmin mounts the PT admin API behind requireAdmin,
 // mirroring cloudsvc's style: reads always available, write
 // endpoints (push / check-in / subscription check pushing) refuse
 // with 423 while cloud_write_enabled is off. Site cookies are
 // write-only: accepted on create/update, never returned.
-func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
 	handle := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 
 	handle("GET /api/pt/sites", func(w http.ResponseWriter, r *http.Request) {

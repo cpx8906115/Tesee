@@ -1,10 +1,10 @@
-// Package auth handles admin authentication: bcrypt passwords,
-// opaque session cookies (30d remember-me / 7d default, same as
-// Tesee), first-run setup, SSO one-time tokens and the login rate
-// limiter. Shared by Tesea/Teseo (extracted 2026-12-15 stage-3 B;
-// differences were the cookie name and Teseo's RequireAdmin, both
-// now parameters / included). Persistence is the Store interface;
-// each app's store.Store satisfies it and aliases User.
+// Package auth handles authentication: bcrypt passwords, opaque
+// session cookies (30d remember-me / 7d default, same as Tesee),
+// first-run setup and the login rate limiter. One auth service
+// serves all four ports of the single binary; the session cookie
+// is host-scoped (cookies ignore ports), so the 8220 <-> 8320
+// jump needs no token exchange. Persistence is the Store
+// interface; the app's store.Store satisfies it and aliases User.
 package auth
 
 import (
@@ -53,7 +53,6 @@ type Store interface {
 	SessionUser(ctx context.Context, token string) (*User, error)
 	DeleteSession(ctx context.Context, token string) error
 	DeleteOtherSessions(ctx context.Context, userID int64, keepToken string) error
-	ClaimSSOToken(ctx context.Context, jti string, expiresAt time.Time) (bool, error)
 }
 
 type ctxKey struct{}
@@ -64,9 +63,6 @@ type Service struct {
 	secure     bool
 	cookieName string
 
-	// SSO one-time tokens (sso.go); empty secret = disabled.
-	ssoSecret, ssoSelf, ssoPeer, ssoFailPath string
-
 	// limiter is shared with the Emby AuthenticateByName
 	// endpoint (main wires the same instance into the media
 	// service): one failure budget per username+IP across
@@ -74,9 +70,8 @@ type Service struct {
 	limiter *loginlimit.Limiter
 }
 
-// New builds the auth service. secure marks cookies Secure (HTTPS
-// only); cookieName is per-app ("tesea_session"/"teseo_session") so
-// both apps can share a host without clobbering each other.
+// New builds the auth service. secure marks cookies Secure
+// (HTTPS only); cookieName is "tesea_session".
 func New(s Store, secure bool, cookieName string) *Service {
 	return &Service{store: s, secure: secure, cookieName: cookieName,
 		limiter: loginlimit.New()}
@@ -114,8 +109,9 @@ func (a *Service) RequireAuth(next http.Handler) http.Handler {
 }
 
 // RequireAdmin is RequireAuth plus an administrator check:
-// authenticated normal users get 403 (Teseo library/settings/user
-// writes are admin-only; browsing/playback stay open).
+// authenticated normal users get 403 (settings/library/user
+// writes are admin-only on both web surfaces; browsing/playback
+// stay open).
 func (a *Service) RequireAdmin(next http.Handler) http.Handler {
 	return a.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u := UserFromContext(r.Context())

@@ -21,14 +21,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/boolx"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/cloudsvc"
 	"github.com/cpx8906115/Tesee/internal/config"
-	"github.com/cpx8906115/Tesee/internal/logx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/mediaweb"
 	"github.com/cpx8906115/Tesee/internal/migrate"
@@ -36,6 +36,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/radar"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
 	"github.com/cpx8906115/Tesee/internal/server"
+	"github.com/cpx8906115/Tesee/internal/settingsapi"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
@@ -105,6 +106,13 @@ func run() error {
 	settings, err := store.NewSettings(st, cfg.SecretKeyB64, cfg.SecretKeyPath())
 	if err != nil {
 		return fmt.Errorf("settings: %w", err)
+	}
+	// Fold legacy setting spellings into canonical keys once at
+	// startup (idempotent); readers only consult canonical keys.
+	if n, err := settingsapi.UnifyLegacyKeys(context.Background(), settings); err != nil {
+		log.Warn("legacy settings key unify", "err", err)
+	} else if n > 0 {
+		log.Info("legacy settings keys unified", "removed", n)
 	}
 
 	mediaSvc := mediaserver.New(st, settings, log)
@@ -261,7 +269,7 @@ func run() error {
 	// Scheduler is created before the HTTP deps so the logs page
 	// can show per-job last-success/next-run; jobs register below.
 	sched := scheduler.New(scheduler.Options{Pool: st.Pool(), Settings: settings, Logger: log})
-	authSvc := auth.New(st, cfg.CookieSecure).WithSSO(cfg.SSOSecret, "tesea", "tesea", "/login?sso=failed")
+	authSvc := auth.New(st, cfg.CookieSecure)
 	// One failed-login budget across web + Emby login surfaces.
 	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
 	deps := server.Deps{
@@ -280,8 +288,7 @@ func run() error {
 	}
 	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
 	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
-	mediaweb.Version = server.Version
-	webDeps := mediaweb.Deps{Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log}
+	webDeps := mediaweb.Deps{Version: server.Version, Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log}
 	web := server.NewHTTPServer(cfg.WebAddr, mediaweb.WebHandler(webDeps))
 	media2 := server.NewHTTPServer(cfg.Media2Addr, mediaweb.MediaHandler(webDeps))
 

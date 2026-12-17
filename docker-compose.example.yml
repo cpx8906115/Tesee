@@ -6,13 +6,15 @@ services:
     build: .
     container_name: Tesea
     restart: unless-stopped
-    # 资源预算：Tesee 0.8 + Tesea(含PG) 0.8 = 1.6/6 核 ≈ 27%，≤29% 内。
+    # 资源预算：单容器(含PG) 1.2/6 核 = 20%，≤29% 内。
+    # 内存 1GB 内分配（entrypoint.sh PG 参数与此配套）：
+    # PG shared_buffers 192MB + autovacuum ≤2x64MB +
+    # work_mem 4MB/节点（连接池 10），余量给 Go 应用与页缓存。
     cpus: 1.2
     mem_limit: 1024m
+    # TESEA_DB_MAX_CONNS/GOMAXPROCS already default to 10/1
+    # (config defaults / Dockerfile ENV) — not repeated here.
     environment:
-      TESEA_DB_MAX_CONNS: "10"
-      # TESEA_SSO_SECRET: "change-me-at-least-32-chars-long"
-      GOMAXPROCS: "1"
       TZ: Asia/Shanghai
     ports:
       - "8220:8220"
@@ -22,8 +24,6 @@ services:
     volumes:
       - ./data:/data
       - /path/to/media:/media:ro
-      # Imported Tesee poster tree (relative media-images/ paths):
-      # - /path/to/tesee/data/media-images:/data/media-images:ro
     logging:
       driver: json-file
       options: {max-size: 10m, max-file: '3'}

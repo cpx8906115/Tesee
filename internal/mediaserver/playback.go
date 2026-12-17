@@ -8,9 +8,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/logx"
-	"github.com/cpx8906115/Tesee/internal/playback"
+	"github.com/cpx8906115/Tesee/core/logx"
+	"github.com/cpx8906115/Tesee/core/playback"
 )
+
+// RecordPlayStartAsync records off the stream hot path: the
+// 302/first byte must not wait on the play_records write.
+// Detached from the request ctx (client disconnect after the
+// redirect must not lose the record), bounded at 5s.
+func (s *Service) RecordPlayStartAsync(ctx context.Context, userID, itemID int64, client string) {
+	if userID <= 0 {
+		return
+	}
+	go func() {
+		defer logx.Recover(s.log, "record-play-start")
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		s.RecordPlayStart(bg, userID, itemID, client)
+	}()
+}
 
 // RecordPlayStart logs a play and bumps the user's play count.
 // Deduped within 60s per (user,item): Range requests and the
@@ -197,28 +213,46 @@ ON CONFLICT(user_id,item_id) DO UPDATE SET favorite=EXCLUDED.favorite,
 // otherwise reports 502 with the drive error — never a misleading
 // 404 for a file that exists in the cloud.
 func (s *Service) serveStream(w http.ResponseWriter, r *http.Request, it *Item) {
+	start := time.Now()
 	source := it.SourcePath
 	if source == "" {
 		source = it.Path
 	}
 	if playback.IsHTTPURL(source) {
+		s.log.Info("stream", "item", it.ID, "action", "redirect",
+			"drive", "http", "method", r.Method,
+			"resolve_ms", 0, "ms", time.Since(start).Milliseconds())
 		http.Redirect(w, r, source, http.StatusFound)
 		return
 	}
 	if s.playback != nil {
-		if d := s.playback.Resolve(r.Context(), source, r.UserAgent()); d.Action != playback.ActionProxy {
+		resolveStart := time.Now()
+		d := s.playback.Resolve(r.Context(), source, r.UserAgent())
+		resolveMs := time.Since(resolveStart).Milliseconds()
+		if d.Action != playback.ActionProxy {
 			if d.Action == playback.ActionRedirect {
-				s.log.Debug("stream redirect", "item", it.ID, "drive", d.Drive,
-					"cache_hit", d.CacheHit, "prefetch_hit", d.PrefetchHit)
-				s.prefetchNext(r, it)
+				s.log.Info("stream", "item", it.ID, "action", "redirect",
+					"drive", d.Drive, "cache_hit", d.CacheHit,
+					"prefetch_hit", d.PrefetchHit, "stale", d.Stale,
+					"method", r.Method,
+					"resolve_ms", resolveMs,
+					"ms", time.Since(start).Milliseconds())
+				// HEAD probes must not trigger prefetch (or
+				// play records — handlers already gate those).
+				if r.Method == http.MethodGet {
+					s.prefetchNext(r, it)
+				}
 				http.Redirect(w, r, d.URL, http.StatusFound)
 				return
 			}
 			// Mapped cloud path but resolution failed: local mount
 			// fallback below, else 502.
 			if !localFileAccessible(source) {
-				s.log.Warn("stream direct-link failed", "item", it.ID,
-					"drive", d.Drive, "path", d.CloudPath, "err", d.Err)
+				s.log.Warn("stream", "item", it.ID, "action", "failed",
+					"drive", d.Drive, "path", d.CloudPath, "err", d.Err,
+					"method", r.Method, "resolve_ms", resolveMs,
+					"cache_hit", d.CacheHit,
+					"ms", time.Since(start).Milliseconds())
 				http.Error(w, "direct link resolve failed: "+errText(d.Err),
 					http.StatusBadGateway)
 				return
@@ -227,6 +261,7 @@ func (s *Service) serveStream(w http.ResponseWriter, r *http.Request, it *Item) 
 				"item", it.ID, "drive", d.Drive, "err", d.Err)
 		}
 	}
+	openStart := time.Now()
 	f, err := os.Open(source)
 	if err != nil {
 		http.Error(w, "media file not accessible", http.StatusNotFound)
@@ -238,6 +273,10 @@ func (s *Service) serveStream(w http.ResponseWriter, r *http.Request, it *Item) 
 		http.Error(w, "media file not accessible", http.StatusNotFound)
 		return
 	}
+	s.log.Info("stream", "item", it.ID, "action", "local",
+		"method", r.Method, "range", r.Header.Get("Range") != "",
+		"open_ms", time.Since(openStart).Milliseconds(),
+		"ms", time.Since(start).Milliseconds())
 	w.Header().Set("Accept-Ranges", "bytes")
 	// ServeContent handles Range/If-Range and content type by ext.
 	http.ServeContent(w, r, filepath.Base(source), fi.ModTime(), f)
@@ -263,15 +302,20 @@ func (s *Service) prefetchNext(r *http.Request, it *Item) {
 	if s.playback == nil || it.Type != ItemEpisode || it.SeriesID <= 0 {
 		return
 	}
-	ctx := r.Context()
-	if !s.playback.PrefetchEnabled(ctx) {
-		return
+	if !s.claimPrefetch(it.ID) {
+		return // Range/retry burst: next-episode lookup already done
 	}
+	ctx := r.Context()
 	ua := r.UserAgent()
 	go func() {
 		defer logx.Recover(s.log, "prefetch-next")
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
+		// Setting check inside the goroutine: a settings DB read
+		// must not sit on the stream response path.
+		if !s.playback.PrefetchEnabled(bg) {
+			return
+		}
 		if it.EpisodeNo <= 0 {
 			return // unnumbered extra: no well-defined next episode
 		}
@@ -360,4 +404,32 @@ func (s *Service) serveImage(w http.ResponseWriter, r *http.Request, it *Item, i
 	// Sized redirect (TMDB) / local original / cached thumbnail,
 	// per the request's size parameters (see core/imagex).
 	s.serveImageFile(w, r, path)
+}
+
+// claimPrefetch dedupes next-episode prefetch per item for
+// 5 minutes: every Range request / player retry on the same
+// episode previously re-ran the next-episode DB lookup (the
+// resolver fetch itself already single-flights). The window
+// is well inside the direct-URL cache TTL, so a later play
+// session still re-warms.
+func (s *Service) claimPrefetch(itemID int64) bool {
+	now := time.Now()
+	s.prefetchMu.Lock()
+	defer s.prefetchMu.Unlock()
+	if s.prefetchClaims == nil {
+		s.prefetchClaims = map[int64]time.Time{}
+	}
+	if last, ok := s.prefetchClaims[itemID]; ok &&
+		now.Sub(last) < 5*time.Minute {
+		return false
+	}
+	if len(s.prefetchClaims) > 1024 {
+		for k, t := range s.prefetchClaims {
+			if now.Sub(t) >= 5*time.Minute {
+				delete(s.prefetchClaims, k)
+			}
+		}
+	}
+	s.prefetchClaims[itemID] = now
+	return true
 }

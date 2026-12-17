@@ -1,4 +1,4 @@
-// Package unlock ports Tesee's resource-site unlock layer (batch 3):
+// Package unlock ports Tesee's resource-site unlock layer:
 // HDHaven / RE0 / 聚影 clients, the unlock gate semantics, points caps
 // and the anti-double-spend ledger.
 //
@@ -22,7 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"io"
 	"net/http"
 	"regexp"

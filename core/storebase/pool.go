@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -120,22 +119,4 @@ func SchemaVersion(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	err := pool.QueryRow(ctx,
 		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&v)
 	return v, err
-}
-
-// ClaimSSOToken records a consumed SSO token id (jti) exactly
-// once: true for the first claim, false on replay. Expired claims
-// are swept opportunistically (tokens live 60s).
-func ClaimSSOToken(ctx context.Context, pool *pgxpool.Pool,
-	jti string, expiresAt time.Time) (bool, error) {
-	if _, err := pool.Exec(ctx,
-		"DELETE FROM sso_used_tokens WHERE expires_at < now() - interval '1 hour'"); err != nil {
-		slog.Default().Warn("sso token sweep failed", "err", err)
-	}
-	tag, err := pool.Exec(ctx, `
-INSERT INTO sso_used_tokens(jti, expires_at) VALUES($1, $2)
-ON CONFLICT(jti) DO NOTHING`, jti, expiresAt)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
 }

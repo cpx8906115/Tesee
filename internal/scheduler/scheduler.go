@@ -29,7 +29,7 @@
 // included). While it reports false the job does not execute, the
 // schedule is advanced/retried later, and a daily job is NOT marked
 // done — flipping the gate on later the same day still lets it run.
-// Wire it to cloudsvc.WriteEnabled during parallel running. The
+// Wire it to cloudsvc.WriteEnabled. The
 // disabled log line is emitted once per gated stretch, not per tick.
 //
 // Failure throttling: Job.FailureInterval stretches the re-arm of a
@@ -53,7 +53,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/logx"
 )
 
 // Settings is the subset of store.Settings the scheduler needs.

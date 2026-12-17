@@ -6,14 +6,14 @@ package ai
 import (
 	"encoding/json"
 	"errors"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"net/http"
 )
 
-// RegisterAdmin mounts /api/ai* on mux behind requireAuth.
-func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+// RegisterAdmin mounts /api/ai* on mux behind requireAdmin.
+func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 	reg("GET /api/ai/status", func(w http.ResponseWriter, r *http.Request) {
 		st, err := s.Status(r.Context())

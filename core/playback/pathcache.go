@@ -38,6 +38,18 @@ type pgPathCache struct {
 	lastPrune time.Time
 }
 
+// NewPathCacheStore builds the PG-backed persistent path cache
+// for drive clients constructed outside the Resolver (archive
+// executor), so their Resolve walks warm the same 115/光鸭
+// persistent layer first-play reads. Nil pool = nil store
+// (in-process cache only).
+func NewPathCacheStore(pool *pgxpool.Pool, log *slog.Logger) drives.PathCacheStore {
+	if pool == nil {
+		return nil
+	}
+	return newPGPathCache(pool, log)
+}
+
 func newPGPathCache(pool *pgxpool.Pool, log *slog.Logger) *pgPathCache {
 	if log == nil {
 		log = slog.Default()

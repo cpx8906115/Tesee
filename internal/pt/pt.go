@@ -1,4 +1,4 @@
-// Package pt is Tesea's NexusPHP PT module (batch 4), ported in
+// Package pt is Tesea's NexusPHP PT module, ported in
 // behaviour from Tesee's app/pt: site management (cookie login state
 // stored as an encrypted setting pt_site_cookie_{id}, never returned
 // by the API), multi-site torrent search with progressive per-site
@@ -8,7 +8,7 @@
 // (idempotent per site+day) and qBittorrent push (category tesee,
 // HTTP 409 counts as already pushed).
 //
-// Write paths stay off during parallel running with Tesee: Push and
+// Write paths stay gated: Push and
 // Checkin take an explicit enabled flag from the caller (wire it to
 // Service.WriteEnabled, which reads cloud_write_enabled, default
 // off), so nothing here can double-push or double-check-in while
@@ -25,7 +25,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/boolx"
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -188,8 +188,8 @@ func (s *Service) log() *slog.Logger {
 	return slog.Default()
 }
 
-// WriteEnabled reports the cloud_write_enabled gate (default off
-// during parallel running). Pass the result to Push/Checkin.
+// WriteEnabled reports the cloud_write_enabled gate.
+// Pass the result to Push/Checkin.
 func (s *Service) WriteEnabled(ctx context.Context) bool {
 	if s.Settings == nil {
 		return false

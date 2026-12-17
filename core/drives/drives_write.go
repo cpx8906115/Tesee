@@ -1,5 +1,3 @@
-//go:build !drives_readonly
-
 package drives
 
 // TransferResult is the outcome of a share transfer.

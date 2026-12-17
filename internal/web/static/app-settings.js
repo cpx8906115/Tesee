@@ -17,6 +17,7 @@ const FIELD_LABELS={
  opensubtitles_api_key:'OpenSubtitles API Key',qb_url:'qB 地址',qb_username:'qB 用户名',
  qb_password:'qB 密码',media_auto_scan_hours:'自动扫描间隔（小时，0 关闭）',
  scan_warm_guangya_cache:'扫描后预热光鸭路径缓存（首播免冷列目录）',
+ scan_warm_115_cache:'扫描后预热 115 路径缓存（每轮至多 50 目录，只解析不取直链）',
  server_name:'服务器名称',log_retention_days:'日志保留天数',
  media_missing_min_interval_minutes:'缺失删除两轮最小间隔（分钟，0 关闭）',media_missing_delete_paused:'暂停缺失计数/删除（排查 mass-missing 时开）',qb_archive_enabled:'下载完成自动归档（先上云 115 再归档）',backup_keep:'备份保留份数',media_url:'媒体库（Tesea）地址（留空=同主机 8320）',
  checkin_enabled:'每日自动签到',p115_checkin_enabled:'115 自动签到（枫叶）',
@@ -32,12 +33,12 @@ const FIELD_LABELS={
  drive_min_interval_sec:'网盘请求最小间隔（秒，下限 0.3）',
  p115_target_dir:'115 目标目录',
  guangya_target_dir:'光鸭目标目录',p123_target_dir:'123 目标目录',p123_username:'123 用户名',
- hdhaven_api_base:'HDHaven API 基址',jying_host:'聚影接口地址',re0_api_base:'影巢接口地址',re0_username:'影巢用户名',url_cache_expire:'直链缓存时长（秒）',ua_strategy:'UA 策略',
+ hdhaven_api_base:'HDHaven API 基址',jying_host:'聚影接口地址',re0_api_base:'影巢接口地址',re0_username:'影巢用户名',url_cache_expire:'直链缓存时长（秒，默认 259200=3 天，到期前自动提前刷新）',ua_strategy:'UA 策略',
  guangya_access_token:'光鸭访问令牌',
  guangya_refresh_token:'光鸭刷新令牌',hdhaven_access_token:'HDHaven 访问令牌',
- hdhaven_app_key:'HDHaven 应用密钥',hdhaven_cookie:'HDHaven 登录 Cookie',
+ hdhaven_app_key:'HDHaven 应用密钥',
  jying_token:'聚影令牌',
- p123_password:'123 密码',re0_password:'影巢密码',re0_session:'影巢登录会话'};
+ re0_password:'影巢密码',re0_session:'影巢登录会话'};
 const FIELD_DEFAULTS={candidate_score_weight_resolution:'40',candidate_score_weight_subtitle:'20',
  candidate_score_weight_size:'15',candidate_score_weight_source:'25',
  candidate_source_priority:'hdhaven,re0,jying,radar',daily_briefing_time:'09:00',
@@ -46,12 +47,12 @@ const FIELD_DEFAULTS={candidate_score_weight_resolution:'40',candidate_score_wei
 function fieldLabel(key){const m=/^pt_site_cookie_(\d+)$/.exec(key);
  return m?'PT 站点 '+m[1]+' 登录 Cookie':(FIELD_LABELS[key]||'其他设置')}
 const BOOL_KEYS=new Set(['cloud_write_enabled','auto_unlock','tg_poll_enabled',
- 'scan_warm_guangya_cache','qb_archive_enabled','checkin_enabled',
+ 'scan_warm_guangya_cache','scan_warm_115_cache','qb_archive_enabled','checkin_enabled',
  'p115_checkin_enabled','re0_checkin_enabled','pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya',
  'tg_notify_enabled','tg_notify_daily_briefing','media_missing_delete_paused']);
 /* Bool settings whose backend default is ON: unset shows 开. */
-const BOOL_DEFAULT_ON=new Set(['scan_warm_guangya_cache','checkin_enabled','tg_notify_daily_briefing',
+const BOOL_DEFAULT_ON=new Set(['scan_warm_guangya_cache','scan_warm_115_cache','checkin_enabled','tg_notify_daily_briefing',
  'p115_checkin_enabled','re0_checkin_enabled','pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya']);
 /* Mirror backend boolx.Parse: 1/true/yes/y/on/t vs 0/false/no/n/off/f,
@@ -65,7 +66,7 @@ const SECRET_KEYS=new Set(['tmdb_api_key','tg_bot_token','ai_api_key','p115_cook
  'guangya_session','p123_token','opensubtitles_api_key','qb_password']);
 const SETTING_GROUPS=[
  ['常用',[['网盘账号',[]],
-  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','scan_warm_guangya_cache']]]],
+  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','scan_warm_guangya_cache','scan_warm_115_cache']]]],
  ['通知',[['通知',['tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id','tg_notify_enabled','tg_notify_daily_briefing']]]],
  ['媒体服务端',[['媒体服务',['tmdb_api_key','tmdb_base_url','tmdb_language','tmdb_rate_ms','ai_base_url','ai_model','ai_api_key','opensubtitles_api_key']],
   ['播放',['ua_strategy','url_cache_expire','drive_min_interval_sec','prefetch_next_episode','hdhaven_direct_max_points','re0_direct_max_points']]]],
@@ -141,11 +142,11 @@ async function settingsPage(){
     card.append(panBlock('光鸭云盘','guangya_session',byKey.guangya_session,'guangya',
      {logged:gyLogged,label:gyLogged?'已登录':'未设置'}));
     const p123Logged=!!byKey.p123_token?.has_value;
-    const p123Account=!!(byKey.p123_username?.value||byKey.p123_password?.has_value);
+    const p123Account=!!byKey.p123_username?.value;
     card.append(panBlock('123 云盘','p123_token',byKey.p123_token,'p123',
      {logged:p123Logged,label:p123Logged?'已登录':p123Account?'已保存账号':'未设置'}));
     ['p115_cookie','guangya_session','guangya_access_token','guangya_refresh_token',
-     'p123_token','p123_username','p123_password'].forEach(k=>known.add(k));
+     'p123_token','p123_username'].forEach(k=>known.add(k));
    }else if(sname==='授权'){
     card.append(recCard('授权','<span class="badge badge-ok">内置社区授权</span><span>永久全功能</span>'));
    }else if(sname==='账户与安全'){
@@ -190,7 +191,7 @@ async function settingsPage(){
     saveRow.append(save);card.append(saveRow)}
    group.append(card)}
   body.append(group)});
- const INTERNAL_KEY=/^(emby_url|emby_api_key|tg_notify_fail_302|tg_notify_proxy_start|scheduler_autostart|transfer_|p115_offline|guangya_offline_dir|p123_offline_dir|hdhaven_app_id|jying_username|log_level|subs_interval_sec|sched_|media_auto_scan_(last|next)|checkin_brief_sent|daily_briefing_sent|image_stats_cache|maintenance_|license_|p115_(check_|login_at)|staging_|tg_link_bot_(last|recent)|jying_login_cooldown|hdhaven_oauth_(state|verifier)|guangya_(device_id|smid|token_expires)|server_id|media_server_id|last_backup_at|checkin_(hour|minute)|unlock_per_run_max|web_username|ui_theme|default_pan|offline_pan|tg_allowed_users|tg_link_bot_enabled|radar_(channels|channel_names|dead_channels|interval_sec|state)|p115_(app_slot|userid|min_interval_sec)|hdhaven_oauth_redirect|re0_bound_user)/;
+ const INTERNAL_KEY=/^(emby_url|emby_api_key|tg_notify_fail_302|tg_notify_proxy_start|transfer_|p115_offline|guangya_offline_dir|p123_offline_dir|hdhaven_app_id|jying_username|log_level|subs_interval_sec|sched_|media_auto_scan_(last|next)|checkin_brief_sent|daily_briefing_sent|image_stats_cache|maintenance_|license_|p115_(check_|login_at)|staging_|tg_link_bot_(last|recent)|jying_login_cooldown|hdhaven_oauth_(state|verifier)|guangya_(device_id|smid|token_expires)|server_id|media_server_id|last_backup_at|checkin_(hour|minute)|unlock_per_run_max|web_username|ui_theme|default_pan|offline_pan|tg_allowed_users|tg_link_bot_enabled|radar_(channels|channel_names|dead_channels|interval_sec|state)|p115_(app_slot|userid|min_interval_sec)|hdhaven_oauth_redirect|re0_bound_user)/;
  const SUBS_KEYS=new Set(['auto_unlock','unlock_daily_max','unlock_max_per_run','unlock_max_points_per_item','unlock_min_balance_reserve','daily_briefing_time','subs_poll_interval_sec','radar_poll_interval_sec','checkin_enabled','p115_checkin_enabled','re0_checkin_enabled','checkin_time','pt_checkin_time','guangya_target_dir','p115_target_dir','p123_target_dir','candidate_score_weight_resolution','candidate_score_weight_subtitle','candidate_score_weight_size','candidate_score_weight_source','candidate_source_priority','hdhaven_api_base','jying_host','re0_api_base','re0_username','p123_username']);
  const rest=entries.filter(e=>!known.has(e.key)&&!SUBS_KEYS.has(e.key)&&!e.secret&&!INTERNAL_KEY.test(e.key));
  if(rest.length){const card=el('div','card settings-section');card.innerHTML='<h2>其他</h2>';

@@ -2,20 +2,20 @@ package subs
 
 import (
 	"errors"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"net/http"
 	"strconv"
 	"time"
 )
 
-// RegisterAdmin mounts the subscription admin API behind requireAuth,
+// RegisterAdmin mounts the subscription admin API behind requireAdmin,
 // mirroring cloudsvc.RegisterAdmin's signature so server wiring is
 // uniform. These endpoints only judge/record (CRUD, check, brief);
 // any unlock execution stays inside the injected OnCandidate callback,
 // which wiring gates behind cloud_write_enabled.
-func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAuth func(http.Handler) http.Handler) {
+func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 
 	reg("GET /api/subs", func(w http.ResponseWriter, r *http.Request) {

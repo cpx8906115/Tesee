@@ -245,10 +245,40 @@ func (w *resolveWalk) finish(ctx context.Context) {
 				add(path, sib)
 			}
 		}
-		if len(rows) > 0 {
-			putCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = w.store.PutPaths(putCtx, rows)
-			cancel()
-		}
+		putPathsAsync(w.store, rows)
 	}
 }
+
+// putPathsWG tracks async persistent-cache writes (tests flush
+// via flushPathCacheWrites; production never waits — the
+// in-process layer already holds the mapping, and a lost
+// write only costs a re-walk after restart).
+var putPathsWG sync.WaitGroup
+
+// putPathsAsync persists sibling warming off the Resolve hot
+// path: a root walk can warm ~20k rows (100 chunked upserts),
+// and that write previously sat between Resolve and the
+// DirectURL fetch on first play. Detached context, bounded;
+// failures are dropped (best-effort cache). A concurrent
+// InvalidatePath delete may land before a queued put and the
+// stale row resurrects until TTL/self-heal — same healing
+// path as a cross-process write.
+func putPathsAsync(store PathCacheStore, rows []CachedPath) {
+	if store == nil || len(rows) == 0 {
+		return
+	}
+	putPathsWG.Add(1)
+	go func() {
+		defer putPathsWG.Done()
+		defer func() { _ = recover() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = store.PutPaths(ctx, rows)
+	}()
+}
+
+// FlushPathCacheWrites blocks until async PutPaths writes
+// land (scan-warm completion / shutdown / tests).
+func FlushPathCacheWrites() { putPathsWG.Wait() }
+
+func flushPathCacheWrites() { FlushPathCacheWrites() }

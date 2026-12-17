@@ -42,7 +42,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 )
 
 const openSubtitlesBase = "https://api.opensubtitles.com/api/v1"
@@ -293,6 +293,7 @@ SELECT count(*) FILTER (WHERE type='movie'),
 	provider := strings.ToLower(s.setting(ctx, KeySubtitleProvider, "opensubtitles"))
 	httpx.WriteJSON(w, 200, map[string]any{
 		"configured":          s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "",
+		"search_configured":   true, // MCP search needs no key/login
 		"provider":            provider,
 		"username_configured": s.setting(ctx, KeyOpenSubtitlesUser, "") != "",
 		"password_configured": s.setting(ctx, KeyOpenSubtitlesPass, "") != "",
@@ -334,14 +335,14 @@ func (s *Service) subtitleScan(w http.ResponseWriter, r *http.Request) {
 // --- OpenSubtitles provider -------------------------------------------
 
 type subtitleCandidate struct {
-	FileID        string
-	FileName      string
-	Language      string
-	Release       string
-	FeatureTitle  string
-	Season        *int
-	Episode       *int
-	DownloadCount int
+	FileID        string `json:"file_id"`
+	FileName      string `json:"file_name,omitempty"`
+	Language      string `json:"language"`
+	Release       string `json:"release,omitempty"`
+	FeatureTitle  string `json:"feature_title,omitempty"`
+	Season        *int   `json:"season,omitempty"`
+	Episode       *int   `json:"episode,omitempty"`
+	DownloadCount int    `json:"download_count"`
 }
 
 type openSubtitles struct {

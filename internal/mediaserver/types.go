@@ -1,4 +1,4 @@
-// Package mediaserver is Tesea's media core (batch 2): libraries and
+// Package mediaserver is Tesea's media core: libraries and
 // roots, incremental local/STRM scanning with file-index snapshots,
 // TMDB scraping, the poster-wall API, an Emby-compatible API subset
 // for SenPlayer/Infuse-class clients, 302 direct playback (local
@@ -6,8 +6,8 @@
 // states/records.
 //
 // Cloud-drive direct-link resolution for stock STRMs
-// (/CloudNAS/... mount paths) lives in internal/playback and is
-// hooked into serveStream (batch 6 wiring). Deliberately not here:
+// (/CloudNAS/... mount paths) lives in core/playback and is
+// hooked into serveStream. Deliberately not here:
 // transcoding (never — no GPU).
 package mediaserver
 
@@ -27,7 +27,7 @@ import (
 
 	"github.com/cpx8906115/Tesee/core/loginlimit"
 
-	"github.com/cpx8906115/Tesee/internal/playback"
+	"github.com/cpx8906115/Tesee/core/playback"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -223,6 +223,37 @@ type Service struct {
 	// (user,item) for 'progress' throttling (see UpdateProgress).
 	progressMu     sync.Mutex
 	progressWrites map[[2]int64]time.Time
+	// libsMu/statsMu double as singleflight gates for the
+	// 45s ListLibraries/Stats caches: the loader holds the
+	// mutex across the query, concurrent callers wait and
+	// then hit the fresh cache instead of stampeding PG on
+	// every home-page load. Mutations invalidate explicitly;
+	// scan-driven count changes may lag up to the TTL.
+	libsMu       sync.Mutex
+	libsCache    []Library
+	libsCacheAt  time.Time
+	statsMu      sync.Mutex
+	statsCache   map[string]int
+	statsCacheAt time.Time
+	// prefetchMu guards prefetchClaims (next-episode dedupe).
+	prefetchMu     sync.Mutex
+	prefetchClaims map[int64]time.Time
+	// pbWarmMu guards pbWarmClaims (PlaybackInfo preheat
+	// dedupe; separate from prefetchClaims so warming the
+	// current item never suppresses its next-episode prefetch).
+	pbWarmMu     sync.Mutex
+	pbWarmClaims map[int64]time.Time
+}
+
+const libStatsCacheTTL = 45 * time.Second
+
+func (s *Service) invalidateLibStats() {
+	s.libsMu.Lock()
+	s.libsCache, s.libsCacheAt = nil, time.Time{}
+	s.libsMu.Unlock()
+	s.statsMu.Lock()
+	s.statsCache, s.statsCacheAt = nil, time.Time{}
+	s.statsMu.Unlock()
 }
 
 // acquireRootLock takes the per-root scan lock. With wait=false it
@@ -306,10 +337,41 @@ func (s *Service) CreateLibrary(ctx context.Context, name, typ string) (*Library
 		`INSERT INTO libraries(name,type) VALUES($1,$2)
 		 RETURNING id,name,type,created_at,updated_at`, name, typ).
 		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt)
+	if err == nil {
+		s.invalidateLibStats()
+	}
 	return &lib, err
 }
 
+// ListLibraries serves the 45s singleflight cache (home page
+// + every Emby Views call); callers get a deep-enough copy
+// (admin handler nils Roots for non-admins).
 func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
+	s.libsMu.Lock()
+	defer s.libsMu.Unlock()
+	if s.libsCache != nil && time.Since(s.libsCacheAt) < libStatsCacheTTL {
+		return cloneLibraries(s.libsCache), nil
+	}
+	libs, err := s.listLibraries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.libsCache, s.libsCacheAt = libs, time.Now()
+	return cloneLibraries(libs), nil
+}
+
+func cloneLibraries(libs []Library) []Library {
+	out := make([]Library, len(libs))
+	for i, l := range libs {
+		out[i] = l
+		if l.Roots != nil {
+			out[i].Roots = append([]Root{}, l.Roots...)
+		}
+	}
+	return out
+}
+
+func (s *Service) listLibraries(ctx context.Context) ([]Library, error) {
 	rows, err := s.pool.Query(ctx, `
 SELECT l.id,l.name,l.type,l.created_at,l.updated_at,
        COALESCE(c.n,0)
@@ -404,6 +466,9 @@ func (s *Service) DeleteLibrary(ctx context.Context, id int64) error {
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	if err == nil {
+		s.invalidateLibStats()
+	}
 	return err
 }
 
@@ -420,6 +485,9 @@ func (s *Service) AddRoot(ctx context.Context, libraryID int64, path string) (*R
 		libraryID, path).
 		Scan(&root.ID, &root.LibraryID, &root.Path, &root.Enabled,
 			&root.Snapshot, &root.LastScanAt, &root.CreatedAt)
+	if err == nil {
+		s.invalidateLibStats()
+	}
 	return &root, err
 }
 
@@ -462,36 +530,34 @@ i.is_strm,i.file_size,i.runtime_ticks,i.community_rating,i.genres,
 ` + artFallback("backdrop_path") + `,
 i.match_confidence,i.locked_fields,
 i.scrape_status,i.missing_rounds,i.added_at,i.updated_at,
-` + unionSeasonCount() + `,
-` + unionEpisodeCount() + `,
-` + unionUnplayedCount() + `,
+cnt.child_count,cnt.episode_count,cnt.unplayed_count,
 COALESCE(ps.position_ticks,0),COALESCE(ps.played,FALSE),
 COALESCE(ps.play_count,0),` + groupFavorite() + `,ps.last_played_at,
 COALESCE(sr.name,''),i.tmdb_collection_id,i.tmdb_collection_name`
 
-// itemCols returns the select list; skipEpisodeCounts replaces the
-// two series episode-count subqueries with constants.
+// itemCols returns the select list; skipEpisodeCounts zeroes
+// the three lateral counts (pair with itemJoins(true), which
+// drops the lateral entirely).
 func itemCols(skipEpisodeCounts bool) string {
 	if !skipEpisodeCounts {
 		return itemColsBase
 	}
-	cols := itemColsBase
-	// Anchor on the union count expressions themselves: the
-	// old 'CASE WHEN i.type IN (...)' anchor no longer exists
-	// in itemColsBase (merge counts), so skipping silently
-	// did nothing.
-	start := strings.Index(cols, "CASE WHEN i.type='series' THEN")
-	end := strings.Index(cols, "COALESCE(ps.position_ticks,0)")
-	if start < 0 || end < 0 || end <= start {
-		return cols
-	}
-	return cols[:start] + "0,0,0,\n" + cols[end:]
+	return strings.Replace(itemColsBase,
+		"cnt.child_count,cnt.episode_count,cnt.unplayed_count", "0,0,0", 1)
 }
 
-const itemJoins = `
+// itemJoins is the FROM tail for itemCols selects. $USER is
+// replaced by the caller with the play-state user parameter.
+func itemJoins(skipEpisodeCounts bool) string {
+	joins := `
 FROM items i
 LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$USER
 LEFT JOIN items sr ON sr.id=i.series_id`
+	if !skipEpisodeCounts {
+		joins += itemCountsLateral()
+	}
+	return joins
+}
 
 func scanItem(rows pgx.Rows) (*Item, error) {
 	var it Item
@@ -601,6 +667,17 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	// hang under the sibling series) never surface in lists.
 	where := []string{"i.missing_rounds=0",
 		"(i.type <> 'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0))"}
+	// countParts mirrors where minus the merge dedupe
+	// predicates: the no-ParentId count folds duplicate copies
+	// by presentation key (DISTINCT) instead of ranking them
+	// (see the count query below). Every filter after the
+	// dedupe predicates goes through both() so the two stay in
+	// lockstep; placeholder numbering is shared.
+	countParts := append([]string{}, where...)
+	both := func(cond string) {
+		where = append(where, cond)
+		countParts = append(countParts, cond)
+	}
 	// Merge presentation (merge.go): only pay for the dedupe
 	// predicate of row types this query can return.
 	mayType := func(t string) bool {
@@ -626,14 +703,14 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	args := []any{f.UserID} // $1 is the play-state user
 	add := func(cond string, v any) {
 		args = append(args, v)
-		where = append(where, fmt.Sprintf(cond, len(args)))
+		both(fmt.Sprintf(cond, len(args)))
 	}
 	if f.LibraryID > 0 {
 		add("i.library_id=$%d", f.LibraryID)
 	}
 	if f.ParentID != nil {
 		if *f.ParentID == 0 {
-			where = append(where, "i.parent_id IS NULL")
+			both("i.parent_id IS NULL")
 		} else {
 			// Children of any shell are the merged union:
 			// seasons of a series shell come from the whole
@@ -644,7 +721,7 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			// seq-scanned items).
 			args = append(args, *f.ParentID)
 			n := len(args)
-			where = append(where, fmt.Sprintf(`(i.parent_id IN (
+			both(fmt.Sprintf(`(i.parent_id IN (
 					SELECT g.id FROM items g JOIN items p ON p.id=$%d
 					WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
 					AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
@@ -663,7 +740,7 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		// Episodes of any shell = union across the group.
 		args = append(args, f.SeriesID)
 		n := len(args)
-		where = append(where, fmt.Sprintf(`i.series_id IN (
+		both(fmt.Sprintf(`i.series_id IN (
 			SELECT g.id FROM items g JOIN items p ON p.id=$%d
 			WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
 			AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
@@ -680,7 +757,7 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		// match sort_name too (pinyin/alias titles).
 		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Search)
 		args = append(args, esc)
-		where = append(where, fmt.Sprintf(
+		both(fmt.Sprintf(
 			"(i.name ILIKE '%%' || $%d || '%%' ESCAPE '\\' OR i.sort_name ILIKE '%%' || $%d || '%%' ESCAPE '\\')",
 			len(args), len(args)))
 		// Non-ASCII (CJK) terms: trigram index cannot help below 3
@@ -697,9 +774,8 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	// (favorite/played/resume) drive the plan; COALESCE(ps.x)
 	// over a LEFT JOIN scanned every item (74-102ms on FNAS).
 	if f.Resume {
-		where = append(where,
-			"EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id"+
-				" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
+		both("EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
+			" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
 	}
 	// Series-shell state filters are group-aware: a favorite /
 	// played mark on any shell applies to the canonical one.
@@ -714,28 +790,64 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	if f.Played != nil {
 		if *f.Played {
-			where = append(where, groupState("played"))
+			both(groupState("played"))
 		} else {
-			where = append(where, "NOT "+groupState("played"))
+			both("NOT " + groupState("played"))
 		}
 	}
 	if f.Favorite {
-		where = append(where, groupState("favorite"))
+		both(groupState("favorite"))
 	}
 	whereSQL := strings.Join(where, " AND ")
 	order := listOrder(f.Sort)
 	countArgs = append([]any{}, args...)
 
-	// Count without any join: the play-state/series joins cannot
-	// change cardinality but cost a probe per row. The keyset
-	// predicate is page-only: total counts the whole set.
-	countWhere := whereSQL
-	if !f.Resume && f.Played == nil && !f.Favorite {
-		// $1 (user id) is otherwise unreferenced; PG cannot infer
-		// its type from the remaining parameters.
-		countWhere += " AND $1::bigint >= 0"
+	// The keyset predicate is page-only: total counts the
+	// whole filtered set either way.
+	//
+	// No-ParentId lists (Emby recursive / library-wide /
+	// type-only queries — the whole-library shapes) count by
+	// presentation key: SELECT COUNT over SELECT DISTINCT
+	// key (presentationKeyExpr, merge.go) with the dedupe
+	// predicates dropped. The predicate form ranked every
+	// candidate copy pair in the library (own-episode counts
+	// per shell/season) just to produce a total; the distinct
+	// form is one pass over the filtered rows plus the two
+	// PK joins the key needs. Eligibility is deliberately
+	// narrow — the key fold is exact only when every filter
+	// is copy-invariant:
+	//   - ParentID set: children-of-shell unions keep the
+	//     predicate count (small, index-bounded sets);
+	//   - Search/Genre: a non-canonical copy can match while
+	//     the presented copy does not (names/genres differ
+	//     per shell), so any-copy counting would overcount;
+	//   - Resume/Played/Favorite: state lives on copies, and
+	//     dedupe rank (in-progress > played) means any-copy
+	//     state does not decide the presented row's state.
+	// Library/Series/Season/Type filters are copy-invariant
+	// (merge groups share library, season and episode
+	// numbers) and stay eligible.
+	distinctCount := f.ParentID == nil && f.Search == "" &&
+		f.Genre == "" && !f.Resume && f.Played == nil && !f.Favorite
+	if distinctCount {
+		// $1 (user id) is unreferenced without the dedupe /
+		// state predicates; PG cannot infer its type from the
+		// remaining parameters.
+		countSQL = "SELECT COUNT(*) FROM (SELECT DISTINCT " +
+			presentationKeyExpr() + " AS k FROM items i" +
+			" LEFT JOIN items par ON par.id=i.parent_id" +
+			" LEFT JOIN items sr ON sr.id=i.series_id WHERE " +
+			strings.Join(countParts, " AND ") +
+			" AND $1::bigint >= 0) d"
+	} else {
+		// Count without any join: the play-state/series joins
+		// cannot change cardinality but cost a probe per row.
+		countWhere := whereSQL
+		if !f.Resume && f.Played == nil && !f.Favorite {
+			countWhere += " AND $1::bigint >= 0"
+		}
+		countSQL = "SELECT COUNT(*) FROM items i WHERE " + countWhere
 	}
-	countSQL = "SELECT COUNT(*) FROM items i WHERE " + countWhere
 
 	pageWhere := whereSQL
 	offset := f.Offset
@@ -760,14 +872,16 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		innerJoin = " LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1"
 	}
 	args = append(args, f.Limit, offset)
+	outerJoins := strings.ReplaceAll(
+		strings.TrimPrefix(itemJoins(f.SkipEpisodeCounts), "\nFROM items i"),
+		"$USER", "$1")
 	pageSQL = fmt.Sprintf(
 		"SELECT %s FROM (SELECT i.id FROM items i%s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d) pg"+
-			" JOIN items i ON i.id=pg.id"+
-			" LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1"+
-			" LEFT JOIN items sr ON sr.id=i.series_id"+
+			" JOIN items i ON i.id=pg.id%s"+
 			" ORDER BY %s",
 		strings.ReplaceAll(itemCols(f.SkipEpisodeCounts), "$USER", "$1"),
-		innerJoin, pageWhere, order, len(args)-1, len(args), order)
+		innerJoin, pageWhere, order, len(args)-1, len(args),
+		outerJoins, order)
 	return countSQL, pageSQL, countArgs, args, nil
 }
 
@@ -823,7 +937,7 @@ func (s *Service) GetItemsByIDs(ctx context.Context, ids []int64, userID int64) 
 	if len(ids) > 1000 {
 		ids = ids[:1000]
 	}
-	joins := strings.Replace(itemJoins, "$USER", "$2", 1)
+	joins := strings.ReplaceAll(itemJoins(false), "$USER", "$2")
 	rows, err := s.pool.Query(ctx,
 		"SELECT "+strings.ReplaceAll(itemCols(false), "$USER", "$2")+" "+joins+
 			" WHERE i.id = ANY($1)", ids, userID)
@@ -871,7 +985,7 @@ func cjkChars(search string) ([]string, bool) {
 }
 
 func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) {
-	joins := strings.Replace(itemJoins, "$USER", "$2", 1)
+	joins := strings.ReplaceAll(itemJoins(false), "$USER", "$2")
 	rows, err := s.pool.Query(ctx,
 		"SELECT "+strings.ReplaceAll(itemCols(false), "$USER", "$2")+" "+joins+" WHERE i.id=$1", id, userID)
 	if err != nil {
@@ -887,12 +1001,38 @@ func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) 
 	return scanItem(rows)
 }
 
-// Stats returns item counts by type.
+// Stats returns item counts by type, served from the 45s
+// singleflight cache (dashboard + Emby Counts poll it).
 func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	if s.statsCache != nil && time.Since(s.statsCacheAt) < libStatsCacheTTL {
+		out := make(map[string]int, len(s.statsCache))
+		for k, v := range s.statsCache {
+			out[k] = v
+		}
+		return out, nil
+	}
+	out, err := s.stats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.statsCache, s.statsCacheAt = out, time.Now()
+	cp := make(map[string]int, len(out))
+	for k, v := range out {
+		cp[k] = v
+	}
+	return cp, nil
+}
+
+func (s *Service) stats(ctx context.Context) (map[string]int, error) {
 	out := map[string]int{}
+	// Positive type list (was NOT IN series/season/episode):
+	// lets the planner use the type-leading indexes instead
+	// of scanning everything and filtering.
 	rows, err := s.pool.Query(ctx,
 		`SELECT type, COUNT(*) FROM items
-		 WHERE type NOT IN ('series','season','episode')
+		 WHERE type IN ('movie','video','folder')
 		   AND missing_rounds=0 GROUP BY type`)
 	if err != nil {
 		return nil, err
@@ -910,14 +1050,30 @@ func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
 		return nil, err
 	}
 	// Series/season/episode totals over the merged presentation
-	// (merge.go): canonical shells only, distinct union counts.
-	// Distinct-key counting instead of the dedupe predicates —
-	// those rank every candidate pair and cost seconds here.
+	// (merge.go): distinct-key counting instead of the dedupe
+	// predicates — those rank every candidate pair and cost
+	// seconds here. Series: distinct (library, tmdb) groups
+	// holding at least one live episode, plus tmdb-less shells
+	// with episodes (empty shells never surface, matching
+	// list presentation).
 	var n int
-	if err := s.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM items i WHERE i.type='series' AND i.missing_rounds=0
-		 AND EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0)
-		 AND `+canonicalSeriesPred("i")).Scan(&n); err == nil {
+	if err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM (
+	SELECT DISTINCT s.library_id, s.tmdb_id
+	FROM items s
+	WHERE s.type='series' AND s.tmdb_id>0 AND s.missing_rounds=0
+	  AND EXISTS (SELECT 1 FROM items e
+	    JOIN items g ON g.id=e.series_id
+	    WHERE e.type='episode' AND e.missing_rounds=0
+	      AND g.type='series' AND g.tmdb_id>0
+	      AND g.library_id=s.library_id AND g.tmdb_id=s.tmdb_id)
+	UNION ALL
+	SELECT DISTINCT 0, s.id
+	FROM items s
+	WHERE s.type='series' AND s.tmdb_id=0 AND s.missing_rounds=0
+	  AND EXISTS (SELECT 1 FROM items e
+	    WHERE e.series_id=s.id AND e.type='episode'
+	      AND e.missing_rounds=0)) d`).Scan(&n); err == nil {
 		out[ItemSeries] = n
 	}
 	if err := s.pool.QueryRow(ctx, `
@@ -962,6 +1118,9 @@ func (s *Service) DeleteRoot(ctx context.Context, rootID int64) error {
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	if err == nil {
+		s.invalidateLibStats()
+	}
 	return err
 }
 
@@ -988,9 +1147,6 @@ func (s *Service) UpdateLibrary(ctx context.Context, id int64, name, typ *string
 		id, lib.Name, lib.Type); err != nil {
 		return nil, err
 	}
+	s.invalidateLibStats()
 	return s.GetLibrary(ctx, id)
 }
-
-// ScanEnabled: unified Tesea always scans (the old sync-mode
-// media_scan_enabled=0 setting is retired).
-func (s *Service) ScanEnabled(ctx context.Context) bool { return true }

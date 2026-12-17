@@ -109,6 +109,7 @@ func TestGuangyaPersistentPathCacheAcrossRestart(t *testing.T) {
 	if calls.Load() != 4 {
 		t.Fatalf("cold calls = %d, want 4 levels", calls.Load())
 	}
+	flushPathCacheWrites() // PutPaths is async off the hot path
 	// Prefixes + intermediate siblings persisted (root定位):
 	// 剧集 and B were only seen as siblings along the walk.
 	for _, path := range []string{

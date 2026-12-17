@@ -698,56 +698,6 @@ UPDATE checkin_records SET success=$3, attempts=GREATEST(attempts,$4),
 	return nil
 }
 
-func (e *engine) importURLCache() error {
-	rep := e.rep("url_cache", "direct_url_cache")
-	now := time.Now().UTC()
-	_, present, err := e.scanTable(rep, "url_cache", func(r Row) error {
-		key, url := sStr(r, "cache_key"), sStr(r, "url")
-		expires := sTime(r, "expires_at")
-		if key == "" || url == "" || expires == nil || expires.Before(now) {
-			rep.Skip++ // expired direct links are worthless
-			return nil
-		}
-		var oldURL string
-		err := e.tx.QueryRow(e.ctx,
-			"SELECT url FROM direct_url_cache WHERE cache_key=$1", key).Scan(&oldURL)
-		if err != nil {
-			rep.Insert++
-			if !e.dry {
-				_, err = e.tx.Exec(e.ctx, `
-INSERT INTO direct_url_cache(cache_key, url, user_agent, expires_at, created_at)
-VALUES($1,$2,$3,$4,$5)`, key, url, sStr(r, "ua"), expires,
-					timeOr(sTime(r, "created"), now))
-				if err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if oldURL == url {
-			rep.Merge++
-		} else {
-			rep.Overwrite++
-			if !e.dry {
-				_, err = e.tx.Exec(e.ctx, `
-UPDATE direct_url_cache SET url=$2, user_agent=$3, expires_at=$4
-WHERE cache_key=$1`, key, url, sStr(r, "ua"), expires)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if !present {
-		return nil
-	}
-	return nil
-}
-
 func (e *engine) importTasks() error {
 	rep := e.rep("tesee_tasks", "job_runs")
 	now := time.Now().UTC()

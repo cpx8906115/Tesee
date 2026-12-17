@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cpx8906115/Tesee/core/testdb"
 	"github.com/cpx8906115/Tesee/internal/migrate"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
 )
 
 const fixtureDB = "testdata/source.db"
@@ -402,10 +402,6 @@ WHERE torrent_id='103' AND sub_id IS NULL AND site_id IS NULL
 		"SELECT attempts, success FROM checkin_records WHERE source='re0'").
 		Scan(&attempts, &success); err != nil || attempts != 2 || !success {
 		t.Fatalf("checkin = attempts %d success %v err=%v", attempts, success, err)
-	}
-	// Expired url cache skipped, valid kept.
-	if err := st.Pool().QueryRow(ctx, "SELECT count(*) FROM direct_url_cache").Scan(&n); err != nil || n != 1 {
-		t.Fatalf("direct_url_cache = %d", n)
 	}
 
 	// Re-run: fully idempotent — no inserts, no overwrites.

@@ -27,7 +27,7 @@ type similarEntry struct {
 	expires time.Time
 }
 
-// Web discovery API (batch 2): person pages and local similar-item
+// Web discovery API: person pages and local similar-item
 // recommendations. No external calls — everything is computed from
 // items/item_people already in PostgreSQL.
 

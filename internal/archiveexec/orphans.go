@@ -25,8 +25,8 @@ import (
 
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/boolx"
-	"github.com/cpx8906115/Tesee/internal/httpx"
+	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -58,13 +58,13 @@ func (s *orphanService) writeEnabled(ctx context.Context) bool {
 }
 
 // RegisterOrphanAdmin mounts the orphan list/repair endpoints
-// behind auth (called from web.Register).
+// behind requireAdmin (called from web.Register).
 func RegisterOrphanAdmin(mux *http.ServeMux,
-	requireAuth func(http.Handler) http.Handler,
+	requireAdmin func(http.Handler) http.Handler,
 	st *store.Store, settings *store.Settings) {
 	s := newOrphanService(st, settings)
 	reg := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, requireAuth(fn))
+		mux.Handle(pattern, requireAdmin(fn))
 	}
 	reg("GET /api/archive/orphans", s.list)
 	reg("POST /api/archive/orphans/{id}/repair", s.action("repair"))

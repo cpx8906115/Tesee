@@ -1,26 +1,23 @@
 // Package server wires the HTTP servers: admin (web UI + API) and
-// media (Emby-compatible, filled in from batch 2). Standard library
+// media (Emby-compatible). Standard library
 // net/http with method patterns; no web framework.
 package server
 
 import (
 	"context"
-	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/auth"
-	"github.com/cpx8906115/Tesee/internal/boolx"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/cloudsvc"
-	"github.com/cpx8906115/Tesee/internal/httpx"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pt"
 	"github.com/cpx8906115/Tesee/internal/radar"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/settingsapi"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/web"
@@ -28,22 +25,8 @@ import (
 
 var startedAt = time.Now()
 
-// boolSettingKeys are normalized to canonical "1"/"0" on save so
-// every reader (boolx) and the settings UI agree on the value.
-var boolSettingKeys = map[string]bool{
-	"cloud_write_enabled": true, "auto_unlock": true,
-	"tg_poll_enabled": true, "scan_warm_guangya_cache": true,
-	"qb_archive_enabled": true, "checkin_enabled": true,
-	"p115_checkin_enabled": true, "re0_checkin_enabled": true,
-	"pt_free_first": true, "prefetch_next_episode": true,
-	"archive_api_115": true, "archive_api_guangya": true,
-	"tg_notify_enabled":        true,
-	"tg_notify_daily_briefing": true,
-	"scheduler_autostart":      true,
-}
-
 // Version is stamped at build time via -ldflags.
-var Version = "0.8.0-dev"
+var Version = "0.8.6-dev"
 
 // Deps are the server dependencies.
 type Deps struct {
@@ -95,82 +78,30 @@ func AdminHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/auth/logout", d.Auth.HandleLogout)
 	mux.Handle("POST /api/auth/credentials", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleChangeCredentials)))
 	mux.Handle("GET /api/auth/me", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleMe)))
-	// SSO one-time tokens: mint for Tesea, consume Tesea's.
-	mux.Handle("POST /api/auth/sso-token", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleSSOToken)))
-	mux.HandleFunc("GET /sso", d.Auth.HandleSSOConsume)
 
-	// Settings (secrets masked on read; write path lands with the
-	// settings centre UI in a later batch, store API already exists).
-	mux.Handle("GET /api/settings", d.Auth.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		entries, err := d.Settings.List(r.Context())
-		if err != nil {
-			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
-			return
-		}
-		if entries == nil {
-			entries = []store.Entry{}
-		}
-		httpx.WriteJSON(w, http.StatusOK, entries)
-	})))
-
-	mux.Handle("PUT /api/settings/{key}", d.Auth.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Value  string `json:"value"`
-			Secret bool   `json:"secret"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
-			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-			return
-		}
-		key := r.PathValue("key")
-		body.Value = strings.TrimSpace(body.Value)
-		var err error
-		switch {
-		case body.Secret && body.Value == "":
-			// Empty secret = leave unchanged; never wipe a token
-			// because a settings form was saved untouched.
-		case !body.Secret && body.Value == "":
-			// Empty plain value deletes the key so the built-in
-			// default applies again (storing "" broke e.g.
-			// tmdb_base_url, whose default only applies when unset).
-			err = d.Settings.Delete(r.Context(), key)
-		case body.Secret:
-			err = d.Settings.SetSecret(r.Context(), key, body.Value)
-		default:
-			if boolSettingKeys[key] {
-				if boolx.Parse(body.Value, false) {
-					body.Value = "1"
-				} else {
-					body.Value = "0"
-				}
-			}
-			err = d.Settings.Set(r.Context(), key, body.Value)
-		}
-		if err != nil {
-			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	})))
+	// Settings: admin-only whitelist surface shared with :8320
+	// (internal/settingsapi).
+	mux.Handle("GET /api/settings", d.Auth.RequireAdmin(settingsapi.ListHandler(d.Settings)))
+	mux.Handle("PUT /api/settings/{key}", d.Auth.RequireAdmin(settingsapi.PutHandler(d.Settings)))
 
 	if d.Media != nil {
-		d.Media.RegisterAdmin(mux, d.Auth.RequireAuth)
-		d.Media.RegisterDryRunAdmin(mux, d.Auth.RequireAuth)
+		d.Media.RegisterAdmin(mux, d.Auth.RequireAuth, d.Auth.RequireAdmin)
+		d.Media.RegisterDryRunAdmin(mux, d.Auth.RequireAdmin)
 	}
 	if d.Radar != nil {
-		d.Radar.RegisterAdmin(mux, d.Auth.RequireAuth)
+		d.Radar.RegisterAdmin(mux, d.Auth.RequireAdmin)
 	}
 	if d.Cloud != nil {
-		d.Cloud.RegisterAdmin(mux, d.Auth.RequireAuth)
+		d.Cloud.RegisterAdmin(mux, d.Auth.RequireAdmin)
 	}
 	if d.Subs != nil {
-		d.Subs.RegisterAdmin(mux, d.Auth.RequireAuth)
+		d.Subs.RegisterAdmin(mux, d.Auth.RequireAdmin)
 	}
 	if d.PT != nil {
-		d.PT.RegisterAdmin(mux, d.Auth.RequireAuth)
+		d.PT.RegisterAdmin(mux, d.Auth.RequireAdmin)
 	}
 	if d.Checkin != nil {
-		mux.Handle("GET /api/checkin/records", d.Auth.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.Handle("GET /api/checkin/records", d.Auth.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			recs, err := d.Checkin.Records(r.Context())
 			if err != nil {
 				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
@@ -184,17 +115,17 @@ func AdminHandler(d Deps) http.Handler {
 	// link transfer, auth + cloud_write gate inside.
 	d.registerManual(mux)
 
-	// Web UI (batch 5): page shells + static + read APIs.
+	// Web UI: page shells + static + read APIs.
 	web.Register(mux, web.Deps{
 		Store: d.Store, Settings: d.Settings, Auth: d.Auth,
 		Media: d.Media, Scheduler: d.Scheduler,
 		Version: Version, Started: startedAt,
 	})
 
-	return httpx.Recover(d.Log, httpx.SecurityHeaders(accessLog(d.Log, httpx.Gzip(mux))))
+	return httpx.Chain(d.Log, mux)
 }
 
-// MediaHandler builds the Emby-compatible media mux (batch 2:
+// MediaHandler builds the Emby-compatible media mux (
 // system/auth/views/items/playback/stream, dual-mounted at / and
 // /emby), plus healthz.
 func MediaHandler(d Deps) http.Handler {
@@ -210,7 +141,7 @@ func MediaHandler(d Deps) http.Handler {
 				map[string]string{"error": "media server not configured"})
 		})
 	}
-	return httpx.Recover(d.Log, httpx.SecurityHeaders(accessLog(d.Log, httpx.Gzip(mux))))
+	return httpx.Chain(d.Log, mux)
 }
 
 // NewHTTPServer applies conservative timeouts. Streaming/302 playback
@@ -223,63 +154,4 @@ func NewHTTPServer(addr string, h http.Handler) *http.Server {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-}
-
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
-}
-
-// Unwrap/Flush/ReadFrom preserve the underlying writer's optional
-// interfaces: NDJSON progressive search needs http.Flusher, and
-// http.ServeContent needs io.ReaderFrom for sendfile on local files.
-func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *statusWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
-	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
-		return rf.ReadFrom(r)
-	}
-	return io.Copy(w.ResponseWriter, r)
-}
-
-func accessLog(log *slog.Logger, next http.Handler) http.Handler {
-	if log == nil {
-		log = slog.Default()
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(sw, r)
-		if r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/static/") {
-			return // keep probe/static noise out of the log
-		}
-		// Routine fast 2xx/3xx at Debug; only errors and slow
-		// requests (>=1s) reach the Info log.
-		ms := time.Since(start).Milliseconds()
-		// Missing posters are routine (fallback letter in UI),
-		// not an error worth an Info line per card.
-		routine404 := sw.status == http.StatusNotFound &&
-			(strings.HasSuffix(r.URL.Path, "/poster") ||
-				r.URL.Path == "/favicon.ico")
-		if (sw.status >= 400 && !routine404) || ms >= 1000 {
-			log.Info("http",
-				"method", r.Method, "path", r.URL.Path,
-				"status", sw.status, "ms", ms)
-		} else {
-			log.Debug("http",
-				"method", r.Method, "path", r.URL.Path,
-				"status", sw.status, "ms", ms)
-		}
-	})
 }

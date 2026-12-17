@@ -149,7 +149,9 @@ async function subtitlesPage(){
    toast(`缺字幕 ${d.missing} 条`);subList.innerHTML='';
    (d.items||[]).forEach(it=>subList.append(recCard(it.title||'—',
     `<span>${it.season?`S${it.season}E${it.episode}`:''}</span><span>缺 ${(it.missing_langs||[]).join('/')}</span>`,
-    [opBtn('补全',async()=>{try{const r=await api('/api/subtitles/fill',{method:'POST',body:JSON.stringify({item_id:it.item_id})});
+    [opBtn('试搜',async()=>{try{const r=await api('/api/subtitles/search-preview',{method:'POST',body:JSON.stringify({item_id:it.item_id})});
+      toast(r.best?`命中 ${(r.best.language||'')} ${r.best.release||r.best.file_name||''}（共 ${r.total}，未下载）`:`未命中（共 ${r.total||0}）`)}catch(e){toastError(e.message)}}),
+     opBtn('补全',async()=>{try{const r=await api('/api/subtitles/fill',{method:'POST',body:JSON.stringify({item_id:it.item_id})});
       r.ok?toast('已补全'):toastError(r.error||STATUS_LABEL[r.status]||'补全失败')}catch(e){toastError(e.message)}})])));
    if(!(d.items||[]).length)subList.innerHTML=emptyState('不缺字幕',true);
   }catch(e){toastError(e.message)}},'btn-primary'),
@@ -160,7 +162,7 @@ async function subtitlesPage(){
  const stBox=el('div');card.append(stBox);
  stBox.innerHTML=st.configured
   ?`<div class="muted small">OpenSubtitles 已配置 · 电影 ${st.movies||0} · 集 ${st.episodes||0}</div>`
-  :emptyState('未配置 OpenSubtitles：在设置里填写 opensubtitles_api_key 后启用');
+  :`<div class="muted small">搜索免登录可用（试搜不下载）；下载需在设置填写 opensubtitles_api_key</div>`;
  body.append(card);
 }
 async function recognizePage(){

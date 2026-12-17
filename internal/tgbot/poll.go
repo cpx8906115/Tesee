@@ -179,9 +179,8 @@ func (b *Bot) beat(ctx context.Context) {
 }
 
 // Poll runs the getUpdates long-poll loop until ctx is cancelled
-// (returns nil). While tg_poll_enabled is off — the default during
-// parallel running, so the live Tesee bot keeps sole ownership of
-// the token — Poll returns nil immediately without any network
+// (returns nil). While tg_poll_enabled is off, Poll returns
+// nil immediately without any network
 // traffic. When enabled it first takes the single-instance lock
 // (ErrPollLocked if another Tesea instance polls), then loops:
 // network errors back off exponentially (2s→30s); repeated 409

@@ -1,6 +1,19 @@
 // Package migrate imports a Tesee (Python/SQLite) database into
 // Tesea's PostgreSQL, for the batch-6 cutover.
 //
+// Retirement evaluation (2026-12-16 B组): RETAINED whole. This is
+// the public Python->Go upgrade path documented in README
+// (tesea import-tesee, including the --only-* backfill modes), so
+// deleting it would strand every remaining Tesee install. The
+// startup legacy-key unification (settingsapi.UnifyLegacyKeys,
+// radar.CleanupLegacyKeys) is part of the same path and also
+// stays: importSettings copies source settings verbatim except
+// tg_admin_ids, so a source carrying hdhaven_token /
+// juying_cookie / radar_channel_names etc. relies on that
+// unification on first boot (and on backup restores of old
+// databases). Revisit only when the Python upgrade path is
+// explicitly dropped as a major-version break.
+//
 // Contract:
 //   - The source mymedia.db (and its secret.key / -wal) is only ever
 //     opened read-only; nothing writes back to Tesee, and no write
@@ -210,7 +223,6 @@ func (im *Importer) run(ctx context.Context, opts Options, dry bool) (*Report, e
 		e.importPTCheckins,
 		e.importPTDownloads,
 		e.importCheckins,
-		e.importURLCache,
 		e.importTasks,
 		e.importArchiveTasks,
 	}
@@ -355,7 +367,7 @@ var skippedReasons = map[string]string{
 	"ms_api_keys":         "API key 哈希格式不兼容，不迁移",
 	"login_attempts":      "登录限流状态不迁移",
 	"tesee_sub_seen":      "候选已见台账由 sub_candidates 覆盖，不单独导入",
-	"url_cache_note":      "",
+	"url_cache":           "直链缓存不迁移（播放直链为内存缓存）",
 	"guangya_path_cache":  "光鸭路径缓存不迁移（可重建）",
 	"tmdb_search_cache":   "TMDB 搜索缓存不迁移",
 	"mp_discover_cache":   "发现榜单缓存不迁移",
@@ -379,7 +391,6 @@ var skippedReasons = map[string]string{
 	"settings_snapshots":  "设置快照不迁移（含旧密文）",
 	"tesee_radar_state":   "雷达频道状态不迁移",
 	"tesee_tg_state":      "TG 状态不迁移（offset 等重新同步）",
-	"history_note":        "",
 }
 
 var mappedTables = map[string]bool{
@@ -390,7 +401,7 @@ var mappedTables = map[string]bool{
 	"tesee_unlock_log": true, "tesee_transfers": true,
 	"history": true, "mp_download_archive_log": true,
 	"pt_sites": true, "pt_subs": true, "pt_checkins": true,
-	"tesee_checkin_log": true, "url_cache": true, "tesee_tasks": true,
+	"tesee_checkin_log": true, "tesee_tasks": true,
 	"tasks":           true,
 	"tesee_sub_rules": true, "mp_subtitle_records": true,
 	"pt_downloads": true,

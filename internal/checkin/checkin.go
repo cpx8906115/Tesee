@@ -28,7 +28,7 @@
 // or brief send. While it reports false the engine touches nothing —
 // no attempts consumed, no brief marked — so flipping the gate on
 // later the same day still allows a full run. Wire it to
-// cloudsvc.WriteEnabled during parallel running (preferably also gate
+// cloudsvc.WriteEnabled (preferably also gate
 // the scheduler job itself; see scheduler package doc).
 //
 // A nil Pool falls back to in-memory records and nil Settings to
@@ -48,7 +48,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/logx"
 )
 
 // Settings is the subset of store.Settings the engine needs.
@@ -217,8 +217,8 @@ type Engine struct {
 func New(opts Options) *Engine {
 	// Batch-6 wiring: with real settings and no explicit sources,
 	// default to the four cloud/resource sites （聚影/HDHaven/影巢/115)
-	// and gate execution on cloud_write_enabled (default off during
-	// parallel running) unless the caller supplied its own gate.
+	// and gate execution on cloud_write_enabled unless the
+	// caller supplied its own gate.
 	if len(opts.Sources) == 0 && opts.Settings != nil {
 		if sources, enabled := defaultWiring(opts.Settings); len(sources) > 0 {
 			opts.Sources = sources

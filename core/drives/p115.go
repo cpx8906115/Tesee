@@ -46,8 +46,9 @@ var p115DefaultBases = map[string]string{
 	"points":   "https://points.115.com",
 }
 
-// P115 is the 115 client. Requests are globally serialized per
-// client instance with a default batch spacing of 0.8s (risk
+// P115 is the 115 client. Requests are serialized through the
+// process-wide shared 115 gate (shared_gate.go) with a default
+// batch spacing of 0.8s (risk
 // control) and a shorter playback spacing; both configurable.
 // Transport errors and HTTP 5xx are retried with backoff; 429
 // (throttle) and 401 (auth) are never retried.
@@ -87,8 +88,15 @@ func NewP115(cfg P115Config) *P115 {
 	if playback == 0 {
 		playback = 150 * time.Millisecond
 	}
+	// Real-endpoint instances share the process-wide 115 gate
+	// (shared_gate.go); mock/disabled-spacing rigs stay private.
+	gate := newSerialGate(batch, playback)
+	if !privateGate(cfg.Config, len(cfg.Bases) > 0 || cfg.OSSBaseURL != "") {
+		gate = gateFor("115", batch, playback,
+			cfg.MinInterval != 0, cfg.PlaybackInterval != 0, 0, false)
+	}
 	return &P115{
-		baseClient: baseClient{cfg: cfg.Config, provider: "115", gate: newSerialGate(batch, playback)},
+		baseClient: baseClient{cfg: cfg.Config, provider: "115", gate: gate},
 		cfg:        cfg,
 		cookie:     strings.TrimSpace(cfg.Cookie),
 		m115N:      m115RSAN,
@@ -97,6 +105,10 @@ func NewP115(cfg P115Config) *P115 {
 }
 
 func (c *P115) Configured() bool { return c.cookie != "" }
+
+// PathCacheEnabled reports whether the persistent path cache
+// is injected (diagnostics/tests).
+func (c *P115) PathCacheEnabled() bool { return c.cfg.PathCache != nil }
 
 // UserID extracts the numeric UID from the cookie.
 func (c *P115) UserID() (int64, error) {

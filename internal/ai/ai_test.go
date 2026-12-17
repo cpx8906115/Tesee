@@ -14,7 +14,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/ai"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/store"
-	"github.com/cpx8906115/Tesee/internal/testdb"
+	"github.com/cpx8906115/Tesee/core/testdb"
 )
 
 // fakeUpstream scripts model responses: first call asks for a read

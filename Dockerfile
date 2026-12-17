@@ -6,7 +6,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
-ARG VERSION=0.7.29-dev
+ARG VERSION=0.8.6-dev
 ARG TARGETOS TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
@@ -41,10 +41,10 @@ RUN addgroup -g 70 -S postgres && adduser -u 70 -S -D -G postgres -H -s /bin/sh 
 COPY --from=build /out/tesea /tesea
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
-# GOMAXPROCS=1 (2026-12-15 A组): container CPU quota is
-# 0.8/0.4 core; Go defaulting to host CPUs (6) only adds
-# scheduler/GC contention. PG shares the quota.
-ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app TESEA_ADMIN_ADDR=:8220 TESEA_MEDIA_ADDR=:8240 TESEA_WEB_ADDR=:8320 TESEA_MEDIA2_ADDR=:8340 \
+# GOMAXPROCS=1: single container quota is 1.2 cores; Go
+# defaulting to host CPUs (6) only adds scheduler/GC
+# contention. PG shares the quota.
+ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app \
     TESEA_DATABASE_URL=postgres://tesea@localhost:5432/tesea?sslmode=disable \
     PGDATA=/data/pgdata
 VOLUME ["/data"]

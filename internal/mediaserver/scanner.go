@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cpx8906115/Tesee/internal/logx"
+	"github.com/cpx8906115/Tesee/core/drives"
+	"github.com/cpx8906115/Tesee/core/logx"
+	"github.com/cpx8906115/Tesee/core/playback"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -59,6 +61,7 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID int64, opts ScanOpt
 			runs = append(runs, *run)
 		}
 	}
+	s.invalidateLibStats()
 	return runs, nil
 }
 
@@ -173,14 +176,14 @@ WHERE id=$1`, run.ID, run.Status, run.Seen, run.Added, run.Updated,
 		// stayed tmdb_id=0 forever no matter how often scanned.
 		run.Scraped += s.scrapeBacklog(ctx, root.ID, 50)
 	}
-	// Preheat the Guangya persistent path cache in the background
-	// (new/changed STRMs first, then the root's existing STRMs
-	// newest-first so a cold/expired cache backfills gradually
-	// under the per-run cap). Enumeration itself is local-only —
-	// the scanner never lists Guangya directories — so warming is
-	// the only scan-triggered Guangya traffic, and it is async,
-	// batch-priority and failure-isolated: it cannot delay or
-	// fail this scan.
+	// Preheat the Guangya/115 persistent path caches in the
+	// background (new/changed STRMs first, then the root's
+	// existing STRMs newest-first so a cold/expired cache
+	// backfills gradually under the per-run caps). Enumeration
+	// itself is local-only — the scanner never lists cloud
+	// directories — so warming is the only scan-triggered cloud
+	// traffic, and it is async, batch-priority and
+	// failure-isolated: it cannot delay or fail this scan.
 	s.scheduleScanWarm(ctx, root.ID, warmSources)
 	return finish("done", nil)
 }
@@ -733,11 +736,13 @@ ON CONFLICT(root_id,path) DO UPDATE SET size=EXCLUDED.size,
 	}
 }
 
-// scheduleScanWarm launches one background Guangya path-cache
-// warm run for a scanned root. No-op when playback resolution is
-// disabled or scan_warm_guangya_cache is off.
+// scheduleScanWarm launches the background Guangya/115
+// path-cache warm runs for a scanned root (each drive gated by
+// its own switch: scan_warm_guangya_cache / scan_warm_115_cache,
+// both default on). No-op when playback resolution is disabled
+// or both switches are off.
 func (s *Service) scheduleScanWarm(ctx context.Context, rootID int64, fresh []string) {
-	if s.playback == nil || !s.playback.ScanWarmEnabled(ctx) {
+	if s.playback == nil || !s.playback.ScanWarmAnyEnabled(ctx) {
 		return
 	}
 	s.warmWG.Add(1)
@@ -749,11 +754,11 @@ func (s *Service) scheduleScanWarm(ctx context.Context, rootID int64, fresh []st
 		sources := fresh
 		// Existing STRMs of the root, newest first: backfills a
 		// cold/expired cache across scans (already-cached paths
-		// are skipped inside WarmGuangya, so steady state is a
+		// are skipped inside the warm runs, so steady state is a
 		// PG lookup only). Deduped in SQL (duplicate copies share a source_path)
 		// and bounded to the newest 20k distinct paths: the
-		// resolve cap is 300 dirs/run, so pulling all ~50k
-		// rows per scan only burned memory/CPU (A组).
+		// resolve caps are 300 (Guangya) / 50 (115) dirs/run, so
+		// pulling all ~50k rows per scan only burned memory/CPU (A组).
 		rows, err := s.pool.Query(bg, `
 SELECT source_path FROM items
 WHERE root_id=$1 AND is_strm AND source_path <> ''
@@ -772,14 +777,25 @@ ORDER BY MAX(added_at) DESC, MAX(id) DESC LIMIT 20000`, rootID)
 			}
 			s.logRowsClose("scan-warm sources", rows)
 		}
-		stats := s.playback.WarmGuangya(bg, sources)
-		if stats.Candidates > 0 {
-			// Counts only: warming never fetches signed URLs.
-			s.log.Info("scan guangya cache warm", "root", rootID,
-				"candidates", stats.Candidates, "dirs", stats.Dirs,
-				"cached", stats.Cached, "resolved", stats.Resolved,
-				"failed", stats.Failed, "deferred", stats.Deferred,
-				"aborted", stats.Aborted, "abort_kind", stats.AbortKind)
+		// Sequential in this goroutine (the resolver also
+		// serializes warm runs): one drive's burst never overlaps
+		// the other's, and each run's breaker/cap is independent.
+		for _, run := range []struct {
+			name string
+			warm func(context.Context, []string) playback.WarmStats
+		}{
+			{"scan guangya cache warm", s.playback.WarmGuangya},
+			{"scan 115 cache warm", s.playback.Warm115},
+		} {
+			stats := run.warm(bg, sources)
+			if stats.Candidates > 0 {
+				// Counts only: warming never fetches signed URLs.
+				s.log.Info(run.name, "root", rootID,
+					"candidates", stats.Candidates, "dirs", stats.Dirs,
+					"cached", stats.Cached, "resolved", stats.Resolved,
+					"failed", stats.Failed, "deferred", stats.Deferred,
+					"aborted", stats.Aborted, "abort_kind", stats.AbortKind)
+			}
 		}
 	}()
 }
@@ -787,7 +803,10 @@ ORDER BY MAX(added_at) DESC, MAX(id) DESC LIMIT 20000`, rootID)
 // WaitScanWarm blocks until background scan-warm runs finish
 // (shutdown/tests). Scans scheduled concurrently with the wait
 // are not covered.
-func (s *Service) WaitScanWarm() { s.warmWG.Wait() }
+func (s *Service) WaitScanWarm() {
+	s.warmWG.Wait()
+	drives.FlushPathCacheWrites()
+}
 
 type parentEntry struct {
 	id      int64
@@ -903,10 +922,10 @@ parsed:
 		if seasonPath == "" {
 			seasonPath = filepath.Join(seriesDir, fmt.Sprintf("Season %d", seasonNo))
 		}
-		seasonName := fmt.Sprintf("Season %d", seasonNo)
-		if seasonNo == 0 {
-			seasonName = "特别篇"
-		}
+		// Name seasons in Chinese at creation; a bare
+		// "Season N" placeholder leaked into the library
+		// whenever the parent series was never (re)scraped.
+		seasonName := seasonDisplayName(seasonNo)
 		seasonID, _, err := s.upsertParent(ctx, parents, upsert{
 			libraryID: lib.ID, rootID: root.ID, parentID: seriesID,
 			seriesID: seriesID, typ: ItemSeason,
@@ -992,8 +1011,12 @@ VALUES($1,$2,NULLIF($3,0),NULLIF($4,0),$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$
 ON CONFLICT(root_id,path) DO UPDATE SET
   library_id=EXCLUDED.library_id, type=EXCLUDED.type,
   parent_id=EXCLUDED.parent_id, series_id=EXCLUDED.series_id,
-  name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.name END,
-  sort_name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.sort_name END,
+  name=CASE WHEN items.tmdb_id=0
+    OR (items.type='season' AND items.name ~ '^Season [0-9]+$')
+    THEN EXCLUDED.name ELSE items.name END,
+  sort_name=CASE WHEN items.tmdb_id=0
+    OR (items.type='season' AND items.name ~ '^Season [0-9]+$')
+    THEN EXCLUDED.name ELSE items.sort_name END,
   year=CASE WHEN items.year=0 THEN EXCLUDED.year ELSE items.year END,
   tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
                  ELSE items.tmdb_hint END,
@@ -1086,8 +1109,12 @@ FROM unnest($1::bigint[],$2::bigint[],$3::bigint[],$4::bigint[],$5::text[],
 ON CONFLICT(root_id,path) DO UPDATE SET
   library_id=EXCLUDED.library_id, type=EXCLUDED.type,
   parent_id=EXCLUDED.parent_id, series_id=EXCLUDED.series_id,
-  name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.name END,
-  sort_name=CASE WHEN items.tmdb_id=0 THEN EXCLUDED.name ELSE items.sort_name END,
+  name=CASE WHEN items.tmdb_id=0
+    OR (items.type='season' AND items.name ~ '^Season [0-9]+$')
+    THEN EXCLUDED.name ELSE items.name END,
+  sort_name=CASE WHEN items.tmdb_id=0
+    OR (items.type='season' AND items.name ~ '^Season [0-9]+$')
+    THEN EXCLUDED.name ELSE items.sort_name END,
   year=CASE WHEN items.year=0 THEN EXCLUDED.year ELSE items.year END,
   tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
                  ELSE items.tmdb_hint END,
