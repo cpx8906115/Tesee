@@ -9,11 +9,9 @@ import (
 // Link kinds recognized in admin messages.
 const (
 	KindHDHaven = "hdhaven"
-	KindRE0     = "re0"
 	KindJying   = "jying"
 	Kind115     = "115"
 	KindGuangya = "guangya"
-	Kind123     = "123"
 )
 
 // Link is one detected resource/share link. ID is the resource
@@ -30,14 +28,13 @@ type Link struct {
 var (
 	httpTokenRe = regexp.MustCompile(`(?i)https?://[^\s<>"'` + "`" + `]+`)
 	// Schemeless share links admins paste without https://.
-	schemelessRe = regexp.MustCompile(`(?i)(?:[a-z0-9\-]+\.)*(?:115\.com|115cdn\.com|anxia\.com|123pan\.com|123684\.com|123865\.com|123912\.com|123yunpan\.com|guangyapan\.com|hdhaven\.com|re0\.me|jying\.top)/[^\s<>"'` + "`" + `]+`)
+	schemelessRe = regexp.MustCompile(`(?i)(?:[a-z0-9\-]+\.)*(?:115\.com|115cdn\.com|anxia\.com|guangyapan\.com|hdhaven\.com|jying\.top)/[^\s<>"'` + "`" + `]+`)
 	slugUUIDRe   = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 	slugImpRe    = regexp.MustCompile(`imp-[0-9a-fA-F]{16,64}`)
 	slugHex32Re  = regexp.MustCompile(`[0-9a-fA-F]{32}`)
 	shareKeyRe   = regexp.MustCompile(`/s/([A-Za-z0-9][A-Za-z0-9_-]*)`)
 	codeTextRe   = regexp.MustCompile(`(?i)(?:访问码|提取码|密码|access\s*code|share\s*code|code|pwd)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
 	codeValueRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{2,15}$`)
-	host123Re    = regexp.MustCompile(`123pan|123684|123865|123912|123yun`)
 )
 
 const trailingJunk = ".,;:!?#)]}>\"'、，。；：！？）】》」』…·*"
@@ -82,16 +79,12 @@ func classify(host string) string {
 	switch {
 	case hostIs(host, "hdhaven.com"):
 		return KindHDHaven
-	case hostIs(host, "re0.me"):
-		return KindRE0
 	case hostIs(host, "jying.top"):
 		return KindJying
 	case hostIs(host, "115.com"), hostIs(host, "115cdn.com"), hostIs(host, "anxia.com"):
 		return Kind115
 	case hostIs(host, "guangyapan.com"):
 		return KindGuangya
-	case host123Re.MatchString(host):
-		return Kind123
 	}
 	return ""
 }
@@ -103,7 +96,7 @@ func extractID(kind, rawURL string) string {
 		path = u.Path
 	}
 	switch kind {
-	case KindHDHaven, KindRE0, KindJying:
+	case KindHDHaven, KindJying:
 		for _, re := range []*regexp.Regexp{slugImpRe, slugUUIDRe, slugHex32Re} {
 			if m := re.FindString(path); m != "" {
 				return m
@@ -142,7 +135,7 @@ func codeFromURL(rawURL string) string {
 // DetectLinks extracts every recognized link from a message, in
 // order, deduplicated by kind+id (or kind+url). Share links
 // without a /s/<key> are rejected (a bare 115.com homepage is not
-// a share); HDHaven/RE0/聚影 resource URLs are accepted as-is.
+// a share); HDHaven/聚影 resource URLs are accepted as-is.
 // Extraction codes come from the URL query first, else from
 // 提取码 text shortly after the link.
 func DetectLinks(text string) []Link {
@@ -199,7 +192,7 @@ func DetectLinks(text string) []Link {
 			normalized = u.String()
 		}
 		id := extractID(kind, normalized)
-		if (kind == Kind115 || kind == KindGuangya || kind == Kind123) && id == "" {
+		if (kind == Kind115 || kind == KindGuangya) && id == "" {
 			continue
 		}
 		key := kind + "|" + id
@@ -235,4 +228,130 @@ func DetectLink(text string) (Link, bool) {
 		return Link{}, false
 	}
 	return links[0], true
+}
+
+// MessageEntity is one Telegram formatting entity. A forwarded
+// channel post hides its resource URL behind anchor text such as
+// 「直达链接」: the visible text carries no URL at all, the real
+// address only arrives here as a text_link entity (Offset/Length
+// are UTF-16 code units, per the Bot API).
+type MessageEntity struct {
+	Type   string `json:"type"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+	URL    string `json:"url,omitempty"` // text_link only
+}
+
+// InlineKeyboardMarkup / InlineKeyboardButton: channel posts may
+// also carry the resource URL on an inline button. Forwarding
+// usually strips buttons, but a post delivered with them intact
+// must still resolve.
+type InlineKeyboardMarkup struct {
+	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
+
+type InlineKeyboardButton struct {
+	Text string `json:"text"`
+	URL  string `json:"url,omitempty"`
+}
+
+// utf16ToByte converts a Telegram entity offset (UTF-16 code
+// units) into a byte offset into s, clamped to the string.
+func utf16ToByte(s string, units int) int {
+	if units <= 0 {
+		return 0
+	}
+	seen := 0
+	for i, r := range s {
+		if seen >= units {
+			return i
+		}
+		if r > 0xFFFF {
+			seen += 2
+		} else {
+			seen++
+		}
+	}
+	return len(s)
+}
+
+// DetectMessageLinks extracts every recognized link from a bot
+// message: visible URLs in the text/caption, hidden text_link
+// entities (the forwarded-post 「直达链接」 case), and inline
+// button URLs — deduplicated, because a channel post typically
+// links both the sharer name and 「直达链接」 to the same resource
+// and it must unlock exactly once. hidden counts the text_link /
+// button URLs that were present but not recognized, so the bot
+// can say so instead of answering with the generic help text.
+func DetectMessageLinks(text string, entities []MessageEntity,
+	markup *InlineKeyboardMarkup) (links []Link, hidden int) {
+	links = DetectLinks(text)
+	seen := map[string]bool{}
+	for _, l := range links {
+		seen[linkKey(l)] = true
+	}
+	add := func(rawURL, codeWindow string) {
+		found := DetectLinks(rawURL)
+		if len(found) == 0 {
+			hidden++
+			return
+		}
+		for _, l := range found {
+			if seen[linkKey(l)] {
+				continue
+			}
+			seen[linkKey(l)] = true
+			if l.Code == "" && codeWindow != "" {
+				if m := codeTextRe.FindStringSubmatch(codeWindow); m != nil {
+					l.Code = m[1]
+				}
+			}
+			links = append(links, l)
+		}
+	}
+	for _, e := range entities {
+		if e.Type != "text_link" || strings.TrimSpace(e.URL) == "" {
+			continue
+		}
+		// 提取码, when present, sits in the prose after the anchor.
+		window := ""
+		if end := utf16ToByte(text, e.Offset+e.Length); end < len(text) {
+			window = text[end:]
+			if len(window) > 200 {
+				window = window[:200]
+			}
+		}
+		add(e.URL, window)
+	}
+	if markup != nil {
+		for _, row := range markup.InlineKeyboard {
+			for _, btn := range row {
+				if strings.TrimSpace(btn.URL) != "" {
+					add(btn.URL, text)
+				}
+			}
+		}
+	}
+	return links, hidden
+}
+
+// kindLabel is the Chinese display name for a link kind.
+func kindLabel(kind string) string {
+	switch kind {
+	case KindHDHaven:
+		return "HDHaven"
+	case KindJying:
+		return "聚影"
+	case KindGuangya:
+		return "光鸭"
+	default:
+		return kind
+	}
+}
+
+func linkKey(l Link) string {
+	if l.ID != "" {
+		return l.Kind + "|" + l.ID
+	}
+	return l.Kind + "|" + l.URL
 }

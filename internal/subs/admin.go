@@ -20,7 +20,7 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 	}
 
 	reg("GET /api/subs", func(w http.ResponseWriter, r *http.Request) {
-		subs, err := e.List(r.Context(), r.URL.Query().Get("status"))
+		subs, err := e.ListEnriched(r.Context(), r.URL.Query().Get("status"))
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -62,6 +62,31 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 		}
 		httpx.WriteJSON(w, http.StatusCreated, sub)
 	})
+	// A-group: subscription debug (per-candidate miss reasons,
+	// read-only) + full update (regex rules edit/clear).
+	reg("GET /api/subs/{id}/debug", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := e.DebugSubscription(r.Context(), pathID(r))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, rep)
+	})
+	reg("PUT /api/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var body Subscription
+		if !httpx.DecodeJSON(w, r, &body) {
+			return
+		}
+		body.ID = pathID(r)
+		sub, err := e.Update(r.Context(), body)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"subscription": sub, "warnings": ValidateRegexRules(sub),
+		})
+	})
 	reg("DELETE /api/subs", func(w http.ResponseWriter, r *http.Request) {
 		n, err := e.DeleteAll(r.Context())
 		if err != nil {
@@ -99,41 +124,14 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 		}
 		httpx.WriteJSON(w, http.StatusOK, sub)
 	})
-	reg("GET /api/subs/hot/status", func(w http.ResponseWriter, r *http.Request) {
-		st, err := e.HotStatus(r.Context())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, st)
-	})
+	// 热播 status/list/subscribe were removed 2026-12-20 (A组
+	// 孤儿API): 发现 (GET /api/discover) covers the same TMDB
+	// lists and no frontend referenced them. The poster proxy
+	// stays: discover/wall responses hand its URL to the UI.
 	reg("GET /api/subs/hot/poster", func(w http.ResponseWriter, r *http.Request) {
 		// Same-origin TMDB poster proxy (imagex validates the
 		// bare-filename path; not an open proxy).
 		imagex.ServeFile(w, r, r.URL.Query().Get("path"), nil)
-	})
-	reg("GET /api/subs/hot/list", func(w http.ResponseWriter, r *http.Request) {
-		items, err := e.HotList(r.Context())
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
-	})
-	reg("POST /api/subs/hot/subscribe", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			TmdbID    int64  `json:"tmdb_id"`
-			MediaType string `json:"media_type"`
-		}
-		if !httpx.DecodeJSON(w, r, &body) {
-			return
-		}
-		sub, err := e.HotSubscribeManual(r.Context(), body.TmdbID, body.MediaType)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		httpx.WriteJSON(w, http.StatusCreated, sub)
 	})
 	reg("POST /api/subs/run", func(w http.ResponseWriter, r *http.Request) {
 		res, err := e.RunOnce(r.Context())

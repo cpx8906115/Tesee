@@ -36,7 +36,7 @@ type Store struct {
 // append a new one. Applied versions are recorded in schema_migrations.
 //
 // Baseline decision (2026-12-16 B组评估, retained as evidence): the
-// v1..v26 list is NOT squashed into a fresh-install baseline.
+// v1..v28 list is NOT squashed into a fresh-install baseline.
 // Public installs upgrade from intermediate schema versions, so the
 // incremental chain must stay anyway; a baseline would duplicate
 // ~700 lines of DDL that can only drift from it, in exchange for
@@ -1132,6 +1132,180 @@ BEGIN
   END IF;
 END $$;
 `,
+	// v27 (2026-12-18 时长回填): runtime_checked_at marks when a
+	// movie/series title was last checked against TMDB for a
+	// runtime=0 backfill (season-episode runtimes / detail
+	// runtime). It rotates unfillable titles (TMDB has no
+	// runtime at all) to the back of the batch queue instead of
+	// head-of-line blocking the ~1459-episode stock forever;
+	// they are rechecked after a week. Nullable column + partial
+	// index: instant on the production items table.
+	`
+ALTER TABLE items ADD COLUMN IF NOT EXISTS runtime_checked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_items_runtime_unchecked
+  ON items(runtime_checked_at NULLS FIRST, id)
+  WHERE tmdb_id > 0 AND type IN ('movie','series');
+`,
+	// v28 (2026-12-18 A组订阅正则): per-subscription candidate
+	// title include/exclude regex rules. Empty = no rule,
+	// behaviour unchanged for existing subscriptions.
+	`
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS include_regex TEXT NOT NULL DEFAULT '';
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS exclude_regex TEXT NOT NULL DEFAULT '';
+`,
+	// v29 (2026-12-20 固定映射归档): archive_tasks may pin a
+	// watch dir to one TMDB work (fixed_tmdb_id/media_type/season)
+	// for sources whose folder/file names carry no readable title
+	// (光鸭 TOKEN订阅乱码目录 + 纯数字集号). Recognition then uses
+	// the pinned work and only parses the episode number; the
+	// garbled name never reaches TMDB search/AI. skip_existing
+	// makes an already-in-library episode a terminal skip instead
+	// of a different-size conflict retry loop.
+	`
+ALTER TABLE archive_tasks ADD COLUMN IF NOT EXISTS fixed_tmdb_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE archive_tasks ADD COLUMN IF NOT EXISTS fixed_media_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE archive_tasks ADD COLUMN IF NOT EXISTS fixed_season INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE archive_tasks ADD COLUMN IF NOT EXISTS skip_existing BOOLEAN NOT NULL DEFAULT FALSE;
+`,
+	// v30 (2026-12-20 账号与安全): per-user TOTP second factor
+	// (RFC 6238). totp_secret holds the base32 secret; pending
+	// enrolment is secret set + totp_enabled FALSE, verified
+	// setup flips the flag, disable clears both. The guest
+	// account needs no schema: it is an ordinary is_admin=FALSE
+	// users row reconciled by core/auth EnsureGuest.
+	`
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+`,
+	// v31 (2026-12-20 通用配置/搜索设置): persistent TMDB search
+	// cache for archive recognition （启用 TMDB 信息持久化 +
+	// 缓存有效期）. Only written when search_tmdb_persist=1;
+	// rows expire by search_cache_hours and are purged by the
+	// search-rules-refresh cron job.
+	`
+CREATE TABLE IF NOT EXISTS tmdb_search_cache (
+    cache_key  TEXT PRIMARY KEY,
+    payload    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tmdb_search_cache_expires
+    ON tmdb_search_cache(expires_at);
+`,
+	// v32 (2026-12-20 规则动态分库/智能合集，FBZ A组）:
+	// rule_libraries are virtual libraries defined by a JSONB
+	// rule spec (types/year/rating/genres/path keywords/
+	// library ids; see mediaserver.RuleSpec) evaluated live
+	// over items — no item rows are copied or moved, and
+	// deleting/disabling a rule library never touches the
+	// physical libraries. Seeded with three defaults only
+	// when the table is empty, so an admin who deletes them
+	// all does not get them back on the next upgrade (the
+	// migration runs once anyway; the WHERE NOT EXISTS guard
+	// also keeps a re-run against a hand-restored schema
+	// idempotent). Note: items carry no origin-country
+	// field, so 「国产剧」 matches path keywords
+	// （国产/华语 folder names), not a scraped country, and
+	// excludes animation paths/genres (see v34).
+	`
+CREATE TABLE IF NOT EXISTS rule_libraries (
+    id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name       TEXT NOT NULL,
+    type       TEXT NOT NULL DEFAULT 'mixed',
+    rules      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    enabled    BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO rule_libraries (name, type, rules, sort_order)
+SELECT v.name, v.type, v.rules::jsonb, v.sort_order
+FROM (VALUES
+    ('国产剧', 'tvshows',
+     '{"types":["series"],"path_contains_any":["国产","华语"],"path_excludes_any":["国漫","动漫","动画"],"genres_exclude_any":["动画","Animation"]}', 0),
+    ('2026新片', 'mixed',
+     '{"types":["movie","series"],"year_min":2026}', 1),
+    ('高分电影', 'movies',
+     '{"types":["movie"],"rating_min":8}', 2)
+) AS v(name, type, rules, sort_order)
+WHERE NOT EXISTS (SELECT 1 FROM rule_libraries);
+`,
+	// v33 (2026-12-20 8320 B组账号管理归8220): API keys gain a
+	// scope ('read' = safe methods only, 'full' = unrestricted)
+	// and an optional expiry. Existing keys grandfather to
+	// full / never-expires, exactly their pre-v33 behaviour.
+	`
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'full';
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+`,
+	// v34 (2026-12-21 国产剧全是国漫）: the v32 seed listed 国漫
+	// as a positive path keyword for 「国产剧」, so anime
+	// flooded the shelf (33 of 94 raw matches, all the recent
+	// ones). Rewrite only the untouched seed spec: 国产/华语
+	// paths, animation paths/genres excluded. A hand-edited
+	// 国产剧 rule does not match the exact old spec and is
+	// left alone.
+	`
+UPDATE rule_libraries
+SET rules = '{"types":["series"],"path_contains_any":["国产","华语"],"path_excludes_any":["国漫","动漫","动画"],"genres_exclude_any":["动画","Animation"]}'::jsonb,
+    updated_at = now()
+WHERE name = '国产剧'
+  AND rules = '{"types":["series"],"path_contains_any":["国产","华语","国漫"]}'::jsonb;
+`,
+	// v35 (2026-12-21 8320 FBZ A+B核心后端地基）: management
+	// returns to :8320 (library admin, rule-library editor,
+	// settings, users/API keys), so the schema gains what the
+	// FBZ-style surfaces need:
+	//   - items.countries (TMDB origin_country ISO codes) +
+	//     countries_fetched_at marker: rule libraries can match
+	//     华语/港片 by real country instead of folder keywords;
+	//     NULL marker = stock title still owed a backfill fetch
+	//     (people_backfill rides the same TMDB detail request).
+	//   - libraries.home_hidden/sort_order: home-shelf visibility
+	//     and order per physical library.
+	//   - rule_libraries.owner_id (0 = public/shared, else the
+	//     owning user — personal rule libraries) + show_home
+	//     (home-shelf visibility).
+	//   - user_prefs: per-user JSON prefs (home layout / theme /
+	//     recent searches) for the 8320 UI.
+	//   - search_terms: search history feeding 热搜/最近搜索.
+	//   - chart_memberships: materialised chart membership
+	//     （豆瓣Top250 / Netflix / 国内热映） refreshed from TMDB/
+	//     Douban, matched onto local items; rule spec chart=
+	//     filters by EXISTS over this table.
+	`
+ALTER TABLE items ADD COLUMN IF NOT EXISTS countries JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS countries_fetched_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_items_countries ON items USING GIN (countries);
+ALTER TABLE libraries ADD COLUMN IF NOT EXISTS home_hidden BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE libraries ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rule_libraries ADD COLUMN IF NOT EXISTS owner_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE rule_libraries ADD COLUMN IF NOT EXISTS show_home BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE INDEX IF NOT EXISTS idx_rule_libraries_owner ON rule_libraries(owner_id, sort_order, id);
+CREATE TABLE IF NOT EXISTS user_prefs (
+    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    key        TEXT NOT NULL,
+    value      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, key)
+);
+CREATE TABLE IF NOT EXISTS search_terms (
+    id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    term       TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_search_terms_user_time ON search_terms(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_search_terms_time ON search_terms(created_at DESC);
+CREATE TABLE IF NOT EXISTS chart_memberships (
+    chart      TEXT NOT NULL,
+    item_id    BIGINT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    rank       INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (chart, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chart_memberships_item ON chart_memberships(item_id);
+`,
 }
 
 // migrationLockKey serializes migrations across instances
@@ -1143,13 +1317,31 @@ const migrationLockKey = 0x7465736561 // "tesea"
 // (core/storebase runner; the migration list above is this
 // app's schema history and stays here).
 func Open(ctx context.Context, dsn string, maxConns int) (*Store, error) {
-	pool, ver, err := storebase.OpenPool(ctx, "TESEA", dsn, maxConns,
-		migrations, migrationLockKey)
+	return OpenWithHook(ctx, dsn, maxConns, nil)
+}
+
+// BeforeMigrateFunc is the pre-migration hook (permanent
+// backup); see core/storebase.
+type BeforeMigrateFunc = storebase.BeforeMigrateFunc
+
+// OpenWithHook is Open with a hook that runs before pending
+// schema migrations of an existing database. Production
+// entry points pass the permanent-backup hook so an upgrade
+// never migrates without a verified backup on disk; a hook
+// failure aborts startup with the schema untouched.
+func OpenWithHook(ctx context.Context, dsn string, maxConns int,
+	beforeMigrate BeforeMigrateFunc) (*Store, error) {
+	pool, ver, err := storebase.OpenPoolWithHook(ctx, "TESEA", dsn, maxConns,
+		migrations, migrationLockKey, beforeMigrate)
 	if err != nil {
 		return nil, err
 	}
 	return &Store{pool: pool, schemaVer: ver}, nil
 }
+
+// MigrationCount is the schema version this binary migrates
+// to (len of the migration list).
+func MigrationCount() int { return len(migrations) }
 
 // SchemaVersion returns the applied migration version (cached at
 // Open; falls back to a query if unset).

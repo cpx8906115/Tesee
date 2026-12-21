@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/cpx8906115/Tesee/internal/notifyx"
 )
 
 // ArchiveNotice is one archived title/season group, rendered in
@@ -152,10 +154,19 @@ func captionFit(text string, limit int) string {
 	return truncateRunes(text, limit)
 }
 
-// NotifyArchive sends the archive notice to the admin chat: poster
-// photo with the formatted caption when a poster URL is present,
-// degrading to plain text if the photo send fails (or no poster).
+// NotifyArchive sends the archive notice immediately, one
+// poster message per title (the screenshot template). Archive
+// notices never enter the 5-second batcher and ignore
+// notify_template: a merged plain-text list loses the poster
+// layout (operator decision 2026-12-19). Batching/template
+// still apply to generic Notify kinds.
 func (b *Bot) NotifyArchive(ctx context.Context, n ArchiveNotice) error {
+	// 企业微信/OnePush 额外分发（notifyx，归档事件开关在那边）：
+	// 先于 Telegram 配置检查，TG 未配置时微信/OnePush 照常发；
+	// 成功失败都不影响下面的 TG 逻辑。NotifyArchive 不经
+	// Notify，不会双发。
+	b.dispatchNotifyX(ctx, notifyx.EventArchive,
+		strings.TrimSpace(n.Title+" 已归档"), FormatArchiveNotice(n, b.now()))
 	cfg, err := b.Config(ctx)
 	if err != nil {
 		return err
@@ -163,7 +174,32 @@ func (b *Bot) NotifyArchive(ctx context.Context, n ArchiveNotice) error {
 	if cfg.NotifyTarget() == 0 {
 		return ErrNotConfigured
 	}
+	return b.sendArchiveNotice(ctx, cfg, n)
+}
+
+// appendPublicURL adds the Tesea link line (settings
+// public_url, Symedia 公网地址 parity) at the end of a notice.
+// Empty or non-http(s) values leave the text unchanged, so the
+// stock template is byte-identical until the operator sets it.
+func appendPublicURL(text, raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if !strings.HasPrefix(u, "http://") &&
+		!strings.HasPrefix(u, "https://") {
+		return text
+	}
+	return text + "\n🔗 Tesea：" + u
+}
+
+// sendArchiveNotice sends one archive notice immediately: poster
+// photo with the formatted caption when a poster URL is present,
+// degrading to plain text if the photo send fails (or no poster).
+func (b *Bot) sendArchiveNotice(ctx context.Context, cfg Config, n ArchiveNotice) error {
 	text := FormatArchiveNotice(n, b.now())
+	if b.Settings != nil {
+		if v, _ := b.Settings.Get(ctx, "public_url", ""); v != "" {
+			text = appendPublicURL(text, v)
+		}
+	}
 	if strings.TrimSpace(n.PosterURL) != "" {
 		if err := b.sendPhoto(ctx, cfg, cfg.NotifyTarget(), n.PosterURL,
 			captionFit(text, 1024)); err == nil {
@@ -173,4 +209,19 @@ func (b *Bot) NotifyArchive(ctx context.Context, n ArchiveNotice) error {
 		}
 	}
 	return b.sendMessage(ctx, cfg, cfg.NotifyTarget(), text)
+}
+
+// dispatchNotifyX fans one notice out to the 企业微信/OnePush
+// channels (internal/notifyx) alongside Telegram. It is a no-op
+// without Settings (LoadConfig-injected tests) and when no channel
+// is enabled; failures only log Warn — they never change the
+// Telegram outcome the caller sees.
+func (b *Bot) dispatchNotifyX(ctx context.Context, event, title, text string) {
+	if b.Settings == nil {
+		return
+	}
+	if err := notifyx.New(b.Settings).Send(ctx, event, title, text); err != nil {
+		b.log().Warn("tgbot: 微信/OnePush 通知发送失败",
+			"event", event, "error", err.Error())
+	}
 }

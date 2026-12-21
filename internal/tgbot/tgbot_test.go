@@ -25,14 +25,11 @@ func TestDetectLinks(t *testing.T) {
 	}{
 		{"看这个 https://hdhaven.com/resources/0123456789abcdef0123456789abcdef 好",
 			KindHDHaven, "0123456789abcdef0123456789abcdef", ""},
-		{"https://re0.me/resource/abcdef0123456789abcdef0123456789",
-			KindRE0, "abcdef0123456789abcdef0123456789", ""},
 		{"https://www.jying.top/movie/12345", KindJying, "12345", ""},
 		{"https://115.com/s/swabc123?password=xy12", Kind115, "swabc123", "xy12"},
 		{"115.com/s/swxyz789 提取码：ab34", Kind115, "swxyz789", "ab34"},
 		{"https://www.guangyapan.com/s/abc123XYZ?code=zz99", KindGuangya, "abc123XYZ", "zz99"},
 		{"guangyapan.com/s/def456，提取码 qwer", KindGuangya, "def456", "qwer"},
-		{"https://www.123pan.com/s/abc-123", Kind123, "abc-123", ""},
 	}
 	for _, tc := range cases {
 		link, ok := DetectLink(tc.text)
@@ -54,8 +51,8 @@ func TestDetectLinks(t *testing.T) {
 		}
 	}
 	// Multiple links, deduped, in order.
-	links := DetectLinks("https://115.com/s/aaa111 和 https://115.com/s/aaa111 以及 https://re0.me/r/abcdef0123456789abcdef0123456789")
-	if len(links) != 2 || links[0].Kind != Kind115 || links[1].Kind != KindRE0 {
+	links := DetectLinks("https://115.com/s/aaa111 和 https://115.com/s/aaa111 以及 https://hdhaven.com/resources/abcdef0123456789abcdef0123456789")
+	if len(links) != 2 || links[0].Kind != Kind115 || links[1].Kind != KindHDHaven {
 		t.Errorf("multi links=%+v", links)
 	}
 }
@@ -153,7 +150,7 @@ func TestHandleUpdateAdminOnlyAndLinks(t *testing.T) {
 	defer srv.Close()
 	bot := testBot(srv, false)
 	var handled []Link
-	bot.Handler = func(_ context.Context, link Link) (string, error) {
+	bot.Handler = func(_ context.Context, _ int64, link Link) (string, error) {
 		handled = append(handled, link)
 		return "已转存：" + link.Kind, nil
 	}
@@ -185,7 +182,9 @@ func TestHandleUpdateAdminOnlyAndLinks(t *testing.T) {
 		t.Fatalf("handled=%+v", handled)
 	}
 	_, messages, _ := fake.snapshot()
-	if len(messages) != 1 || messages[0]["text"] != "已转存：115" {
+	if len(messages) != 2 ||
+		messages[0]["text"] != "已识别 115 链接，解锁转存中…" ||
+		messages[1]["text"] != "已转存：115" {
 		t.Fatalf("messages=%v", messages)
 	}
 
@@ -194,7 +193,7 @@ func TestHandleUpdateAdminOnlyAndLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, messages, _ = fake.snapshot()
-	if len(messages) != 2 || messages[1]["text"] != HelpText {
+	if len(messages) != 3 || messages[2]["text"] != HelpText {
 		t.Fatalf("help messages=%v", messages)
 	}
 }
@@ -348,7 +347,7 @@ func TestPollOnceOffsetPersisted(t *testing.T) {
 		t.Fatal(err)
 	}
 	var handled []Link
-	bot.Handler = func(_ context.Context, link Link) (string, error) {
+	bot.Handler = func(_ context.Context, _ int64, link Link) (string, error) {
 		handled = append(handled, link)
 		return "ok", nil
 	}

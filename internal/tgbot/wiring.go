@@ -3,7 +3,7 @@ package tgbot
 // Batch-6 wiring: TG link handling against the unlock engine and
 // the cloud-drive transfer clients.
 //
-//   - HDHaven / RE0 resource links resolve to a candidate, then go
+//   - HDHaven resource links resolve to a candidate, then go
 //     through unlock.Service (gate + direct points cap + PG ledger
 //     anti-double-spend). Price above the direct cap stashes a
 //     pending confirmation (settings tg_pending_unlock, 10-minute
@@ -11,9 +11,9 @@ package tgbot
 //     flow. 聚影 links have no detail endpoint in the client yet,
 //     so they get an honest unsupported reply (聚影 unlocks flow
 //     through subscription search instead).
-//   - 115 / 光鸭 / 123 share links transfer into the configured
-//     target dir (p115_target_dir=sylink, guangya_target_dir=
-//     来自：分享， p123_target_dir=MyHaven defaults, as in Tesee),
+//   - 115 / 光鸭 share links transfer into the configured
+//     target dir (p115_target_dir=最近接收, guangya_target_dir=
+//     来自：分享 defaults),
 //     and an unlocked share link is transferred the same way.
 //   - Every write path requires cloud_write_enabled=1 in addition
 //     to tg_poll_enabled (polling default off, 409 protection):
@@ -38,6 +38,7 @@ import (
 	"log/slog"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,7 +50,10 @@ import (
 	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
-// KeyPendingUnlock holds the pending-confirmation JSON.
+// KeyPendingUnlock is the settings key prefix for pending
+// confirmations, suffixed with the chat id
+// (tg_pending_unlock_<chatID>): a single global slot let one
+// chat's 确认 consume another chat's pending unlock (P3-12).
 const KeyPendingUnlock = "tg_pending_unlock"
 
 const pendingTTL = 10 * time.Minute
@@ -68,6 +72,7 @@ const (
 	StatusInvalidLink    = "invalid_link"    // proven dead link
 	StatusParseFailed    = "parse_failed"    // resolve failed, not proven dead
 	StatusUnlockFailed   = "unlock_failed"   // upstream unlock error
+	StatusCooldown       = "cooldown"        // source 风控 cooldown, upstream not called
 	StatusTransferFailed = "transfer_failed" // share transfer did not complete
 )
 
@@ -118,6 +123,10 @@ type handleOptions struct {
 	confirmed    bool
 	stashPending bool   // TG: stash candidate for 确认/取消 reply
 	recordSource string // transfer_records.source: "tg" / "manual"
+	chatID       int64  // TG chat owning the pending stash
+	// priceFresh: candidate just came from the detail endpoint
+	// (direct link resolve), skip the service price re-check.
+	priceFresh bool
 }
 
 func isConfirmText(text string) bool {
@@ -166,22 +175,56 @@ func (w *linkWiring) gateClosed(kind string) LinkResult {
 		Message: w.writeGateReply(kind)}
 }
 
+func sourceDisplayName(source string) string {
+	switch source {
+	case unlock.SourceHDHaven:
+		return "HDHaven"
+	case unlock.SourceJying:
+		return "聚影"
+	}
+	return source
+}
+
+// cooldownResult renders the shared 风控 cooldown refusal: no
+// upstream call was made and nothing was spent; retry after until.
+func (w *linkWiring) cooldownResult(kind, title string, until time.Time) LinkResult {
+	loc := time.Local
+	if l, err := time.LoadLocation("Asia/Shanghai"); err == nil {
+		loc = l
+	}
+	return LinkResult{Status: StatusCooldown, Kind: kind, Title: title,
+		Message: fmt.Sprintf("%s风控冷却中，%s 后再发（未调用上游、未扣分）。",
+			sourceDisplayName(kind), until.In(loc).Format("15:04"))}
+}
+
+// ledgerReuse reports whether this resource is already unlocked
+// with a link in the ledger, so handling it needs no upstream
+// call and may proceed even during a 风控 cooldown.
+func (w *linkWiring) ledgerReuse(ctx context.Context, source, key string) bool {
+	if key == "" || w.store == nil {
+		return false
+	}
+	ledger := &unlock.PGLedger{Pool: w.store.Pool()}
+	e, ok, err := ledger.Get(ctx, source, key)
+	return err == nil && ok && e.Status == unlock.StatusUnlocked && e.Link != ""
+}
+
 // HandleLink is the default TG LinkHandler.
-func (w *linkWiring) HandleLink(ctx context.Context, link Link) (string, error) {
+func (w *linkWiring) HandleLink(ctx context.Context, chatID int64, link Link) (string, error) {
 	res, err := w.handleLink(ctx, link, handleOptions{
-		stashPending: true, recordSource: "tg",
+		stashPending: true, recordSource: "tg", chatID: chatID,
 	})
 	return res.Message, err
 }
 
 func (w *linkWiring) handleLink(ctx context.Context, link Link, opts handleOptions) (LinkResult, error) {
 	switch link.Kind {
-	case KindHDHaven, KindRE0:
+	case KindHDHaven:
 		return w.handleResourceLink(ctx, link, opts)
 	case KindJying:
 		return LinkResult{Status: StatusUnsupported, Kind: link.Kind,
 			Message: "已识别聚影链接，但聚影暂不支持发链接直接解锁（无详情接口）；聚影资源经订阅搜索解锁。"}, nil
-	case Kind115, KindGuangya, Kind123:
+	case Kind115, KindGuangya:
 		if !subs.WriteEnabled(ctx, w.settings) {
 			return w.gateClosed(link.Kind), nil
 		}
@@ -205,16 +248,18 @@ func (w *linkWiring) handleResourceLink(ctx context.Context, link Link, opts han
 		return LinkResult{Status: StatusNotConfigured, Kind: link.Kind,
 			Message: fmt.Sprintf("未配置 %s 登录态，无法解锁。请先在设置中绑定。", link.Kind)}, nil
 	}
-	var cand unlock.Candidate
-	var err error
-	switch link.Kind {
-	case KindHDHaven:
-		// ResolveSlug verifies equivalent slug forms before any
-		// "link dead" verdict (2026-12-12 lesson).
-		cand, err = clients.HDHaven.ResolveSlug(ctx, link.ID)
-	case KindRE0:
-		cand, err = clients.RE0.ResourceDetail(ctx, link.ID)
+	// Shared 风控 cooldown (search/subscription/TG/manual): while
+	// the source is restricted, do not even resolve the link
+	// upstream — repeated forwards only extend the restriction.
+	// Already-unlocked ledger reuse needs no upstream call.
+	key := unlock.CanonicalHDHavenSlug(link.ID)
+	if until := subs.SourceCooldownUntil(ctx, w.settings, clients, link.Kind,
+		w.store.Pool()); !until.IsZero() && !w.ledgerReuse(ctx, link.Kind, key) {
+		return w.cooldownResult(link.Kind, "", until), nil
 	}
+	// ResolveSlug verifies equivalent slug forms before any
+	// "link dead" verdict (2026-12-12 lesson).
+	cand, err := clients.HDHaven.ResolveSlug(ctx, link.ID)
 	if err != nil {
 		if unlock.IsInvalidLink(err) {
 			return LinkResult{Status: StatusInvalidLink, Kind: link.Kind,
@@ -226,6 +271,7 @@ func (w *linkWiring) handleResourceLink(ctx context.Context, link Link, opts han
 	if cand.Source == "" {
 		cand.Source = link.Kind
 	}
+	opts.priceFresh = true // just resolved from the detail endpoint
 	return w.unlockDirect(ctx, cand, opts)
 }
 
@@ -241,6 +287,15 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 		base.Message = fmt.Sprintf("未配置 %s 登录态，无法解锁。", cand.Source)
 		return base, nil
 	}
+	// Confirm replies land here directly (candidate stashed
+	// earlier): the shared cooldown still applies, except for
+	// ledger reuse / already-visible links (no upstream call).
+	if until := subs.SourceCooldownUntil(ctx, w.settings, clients, cand.Source,
+		w.store.Pool()); !until.IsZero() &&
+		(cand.NeedsUnlock || cand.Link == "") &&
+		!w.ledgerReuse(ctx, cand.Source, cand.ResourceKey()) {
+		return w.cooldownResult(cand.Source, cand.Title, until), nil
+	}
 	ledger := &unlock.PGLedger{Pool: w.store.Pool()}
 	usage, err := subs.UnlockUsage(ctx, ledger, nil, 0)
 	if err != nil {
@@ -249,6 +304,7 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 	svc := &unlock.Service{Ledger: ledger, Gate: subs.GateConfigFromSettings(ctx, w.settings)}
 	res, err := svc.Unlock(ctx, client, cand, unlock.Options{
 		Manual: true, Direct: true, Confirmed: opts.confirmed, Usage: usage,
+		SkipPriceRecheck: opts.priceFresh,
 	})
 	ledgerWarn := ""
 	if err != nil && res.Link != "" {
@@ -263,7 +319,12 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 			base.Status = StatusNeedsConfirm
 			base.Points, base.Cap = confirmErr.Points, confirmErr.Cap
 			if opts.stashPending {
-				if serr := w.stashPending(ctx, cand); serr != nil {
+				// Stash the price being confirmed (the
+				// re-check may have found a rise): stashing
+				// the stale price would re-ask forever.
+				cand.Points = confirmErr.Points
+				cand.PriceUnknown = confirmErr.PriceUnknown
+				if serr := w.stashPending(ctx, opts.chatID, cand); serr != nil {
 					return base, serr
 				}
 				base.Message = fmt.Sprintf("《%s》解锁需 %d 积分（自动上限 %d）。回复「确认」解锁，回复「取消」放弃（10 分钟内有效）。",
@@ -283,7 +344,22 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 		if errors.Is(err, unlock.ErrUnlockPending) {
 			base.Status = StatusPending
 			base.Message = "该资源已有解锁进行中（台账 pending），为防重复扣分未再次调用上游。稍后再发一次查看结果。"
+			// Surface the recorded uncertainty (e.g. 上次结果：
+			// 权限不足） instead of a bare「稍后再发」that loops
+			// forever on a stuck row.
+			if i := strings.Index(err.Error(), "上次结果："); i >= 0 {
+				base.Message += "\n" + strings.TrimSuffix(err.Error()[i:], "）")
+			} else if strings.Contains(err.Error(), "已留 pending") {
+				base.Message = "解锁结果不确定，已留台账 pending 防重复扣分：" +
+					strings.TrimPrefix(err.Error(), unlock.ErrUnlockPending.Error()+": ")
+			}
 			return base, nil
+		}
+		if until, started := subs.MaybeStartSourceCooldown(ctx, w.settings,
+			clients, cand.Source, err); started {
+			// Explicit 风控 restriction: shared 6h cooldown now
+			// covers search/subscription/TG/manual alike.
+			return w.cooldownResult(cand.Source, cand.Title, until), nil
 		}
 		base.Status = StatusUnlockFailed
 		base.Message = "解锁失败：" + err.Error()
@@ -317,7 +393,7 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 	supported := 0
 	for _, link := range lines {
 		pan := unlock.NormalizePan(res.PanType, link)
-		if pan != Kind115 && pan != KindGuangya && pan != Kind123 {
+		if pan != Kind115 && pan != KindGuangya {
 			continue
 		}
 		supported++
@@ -383,29 +459,55 @@ func titleOr(cand unlock.Candidate) string {
 
 type pendingUnlock struct {
 	Candidate unlock.Candidate `json:"candidate"`
+	ChatID    int64            `json:"chat_id"`
 	ExpiresAt int64            `json:"expires_at"`
 }
 
-func (w *linkWiring) stashPending(ctx context.Context, cand unlock.Candidate) error {
+func pendingUnlockKey(chatID int64) string {
+	return KeyPendingUnlock + "_" + strconv.FormatInt(chatID, 10)
+}
+
+func (w *linkWiring) stashPending(ctx context.Context, chatID int64, cand unlock.Candidate) error {
+	if chatID == 0 {
+		return fmt.Errorf("待确认解锁缺少 chat id，未保存")
+	}
 	raw, err := json.Marshal(pendingUnlock{
-		Candidate: cand, ExpiresAt: w.now().Add(pendingTTL).Unix(),
+		Candidate: cand, ChatID: chatID,
+		ExpiresAt: w.now().Add(pendingTTL).Unix(),
 	})
 	if err != nil {
 		return err
 	}
-	return w.settings.Set(ctx, KeyPendingUnlock, string(raw))
+	return w.settings.Set(ctx, pendingUnlockKey(chatID), string(raw))
 }
 
-func (w *linkWiring) takePending(ctx context.Context) (unlock.Candidate, bool) {
-	raw, _ := w.settings.Get(ctx, KeyPendingUnlock, "")
+func (w *linkWiring) takePending(ctx context.Context, chatID int64) (unlock.Candidate, bool) {
+	if chatID == 0 {
+		return unlock.Candidate{}, false
+	}
+	key := pendingUnlockKey(chatID)
+	raw, _ := w.settings.Get(ctx, key, "")
 	if strings.TrimSpace(raw) == "" {
+		// Pre-P3-12 global slot: unbound to any chat, never
+		// consume it for this chat; clear it so it cannot
+		// be picked up later either.
+		if legacy, _ := w.settings.Get(ctx, KeyPendingUnlock, ""); strings.TrimSpace(legacy) != "" {
+			_ = w.settings.Set(ctx, KeyPendingUnlock, "")
+		}
 		return unlock.Candidate{}, false
 	}
 	// Clear first: a confirmation is consumed exactly once, even
 	// if the unlock then fails (re-send the link to retry).
-	_ = w.settings.Set(ctx, KeyPendingUnlock, "")
+	_ = w.settings.Set(ctx, key, "")
 	var p pendingUnlock
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return unlock.Candidate{}, false
+	}
+	if p.ChatID != chatID {
+		return unlock.Candidate{}, false // not this chat's pending
+	}
+	if p.Candidate.Source != unlock.SourceHDHaven {
+		// Stale stash from a removed source: never spend on it.
 		return unlock.Candidate{}, false
 	}
 	if w.now().Unix() > p.ExpiresAt {
@@ -414,9 +516,10 @@ func (w *linkWiring) takePending(ctx context.Context) (unlock.Candidate, bool) {
 	return p.Candidate, true
 }
 
-// HandleConfirm processes TG 确认/取消 replies.
+// HandleConfirm processes TG 确认/取消 replies, consuming only
+// the pending unlock stashed for this chat.
 func (w *linkWiring) HandleConfirm(ctx context.Context, chatID int64, text string) (string, error) {
-	cand, ok := w.takePending(ctx)
+	cand, ok := w.takePending(ctx, chatID)
 	if !ok {
 		return "没有待确认的解锁（或已过期）。把资源链接再发一次即可。", nil
 	}
@@ -428,6 +531,7 @@ func (w *linkWiring) HandleConfirm(ctx context.Context, chatID int64, text strin
 	}
 	res, err := w.unlockDirect(ctx, cand, handleOptions{
 		confirmed: true, stashPending: true, recordSource: "tg",
+		chatID: chatID,
 	})
 	return res.Message, err
 }
@@ -438,11 +542,9 @@ func (w *linkWiring) targetDir(ctx context.Context, pan string) string {
 	key, def := "", ""
 	switch pan {
 	case Kind115:
-		key, def = "p115_target_dir", "sylink"
+		key, def = "p115_target_dir", "最近接收"
 	case KindGuangya:
 		key, def = "guangya_target_dir", "来自：分享"
-	case Kind123:
-		key, def = "p123_target_dir", "MyHaven"
 	}
 	if v, _ := w.settings.Get(ctx, key, ""); strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)
@@ -480,30 +582,10 @@ func (w *linkWiring) transferShare(ctx context.Context, pan, link string) (drive
 		return drives.NewGuangya(drives.GuangyaConfig{
 			Config:      drives.Config{MinInterval: minInterval},
 			AccessToken: access, RefreshToken: refresh,
-			// Persist rotated tokens (same as archiveexec):
-			// without this the next transfer presents a dead
-			// refresh token after a rotation.
-			OnTokens: func(access, refresh string, _ int64) {
-				if settings == nil {
-					return
-				}
-				bg, cancel := context.WithTimeout(
-					context.Background(), 10*time.Second)
-				defer cancel()
-				if access != "" {
-					_ = settings.SetSecret(bg, "guangya_access_token", access)
-				}
-				if refresh != "" {
-					_ = settings.SetSecret(bg, "guangya_refresh_token", refresh)
-				}
-			},
+			// Persist rotated tokens via the shared
+			// persister (serialized, stale-client guard).
+			OnTokens: drives.PersistGuangyaTokens(settings, refresh),
 		}).TransferShare(ctx, link, target)
-	case Kind123:
-		token := w.secret(ctx, "p123_token")
-		if token == "" {
-			return drives.TransferResult{}, fmt.Errorf("123 未登录")
-		}
-		return drives.NewP123(drives.P123Config{Config: drives.Config{MinInterval: minInterval}, Token: token}).TransferShare(ctx, link, target)
 	}
 	return drives.TransferResult{}, fmt.Errorf("不支持的网盘 %q", pan)
 }
@@ -553,6 +635,11 @@ type transferClaim struct {
 	title   string
 	landed  []string
 	detail  string
+	// updatedAt is the claim generation token: finishTransfer
+	// only finalizes the row generation it claimed, so a
+	// straggler whose pending row was reclaimed cannot
+	// overwrite the new claim's outcome.
+	updatedAt time.Time
 }
 
 // claimTransfer atomically claims the idempotency row before any
@@ -567,6 +654,23 @@ func (w *linkWiring) claimTransfer(ctx context.Context,
 	pan, link, title, recordSource string) (transferClaim, error) {
 	key := transferIdemKey(pan, link)
 	var c transferClaim
+	// Surface a stale-pending reclaim before it happens: the
+	// original transfer may in fact have landed (crash after
+	// the upstream save, before finish), so re-executing can
+	// duplicate the share in the target dir. There is no
+	// generic landing check across 115/光鸭 here, so the
+	// reclaim is logged loudly instead of silent.
+	var prevStatus string
+	var prevUpdated time.Time
+	if err := w.store.Pool().QueryRow(ctx, `
+SELECT status, updated_at FROM transfer_records WHERE idem_key=$1`,
+		key).Scan(&prevStatus, &prevUpdated); err == nil &&
+		prevStatus == "pending" &&
+		time.Since(prevUpdated) > 30*time.Minute {
+		w.log.Warn("transfer: reclaiming stale pending row; original may have landed, re-execution may duplicate",
+			"pan", pan, "key", key,
+			"pending_since", prevUpdated.Format("01-02 15:04"))
+	}
 	err := w.store.Pool().QueryRow(ctx, `
 INSERT INTO transfer_records(source, drive, resource_key, title,
                              target_path, status, detail, idem_key)
@@ -579,7 +683,7 @@ ON CONFLICT(idem_key) WHERE idem_key <> '' DO UPDATE SET
 WHERE transfer_records.status='failed'
    OR (transfer_records.status='pending'
        AND transfer_records.updated_at < now() - interval '30 minutes')
-RETURNING id`, recordSource, pan, link, title, key).Scan(&c.id)
+RETURNING id, updated_at`, recordSource, pan, link, title, key).Scan(&c.id, &c.updatedAt)
 	if err == nil {
 		c.claimed = true
 		return c, nil
@@ -589,8 +693,8 @@ RETURNING id`, recordSource, pan, link, title, key).Scan(&c.id)
 	}
 	var raw []byte
 	err = w.store.Pool().QueryRow(ctx, `
-SELECT id, status, target_path, title, detail FROM transfer_records
-WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw)
+SELECT id, status, target_path, title, detail, updated_at FROM transfer_records
+WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw, &c.updatedAt)
 	if err != nil {
 		return c, err
 	}
@@ -610,14 +714,16 @@ WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw)
 // status='pending' guard keeps a late finish from overwriting a
 // row another channel already finalized/reclaimed.
 func (w *linkWiring) finishTransfer(ctx context.Context, id int64,
-	target, status, detail string, landed []string) {
+	claimUpdatedAt time.Time, target, status, detail string, landed []string) {
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_, err = w.store.Pool().Exec(bg, `
 UPDATE transfer_records SET status=$2, target_path=$3, detail=$4::jsonb,
-  updated_at=now() WHERE id=$1 AND status='pending'`, id, status, target,
-			mustJSON(map[string]any{"detail": detail, "landed": landed}))
+  updated_at=now() WHERE id=$1 AND status='pending' AND updated_at=$5`,
+			id, status, target,
+			mustJSON(map[string]any{"detail": detail, "landed": landed}),
+			claimUpdatedAt)
 		cancel()
 		if err == nil {
 			return
@@ -662,8 +768,8 @@ func (w *linkWiring) transfer(ctx context.Context, pan, link, title, recordSourc
 		}
 	}
 	if claim != nil {
-		w.finishTransfer(ctx, claim.id, res.TargetDir, status, detail,
-			res.LandedNames)
+		w.finishTransfer(ctx, claim.id, claim.updatedAt, res.TargetDir,
+			status, detail, res.LandedNames)
 	}
 	out := LinkResult{Kind: pan, Title: title, Pan: pan,
 		TargetDir: res.TargetDir, LandedNames: res.LandedNames,
@@ -699,8 +805,15 @@ func (w *linkWiring) existingTransferResult(ctx context.Context,
 		out.OK = true
 		out.Status = StatusTransferred
 		out.TransferStatus = "ok"
-		out.Message = fmt.Sprintf("✅ 已转存到 %s（此前已转存，未重复执行）",
-			firstNonEmpty(c.target, w.targetDir(ctx, pan)))
+		// Make the history reuse explicit: this is a past
+		// record, not a fresh landing check — if the cloud
+		// copy was deleted since, it is not re-transferred.
+		when := ""
+		if !c.updatedAt.IsZero() {
+			when = "（" + c.updatedAt.Format("01-02 15:04") + " 历史记录）"
+		}
+		out.Message = fmt.Sprintf("✅ 已转存到 %s（此前已转存%s，未重复执行；如云端副本已删需人工处理）",
+			firstNonEmpty(c.target, w.targetDir(ctx, pan)), when)
 		if len(c.landed) > 0 {
 			out.Message += "：" + strings.Join(c.landed, "、")
 		}
@@ -709,6 +822,11 @@ func (w *linkWiring) existingTransferResult(ctx context.Context,
 	out.Status = StatusPending
 	out.TransferStatus = "pending"
 	out.Message = "该链接已有转存进行中（台账 pending），未重复执行。稍后再发一次查看结果。"
+	if !c.updatedAt.IsZero() {
+		out.Message = fmt.Sprintf(
+			"该链接已有转存进行中（台账 pending，自 %s），未重复执行。稍后再发一次查看结果。",
+			c.updatedAt.Format("01-02 15:04"))
+	}
 	return out
 }
 

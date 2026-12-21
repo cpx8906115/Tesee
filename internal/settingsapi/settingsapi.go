@@ -22,12 +22,19 @@ import (
 	"strings"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/cronx"
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/imagex"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 type spec struct {
-	secret   bool
+	secret bool
+	// readonly keys are imported/display state no code path
+	// consumes as configuration: GET lists them, PUT (incl.
+	// clear) is rejected so the UI cannot pretend editing them
+	// does something.
+	readonly bool
 	validate func(string) error // nil = any value; empty = default
 }
 
@@ -107,6 +114,16 @@ func httpURLOrEmpty(v string) error {
 	return nil
 }
 
+// cronExpr accepts empty (= default) or a valid 5-field cron.
+func cronExpr(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil
+	}
+	_, err := cronx.Parse(v)
+	return err
+}
+
 func maxLen(n int) func(string) error {
 	return func(v string) error {
 		if len([]rune(v)) > n {
@@ -140,11 +157,14 @@ var whitelist = map[string]spec{
 	"tmdb_rate_ms":                       {validate: intRange(0, 10000)},
 	"media_auto_scan_hours":              {validate: intRange(0, 720)},
 	"media_missing_delete_paused":        {validate: bool01},
+	"media_missing_integrity_gate":       {validate: bool01},
 	"media_missing_min_interval_minutes": {validate: intRange(0, 10080)},
 	"scan_warm_guangya_cache":            {validate: bool01},
 	"scan_warm_115_cache":                {validate: bool01},
 	"prefetch_next_episode":              {validate: bool01},
 	"collection_auto_backfill":           {validate: bool01},
+	"media_runtime_backfill_enabled":     {validate: bool01}, // 时长回填（自动补齐 runtime=0）
+	"media_people_backfill_enabled":      {validate: bool01}, // 演员表回填（自动补齐演员表与海报）
 	"mappings_json":                      {validate: jsonArrayOrEmpty},
 	"ua_strategy":                        {validate: enumOf("client", "fixed")},
 	"ua_fixed":                           {validate: maxLen(512)},
@@ -157,25 +177,32 @@ var whitelist = map[string]spec{
 	// Cloud drives / archive.
 	"cloud_write_enabled":          {validate: bool01},
 	"p115_cookie":                  {secret: true},
+	"p115_recycle_password":        {secret: true},
 	"guangya_session":              {secret: true},
 	"guangya_access_token":         {secret: true},
 	"guangya_refresh_token":        {secret: true},
-	"p123_token":                   {secret: true},
-	"p123_username":                {validate: maxLen(128)},
 	"p115_target_dir":              {validate: maxLen(512)},
 	"guangya_target_dir":           {validate: maxLen(512)},
-	"p123_target_dir":              {validate: maxLen(512)},
 	"archive_api_115":              {validate: bool01},
 	"archive_api_guangya":          {validate: bool01},
 	"archive_confidence_threshold": {validate: floatRange(0, 1)},
-	"qb_url":                       {validate: httpURLOrEmpty},
-	"qb_username":                  {validate: maxLen(128)},
-	"qb_password":                  {secret: true},
-	"qb_archive_enabled":           {validate: bool01},
-	"qb_poll_interval_sec":         {validate: intRange(5, 86400)},
-	"qb_archive_retry_max":         {validate: intRange(0, 100)},
-	"qb_archive_task_id":           {validate: intRange(0, 1<<31-1)},
-	"qb_download_dir":              {validate: maxLen(1024)},
+	// 通用配置/搜索设置 (2026-12-20, Sy layout): tokenized
+	// library search, similarity matching on/off (off = exact
+	// title only), persistent TMDB search cache + its TTL, and
+	// the rules-refresh cron expression.
+	"search_tokenized":          {validate: bool01},
+	"search_similarity_enabled": {validate: bool01},
+	"search_tmdb_persist":       {validate: bool01},
+	"search_cache_hours":        {validate: intRange(1, 720)},
+	"search_rules_cron":         {validate: cronExpr},
+	"qb_url":                    {validate: httpURLOrEmpty},
+	"qb_username":               {validate: maxLen(128)},
+	"qb_password":               {secret: true},
+	"qb_archive_enabled":        {validate: bool01},
+	"qb_poll_interval_sec":      {validate: intRange(5, 86400)},
+	"qb_archive_retry_max":      {validate: intRange(0, 100)},
+	"qb_archive_task_id":        {validate: intRange(0, 1<<31-1)},
+	"qb_download_dir":           {validate: maxLen(1024)},
 	// Unlock sources / gates. 0 caps mean paused, never unlimited.
 	"auto_unlock":                {validate: bool01},
 	"unlock_daily_max":           {validate: intRange(0, 10000)},
@@ -183,27 +210,29 @@ var whitelist = map[string]spec{
 	"unlock_max_points_per_item": {validate: intRange(0, 1000000)},
 	"unlock_min_balance_reserve": {validate: intRange(0, 1000000)},
 	"hdhaven_direct_max_points":  {validate: intRange(0, 1000000)},
-	"re0_direct_max_points":      {validate: intRange(0, 1000000)},
 	"hdhaven_app_key":            {secret: true},
 	"hdhaven_access_token":       {secret: true},
 	"hdhaven_api_base":           {validate: httpURLOrEmpty},
-	"re0_session":                {secret: true},
-	"re0_cookie":                 {secret: true},
-	"re0_username":               {validate: maxLen(128)},
-	"re0_password":               {secret: true},
-	"re0_api_base":               {validate: httpURLOrEmpty},
 	"jying_token":                {secret: true},
+	"jying_api_key":              {secret: true},
 	"jying_host":                 {validate: httpURLOrEmpty},
 	// Subscriptions / radar / candidate scoring.
-	"subs_poll_interval_sec":            {validate: intRange(60, 86400)},
-	"hot_auto_subscribe_min_rating":     {validate: floatRange(0, 10)},
-	"radar_channels":                    {validate: maxLen(8192)},
-	"radar_poll_interval_sec":           {validate: intRange(60, 86400)},
-	"candidate_score_weight_resolution": {validate: intRange(0, 1000)},
-	"candidate_score_weight_size":       {validate: intRange(0, 1000)},
-	"candidate_score_weight_source":     {validate: intRange(0, 1000)},
-	"candidate_score_weight_subtitle":   {validate: intRange(0, 1000)},
-	"candidate_source_priority":         {validate: maxLen(256)},
+	"subs_poll_interval_sec":               {validate: intRange(60, 86400)},
+	"hot_auto_subscribe_min_rating":        {validate: floatRange(0, 10)},
+	"radar_channels":                       {validate: maxLen(8192)},
+	"radar_poll_interval_sec":              {validate: intRange(60, 86400)},
+	"candidate_score_weight_resolution":    {validate: floatRange(0, 1000)},
+	"candidate_score_weight_size":          {validate: floatRange(0, 1000)},
+	"candidate_score_weight_source":        {validate: floatRange(0, 1000)},
+	"candidate_score_weight_subtitle":      {validate: floatRange(0, 1000)},
+	"candidate_score_weight_release_type":  {validate: floatRange(0, 5)},
+	"candidate_score_weight_dolby_vision":  {validate: floatRange(0, 5)},
+	"candidate_score_weight_dynamic_range": {validate: floatRange(0, 5)},
+	"candidate_score_weight_codec":         {validate: floatRange(0, 5)},
+	"candidate_wash_multi_version":         {validate: bool01},
+	"candidate_wash_profiles":              {validate: maxLen(16384)},
+	"candidate_wash_active":                {validate: maxLen(128)},
+	"candidate_source_priority":            {validate: maxLen(256)},
 	// PT.
 	"pt_enabled":     {validate: bool01},
 	"pt_free_first":  {validate: bool01},
@@ -211,7 +240,6 @@ var whitelist = map[string]spec{
 	// Check-in / briefing.
 	"checkin_enabled":      {validate: bool01},
 	"p115_checkin_enabled": {validate: bool01},
-	"re0_checkin_enabled":  {validate: bool01},
 	"checkin_time":         {validate: timeHHMM},
 	"pt_checkin_time":      {validate: timeHHMM},
 	"daily_briefing_time":  {validate: timeHHMM},
@@ -230,13 +258,43 @@ var whitelist = map[string]spec{
 	"opensubtitles_api_key":  {secret: true},
 	"opensubtitles_username": {validate: maxLen(128)},
 	"opensubtitles_password": {secret: true},
-	"subtitle_provider":      {validate: maxLen(64)},
+	"subtitle_provider":      {validate: enumOf("opensubtitles")},
 	"subtitle_languages":     {validate: maxLen(256)},
 	"subtitle_daily_max":     {validate: intRange(0, 100000)},
 	"subtitle_interval_sec":  {validate: intRange(0, 86400)},
+	// A-group parity (2026-12-18): missing settle delay, login
+	// alert, notify batching/template, subtitle-only archive,
+	// Open API key.
+	"media_missing_settle_hours": {validate: intRange(0, 8760)},
+	"login_alert_enabled":        {validate: bool01},
+	"notify_batch_enabled":       {validate: bool01},
+	"notify_template":            {validate: maxLen(1024)},
+	"archive_subtitle_only":      {validate: bool01},
+	"open_api_key":               {secret: true},
 	// System.
 	"backup_keep":        {validate: intRange(0, 1000)},
 	"log_retention_days": {validate: intRange(0, 3650)},
+	// Symedia settings-page parity (2026-12-20 screenshots):
+	// 常规设置 / 通知（微信·OnePush）/ 外观主题 / 访客用户.
+	"startup_delay_sec":      {validate: intRange(0, 600)},
+	"file_manager_root":      {validate: maxLen(1024)},
+	"http_proxy_url":         {secret: true},
+	"public_url":             {validate: httpURLOrEmpty},
+	"tmdb_image_base_url":    {validate: httpURLOrEmpty},
+	"wechat_notify_enabled":  {validate: bool01},
+	"wechat_webhook_url":     {secret: true},
+	"onepush_notify_enabled": {validate: bool01},
+	"onepush_provider":       {validate: enumOf("custom", "bark", "serverchan", "pushplus")},
+	"onepush_url":            {validate: maxLen(2048)},
+	"onepush_token":          {secret: true},
+	"notify_event_archive":   {validate: bool01},
+	"notify_event_subs":      {validate: bool01},
+	"notify_event_sync":      {validate: bool01},
+	"ui_theme":               {validate: enumOf("light", "dark", "system")},
+	"ui_dark_style":          {validate: enumOf("deepblack", "deepblue")},
+	"ui_color_style":         {validate: enumOf("amber", "vivid")},
+	"guest_enabled":          {validate: bool01},
+	"guest_username":         {validate: maxLen(64)},
 }
 
 // ptSiteCookieRe matches the per-site PT login cookie keys
@@ -261,16 +319,33 @@ var boolKeys = map[string]bool{
 	"tg_poll_enabled": true, "scan_warm_guangya_cache": true,
 	"scan_warm_115_cache": true,
 	"qb_archive_enabled":  true, "checkin_enabled": true,
-	"p115_checkin_enabled": true, "re0_checkin_enabled": true,
-	"pt_enabled": true, "pt_free_first": true, "prefetch_next_episode": true,
+	"p115_checkin_enabled": true,
+	"pt_enabled":           true, "pt_free_first": true, "prefetch_next_episode": true,
 	"archive_api_115": true, "archive_api_guangya": true,
 	"tg_notify_enabled": true, "tg_notify_daily_briefing": true,
-	"media_missing_delete_paused": true,
-	"collection_auto_backfill":    true,
+	"media_missing_delete_paused":    true,
+	"media_missing_integrity_gate":   true,
+	"collection_auto_backfill":       true,
+	"media_runtime_backfill_enabled": true,
+	"media_people_backfill_enabled":  true,
+	"login_alert_enabled":            true,
+	"notify_batch_enabled":           true,
+	"archive_subtitle_only":          true,
+	"search_tokenized":               true,
+	"search_similarity_enabled":      true,
+	"search_tmdb_persist":            true,
+	"wechat_notify_enabled":          true,
+	"onepush_notify_enabled":         true,
+	"notify_event_archive":           true,
+	"notify_event_subs":              true,
+	"notify_event_sync":              true,
+	"guest_enabled":                  true,
 }
 
 // ListHandler serves GET /api/settings: every stored key, secret
-// values masked (store.List). Mount behind RequireAdmin.
+// values masked (store.List), plus a readonly flag so the UI can
+// render imported snapshot keys as display-only. Mount behind
+// RequireAdmin.
 func ListHandler(settings *store.Settings) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		entries, err := settings.List(r.Context())
@@ -278,10 +353,16 @@ func ListHandler(settings *store.Settings) http.HandlerFunc {
 			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 			return
 		}
-		if entries == nil {
-			entries = []store.Entry{}
+		type entry struct {
+			store.Entry
+			Readonly bool `json:"readonly,omitempty"`
 		}
-		httpx.WriteJSON(w, http.StatusOK, entries)
+		out := make([]entry, 0, len(entries))
+		for _, e := range entries {
+			sp, _ := lookup(e.Key)
+			out = append(out, entry{Entry: e, Readonly: sp.readonly})
+		}
+		httpx.WriteJSON(w, http.StatusOK, out)
 	}
 }
 
@@ -290,9 +371,11 @@ func ListHandler(settings *store.Settings) http.HandlerFunc {
 // unchanged (masked-form resubmit); {"clear":true} deletes.
 // Plain keys: an empty value deletes the key so the built-in
 // default applies again (storing "" broke e.g. tmdb_base_url,
-// whose default only applies when unset). Mount behind
-// RequireAdmin.
-func PutHandler(settings *store.Settings) http.HandlerFunc {
+// whose default only applies when unset). The guest pair
+// (guest_enabled/guest_username) is reconciled before the
+// write via disableGuest (see guest.go) so neither port can
+// strand the guest account. Mount behind RequireAdmin.
+func PutHandler(settings *store.Settings, disableGuest GuestDisabler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
 		sp, ok := lookup(key)
@@ -310,7 +393,19 @@ func PutHandler(settings *store.Settings) http.HandlerFunc {
 			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 			return
 		}
+		if sp.readonly {
+			httpx.WriteJSON(w, http.StatusBadRequest,
+				map[string]string{"error": key + " 为只读导入状态，不能修改"})
+			return
+		}
 		ctx := r.Context()
+		if key == "guest_enabled" || key == "guest_username" {
+			if status, message, proceed := reconcileGuestSetting(
+				ctx, settings, disableGuest, key, body.Value, body.Clear); !proceed {
+				httpx.WriteJSON(w, status, map[string]string{"error": message})
+				return
+			}
+		}
 		if body.Clear {
 			if err := settings.Delete(ctx, key); err != nil {
 				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
@@ -350,6 +445,16 @@ func PutHandler(settings *store.Settings) http.HandlerFunc {
 		if err != nil {
 			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 			return
+		}
+		if key == "http_proxy_url" {
+			// Web-set proxy applies without restart (empty =
+			// fall back to HTTP_PROXY env). A bad value is
+			// stored but traffic falls back to env (setter
+			// warns without echoing the value).
+			_ = httpx.SetProxyOverride(value)
+		}
+		if key == "tmdb_image_base_url" {
+			_ = imagex.SetTMDBImageBaseURL(value)
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}

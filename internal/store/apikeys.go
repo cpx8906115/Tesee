@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -14,24 +15,47 @@ import (
 // APIKey is a long-lived third-party credential (Emby "API key").
 // Only the SHA-256 hash is stored; the raw token is shown once at
 // creation. It acts as its creating user.
+// API key scopes (schema v33): read = safe methods only
+// (GET/HEAD/OPTIONS), full = unrestricted like a session.
+const (
+	APIKeyScopeRead = "read"
+	APIKeyScopeFull = "full"
+)
+
 type APIKey struct {
 	ID         int64
 	AppName    string
 	UserID     int64
 	CreatedAt  time.Time
 	LastUsedAt *time.Time
+	Scope      string
+	// ExpiresAt nil = never expires (all pre-v33 keys).
+	ExpiresAt *time.Time
 }
 
+// CreateAPIKey mints a full-scope, never-expiring key — the
+// Emby /Auth/Keys behaviour, unchanged.
 func (s *Store) CreateAPIKey(ctx context.Context, userID int64, appName string) (*APIKey, string, error) {
+	return s.CreateAPIKeyScoped(ctx, userID, appName, APIKeyScopeFull, nil)
+}
+
+// CreateAPIKeyScoped mints a key with an explicit scope and
+// optional expiry (nil = never). The 8220 account-admin surface
+// uses it; scope must be "read" or "full".
+func (s *Store) CreateAPIKeyScoped(ctx context.Context, userID int64, appName, scope string, expiresAt *time.Time) (*APIKey, string, error) {
+	if scope != APIKeyScopeRead && scope != APIKeyScopeFull {
+		return nil, "", fmt.Errorf("invalid api key scope %q", scope)
+	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, "", err
 	}
-	token := hex.EncodeToString(raw) // 32 hex chars, Emby-shaped
-	k := &APIKey{AppName: appName, UserID: userID}
+	token := hex.EncodeToString(raw)
+	k := &APIKey{AppName: appName, UserID: userID, Scope: scope, ExpiresAt: expiresAt}
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO api_keys(app_name, token_hash, user_id) VALUES($1,$2,$3)
-		 RETURNING id, created_at`, appName, hashToken(token), userID).Scan(&k.ID, &k.CreatedAt)
+		`INSERT INTO api_keys(app_name, token_hash, user_id, scope, expires_at)
+		 VALUES($1,$2,$3,$4,$5)
+		 RETURNING id, created_at`, appName, hashToken(token), userID, scope, expiresAt).Scan(&k.ID, &k.CreatedAt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -41,7 +65,7 @@ func (s *Store) CreateAPIKey(ctx context.Context, userID int64, appName string) 
 
 func (s *Store) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, app_name, user_id, created_at, last_used_at FROM api_keys ORDER BY id`)
+		`SELECT id, app_name, user_id, created_at, last_used_at, scope, expires_at FROM api_keys ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +73,7 @@ func (s *Store) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	out := []APIKey{}
 	for rows.Next() {
 		var k APIKey
-		if err := rows.Scan(&k.ID, &k.AppName, &k.UserID, &k.CreatedAt, &k.LastUsedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.AppName, &k.UserID, &k.CreatedAt, &k.LastUsedAt, &k.Scope, &k.ExpiresAt); err != nil {
 			return nil, err
 		}
 		out = append(out, k)
@@ -110,17 +134,21 @@ func (s *Store) tokenUser(ctx context.Context, token string, apiOnly, sessionOnl
 	var u User
 	var expires *time.Time
 	var kind string
+	// Expired API keys do not resolve at all; the api branch
+	// returns the key expiry as expires_at so the cache entry
+	// below is capped at it too. Session users carry scope ''.
 	err := s.pool.QueryRow(ctx, `
-SELECT id, username, is_admin, created_at, expires_at, kind FROM (
-  SELECT u.id, u.username, u.is_admin, u.created_at, s.expires_at, 'session' AS kind
+SELECT id, username, is_admin, created_at, totp_enabled, expires_at, kind, scope FROM (
+  SELECT u.id, u.username, u.is_admin, u.created_at, u.totp_enabled, s.expires_at, 'session' AS kind, '' AS scope
   FROM sessions s JOIN users u ON u.id = s.user_id
   WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT $2
   UNION ALL
-  SELECT u.id, u.username, u.is_admin, u.created_at, NULL, 'api'
+  SELECT u.id, u.username, u.is_admin, u.created_at, u.totp_enabled, k.expires_at, 'api', k.scope
   FROM api_keys k JOIN users u ON u.id = k.user_id
   WHERE k.token_hash = $1 AND NOT $3
+    AND (k.expires_at IS NULL OR k.expires_at > now())
 ) t LIMIT 1`, hash, apiOnly, sessionOnly).
-		Scan(&u.ID, &u.Username, &u.IsAdmin, &u.CreatedAt, &expires, &kind)
+		Scan(&u.ID, &u.Username, &u.IsAdmin, &u.CreatedAt, &u.TOTPEnabled, &expires, &kind, &u.APIKeyScope)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.sessionNegativePut(hash, wantKind)
 		return nil, ErrNotFound

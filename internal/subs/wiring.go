@@ -3,7 +3,7 @@ package subs
 // Batch-6 wiring: production candidate sources and the gated unlock
 // hand-off, built from settings secrets.
 //
-// Candidate search (HDHaven / RE0 / 聚影） runs whenever the
+// Candidate search (HDHaven / 聚影） runs whenever the
 // corresponding login state is present in settings; it only searches
 // and records — scoring/vetoes stay in the engine. Unlock execution
 // (OnCandidate) is gated twice, both default-off during parallel
@@ -16,13 +16,8 @@ package subs
 // Login-state setting keys (secrets, encrypted at rest, same names
 // as Tesee so the batch-6 importer can carry them over):
 //   - HDHaven: hdhaven_app_key + hdhaven_access_token
-//   - RE0:     re0_session (JSON with cookies) or re0_cookie;
-//     re0_api_base overrides the host. NOTE: RE0's secure-session
-//     signing transport is not ported yet (unlock package scope);
-//     without it RE0 calls carry only cookies and will typically
-//     fail auth — the source then degrades per-source (logged,
-//     other sources still searched) instead of failing the round.
-//   - 聚影：    jying_token,
+//   - 聚影：    jying_api_key (personal API Key, queries +
+//     check-in) and/or jying_token (login token, unlock POSTs);
 //     jying_host overrides the host. A rotated token reported by
 //     the client is persisted back to jying_token.
 
@@ -35,7 +30,6 @@ import (
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/episodemark"
 	"log/slog"
-	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,15 +49,12 @@ const (
 	KeyUnlockDailyMax     = "unlock_daily_max"
 	KeyUnlockMaxPerRun    = "unlock_max_per_run"
 	KeyHDHavenMaxPoints   = "hdhaven_direct_max_points"
-	KeyRE0MaxPoints       = "re0_direct_max_points"
 	KeyUnlockMaxPerItem   = "unlock_max_points_per_item"
 	KeyUnlockMinReserve   = "unlock_min_balance_reserve"
 	KeyHDHavenAppKey      = "hdhaven_app_key"
 	KeyHDHavenAccessToken = "hdhaven_access_token"
-	KeyRE0Session         = "re0_session"
-	KeyRE0Cookie          = "re0_cookie"
-	KeyRE0APIBase         = "re0_api_base"
 	KeyJyingToken         = "jying_token"
+	KeyJyingAPIKey        = "jying_api_key"
 	KeyJyingHost          = "jying_host"
 )
 
@@ -108,25 +99,39 @@ func GateConfigFromSettings(ctx context.Context, settings *store.Settings) unloc
 	cfg.DailyMax = settingInt(ctx, settings, KeyUnlockDailyMax, cfg.DailyMax)
 	cfg.PerRunMax = settingInt(ctx, settings, KeyUnlockMaxPerRun, cfg.PerRunMax)
 	cfg.HDHavenDirectMaxPoints = settingInt(ctx, settings, KeyHDHavenMaxPoints, 0)
-	cfg.RE0DirectMaxPoints = settingInt(ctx, settings, KeyRE0MaxPoints, 0)
 	cfg.MaxPointsPerItem = settingInt(ctx, settings, KeyUnlockMaxPerItem, 0)
 	cfg.MinBalanceReserve = settingInt(ctx, settings, KeyUnlockMinReserve, 0)
 	return cfg
 }
 
-// UnlockClients bundles the three resource-site clients built from
+// UnlockClients bundles the resource-site clients built from
 // settings, plus which of them actually have login state. Shared by
 // subs (search/unlock), checkin (daily sign-in) and tgbot (link
 // unlock) wiring.
 type UnlockClients struct {
 	HDHaven *unlock.HDHaven
-	RE0     *unlock.RE0
 	Jying   *unlock.Jying
 
 	configured map[string]bool
 	// Hash fingerprints the secret material the clients were built
 	// from, so callers can cache and rebuild on re-login.
 	Hash string
+	// sourceHash fingerprints each source's own secret material
+	// (P2-7): search cooldowns bind to it, so rotating one
+	// source's key does not clear another source's 风控 cooldown.
+	sourceHash map[string]string
+}
+
+// SourceHash returns the per-source secret fingerprint (falls
+// back to the global Hash for hand-built test clients).
+func (c *UnlockClients) SourceHash(source string) string {
+	if c == nil {
+		return ""
+	}
+	if h := c.sourceHash[source]; h != "" {
+		return h
+	}
+	return c.Hash
 }
 
 // Client returns the unlock.Client for a source name, or nil.
@@ -138,10 +143,6 @@ func (c *UnlockClients) Client(source string) unlock.Client {
 	case unlock.SourceHDHaven:
 		if c.HDHaven != nil {
 			return c.HDHaven
-		}
-	case unlock.SourceRE0:
-		if c.RE0 != nil {
-			return c.RE0
 		}
 	case unlock.SourceJying:
 		if c.Jying != nil {
@@ -159,7 +160,7 @@ func (c *UnlockClients) Configured(source string) bool {
 // Sources lists configured source names in search order.
 func (c *UnlockClients) Sources() []string {
 	var out []string
-	for _, s := range []string{unlock.SourceHDHaven, unlock.SourceRE0, unlock.SourceJying} {
+	for _, s := range []string{unlock.SourceHDHaven, unlock.SourceJying} {
 		if c.Configured(s) {
 			out = append(out, s)
 		}
@@ -174,12 +175,8 @@ func (c *UnlockClients) Sources() []string {
 func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClients {
 	appKey := settingStr(ctx, settings, KeyHDHavenAppKey)
 	accessToken := settingStr(ctx, settings, KeyHDHavenAccessToken)
-	re0Session := settingStr(ctx, settings, KeyRE0Session)
-	re0Cookie := settingStr(ctx, settings, KeyRE0Cookie)
-	if re0Cookie == "" {
-		re0Cookie = cookieFromRE0Session(re0Session)
-	}
 	jyingToken := settingStr(ctx, settings, KeyJyingToken)
+	jyingAPIKey := settingStr(ctx, settings, KeyJyingAPIKey)
 
 	clients := &UnlockClients{configured: map[string]bool{}}
 	clients.HDHaven = unlock.NewHDHaven(appKey, accessToken)
@@ -188,28 +185,8 @@ func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClie
 	}
 	clients.configured[unlock.SourceHDHaven] = appKey != "" && accessToken != ""
 
-	headers := http.Header{}
-	if re0Cookie != "" {
-		headers.Set("Cookie", re0Cookie)
-	}
-	clients.RE0 = unlock.NewRE0(headers)
-	clients.RE0.SessionJSON = re0Session
-	clients.RE0.Username = settingStr(ctx, settings, "re0_username")
-	clients.RE0.Password = settingStr(ctx, settings, "re0_password")
-	if settings != nil {
-		clients.RE0.OnSession = func(sessionJSON string) {
-			bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = settings.SetSecret(bg, KeyRE0Session, sessionJSON)
-		}
-	}
-	if base := settingStr(ctx, settings, KeyRE0APIBase); base != "" {
-		clients.RE0.BaseURL = base
-	}
-	clients.configured[unlock.SourceRE0] = re0Cookie != "" || re0Session != "" ||
-		(clients.RE0.Username != "" && clients.RE0.Password != "")
-
 	clients.Jying = unlock.NewJying(jyingToken)
+	clients.Jying.APIKey = jyingAPIKey
 	if host := settingStr(ctx, settings, KeyJyingHost); host != "" {
 		clients.Jying.BaseURL = host
 	}
@@ -222,50 +199,26 @@ func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClie
 			_ = settings.SetSecret(bg, KeyJyingToken, token)
 		}
 	}
-	clients.configured[unlock.SourceJying] = jyingToken != ""
+	clients.configured[unlock.SourceJying] = jyingToken != "" || jyingAPIKey != ""
 
 	// Hash every construction parameter: a change to any of them
-	// (RE0 session/username/password, HDHaven base, ...) must
-	// rebuild the cached clients, not silently keep the old ones.
+	// (HDHaven token/base, 聚影 token/host, ...) must rebuild the
+	// cached clients, not silently keep the old ones.
 	sum := sha1.Sum([]byte(strings.Join([]string{
 		appKey, accessToken, clients.HDHaven.BaseURL,
-		re0Session, re0Cookie, clients.RE0.Username,
-		clients.RE0.Password, clients.RE0.BaseURL,
-		jyingToken, clients.Jying.BaseURL,
+		jyingToken, jyingAPIKey, clients.Jying.BaseURL,
 	}, "\x00")))
 	clients.Hash = hex.EncodeToString(sum[:])
+	fingerprint := func(parts ...string) string {
+		h := sha1.Sum([]byte(strings.Join(parts, "\x00")))
+		return hex.EncodeToString(h[:])
+	}
+	clients.sourceHash = map[string]string{
+		unlock.SourceHDHaven: fingerprint(appKey, accessToken,
+			clients.HDHaven.BaseURL),
+		unlock.SourceJying: fingerprint(jyingToken, jyingAPIKey, clients.Jying.BaseURL),
+	}
 	return clients
-}
-
-// cookieFromRE0Session extracts a Cookie header value from the
-// Tesee re0_session JSON ({cookies:{name:value,...}}).
-func cookieFromRE0Session(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	var s struct {
-		Cookies map[string]string `json:"cookies"`
-	}
-	if err := json.Unmarshal([]byte(raw), &s); err != nil || len(s.Cookies) == 0 {
-		return ""
-	}
-	names := make([]string, 0, len(s.Cookies))
-	for name := range s.Cookies {
-		names = append(names, name)
-	}
-	// Deterministic order for stable hashing.
-	for i := 1; i < len(names); i++ {
-		for j := i; j > 0 && names[j] < names[j-1]; j-- {
-			names[j], names[j-1] = names[j-1], names[j]
-		}
-	}
-	parts := make([]string, 0, len(names))
-	for _, name := range names {
-		if v := s.Cookies[name]; v != "" {
-			parts = append(parts, name+"="+v)
-		}
-	}
-	return strings.Join(parts, "; ")
 }
 
 // PGLedger aliases unlock.PGLedger (single ledger implementation).
@@ -336,28 +289,62 @@ func (w *cloudWiring) clientsFor(ctx context.Context) *UnlockClients {
 	return fresh
 }
 
-// sourceCooldownDuration is how long a restricted source
-// （风控： 操作行为异常/页面过期/权限受限） is paused for SEARCH.
-// Check-in and manual unlock are unaffected (they do not go
-// through SearchCandidates). Persisted in settings so a restart
-// does not resume hammering a restricted account; a re-login
-// (client hash change) clears it immediately.
-const sourceCooldownDuration = 6 * time.Hour
+// SourceCooldownDuration is how long a risk-restricted source
+// （风控： 操作行为异常/已暂时限制） is paused, shared by every path
+// that can hit the upstream account: subscription search,
+// subscription unlock, TG-forwarded links, radar and the manual
+// transfer endpoint. Before 2026-12-18 only search consulted it,
+// so repeated TG forwards kept hammering a restricted account
+// and extended the restriction. Check-in is deliberately
+// unaffected (separate daily sign-in, no unlock). Persisted in
+// settings so a restart does not resume hammering; a re-login of
+// THAT source (its own fingerprint change, P2-7) clears it
+// immediately — rotating another source's key must not.
+const SourceCooldownDuration = 6 * time.Hour
 
 func sourceCooldownKey(source string) string {
 	return "source_cooldown_until_" + source
 }
 
-// cooldownUntil returns the persisted search-cooldown expiry for
-// source, or zero when not cooling down / login state changed.
-func (w *cloudWiring) cooldownUntil(ctx context.Context, source, hash string) time.Time {
-	if w.settings == nil {
+// SourceCooldownUntil returns the persisted shared-cooldown expiry
+// for source, or zero when not cooling down / that source's login
+// state changed. Legacy rows bound to the old global client hash
+// are migrated to the per-source fingerprint in place, so
+// deploying P2-7 does not itself clear a live 风控 cooldown.
+//
+// When no cooldown row exists yet, the latest unlock-ledger row
+// for the source is consulted (pool may be nil): a failed
+// restriction within the window seeds the cooldown from that
+// failure time. This covers restrictions hit before this shared
+// cooldown existed and any path that recorded the failure
+// without starting the cooldown.
+func SourceCooldownUntil(ctx context.Context, settings *store.Settings,
+	clients *UnlockClients, source string, pool *pgxpool.Pool) time.Time {
+	if settings == nil {
 		return time.Time{}
 	}
-	v, _ := w.settings.Get(ctx, sourceCooldownKey(source), "")
+	v, _ := settings.Get(ctx, sourceCooldownKey(source), "")
 	parts := strings.SplitN(v, "|", 3)
-	if len(parts) < 2 || parts[1] != hash {
-		return time.Time{}
+	if len(parts) < 2 {
+		return seedCooldownFromLedger(ctx, settings, clients, source, pool)
+	}
+	hash := clients.SourceHash(source)
+	if parts[1] != hash {
+		globalHash := ""
+		if clients != nil {
+			globalHash = clients.Hash
+		}
+		if !(globalHash != "" && parts[1] == globalHash) {
+			return time.Time{} // that source re-logged in
+		}
+		reason := ""
+		if len(parts) > 2 {
+			reason = parts[2]
+		}
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = settings.Set(bg, sourceCooldownKey(source),
+			parts[0]+"|"+hash+"|"+reason)
+		cancel()
 	}
 	until, err := time.Parse(time.RFC3339, parts[0])
 	if err != nil || !until.After(time.Now()) {
@@ -366,24 +353,90 @@ func (w *cloudWiring) cooldownUntil(ctx context.Context, source, hash string) ti
 	return until
 }
 
-func (w *cloudWiring) startCooldown(ctx context.Context, source, hash, reason string) {
-	if w.settings == nil {
-		return
+func seedCooldownFromLedger(ctx context.Context, settings *store.Settings,
+	clients *UnlockClients, source string, pool *pgxpool.Pool) time.Time {
+	if pool == nil {
+		return time.Time{}
 	}
-	until := time.Now().Add(sourceCooldownDuration)
+	var status, detail string
+	var updated time.Time
+	err := pool.QueryRow(ctx, `
+SELECT status, detail::text, updated_at FROM unlock_ledger
+WHERE source=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`,
+		source).Scan(&status, &detail, &updated)
+	if err != nil || status != unlock.StatusFailed {
+		// The restriction may have been hit by check-in first,
+		// with no ledger row at all.
+		var success bool
+		err = pool.QueryRow(ctx, `
+SELECT success, detail, updated_at FROM checkin_records
+WHERE source=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`,
+			source).Scan(&success, &detail, &updated)
+		if err != nil || success {
+			return time.Time{}
+		}
+	}
+	until := updated.Add(SourceCooldownDuration)
+	if !until.After(time.Now()) || !unlock.IsCooldownRestrictionText(detail) {
+		return time.Time{}
+	}
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = w.settings.Set(bg, sourceCooldownKey(source),
-		until.Format(time.RFC3339)+"|"+hash+"|"+reason)
-	w.log.Warn("subs source search cooldown started", "source", source,
-		"until", until.Format("01-02 15:04"), "reason", reason)
+	_ = settings.Set(bg, sourceCooldownKey(source),
+		until.Format(time.RFC3339)+"|"+clients.SourceHash(source)+
+			"|ledger: 操作行为异常，已暂时限制")
+	slog.Default().Warn("source cooldown seeded from unlock ledger",
+		"source", source, "until", until.Format("01-02 15:04"))
+	return until
 }
 
-// SearchCandidates implements CandidateSource over the three sites.
+// StartSourceCooldown persists a fresh shared cooldown for source
+// and returns its expiry. An already-active cooldown is extended
+// only when the new expiry is later (never shortened).
+func StartSourceCooldown(ctx context.Context, settings *store.Settings,
+	clients *UnlockClients, source, reason string) time.Time {
+	until := time.Now().Add(SourceCooldownDuration)
+	if settings == nil {
+		return until
+	}
+	if cur := SourceCooldownUntil(ctx, settings, clients, source, nil); cur.After(until) {
+		return cur
+	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = settings.Set(bg, sourceCooldownKey(source),
+		until.Format(time.RFC3339)+"|"+clients.SourceHash(source)+"|"+reason)
+	slog.Default().Warn("source cooldown started", "source", source,
+		"until", until.Format("01-02 15:04"), "reason", reason)
+	return until
+}
+
+// MaybeStartSourceCooldown starts the shared cooldown when err is
+// an explicit risk restriction; returns (until, true) then.
+func MaybeStartSourceCooldown(ctx context.Context, settings *store.Settings,
+	clients *UnlockClients, source string, err error) (time.Time, bool) {
+	if !unlock.IsCooldownRestriction(err) {
+		return time.Time{}, false
+	}
+	return StartSourceCooldown(ctx, settings, clients, source, err.Error()), true
+}
+
+func (w *cloudWiring) cooldownUntil(ctx context.Context, source string, clients *UnlockClients) time.Time {
+	return SourceCooldownUntil(ctx, w.settings, clients, source, w.pool)
+}
+
+func (w *cloudWiring) startCooldown(ctx context.Context, source, hash, reason string) {
+	// hash kept for call-site compatibility; StartSourceCooldown
+	// derives the current per-source fingerprint itself.
+	_ = hash
+	StartSourceCooldown(ctx, w.settings, w.clientsFor(ctx), source, reason)
+}
+
+// SearchCandidates implements CandidateSource over the sites.
 // Per-source failures are isolated: one dead login never blocks the
 // other sources; only when every configured source fails does the
 // search fail (subscription backs off). No configured source means
-// "waiting", not an error. A restricted source (RE0 风控） enters
+// "waiting", not an error. A restricted source （风控） enters
 // a persisted search cooldown. When every configured source is in
 // cooldown / restricted / failed, the search returns an error —
 // never an empty success, which used to clear the fail streak and
@@ -406,18 +459,18 @@ func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, mi
 	var failures []string
 	succeeded := 0
 	for _, source := range sources {
-		if until := w.cooldownUntil(ctx, source, clients.Hash); !until.IsZero() {
+		if until := w.cooldownUntil(ctx, source, clients); !until.IsZero() {
 			w.log.Debug("subs source in search cooldown, skipping",
 				"source", source, "until", until.Format("01-02 15:04"))
-			failures = append(failures, source+": 搜索冷却中（至 "+
+			failures = append(failures, source+": 风控冷却中（至 "+
 				until.Format("01-02 15:04")+"）")
 			continue
 		}
 		cands, err := clients.Client(source).Search(ctx, query)
 		if err != nil {
 			if unlock.IsSourceRestricted(err) {
-				w.startCooldown(ctx, source, clients.Hash, err.Error())
-				failures = append(failures, source+": 来源受限（风控），已进入搜索冷却")
+				w.startCooldown(ctx, source, clients.SourceHash(source), err.Error())
+				failures = append(failures, source+": 来源受限（风控），已进入风控冷却")
 				continue
 			}
 			w.log.Warn("subs candidate search failed", "source", source,
@@ -499,6 +552,13 @@ func unlockCandidate(cand Candidate) unlock.Candidate {
 	return uc
 }
 
+// jyingCandidateMaxAge bounds how old a persisted 聚影
+// candidate may be before its price is trusted for an unlock
+// (no detail endpoint to re-check against, P2-3). Search
+// re-finds touch updated_at, so a live candidate stays fresh;
+// only pool candidates search no longer returns go stale.
+const jyingCandidateMaxAge = 48 * time.Hour
+
 // OnCandidate is the gated unlock hand-off. While either gate is
 // closed it defers without touching upstream or the ledger.
 func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Candidate) error {
@@ -515,6 +575,44 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 			"source", cand.Source, "sub", sub.ID)
 		return ErrCandidateDeferredPreSpend
 	}
+	// 聚影 has no detail endpoint for the pre-spend price
+	// re-check (P2-3), so a stale persisted candidate defers
+	// until a fresh search re-sees it (UpsertCandidates
+	// touches updated_at on re-find). Only NeedsUnlock
+	// candidates can spend; free/link candidates proceed.
+	if cand.Source == unlock.SourceJying && !cand.UpdatedAt.IsZero() &&
+		time.Since(cand.UpdatedAt) > jyingCandidateMaxAge {
+		var d candidateDetail
+		_ = json.Unmarshal(cand.Detail, &d)
+		if d.NeedsUnlock {
+			w.log.Info("subs unlock deferred: stale jying candidate awaiting re-search",
+				"sub", sub.ID, "updated_at", cand.UpdatedAt.Format("01-02 15:04"))
+			return ErrCandidateDeferredPreSpend
+		}
+	}
+	// Shared 风控 cooldown: a restricted source is not called
+	// again from the subscription path either (search already
+	// skips it). Ledger-reuse candidates (already unlocked, link
+	// in hand) need no upstream call and proceed.
+	if until := w.cooldownUntil(ctx, cand.Source, clients); !until.IsZero() {
+		uc := unlockCandidate(cand)
+		reused := false
+		if uc.NeedsUnlock || uc.Link == "" {
+			ledger0 := &PGLedger{Pool: w.pool}
+			if e, ok, err := ledger0.Get(ctx, cand.Source, uc.ResourceKey()); err == nil &&
+				ok && e.Status == unlock.StatusUnlocked && e.Link != "" {
+				reused = true
+			}
+		} else {
+			reused = true // visible link, no upstream unlock call
+		}
+		if !reused {
+			w.log.Info("subs unlock deferred: source in cooldown",
+				"source", cand.Source, "sub", sub.ID,
+				"until", until.Format("01-02 15:04"))
+			return ErrCandidateDeferredPreSpend
+		}
+	}
 	ledger := &PGLedger{Pool: w.pool}
 	w.mu.Lock()
 	thisRun := w.thisRun
@@ -525,12 +623,18 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 	}
 	svc := &unlock.Service{Ledger: ledger, Gate: GateConfigFromSettings(ctx, w.settings)}
 	res, err := svc.Unlock(ctx, client, unlockCandidate(cand), unlock.Options{Usage: usage})
+	if err != nil {
+		// Explicit 风控 restriction on unlock starts the shared
+		// cooldown, so search/TG/manual stop calling too.
+		MaybeStartSourceCooldown(ctx, w.settings, clients, cand.Source, err)
+	}
 	if err != nil && res.Link == "" {
 		var gateErr *unlock.GateError
 		var confirmErr *unlock.NeedsConfirmError
 		switch {
 		case errors.As(err, &gateErr), errors.As(err, &confirmErr),
 			errors.Is(err, unlock.ErrUnlockPending),
+			errors.Is(err, unlock.ErrPriceRecheckFailed),
 			unlock.IsSourceRestricted(err):
 			// Gate/pending/restricted: defer without counting a
 			// subscription failure streak. A restricted source
@@ -571,7 +675,7 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 	// anchors make re-executing landed lines harmless.
 	for _, link := range unlock.SplitLinks(res.Link) {
 		switch pan := unlock.NormalizePan(res.PanType, link); pan {
-		case "115", "guangya", "123":
+		case "115", "guangya":
 			if w.shareTransfer == nil {
 				w.log.Warn("subs unlocked share link not transferred: chain not wired",
 					"sub", sub.ID, "pan", pan)

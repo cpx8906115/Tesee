@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/internal/accountadmin"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/cloudsvc"
@@ -26,7 +27,11 @@ import (
 var startedAt = time.Now()
 
 // Version is stamped at build time via -ldflags.
-var Version = "0.8.24-dev"
+// Fallback is a plain dev placeholder: release builds stamp
+// the real version via -ldflags (Makefile/Dockerfile ARG).
+// A stale literal here once made bare builds report an old
+// version number.
+var Version = "dev"
 
 // Deps are the server dependencies.
 type Deps struct {
@@ -48,6 +53,13 @@ type Deps struct {
 	// pt.SettingsQBAdder per request.
 	QBAdder pt.QBAdder
 	Log     *slog.Logger
+	// DataDir + listen addresses feed the environment check
+	// (disk headroom, four port roles). Empty = defaults.
+	DataDir    string
+	AdminAddr  string
+	MediaAddr  string
+	WebAddr    string
+	Media2Addr string
 }
 
 // AdminHandler builds the admin/web mux.
@@ -76,17 +88,37 @@ func AdminHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/auth/setup", d.Auth.HandleSetup)
 	mux.HandleFunc("POST /api/auth/login", d.Auth.HandleLogin)
 	mux.HandleFunc("POST /api/auth/logout", d.Auth.HandleLogout)
-	mux.Handle("POST /api/auth/credentials", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleChangeCredentials)))
+	// Shared guest guard (auth.ChangeCredentialsHandler): the
+	// guest account cannot rename itself / rotate its password
+	// on either port.
+	mux.Handle("POST /api/auth/credentials", d.Auth.RequireAuth(
+		auth.ChangeCredentialsHandler(d.Settings, d.Auth)))
 	mux.Handle("GET /api/auth/me", d.Auth.RequireAuth(http.HandlerFunc(d.Auth.HandleMe)))
 
-	// Settings: admin-only whitelist surface shared with :8320
-	// (internal/settingsapi).
+	// Settings: admin-only whitelist surface (internal/settingsapi;
+	// :8320 is pure-watch and mounts no settings since B组）.
+	// Guest pair reconciliation is
+	// inside the shared handler (settingsapi/guest.go), so a
+	// generic guest_enabled=0 here deletes the guest account
+	// instead of stranding it able to log in.
 	mux.Handle("GET /api/settings", d.Auth.RequireAdmin(settingsapi.ListHandler(d.Settings)))
-	mux.Handle("PUT /api/settings/{key}", d.Auth.RequireAdmin(settingsapi.PutHandler(d.Settings)))
+	mux.Handle("PUT /api/settings/{key}", d.Auth.RequireAdmin(
+		settingsapi.PutHandler(d.Settings, auth.GuestDisabler(d.Auth))))
+
+	// Account management (users + API keys, admin-only) lives
+	// here on :8220 since the 8320 B组 split (:8320 is a pure
+	// watch surface now).
+	if d.Store != nil {
+		accountadmin.Deps{Store: d.Store}.Register(mux, d.Auth.RequireAdmin)
+	}
 
 	if d.Media != nil {
 		d.Media.RegisterAdmin(mux, d.Auth.RequireAuth, d.Auth.RequireAdmin)
 		d.Media.RegisterDryRunAdmin(mux, d.Auth.RequireAdmin)
+		// Collection auto-generate: management write, admin
+		// only (moved from :8320 in the B组 pure-watch split).
+		mux.Handle("POST /api/collections/auto-generate",
+			d.Auth.RequireAdmin(http.HandlerFunc(d.autoGenerateCollections)))
 	}
 	if d.Radar != nil {
 		d.Radar.RegisterAdmin(mux, d.Auth.RequireAdmin)
@@ -114,6 +146,15 @@ func AdminHandler(d Deps) http.Handler {
 	// Manual write endpoints (P2): check-in run / download add /
 	// link transfer, auth + cloud_write gate inside.
 	d.registerManual(mux)
+
+	// Environment check (read-only diagnostics, admin).
+	d.registerEnvCheck(mux)
+
+	// Settings parity: notify test / guest / TOTP (admin).
+	d.registerSettingsParity(mux)
+
+	// Open API (key-authenticated, disabled until open_api_key set).
+	d.registerOpenAPI(mux)
 
 	// Web UI: page shells + static + read APIs.
 	web.Register(mux, web.Deps{

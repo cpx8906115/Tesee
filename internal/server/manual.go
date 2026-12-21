@@ -19,7 +19,7 @@ package server
 //     TG unlock/transfer chain (gate + direct points cap + PG
 //     ledger). Above-cap prices return needs_confirm and spend
 //     nothing; confirm=true on a retry of the same link is the
-//     explicit confirmation (RE0/HDHaven paid gate unchanged).
+//     explicit confirmation (HDHaven paid gate unchanged).
 
 import (
 	"context"
@@ -312,7 +312,7 @@ func (d Deps) manualTransfer(w http.ResponseWriter, r *http.Request) {
 	links := tgbot.DetectLinks(raw)
 	if len(links) == 0 {
 		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "未识别到链接（支持 HDHaven/影巢/聚影/115/光鸭/123 分享链接）"})
+			"error": "未识别到链接（支持 HDHaven/聚影/115/光鸭分享链接）"})
 		return
 	}
 	if d.writeGateClosed(w, r) {

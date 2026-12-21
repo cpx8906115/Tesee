@@ -563,17 +563,11 @@ func gapBatchOffset(i, firstBatch, batch int) int {
 	return 1 + (i-firstBatch)/batch
 }
 
-// SubscribeGaps creates following subscriptions for eligible
-// missing seasons not already followed, up to limit (0 = all).
-func (e *Engine) SubscribeGaps(ctx context.Context, limit, batchPerWindow int, window time.Duration) (created int, rows []GapRow, err error) {
-	return e.SubscribeGapsOpts(ctx, SubscribeGapOptions{
-		Limit: limit, BatchPerWindow: batchPerWindow, Window: window})
-}
-
-// SubscribeGapsOpts is SubscribeGaps with whole-season opt-in.
+// SubscribeGapsOpts creates following subscriptions for eligible
+// missing seasons, with whole-season opt-in.
 // next_check_at is staggered batchPerWindow per window, queued
 // behind already-scheduled batches, so the subs poll does not
-// search hundreds of titles against HDHaven/RE0/聚影 at once
+// search hundreds of titles against HDHaven/聚影 at once
 // (风控); unlock execution itself stays behind the existing
 // gate (auto_unlock, daily/per-run budgets, direct points
 // caps) — subscribing never spends points by itself.

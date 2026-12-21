@@ -38,6 +38,11 @@ func (m *mockHDHaven) handler() http.Handler {
 		fmt.Fprintf(w, `{"data":{"items":[{"slug":%q,"title":"复仇者联盟5 2026 2160p","year":2026,`+
 			`"unlock_points":0,"pan_type":"115","is_unlocked":false}],"pages":1}}`, testSlug)
 	})
+	mux.HandleFunc("/resources/"+testSlug, func(w http.ResponseWriter, r *http.Request) {
+		// Price re-check detail: same free candidate.
+		fmt.Fprintf(w, `{"data":{"slug":%q,"title":"复仇者联盟5 2026 2160p","year":2026,`+
+			`"unlock_points":0,"pan_type":"115","is_unlocked":false}}`, testSlug)
+	})
 	mux.HandleFunc("/resources/"+testSlug+"/unlock", func(w http.ResponseWriter, r *http.Request) {
 		m.unlockHits.Add(1)
 		fmt.Fprint(w, `{"data":{"url":"https://115.com/s/abc123?password=xy12","already_owned":false}}`)

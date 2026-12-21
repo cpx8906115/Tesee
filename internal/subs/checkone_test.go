@@ -106,7 +106,7 @@ func TestRadarCandidateOfferedWhenSearchEmpty(t *testing.T) {
 	var offered []Candidate
 	f := newFixture(t, Options{
 		Source: CandidateSourceFunc(func(context.Context, Subscription, []int) ([]CandidateInput, error) {
-			return nil, nil // HDHaven/聚影 find nothing; RE0 cooling down
+			return nil, nil // HDHaven/聚影 find nothing this round
 		}),
 		OnCandidate: func(_ context.Context, _ Subscription, c Candidate) error {
 			offered = append(offered, c)

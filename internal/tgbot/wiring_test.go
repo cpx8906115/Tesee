@@ -15,6 +15,7 @@ import (
 
 	"github.com/cpx8906115/Tesee/core/drives"
 	"github.com/cpx8906115/Tesee/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/unlock"
 )
 
 const tgSlug = "01234567-89ab-cdef-0123-456789abcdef"
@@ -28,12 +29,12 @@ func TestLinkWiringGateOffByDefault(t *testing.T) {
 
 	// cloud_write_enabled unset: resource and share links are only
 	// identified, nothing executes.
-	reply, err := w.HandleLink(ctx, Link{Kind: KindHDHaven, ID: tgSlug,
+	reply, err := w.HandleLink(ctx, 42, Link{Kind: KindHDHaven, ID: tgSlug,
 		URL: "https://hdhaven.com/resources/" + tgSlug})
 	if err != nil || !strings.Contains(reply, "cloud_write_enabled=0") {
 		t.Fatalf("gated resource reply=%q err=%v", reply, err)
 	}
-	reply, err = w.HandleLink(ctx, Link{Kind: Kind115, ID: "abc",
+	reply, err = w.HandleLink(ctx, 42, Link{Kind: Kind115, ID: "abc",
 		URL: "https://115.com/s/abc"})
 	if err != nil || !strings.Contains(reply, "cloud_write_enabled=0") {
 		t.Fatalf("gated share reply=%q err=%v", reply, err)
@@ -88,7 +89,7 @@ func TestLinkWiringUnlockConfirmFlow(t *testing.T) {
 			LandedNames: []string{"某电影.mkv"}}, nil
 	}
 
-	reply, err := w.HandleLink(ctx, Link{Kind: KindHDHaven, ID: tgSlug,
+	reply, err := w.HandleLink(ctx, 42, Link{Kind: KindHDHaven, ID: tgSlug,
 		URL: "https://hdhaven.com/resources/" + tgSlug})
 	if err != nil || !strings.Contains(reply, "需 8 积分") || !strings.Contains(reply, "确认") {
 		t.Fatalf("confirm ask reply=%q err=%v", reply, err)
@@ -117,7 +118,7 @@ func TestLinkWiringUnlockConfirmFlow(t *testing.T) {
 
 	// Share link transfers directly when the gate is on, and a
 	// transfer record lands in the DB.
-	reply, err = w.HandleLink(ctx, Link{Kind: KindGuangya, ID: "share1",
+	reply, err = w.HandleLink(ctx, 42, Link{Kind: KindGuangya, ID: "share1",
 		URL: "https://www.guangyapan.com/s/share1", Code: "cd34"})
 	if err != nil || !strings.Contains(reply, "已转存") {
 		t.Fatalf("share reply=%q err=%v", reply, err)
@@ -136,7 +137,7 @@ func TestLinkWiringCancelAndJying(t *testing.T) {
 	ctx := context.Background()
 	w := newLinkWiring(bot.Store, settings)
 
-	reply, err := w.HandleLink(ctx, Link{Kind: KindJying, ID: "x",
+	reply, err := w.HandleLink(ctx, 42, Link{Kind: KindJying, ID: "x",
 		URL: "https://www.jying.top/movie/x"})
 	if err != nil || !strings.Contains(reply, "暂不支持") {
 		t.Fatalf("jying reply=%q err=%v", reply, err)
@@ -241,5 +242,81 @@ func TestManualLinkServiceConfirmAndLedger(t *testing.T) {
 		URL: "https://www.guangyapan.com/s/share1", Code: "cd34"}, false)
 	if err != nil || res.Status != StatusTransferred || !res.OK {
 		t.Fatalf("share res=%+v err=%v", res, err)
+	}
+}
+
+// P3-12 (2026-12-18 audit): pending confirmations are bound
+// to their chat; another chat's 确认 must not consume them.
+func TestPendingUnlockBoundToChat(t *testing.T) {
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(tgSrv.Close)
+	bot, settings := openTestBot(t, tgSrv)
+	ctx := context.Background()
+	w := newLinkWiring(bot.Store, settings)
+	cand := unlock.Candidate{Source: unlock.SourceHDHaven, Slug: tgSlug,
+		Title: "某电影", Points: 8, NeedsUnlock: true}
+	if err := w.stashPending(ctx, 42, cand); err != nil {
+		t.Fatal(err)
+	}
+	// Other chat: nothing to confirm, and 42's stash survives.
+	reply, err := w.HandleConfirm(ctx, 99, "确认")
+	if err != nil || !strings.Contains(reply, "没有待确认") {
+		t.Fatalf("other chat confirm reply=%q err=%v", reply, err)
+	}
+	got, ok := w.takePending(ctx, 42)
+	if !ok || got.Slug != tgSlug {
+		t.Fatalf("owner pending lost: %+v ok=%v", got, ok)
+	}
+	// Consumed exactly once.
+	if _, ok := w.takePending(ctx, 42); ok {
+		t.Fatal("pending consumed twice")
+	}
+}
+
+// Shared 风控 cooldown: a forwarded HDHaven link during
+// cooldown is refused without any upstream call, with the
+// retry time.
+func TestLinkWiringHDHavenCooldownBlocksUpstream(t *testing.T) {
+	var hits atomic.Int32
+	hdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `{"data":{}}`)
+	}))
+	t.Cleanup(hdSrv.Close)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(tgSrv.Close)
+	bot, settings := openTestBot(t, tgSrv)
+	ctx := context.Background()
+	_ = settings.Set(ctx, "cloud_write_enabled", "1")
+	_ = settings.Set(ctx, "auto_unlock", "1")
+	_ = settings.Set(ctx, "unlock_daily_max", "2")
+	_ = settings.SetSecret(ctx, "hdhaven_app_key", "k")
+	_ = settings.SetSecret(ctx, "hdhaven_access_token", "t")
+	clients := subs.NewUnlockClients(ctx, settings)
+	clients.HDHaven.BaseURL = hdSrv.URL
+	clients.HDHaven.MinInterval = 0
+	clients.HDHaven.UnlockInterval = 0
+	w := newLinkWiring(bot.Store, settings)
+	w.clientsOverride = clients
+
+	until := subs.StartSourceCooldown(ctx, settings, clients,
+		unlock.SourceHDHaven, "操作行为异常，已暂时限制")
+	if until.IsZero() {
+		t.Fatal("cooldown not started")
+	}
+	reply, err := w.HandleLink(ctx, 42, Link{Kind: KindHDHaven, ID: tgSlug,
+		URL: "https://hdhaven.com/resources/" + tgSlug})
+	if err != nil || !strings.Contains(reply, "HDHaven风控冷却中") ||
+		!strings.Contains(reply, "后再发") || !strings.Contains(reply, "未扣分") {
+		t.Fatalf("cooldown reply=%q err=%v", reply, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("upstream called during cooldown: hits=%d", hits.Load())
+	}
+	// Manual endpoint shares the same refusal + status.
+	res, err := (&LinkService{w: w}).Handle(ctx, Link{Kind: KindHDHaven, ID: tgSlug,
+		URL: "https://hdhaven.com/resources/" + tgSlug}, true)
+	if err != nil || res.Status != StatusCooldown || hits.Load() != 0 {
+		t.Fatalf("manual cooldown res=%+v err=%v hits=%d", res, err, hits.Load())
 	}
 }

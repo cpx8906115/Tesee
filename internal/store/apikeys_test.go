@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/cpx8906115/Tesee/internal/store"
 )
@@ -14,7 +15,7 @@ func TestAPIKeyLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k, token, err := st.CreateAPIKey(ctx, u.ID, "external-tool")
+	k, token, err := st.CreateAPIKey(ctx, u.ID, "MoviePilot")
 	if err != nil || len(token) != 32 {
 		t.Fatalf("create: %v token len %d", err, len(token))
 	}
@@ -84,5 +85,82 @@ func TestTokenUserUnified(t *testing.T) {
 	}
 	if _, err := st.TokenUser(ctx, apiTok); err != store.ErrNotFound {
 		t.Fatalf("deleted API key still resolves (cache): %v", err)
+	}
+}
+
+// Scope/expiry (schema v33): legacy CreateAPIKey is full +
+// never-expires; scoped keys resolve with their scope on the
+// user snapshot; expired keys do not resolve at all; session
+// snapshots never carry a scope.
+func TestAPIKeyScopeAndExpiry(t *testing.T) {
+	st, _ := openStore(t)
+	ctx := context.Background()
+	u, err := st.CreateUserWithRole(ctx, "admin3", "hash", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, legacyTok, err := st.CreateAPIKey(ctx, u.ID, "legacy")
+	if err != nil || legacy.Scope != store.APIKeyScopeFull || legacy.ExpiresAt != nil {
+		t.Fatalf("legacy key: %v %+v", err, legacy)
+	}
+	got, err := st.TokenUser(ctx, legacyTok)
+	if err != nil || got.APIKeyScope != store.APIKeyScopeFull {
+		t.Fatalf("legacy resolve: %v %+v", err, got)
+	}
+
+	expires := time.Now().Add(30 * 24 * time.Hour).UTC()
+	readKey, readTok, err := st.CreateAPIKeyScoped(ctx, u.ID, "reader",
+		store.APIKeyScopeRead, &expires)
+	if err != nil || readKey.Scope != store.APIKeyScopeRead || readKey.ExpiresAt == nil {
+		t.Fatalf("read key: %v %+v", err, readKey)
+	}
+	got, err = st.TokenUser(ctx, readTok)
+	if err != nil || got.APIKeyScope != store.APIKeyScopeRead {
+		t.Fatalf("read resolve: %v %+v", err, got)
+	}
+	// Cached snapshot keeps the scope.
+	got, err = st.TokenUser(ctx, readTok)
+	if err != nil || got.APIKeyScope != store.APIKeyScopeRead {
+		t.Fatalf("read resolve cached: %v %+v", err, got)
+	}
+
+	past := time.Now().Add(-time.Hour).UTC()
+	_, expiredTok, err := st.CreateAPIKeyScoped(ctx, u.ID, "expired",
+		store.APIKeyScopeFull, &past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TokenUser(ctx, expiredTok); err != store.ErrNotFound {
+		t.Fatalf("expired key resolve err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.APIKeyUser(ctx, expiredTok); err != store.ErrNotFound {
+		t.Fatalf("expired APIKeyUser err = %v, want ErrNotFound", err)
+	}
+
+	if _, _, err := st.CreateAPIKeyScoped(ctx, u.ID, "bad", "write", nil); err == nil {
+		t.Fatal("invalid scope accepted")
+	}
+
+	keys, err := st.ListAPIKeys(ctx)
+	if err != nil || len(keys) != 3 {
+		t.Fatalf("list: %v %+v", err, keys)
+	}
+	byApp := map[string]store.APIKey{}
+	for _, k := range keys {
+		byApp[k.AppName] = k
+	}
+	if byApp["legacy"].Scope != "full" || byApp["legacy"].ExpiresAt != nil ||
+		byApp["reader"].Scope != "read" || byApp["reader"].ExpiresAt == nil ||
+		byApp["expired"].ExpiresAt == nil {
+		t.Fatalf("list scope/expiry: %+v", byApp)
+	}
+
+	sess, err := st.CreateSession(ctx, u.ID, time.Hour, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = st.TokenUser(ctx, sess)
+	if err != nil || got.APIKeyScope != "" {
+		t.Fatalf("session scope: %v %+v", err, got)
 	}
 }

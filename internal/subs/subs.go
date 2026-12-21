@@ -82,19 +82,35 @@ var (
 
 // Subscription is one followed movie or TV season.
 type Subscription struct {
-	ID            int64      `json:"id"`
-	Title         string     `json:"title"`
-	TmdbID        int64      `json:"tmdb_id"`
-	MediaType     string     `json:"media_type"` // movie|tv
-	Year          int        `json:"year"`
-	Season        int        `json:"season"` // tv only; 0 for movies
-	TotalEpisodes int        `json:"total_episodes"`
-	Status        string     `json:"status"` // following|done|paused
+	ID            int64  `json:"id"`
+	Title         string `json:"title"`
+	TmdbID        int64  `json:"tmdb_id"`
+	MediaType     string `json:"media_type"` // movie|tv
+	Year          int    `json:"year"`
+	Season        int    `json:"season"` // tv only; 0 for movies
+	TotalEpisodes int    `json:"total_episodes"`
+	Status        string `json:"status"` // following|done|paused
+	// IncludeRegex / ExcludeRegex are optional per-subscription
+	// candidate-title rules (RE2 syntax, case-sensitive unless
+	// the pattern carries (?i)): a non-empty include pattern the
+	// title does not match, or an exclude pattern it does match,
+	// vetoes the candidate. An invalid pattern never vetoes —
+	// it is ignored and surfaced as a debug warning instead
+	// (see debug.go). Persisted in subscriptions.include_regex /
+	// exclude_regex (schema v28, see MIGRATION-v28.md in this
+	// package; the migration itself lands in internal/store).
+	IncludeRegex  string     `json:"include_regex,omitempty"`
+	ExcludeRegex  string     `json:"exclude_regex,omitempty"`
 	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
 	NextCheckAt   *time.Time `json:"next_check_at,omitempty"`
 	FailStreak    int        `json:"fail_streak"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
+	// Wall enrichment (ListEnriched only, not persisted): poster
+	// proxy URL + library coverage for the 我的订阅 poster wall.
+	Poster       string `json:"poster,omitempty"`
+	HaveCount    int    `json:"have_count"`
+	MissingCount int    `json:"missing_count"`
 }
 
 // Candidate is one scored resource found for a subscription. Vetoed
@@ -163,7 +179,7 @@ func (f SearcherFunc) SearchTMDB(ctx context.Context, query, mediaType string) (
 }
 
 // CandidateSource searches one or more resource sources (HDHaven,
-// RE0, 聚影, PT, ...) for a subscription's missing episodes. It only
+// 聚影, PT, ...) for a subscription's missing episodes. It only
 // searches; unlocking is OnCandidate's job.
 type CandidateSource interface {
 	SearchCandidates(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error)
@@ -194,8 +210,8 @@ type BriefSenderFunc func(ctx context.Context, text string) error
 
 // ShareTransferFunc executes one direct-link candidate (source
 // "radar": the share/resource link is already visible, no unlock
-// search needed). panType is the link kind (115/guangya/123 share,
-// or hdhaven/re0/jying resource page). It is only called behind
+// search needed). panType is the link kind (115/guangya share,
+// or hdhaven/jying resource page). It is only called behind
 // the cloud_write_enabled gate; implementations must still honour
 // the direct points caps for resource pages (confirmed=false
 // semantics) and return ErrCandidateDeferred when execution needs
@@ -215,7 +231,7 @@ type Options struct {
 	BriefSender     BriefSenderFunc
 	// ShareTransfer executes radar direct-link candidates through
 	// the self-wired OnCandidate, and share links obtained by
-	// unlocking a subscription candidate (115/光鸭/123). Ignored
+	// unlocking a subscription candidate (115/光鸭). Ignored
 	// when OnCandidate is injected explicitly.
 	ShareTransfer ShareTransferFunc
 	// MagnetAdd executes a magnet link obtained by unlocking a
@@ -277,7 +293,7 @@ type Engine struct {
 //
 // Batch-6 wiring: when settings is present and the caller did not
 // inject Source/OnCandidate, the engine self-wires the production
-// candidate sources (HDHaven/RE0/聚影 search from settings secrets)
+// candidate sources (HDHaven/聚影 search from settings secrets)
 // and the gated unlock hand-off (cloud_write_enabled + unlock gate,
 // both gated, so a closed gate stays record-only).
 // Explicitly injected Source/OnCandidate always win (tests).
@@ -361,6 +377,11 @@ func BackoffDelay(streak int) time.Duration {
 
 func normalizeSub(s *Subscription) error {
 	s.Title = strings.TrimSpace(s.Title)
+	// Regex rules are only trimmed, never validated here: an
+	// invalid pattern must not block saving the subscription nor
+	// veto candidates — scoring ignores it and debug reports it.
+	s.IncludeRegex = strings.TrimSpace(s.IncludeRegex)
+	s.ExcludeRegex = strings.TrimSpace(s.ExcludeRegex)
 	if s.Title == "" {
 		return fmt.Errorf("%w: title is required", ErrInvalid)
 	}
@@ -399,14 +420,20 @@ func normalizeSub(s *Subscription) error {
 
 // --- CRUD -------------------------------------------------------------------
 
+// subCols requires schema v28 (include_regex/exclude_regex, see
+// MIGRATION-v28.md): do not deploy this package against a v27
+// database — every subscription query would fail on the missing
+// columns.
 const subCols = `id, title, tmdb_id, media_type, year, season, total_episodes,
-	status, last_checked_at, next_check_at, fail_streak, created_at, updated_at`
+	status, last_checked_at, next_check_at, fail_streak, created_at, updated_at,
+	include_regex, exclude_regex`
 
 func scanSub(row pgx.Row) (Subscription, error) {
 	var s Subscription
 	err := row.Scan(&s.ID, &s.Title, &s.TmdbID, &s.MediaType, &s.Year,
 		&s.Season, &s.TotalEpisodes, &s.Status, &s.LastCheckedAt,
-		&s.NextCheckAt, &s.FailStreak, &s.CreatedAt, &s.UpdatedAt)
+		&s.NextCheckAt, &s.FailStreak, &s.CreatedAt, &s.UpdatedAt,
+		&s.IncludeRegex, &s.ExcludeRegex)
 	return s, err
 }
 
@@ -419,7 +446,12 @@ func scanSub(row pgx.Row) (Subscription, error) {
 // The check+insert runs under an advisory lock so concurrent
 // creates (double click, discover re-enable race) cannot both
 // insert. A following subscription is due immediately unless the
-// caller set next_check_at.
+// caller set next_check_at. Regex rules: a deduplicated create
+// carrying a non-empty include/exclude rule updates the existing
+// row's rules (both, as provided) so re-subscribing with a rule
+// takes effect; an empty rule leaves the stored rules untouched
+// (TMDB/hot re-subscribes must not wipe them) — clearing a rule
+// goes through Update.
 func (e *Engine) Create(ctx context.Context, s Subscription) (Subscription, error) {
 	if err := normalizeSub(&s); err != nil {
 		return Subscription{}, err
@@ -457,11 +489,21 @@ WHERE media_type=$2 AND season=$3
            ELSE tmdb_id=0 AND lower(btrim(title))=lower(btrim($4)) AND year=$5 END
 ORDER BY id LIMIT 1`, s.TmdbID, s.MediaType, s.Season, s.Title, s.Year))
 	if err == nil {
-		if s.Status == StatusFollowing && existing.Status != StatusFollowing {
+		reactivate := s.Status == StatusFollowing && existing.Status != StatusFollowing
+		rulesProvided := s.IncludeRegex != "" || s.ExcludeRegex != ""
+		if reactivate || rulesProvided {
 			existing, err = scanSub(tx.QueryRow(ctx, `
-UPDATE subscriptions SET status='following', fail_streak=0,
-  next_check_at=COALESCE($2, now()), updated_at=now()
-WHERE id=$1 RETURNING `+subCols, existing.ID, next))
+UPDATE subscriptions SET
+  status=CASE WHEN $5 THEN 'following' ELSE status END,
+  fail_streak=CASE WHEN $5 THEN 0 ELSE fail_streak END,
+  next_check_at=CASE WHEN $5 THEN COALESCE($2, now())
+    WHEN $6 AND status='following' THEN now() ELSE next_check_at END,
+  include_regex=CASE WHEN $6 THEN $3 ELSE include_regex END,
+  exclude_regex=CASE WHEN $6 THEN $4 ELSE exclude_regex END,
+  updated_at=now()
+WHERE id=$1 RETURNING `+subCols,
+				existing.ID, next, s.IncludeRegex, s.ExcludeRegex,
+				reactivate, rulesProvided))
 			if err != nil {
 				return Subscription{}, err
 			}
@@ -476,11 +518,11 @@ WHERE id=$1 RETURNING `+subCols, existing.ID, next))
 	}
 	created, err := scanSub(tx.QueryRow(ctx, `
 INSERT INTO subscriptions(title, tmdb_id, media_type, year, season,
-	total_episodes, status, next_check_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+	total_episodes, status, next_check_at, include_regex, exclude_regex)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 RETURNING `+subCols,
 		s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
-		s.TotalEpisodes, s.Status, next))
+		s.TotalEpisodes, s.Status, next, s.IncludeRegex, s.ExcludeRegex))
 	if err != nil {
 		return Subscription{}, err
 	}
@@ -543,10 +585,14 @@ WHERE ($1='' OR status=$1) ORDER BY created_at DESC, id DESC`, status)
 	return out, rows.Err()
 }
 
-// Update rewrites the editable fields of a subscription. Check
-// bookkeeping (last/next/fail_streak) is engine-owned and untouched,
-// except that resuming a paused/done subscription to following makes
-// it due immediately when no next check is scheduled.
+// Update rewrites the editable fields of a subscription (regex
+// rules included: empty clears them). Check bookkeeping
+// (last/next/fail_streak) is engine-owned and untouched, except
+// that resuming a paused/done subscription to following makes it
+// due immediately when no next check is scheduled. A rule change
+// applies to the candidate pool at offer time (bestOfferable
+// re-checks the regex), so tightening a rule excludes already
+// persisted candidates without waiting for a re-search.
 func (e *Engine) Update(ctx context.Context, s Subscription) (Subscription, error) {
 	if s.ID <= 0 {
 		return Subscription{}, fmt.Errorf("%w: id is required", ErrInvalid)
@@ -557,12 +603,15 @@ func (e *Engine) Update(ctx context.Context, s Subscription) (Subscription, erro
 	out, err := scanSub(e.pool.QueryRow(ctx, `
 UPDATE subscriptions SET title=$2, tmdb_id=$3, media_type=$4, year=$5,
 	season=$6, total_episodes=$7, status=$8,
-	next_check_at=CASE WHEN $8='following' AND next_check_at IS NULL
+	include_regex=$10, exclude_regex=$11,
+	next_check_at=CASE WHEN $8='following' AND (next_check_at IS NULL
+		OR include_regex IS DISTINCT FROM $10
+		OR exclude_regex IS DISTINCT FROM $11)
 		THEN $9 ELSE next_check_at END,
 	updated_at=now()
 WHERE id=$1 RETURNING `+subCols,
 		s.ID, s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
-		s.TotalEpisodes, s.Status, e.now()))
+		s.TotalEpisodes, s.Status, e.now(), s.IncludeRegex, s.ExcludeRegex))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Subscription{}, ErrNotFound
 	}
@@ -727,12 +776,25 @@ RETURNING `+candCols,
 			in.EpisodeFrom, in.EpisodeTo, score, vetoed, reason,
 			in.Points, string(detail)))
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Unchanged candidate: no write happened (updated_at
-			// preserved); read the existing row back.
+			// Unchanged candidate: touch a pending row's
+			// updated_at (throttled to hourly) as its
+			// last-seen stamp — the 聚影 price-freshness
+			// gate (P2-3) keys off it, and a candidate
+			// search keeps re-finding must stay fresh.
+			// Accepted rows are not touched (expireAccepted
+			// ages them from acceptance).
 			c, err = scanCand(tx.QueryRow(ctx, `
+UPDATE sub_candidates SET updated_at=now()
+WHERE sub_id=$1 AND source=$2 AND resource_key=$3
+  AND status='pending' AND updated_at < now() - interval '1 hour'
+RETURNING `+candCols,
+				sub.ID, in.Source, in.ResourceKey))
+			if errors.Is(err, pgx.ErrNoRows) {
+				c, err = scanCand(tx.QueryRow(ctx, `
 SELECT `+candCols+` FROM sub_candidates
 WHERE sub_id=$1 AND source=$2 AND resource_key=$3`,
-				sub.ID, in.Source, in.ResourceKey))
+					sub.ID, in.Source, in.ResourceKey))
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -753,8 +815,9 @@ WHERE sub_id=$1 AND source=$2 AND resource_key=$3`,
 
 // --- missing episodes -------------------------------------------------------
 
-// MissingEpisodes is the pure judgement: which of 1..total are not in
-// have. Movies need episode 1 (any positive counts as present). A TV
+// MissingEpisodes is the pure judgement: which episodes are not in
+// have (classifySeason口径， absolute numbering included). Movies
+// need episode 1 (any positive counts as present). A TV
 // subscription with unknown total (still airing, total not yet known)
 // returns nil — unknown is not "complete" and not "all missing".
 func MissingEpisodes(sub Subscription, have []int) []int {
@@ -773,13 +836,31 @@ func MissingEpisodes(sub Subscription, have []int) []int {
 	if sub.TotalEpisodes <= 0 {
 		return nil
 	}
-	missing := []int{}
+	// Unified judgement with classifySeason (2026-12-18 audit
+	// P3-9): an absolute-numbered season (S02 carrying
+	// E31-E59 for a 29-episode season) is complete there but
+	// the old 1..total diff here called E1-E29 missing
+	// forever, so the subscription never completed.
+	kind, missing := classifySeason(sub.TotalEpisodes, have)
+	switch kind {
+	case "complete":
+		return []int{}
+	case "missing":
+		if missing == nil {
+			return []int{}
+		}
+		return missing
+	}
+	// anomaly (partial absolute numbering / misidentification):
+	// never complete; keep the 1..total holes as the search
+	// target rather than guessing an absolute offset.
+	out := []int{}
 	for ep := 1; ep <= sub.TotalEpisodes; ep++ {
 		if !present[ep] {
-			missing = append(missing, ep)
+			out = append(out, ep)
 		}
 	}
-	return missing
+	return out
 }
 
 // complete reports whether missing judgement proves the subscription
@@ -843,6 +924,14 @@ func (e *Engine) RunOnce(ctx context.Context) (RunResult, error) {
 		e.wiring.beginRun()
 	}
 
+	// 入库对账 (MpTtdLink 回写， adapted to single-app): before the
+	// due checks, reconcile subscriptions with accepted candidates
+	// against the library — landed coverage becomes done and a
+	// now-complete subscription closes without waiting for its
+	// next due check (poll cadence ~30m). Best effort: a reconcile
+	// error never blocks the round.
+	reconciledDone := e.reconcileAcceptedSubs(ctx)
+
 	limit := e.opts.BatchLimit
 	if limit <= 0 {
 		limit = defaultBatchLimit
@@ -868,7 +957,7 @@ ORDER BY next_check_at ASC NULLS FIRST, id ASC LIMIT $2`, e.now(), limit)
 		return RunResult{}, err
 	}
 
-	res := RunResult{Errors: map[int64]string{}}
+	res := RunResult{Done: reconciledDone, Errors: map[int64]string{}}
 	for _, sub := range due {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -905,7 +994,7 @@ ORDER BY next_check_at ASC NULLS FIRST, id ASC LIMIT $2`, e.now(), limit)
 // CheckOne forces a check of one subscription regardless of its
 // schedule (admin "立即检查"): it bypasses next_check_at / the
 // fail-streak backoff entirely, but nothing else — the same
-// candidate sources (HDHaven/RE0/聚影， restricted sources skipped
+// candidate sources (HDHaven/聚影， restricted sources skipped
 // by their search cooldown), the same unlock gate
 // (auto_unlock + daily/per-run budgets, direct points caps with
 // paid-above-cap needing confirmation) and the same
@@ -969,6 +1058,7 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		e.recordFailure(ctx, sub, now)
 		return outcomeChecked, 0, fmt.Errorf("library episodes: %w", err)
 	}
+	e.reconcileAccepted(ctx, sub, missing)
 	if complete(sub, missing) {
 		// A still-returning show at today's total is not done:
 		// next season/episode growth must reopen it. Park it
@@ -1026,13 +1116,26 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	if !offerable || e.opts.OnCandidate == nil {
 		return outcomeChecked, len(cands), nil
 	}
+	// Set-cover execution (MpTtdLink 缺集补全， adapted): one check
+	// may hand off several non-overlapping candidates — after each
+	// accept, bestOfferable recomputes uncovered missing episodes
+	// from accepted coverage, so disjoint packs (E1-3 + E10-12)
+	// fill in the same round instead of one pack per 6h interval.
+	// The unlock gate still bounds spending (daily/per-run caps,
+	// direct points caps): a gated paid candidate defers pre-spend
+	// and the loop tries the next, never forcing past the gate.
+	// Capped at 5 hand-offs per check to bound transfer work.
 	tried := map[int64]bool{}
 	deferredAny := false
-	for attempt := 0; attempt < 50; attempt++ {
+	offered := 0
+	for attempt := 0; attempt < 50 && offered < 5; attempt++ {
 		if attempt > 0 {
 			var err error
 			best, offerable, err = e.bestOfferableExcluding(ctx, sub, missing, tried)
 			if err != nil {
+				if offered > 0 {
+					return outcomeOffered, len(cands), nil
+				}
 				return outcomeChecked, len(cands), err
 			}
 			if !offerable {
@@ -1045,7 +1148,8 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 			if _, err := e.SetCandidateStatus(ctx, best.ID, CandidateAccepted); err != nil {
 				return outcomeChecked, len(cands), err
 			}
-			return outcomeOffered, len(cands), nil
+			offered++
+			continue
 		}
 		if errors.Is(err, ErrCandidateDeferredPreSpend) {
 			// Deferred before spending (needs confirmation /
@@ -1057,10 +1161,23 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		if errors.Is(err, ErrCandidateDeferred) {
 			// Execution gated off post-unlock: candidate stays
 			// pending, no failure backoff, stop the round.
+			if offered > 0 {
+				return outcomeOffered, len(cands), nil
+			}
 			return outcomeDeferred, len(cands), nil
+		}
+		if offered > 0 {
+			// Partial set-cover success: do not back the whole
+			// subscription off for a later candidate's failure.
+			slog.Default().Warn("subs: 组合补全部分成功，后续候选失败",
+				"sub", sub.ID, "offered", offered, "err", err)
+			return outcomeOffered, len(cands), nil
 		}
 		e.recordFailure(ctx, sub, now)
 		return outcomeChecked, len(cands), fmt.Errorf("on candidate: %w", err)
+	}
+	if offered > 0 {
+		return outcomeOffered, len(cands), nil
 	}
 	if deferredAny {
 		return outcomeDeferred, len(cands), nil
@@ -1085,6 +1202,83 @@ func (e *Engine) tmdbReturning(ctx context.Context, tmdbID int64) bool {
 		return true
 	}
 	return false
+}
+
+// reconcileAccepted marks accepted candidates done once every
+// episode they cover is in the library (disjoint from missing).
+// Unknown-total subscriptions (missing=nil) cannot be judged and
+// are left alone; range0 packs likewise (no coverage to verify).
+func (e *Engine) reconcileAccepted(ctx context.Context, sub Subscription, missing []int) {
+	if missing == nil {
+		return
+	}
+	miss := map[int]bool{}
+	for _, ep := range missing {
+		miss[ep] = true
+	}
+	all, err := e.ListCandidates(ctx, sub.ID, false)
+	if err != nil {
+		return
+	}
+	for _, c := range all {
+		if c.Status != CandidateAccepted || c.EpisodeFrom <= 0 {
+			continue
+		}
+		landed := true
+		for ep := c.EpisodeFrom; ep <= c.EpisodeTo; ep++ {
+			if miss[ep] {
+				landed = false
+				break
+			}
+		}
+		if landed {
+			_, _ = e.SetCandidateStatus(ctx, c.ID, CandidateDone)
+		}
+	}
+}
+
+// reconcileAcceptedSubs runs reconcileAccepted for every following
+// subscription holding an accepted candidate and closes the ones
+// the library now proves complete (still-returning shows stay
+// following, same口径 as checkOne). Returns subscriptions closed.
+func (e *Engine) reconcileAcceptedSubs(ctx context.Context) int {
+	rows, err := e.pool.Query(ctx, `
+SELECT `+subCols+` FROM subscriptions s
+WHERE s.status='following' AND EXISTS (
+  SELECT 1 FROM sub_candidates c
+  WHERE c.sub_id=s.id AND c.status='accepted')
+ORDER BY s.id LIMIT 200`)
+	if err != nil {
+		return 0
+	}
+	var subs []Subscription
+	for rows.Next() {
+		s, err := scanSub(rows)
+		if err != nil {
+			rows.Close()
+			return 0
+		}
+		subs = append(subs, s)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return 0
+	}
+	done := 0
+	for _, sub := range subs {
+		missing, err := e.Missing(ctx, sub)
+		if err != nil {
+			continue
+		}
+		e.reconcileAccepted(ctx, sub, missing)
+		if complete(sub, missing) &&
+			!(sub.MediaType == MediaTV && e.tmdbReturning(ctx, sub.TmdbID)) {
+			if err := e.advance(ctx, sub.ID, e.now(), nil, 0, StatusDone); err == nil {
+				done++
+			}
+		}
+	}
+	return done
 }
 
 // expireAccepted returns stale accepted candidates to pending:
@@ -1118,44 +1312,72 @@ func (e *Engine) bestOfferableExcluding(ctx context.Context, sub Subscription, m
 	if err != nil {
 		return Candidate{}, false, err
 	}
-	uncovered := map[int]bool{}
+	_, pick, _ := pickOfferable(sub, missing, all, e.minScore(), exclude)
+	if pick < 0 {
+		return Candidate{}, false, nil
+	}
+	return all[pick], true, nil
+}
+
+// pickOfferable is the pure offer-pool judgement behind
+// bestOfferable, shared with the subscription debug view
+// (debug.go) so "why was this candidate not picked" can never
+// drift from the real selection. all must be ordered score-desc,
+// points-asc (ListCandidates order). It returns per-candidate
+// eligibility (pending, non-vetoed, regex rules pass, score at
+// or above minScore, covers uncovered missing episodes or is a
+// range0/low-yield fallback), the index checkOne would offer
+// first (-1 = none), and the missing episodes not already
+// covered by an accepted/done candidate.
+//
+// The regex rules are re-checked here against the subscription's
+// current patterns, not only at scoring time: tightening a rule
+// must exclude pool candidates persisted before the rule existed,
+// without waiting for a re-search to re-score them. An invalid
+// pattern never excludes (see evalRegexRules).
+func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore float64, exclude map[int64]bool) (eligible []bool, pick int, uncovered map[int]bool) {
+	eligible = make([]bool, len(all))
+	pick = -1
+	uncovered = map[int]bool{}
 	for _, ep := range missing {
 		uncovered[ep] = true
 	}
 	hasAccepted := false
+	acceptedBlocksAll := false
 	for _, c := range all {
 		if c.Status == CandidateAccepted || c.Status == CandidateDone {
 			hasAccepted = true
 			if sub.MediaType == MediaMovie {
-				return Candidate{}, false, nil // film already handed off
+				acceptedBlocksAll = true // film already handed off
+				continue
 			}
 			if c.EpisodeFrom <= 0 {
 				// Accepted whole pack (unknown range): it
 				// covers the season — offering another
 				// candidate would double-unlock it.
-				return Candidate{}, false, nil
+				acceptedBlocksAll = true
+				continue
 			}
 			for ep := c.EpisodeFrom; ep >= 1 && ep <= c.EpisodeTo; ep++ {
 				delete(uncovered, ep)
 			}
 		}
 	}
+	if acceptedBlocksAll || complete(sub, missing) {
+		return eligible, -1, uncovered
+	}
 	if sub.MediaType != MediaMovie {
 		if len(missing) > 0 && len(uncovered) == 0 {
 			// Accepted coverage already handles every missing
 			// episode: range0/low-yield fallbacks must not
 			// re-offer a duplicate unlock.
-			return Candidate{}, false, nil
+			return eligible, -1, uncovered
 		}
-		if len(missing) == 0 {
-			if sub.TotalEpisodes > 0 {
-				return Candidate{}, false, nil // known total, nothing missing
-			}
-			if hasAccepted {
-				// Unknown total with an accepted pack: no
-				// basis to offer another one.
-				return Candidate{}, false, nil
-			}
+		if len(missing) == 0 && hasAccepted {
+			// Unknown total with an accepted pack: no basis
+			// to offer another one. (Known total with nothing
+			// missing is complete() above.)
+			return eligible, -1, uncovered
 		}
 	}
 	// Two passes: candidates with a known range that adds
@@ -1166,19 +1388,26 @@ func (e *Engine) bestOfferableExcluding(ctx context.Context, sub Subscription, m
 	// the library. A ranged pack whose new-episode share is
 	// tiny (<10% of its span, span>20) is likewise deferred
 	// behind range0: it is a duplicate unlock in disguise.
-	var range0 *Candidate
-	var lowYield *Candidate
+	range0, lowYield := -1, -1
 	for i := range all { // already score-desc, points-asc
 		c := &all[i]
-		if c.Status != CandidatePending || c.Score < e.minScore() || exclude[c.ID] {
+		if c.Status != CandidatePending || c.Vetoed || c.Score < minScore || exclude[c.ID] {
+			continue
+		}
+		if veto, _ := evalRegexRules(sub, c.Title); veto != nil {
 			continue
 		}
 		if sub.MediaType == MediaMovie || len(missing) == 0 {
-			return *c, true, nil // movie, or unknown total: best wins
+			eligible[i] = true
+			if pick < 0 {
+				pick = i // movie, or unknown total: best wins
+			}
+			continue
 		}
 		if c.EpisodeFrom <= 0 {
-			if range0 == nil {
-				range0 = c
+			eligible[i] = true
+			if range0 < 0 {
+				range0 = i
 			}
 			continue
 		}
@@ -1195,21 +1424,24 @@ func (e *Engine) bestOfferableExcluding(ctx context.Context, sub Subscription, m
 		if newEps == 0 {
 			continue
 		}
+		eligible[i] = true
 		if span > 20 && newEps*10 < span {
-			if lowYield == nil {
-				lowYield = c
+			if lowYield < 0 {
+				lowYield = i
 			}
 			continue
 		}
-		return *c, true, nil
+		if pick < 0 {
+			pick = i
+		}
 	}
-	if range0 != nil {
-		return *range0, true, nil
+	if pick < 0 {
+		pick = range0
 	}
-	if lowYield != nil {
-		return *lowYield, true, nil
+	if pick < 0 {
+		pick = lowYield
 	}
-	return Candidate{}, false, nil
+	return eligible, pick, uncovered
 }
 
 // advance writes check bookkeeping. next=nil clears the schedule.

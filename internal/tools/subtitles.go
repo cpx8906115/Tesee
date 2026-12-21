@@ -354,15 +354,23 @@ type openSubtitles struct {
 	token    string
 }
 
-func (s *Service) newProvider(ctx context.Context) (*openSubtitles, error) {
-	provider := strings.ToLower(s.setting(ctx, KeySubtitleProvider, "opensubtitles"))
-	if provider == "shooter" {
-		return nil, &providerError{status: 501,
-			msg: "射手网字幕源为预留接口，本期未实现（请使用 OpenSubtitles）"}
-	}
+// validateSubtitleProvider accepts only OpenSubtitles (empty =
+// default). Any other stored value — including legacy values from
+// removed placeholder providers — is a hard configuration error,
+// never a silent fallback, so the operator fixes the setting
+// instead of wondering why subtitles stopped.
+func validateSubtitleProvider(provider string) error {
+	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider != "" && provider != "opensubtitles" {
-		return nil, &providerError{status: 400,
-			msg: fmt.Sprintf("未知字幕源 %q（subtitle_provider）", provider)}
+		return &providerError{status: 400,
+			msg: fmt.Sprintf("未知字幕源 %q（subtitle_provider 只支持 opensubtitles，请在设置中改回）", provider)}
+	}
+	return nil
+}
+
+func (s *Service) newProvider(ctx context.Context) (*openSubtitles, error) {
+	if err := validateSubtitleProvider(s.setting(ctx, KeySubtitleProvider, "opensubtitles")); err != nil {
+		return nil, err
 	}
 	key := s.setting(ctx, KeyOpenSubtitlesAPIKey, "")
 	if key == "" {
@@ -375,7 +383,7 @@ func (s *Service) newProvider(ctx context.Context) (*openSubtitles, error) {
 	}
 	client := s.opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = httpx.NewClient(30 * time.Second)
 	}
 	return &openSubtitles{
 		apiKey:   key,

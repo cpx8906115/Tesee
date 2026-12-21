@@ -52,6 +52,45 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	return n, err
 }
 
+// ErrSetupDone reports first-run setup attempted after accounts
+// already exist (concurrent setup loser).
+var ErrSetupDone = auth.ErrSetupDone
+
+// CreateFirstAdmin atomically creates the first admin: the
+// advisory lock serializes concurrent setup requests and the
+// count check runs inside the same transaction, so two racing
+// setups can never both create an admin (the loser gets
+// ErrSetupDone). Previously HandleSetup counted then inserted
+// in separate statements and both racers passed the count.
+func (s *Store) CreateFirstAdmin(ctx context.Context, username, passwordHash string) (*User, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock($1)`, int64(userAdminLockKey)); err != nil {
+		return nil, err
+	}
+	var n int
+	if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+		return nil, err
+	}
+	if n > 0 {
+		return nil, ErrSetupDone
+	}
+	u := &User{Username: username, PasswordHash: passwordHash, IsAdmin: true}
+	if err := tx.QueryRow(ctx,
+		`INSERT INTO users(username, password_hash, is_admin) VALUES($1, $2, TRUE)
+		 RETURNING id, created_at`, username, passwordHash).Scan(&u.ID, &u.CreatedAt); err != nil {
+		return nil, mapUserErr(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
 // CreateUser inserts an admin account with a pre-hashed password
 // (first-run setup).
 func (s *Store) CreateUser(ctx context.Context, username, passwordHash string) (*User, error) {
@@ -72,10 +111,11 @@ func (s *Store) CreateUserWithRole(ctx context.Context, username, passwordHash s
 }
 
 // ListUsers returns all accounts, oldest first (no password hashes
-// are exposed by callers; the field is simply left empty here).
+// or TOTP secrets are exposed by callers; those fields are simply
+// left empty here — TOTPEnabled is safe and included).
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.pool.Query(ctx,
-		"SELECT id, username, is_admin, created_at FROM users ORDER BY id")
+		"SELECT id, username, is_admin, created_at, totp_enabled FROM users ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +123,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	users := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.IsAdmin, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.IsAdmin, &u.CreatedAt, &u.TOTPEnabled); err != nil {
 			return nil, err
 		}
 		users = append(users, u)
@@ -151,6 +191,7 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, upd UserUpdate) (*User
 	}
 	s.invalidateUserSessions(id, "")
 	cur.PasswordHash = ""
+	cur.TOTPSecret = ""
 	return &cur, nil
 }
 
@@ -197,21 +238,62 @@ func (s *Store) DeleteUser(ctx context.Context, id, actorID int64) error {
 	return nil
 }
 
-// UserByName looks up an account by username.
+// DeleteGuestUser deletes the NON-admin account with this
+// username (guest disable; sessions/API keys/play states
+// cascade). The NOT is_admin guard is in the DELETE itself, so
+// an administrator row with the same name can never be removed
+// by this path even under a race with a role change. A missing
+// row is not an error (disable is idempotent).
+func (s *Store) DeleteGuestUser(ctx context.Context, username string) error {
+	var id int64
+	err := s.pool.QueryRow(ctx,
+		"DELETE FROM users WHERE username=$1 AND NOT is_admin RETURNING id",
+		username).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.invalidateUserSessions(id, "")
+	return nil
+}
+
+// UpdateUserTOTP stores the TOTP secret/enabled pair (pending
+// setup: secret+false; verified: secret+true; disabled: ""+false).
+// Session snapshots carry TOTPEnabled, so cached snapshots for
+// the user are dropped to pick the new flag up immediately.
+func (s *Store) UpdateUserTOTP(ctx context.Context, userID int64, secret string, enabled bool) error {
+	tag, err := s.pool.Exec(ctx,
+		"UPDATE users SET totp_secret=$2, totp_enabled=$3 WHERE id=$1",
+		userID, secret, enabled)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	s.invalidateUserSessions(userID, "")
+	return nil
+}
+
+// UserByName looks up an account by username. This and UserByID
+// are the only lookups that populate PasswordHash/TOTPSecret
+// (login + security checks); never serialise the result as-is.
 func (s *Store) UserByName(ctx context.Context, username string) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx,
-		"SELECT id, username, password_hash, is_admin, created_at FROM users WHERE username=$1", username))
+		"SELECT id, username, password_hash, is_admin, created_at, totp_secret, totp_enabled FROM users WHERE username=$1", username))
 }
 
 // UserByID looks up an account by id.
 func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx,
-		"SELECT id, username, password_hash, is_admin, created_at FROM users WHERE id=$1", id))
+		"SELECT id, username, password_hash, is_admin, created_at, totp_secret, totp_enabled FROM users WHERE id=$1", id))
 }
 
 func (s *Store) scanUser(row pgx.Row) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt, &u.TOTPSecret, &u.TOTPEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -227,7 +309,7 @@ func (s *Store) scanUser(row pgx.Row) (*User, error) {
 // resolved its token with a JOIN query, and API-key clients paid
 // a second guaranteed-miss query. Ported from Tesea: 5s TTL
 // (burst absorption; out-of-process revocation honoured within
-// 5s), SHA-256 hash keys, password hash stripped from snapshots
+// 5s), SHA-256 hash keys, password hash + TOTP secret stripped from snapshots
 // (callers needing it re-fetch by id), misses negative-cached
 // for the same window (invalid-token floods must not cost a DB
 // query each; CreateSession/CreateAPIKey clear their hash),
@@ -240,7 +322,7 @@ const (
 )
 
 type sessionCacheEntry struct {
-	user       User   // PasswordHash always empty
+	user       User   // PasswordHash/TOTPSecret always empty
 	kind       string // "session" | "api" | "negative[:session|:api]"
 	validUntil time.Time
 }
@@ -282,6 +364,7 @@ func (s *Store) sessionCachePut(hash string, u *User, kind string, validUntil ti
 	}
 	snap := *u
 	snap.PasswordHash = ""
+	snap.TOTPSecret = ""
 	s.sessCache[hash] = sessionCacheEntry{user: snap, kind: kind, validUntil: validUntil}
 }
 
@@ -364,8 +447,8 @@ func (s *Store) CreateSession(ctx context.Context, userID int64, ttl time.Durati
 }
 
 // SessionUser resolves a session token to its user (cached;
-// returned User never carries PasswordHash — use UserByID when
-// the hash is needed).
+// returned User never carries PasswordHash/TOTPSecret — use
+// UserByID when either is needed).
 func (s *Store) SessionUser(ctx context.Context, token string) (*User, error) {
 	return s.tokenUser(ctx, token, false, true)
 }

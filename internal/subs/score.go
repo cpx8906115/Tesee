@@ -2,8 +2,10 @@ package subs
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cpx8906115/Tesee/core/episodemark"
 	"github.com/cpx8906115/Tesee/core/titlesim"
@@ -25,7 +27,11 @@ import (
 // marker （第N季 / Season N / S0N) that does not include the
 // subscribed season, or (movies) a sequel number （尾数 2/3/... or
 // 第N部） that differs from the subscription title's — including
-// a sequel candidate for a subscription with no tail number.
+// a sequel candidate for a subscription with no tail number;
+// - regex rules: the subscription's include_regex does not match
+// the candidate title, or its exclude_regex does. An invalid
+// pattern never vetoes (ignored + debug warning), so a typo in a
+// rule cannot silently kill every candidate.
 //
 // Survivors score 0..100: title similarity (60), year (15), missing-
 // episode coverage (20), source weight, minus a points penalty.
@@ -34,7 +40,6 @@ import (
 // .SourceWeights overrides or extends them.
 var DefaultSourceWeights = map[string]float64{
 	"hdhaven": 8,
-	"re0":     6,
 	"jying":   5,
 	"juying":  5,
 	"聚影":      5,
@@ -56,7 +61,30 @@ func (e *Engine) scoreWithWeights(sub Subscription, in CandidateInput, missing [
 	if vetoed {
 		return score, vetoed, reason
 	}
-	score += w.qualityDelta(in)
+	score += w.qualityDelta(in) + w.tierDelta(in)
+	if !w.multiVersion && sub.MediaType != MediaMovie && len(missing) > 0 {
+		// 多版本共存 off: a candidate mostly re-covering
+		// episodes already in the library is a duplicate
+		// version, not a wash upgrade — penalise by overlap
+		// share so targeted missing-episode packs win.
+		filled := fillFromTitle(in)
+		if filled.EpisodeFrom > 0 {
+			to := filled.EpisodeTo
+			if to < filled.EpisodeFrom {
+				to = filled.EpisodeFrom
+			}
+			span := to - filled.EpisodeFrom + 1
+			covered := 0
+			for _, ep := range missing {
+				if ep >= filled.EpisodeFrom && ep <= to {
+					covered++
+				}
+			}
+			if span > covered {
+				score -= 6 * float64(span-covered) / float64(span)
+			}
+		}
+	}
 	if score < 0 {
 		score = 0
 	}
@@ -168,12 +196,43 @@ func coverageScore(sub Subscription, in CandidateInput, missing []int) float64 {
 	return score
 }
 
-// vetoReason returns "" when the candidate survives, else the hard
-// veto reason (Chinese, shown in the UI/audit).
+// vetoReason returns "" when the candidate survives, else the
+// first hard veto reason (Chinese, shown in the UI/audit and
+// persisted on the candidate row). The debug view enumerates
+// every applicable reason via vetoReasons.
 func vetoReason(sub Subscription, in CandidateInput) string {
+	reasons := vetoReasons(sub, in)
+	if len(reasons) == 0 {
+		return ""
+	}
+	return reasons[0].Message
+}
+
+// vetoReasons returns every hard-veto reason that applies, in
+// judgement order (identity vetoes first, then the subscription's
+// regex rules), so the debug view can show 年份不符 + 季标记 +
+// 正则排除 together instead of only the first. Messages are the
+// persisted veto_reason口径， unchanged.
+func vetoReasons(sub Subscription, in CandidateInput) []DebugReason {
+	reasons := identityVetoReasons(sub, in)
+	if veto, _ := evalRegexRules(sub, in.Title); veto != nil {
+		reasons = append(reasons, veto...)
+	}
+	return reasons
+}
+
+// identityVetoReasons is the year/season/sequel hard vetoes.
+func identityVetoReasons(sub Subscription, in CandidateInput) []DebugReason {
+	var reasons []DebugReason
+	add := func(code, format string, args ...any) {
+		reasons = append(reasons, DebugReason{
+			Code: code, Blocking: true,
+			Message: fmt.Sprintf(format, args...),
+		})
+	}
 	// 1. Year mismatch (candidate year known, subscription year known).
 	if in.Year > 0 && sub.Year > 0 && in.Year != sub.Year {
-		return fmt.Sprintf("年份不符（候选 %d ≠ 订阅 %d）", in.Year, sub.Year)
+		add("year_mismatch", "年份不符（候选 %d ≠ 订阅 %d）", in.Year, sub.Year)
 	}
 
 	markers := seasonMarkers(in.Title)
@@ -184,27 +243,32 @@ func vetoReason(sub Subscription, in CandidateInput) string {
 		// mislabeled S01 in the release name) otherwise passes
 		// for an S01 subscription via the S01 marker and the
 		// wrong season gets unlocked (D5小队， 2026-12-16).
-		if explicit := explicitSeasonMarkers(in.Title); len(explicit) > 0 &&
-			sub.Season > 0 && !containsInt(explicit, sub.Season) {
-			return fmt.Sprintf("续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", explicit, sub.Season)
+		explicit := explicitSeasonMarkers(in.Title)
+		explicitMismatch := len(explicit) > 0 && sub.Season > 0 &&
+			!containsInt(explicit, sub.Season)
+		if explicitMismatch {
+			add("season_marker", "续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", explicit, sub.Season)
 		}
 		// Season marker in title must include the subscribed
 		// season (a multi-season pack S01-S02 passes for S02).
-		if len(markers) > 0 && sub.Season > 0 && !containsInt(markers, sub.Season) {
-			return fmt.Sprintf("续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", markers, sub.Season)
+		// Skipped when the explicit-marker reason already fired:
+		// same root cause, near-identical message.
+		if !explicitMismatch && len(markers) > 0 && sub.Season > 0 &&
+			!containsInt(markers, sub.Season) {
+			add("season_marker", "续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", markers, sub.Season)
 		}
 		// 2. Season field mismatch (explicit source data; a
 		// multi-season pack leaves the field unset).
 		if in.Season > 0 && sub.Season > 0 && in.Season != sub.Season &&
 			!containsInt(markers, sub.Season) {
-			return fmt.Sprintf("季不符（候选第 %d 季 ≠ 订阅第 %d 季）", in.Season, sub.Season)
+			add("season_mismatch", "季不符（候选第 %d 季 ≠ 订阅第 %d 季）", in.Season, sub.Season)
 		}
-		return ""
+		return reasons
 	}
 
 	// Movie: a season marker means it is a series resource, not the film.
 	if len(markers) > 0 {
-		return fmt.Sprintf("季不符（电影订阅，候选标题含第 %d 季标记）", markers[0])
+		add("season_marker", "季不符（电影订阅，候选标题含第 %d 季标记）", markers[0])
 	}
 	// 3b. Sequel tail number. No tail counts as 1, so 某某2 is vetoed
 	// for a 某某 subscription, plain 某某 is vetoed for a 某某5
@@ -212,10 +276,90 @@ func vetoReason(sub Subscription, in CandidateInput) string {
 	subTail := sequelNumber(sub.Title, "")
 	candTail := sequelNumber(in.Title, sequelBase(sub.Title))
 	if effectiveTail(subTail) != effectiveTail(candTail) {
-		return fmt.Sprintf("续作序号不符（候选尾数 %d ≠ 订阅尾数 %d）",
+		add("sequel_mismatch", "续作序号不符（候选尾数 %d ≠ 订阅尾数 %d）",
 			effectiveTail(candTail), effectiveTail(subTail))
 	}
-	return ""
+	return reasons
+}
+
+// --- subscription regex rules -----------------------------------------------
+
+// regexCache memoizes compiled subscription patterns (and their
+// compile errors): scoring and offer-pool checks evaluate the
+// same one or two patterns per candidate, and patterns only
+// change when the user edits a subscription. RE2 matching is
+// linear-time, so a user pattern cannot ReDoS the engine.
+var regexCache sync.Map // string -> regexCacheEntry
+
+type regexCacheEntry struct {
+	re  *regexp.Regexp
+	err error
+}
+
+func compileRule(pattern string) (*regexp.Regexp, error) {
+	if v, ok := regexCache.Load(pattern); ok {
+		e := v.(regexCacheEntry)
+		return e.re, e.err
+	}
+	re, err := regexp.Compile(pattern)
+	regexCache.Store(pattern, regexCacheEntry{re: re, err: err})
+	return re, err
+}
+
+// evalRegexRules judges a candidate title against the
+// subscription's include/exclude regex rules. It returns the
+// veto reasons (include pattern present but not matching, and/or
+// exclude pattern matching) and non-blocking warnings for invalid
+// patterns. An invalid pattern is ignored — never a veto — so a
+// typo cannot silently exclude every candidate; the warning is
+// what the debug view records instead. Matching is against the
+// raw candidate title, case-sensitive unless the pattern carries
+// (?i).
+func evalRegexRules(sub Subscription, title string) (veto []DebugReason, warnings []DebugReason) {
+	if p := strings.TrimSpace(sub.IncludeRegex); p != "" {
+		re, err := compileRule(p)
+		switch {
+		case err != nil:
+			warnings = append(warnings, DebugReason{
+				Code:    "invalid_include_regex",
+				Message: fmt.Sprintf("包含正则非法，已忽略该规则（不排除候选）：%s（%v）", p, err),
+			})
+		case !re.MatchString(title):
+			veto = append(veto, DebugReason{
+				Code: "regex_include_miss", Blocking: true,
+				Message: fmt.Sprintf("正则排除（标题未匹配包含正则 %q）", p),
+			})
+		}
+	}
+	if p := strings.TrimSpace(sub.ExcludeRegex); p != "" {
+		re, err := compileRule(p)
+		switch {
+		case err != nil:
+			warnings = append(warnings, DebugReason{
+				Code:    "invalid_exclude_regex",
+				Message: fmt.Sprintf("排除正则非法，已忽略该规则（不排除候选）：%s（%v）", p, err),
+			})
+		case re.MatchString(title):
+			veto = append(veto, DebugReason{
+				Code: "regex_exclude", Blocking: true,
+				Message: fmt.Sprintf("正则排除（标题匹配排除正则 %q）", p),
+			})
+		}
+	}
+	return veto, warnings
+}
+
+// ValidateRegexRules returns Chinese warnings for the
+// subscription's invalid regex patterns (empty when both are
+// empty or valid). For settings/UI validation hints; saving an
+// invalid pattern is allowed and simply has no effect.
+func ValidateRegexRules(sub Subscription) []string {
+	_, warnings := evalRegexRules(sub, "")
+	out := []string{}
+	for _, w := range warnings {
+		out = append(out, w.Message)
+	}
+	return out
 }
 
 func effectiveTail(n int) int {

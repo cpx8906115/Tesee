@@ -18,6 +18,9 @@ import (
 
 // v4 tables are created by the parent migration; tests create them
 // IF NOT EXISTS so the package is testable before/after it lands.
+// The v28 regex columns (MIGRATION-v28.md) are added the same way:
+// store.Open migrates to v27 until the v28 migration lands in
+// internal/store, and the ALTER below is a no-op afterwards.
 const testSchema = `
 CREATE TABLE IF NOT EXISTS subscriptions (
     id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -28,6 +31,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     season         INTEGER NOT NULL DEFAULT 0,
     total_episodes INTEGER NOT NULL DEFAULT 0,
     status         TEXT NOT NULL DEFAULT 'following',
+    include_regex  TEXT NOT NULL DEFAULT '',
+    exclude_regex  TEXT NOT NULL DEFAULT '',
     last_checked_at TIMESTAMPTZ,
     next_check_at  TIMESTAMPTZ,
     fail_streak    INTEGER NOT NULL DEFAULT 0,
@@ -70,6 +75,13 @@ func newFixture(t *testing.T, opts Options) *fixture {
 	}
 	t.Cleanup(st.Close)
 	if _, err := st.Pool().Exec(ctx, testSchema); err != nil {
+		t.Fatal(err)
+	}
+	// v28 columns on the store-migrated table (see testSchema).
+	if _, err := st.Pool().Exec(ctx, `
+ALTER TABLE subscriptions
+  ADD COLUMN IF NOT EXISTS include_regex TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS exclude_regex TEXT NOT NULL DEFAULT ''`); err != nil {
 		t.Fatal(err)
 	}
 	settings, err := store.NewSettings(st, "", filepath.Join(t.TempDir(), "key"))
@@ -207,6 +219,20 @@ func TestMissingEpisodesAndBackoff(t *testing.T) {
 	if got := MissingEpisodes(unknown, []int{1, 2}); got != nil {
 		t.Fatalf("unknown total missing=%v want nil", got)
 	}
+	// Absolute numbering (P3-9): S02 carrying E31-E59 for a
+	// 29-episode season is complete, not missing E1-E29.
+	abs := Subscription{MediaType: MediaTV, Season: 2, TotalEpisodes: 29}
+	var have []int
+	for ep := 31; ep <= 59; ep++ {
+		have = append(have, ep)
+	}
+	if got := MissingEpisodes(abs, have); len(got) != 0 {
+		t.Fatalf("absolute-numbered complete missing=%v", got)
+	}
+	// Holed absolute run is anomaly: never complete.
+	if got := MissingEpisodes(abs, have[:len(have)-1]); len(got) == 0 {
+		t.Fatal("holed absolute run must not be complete")
+	}
 	movie := Subscription{MediaType: MediaMovie, TotalEpisodes: 1}
 	if got := MissingEpisodes(movie, nil); len(got) != 1 {
 		t.Fatalf("movie missing=%v", got)
@@ -295,8 +321,8 @@ func TestRunOnceDoneWaitingAndCandidateDedup(t *testing.T) {
 					Detail: json.RawMessage(`{"slug":"slug-1"}`)}
 				return []CandidateInput{
 					good, good, // duplicate in one batch
-					{Source: "re0", ResourceKey: "r1", Title: "某某传 S01", Year: 2023}, // year veto
-					{Source: "", ResourceKey: "x", Title: "no source"},               // skipped
+					{Source: "jying", ResourceKey: "r1", Title: "某某传 S01", Year: 2023}, // year veto
+					{Source: "", ResourceKey: "x", Title: "no source"},                 // skipped
 				}, nil
 			default:
 				return nil, nil // 等待资源
@@ -423,7 +449,7 @@ func TestOnCandidateOfferedOnceAndErrorBacksOff(t *testing.T) {
 		Source: CandidateSourceFunc(func(_ context.Context, sub Subscription, _ []int) ([]CandidateInput, error) {
 			return []CandidateInput{
 				{Source: "hdhaven", ResourceKey: "free", Title: sub.Title, Year: 2026, Points: 0},
-				{Source: "re0", ResourceKey: "paid", Title: sub.Title, Year: 2026, Points: 8},
+				{Source: "jying", ResourceKey: "paid", Title: sub.Title, Year: 2026, Points: 8},
 			}, nil
 		}),
 		OnCandidate: func(_ context.Context, _ Subscription, cand Candidate) error {

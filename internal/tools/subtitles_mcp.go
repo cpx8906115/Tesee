@@ -44,7 +44,7 @@ func (s *Service) mcpSearch(ctx context.Context, args mcpSearchArgs) ([]subtitle
 	}
 	client := s.opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = httpx.NewClient(30 * time.Second)
 	}
 	body, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",

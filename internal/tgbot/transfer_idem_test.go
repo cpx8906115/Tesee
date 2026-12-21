@@ -139,7 +139,6 @@ func TestTransferIdemKeyNormalization(t *testing.T) {
 		{"115:abc", transferIdemKey(Kind115, "https://115.com/s/abc?password=<redacted>")},
 		{"115:abc", transferIdemKey(Kind115, "https://115.com/s/abc")},
 		{"guangya:xyz", transferIdemKey(KindGuangya, "https://www.guangyapan.com/s/xyz?code=qq")},
-		{"123:k1", transferIdemKey(Kind123, "https://www.123pan.com/s/k1?pwd=zz")},
 	}
 	for _, c := range cases {
 		if c[0] != c[1] {

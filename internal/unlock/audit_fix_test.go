@@ -22,15 +22,15 @@ import (
 func TestPriceUnknownCompleteCountsDaily(t *testing.T) {
 	ctx := context.Background()
 	ledger := NewMemoryLedger()
-	client := &fakeClient{source: SourceRE0, res: Result{Link: "l", Status: "ok"}}
+	client := &fakeClient{source: SourceHDHaven, res: Result{Link: "l", Status: "ok"}}
 	svc := &Service{Ledger: ledger, Gate: openGate()}
-	cand := Candidate{Source: SourceRE0, Slug: "u-count", Title: "片",
+	cand := Candidate{Source: SourceHDHaven, Slug: "u-count", Title: "片",
 		Points: 0, NeedsUnlock: true, PriceUnknown: true}
 	if _, err := svc.Unlock(ctx, client, cand,
 		Options{Direct: true, Confirmed: true}); err != nil {
 		t.Fatal(err)
 	}
-	entry, ok, err := ledger.Get(ctx, SourceRE0, cand.ResourceKey())
+	entry, ok, err := ledger.Get(ctx, SourceHDHaven, cand.ResourceKey())
 	if err != nil || !ok || entry.Points <= 0 {
 		t.Fatalf("completed entry points=%d ok=%v err=%v, want >0", entry.Points, ok, err)
 	}
@@ -40,10 +40,10 @@ func TestPriceUnknownCompleteCountsDaily(t *testing.T) {
 	}
 	// already_owned genuinely costs 0 and must not count.
 	ledger2 := NewMemoryLedger()
-	client2 := &fakeClient{source: SourceRE0,
+	client2 := &fakeClient{source: SourceHDHaven,
 		res: Result{Link: "l2", Status: "already_owned"}}
 	svc2 := &Service{Ledger: ledger2, Gate: openGate()}
-	cand2 := Candidate{Source: SourceRE0, Slug: "u-owned", Title: "片",
+	cand2 := Candidate{Source: SourceHDHaven, Slug: "u-owned", Title: "片",
 		Points: 5, NeedsUnlock: true}
 	if _, err := svc2.Unlock(ctx, client2, cand2, Options{Direct: true, Confirmed: true}); err != nil {
 		t.Fatal(err)

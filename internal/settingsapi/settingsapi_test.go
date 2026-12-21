@@ -24,25 +24,25 @@ func TestWhitelistCoverage(t *testing.T) {
 		// :8220 settings UI groups + subs keys
 		"cloud_write_enabled", "auto_unlock", "unlock_daily_max",
 		"unlock_max_per_run", "hdhaven_direct_max_points",
-		"re0_direct_max_points", "checkin_time", "pt_checkin_time",
+		"checkin_time", "pt_checkin_time",
 		"tg_bot_token", "tg_admin_id", "tg_chat_id",
 		"tg_allowed_user_ids", "tg_poll_enabled", "tg_notify_enabled",
 		"tg_notify_daily_briefing", "ai_base_url", "ai_model",
-		"ai_api_key", "p123_token", "p123_username",
+		"ai_api_key",
 		"opensubtitles_api_key", "qb_url", "qb_username", "qb_password",
 		"qb_archive_enabled", "backup_keep", "media_url",
-		"checkin_enabled", "p115_checkin_enabled", "re0_checkin_enabled",
+		"checkin_enabled", "p115_checkin_enabled",
 		"pt_enabled", "pt_free_first", "archive_api_115", "archive_api_guangya",
 		"candidate_score_weight_resolution", "candidate_source_priority",
 		"subs_poll_interval_sec", "radar_channels",
 		"radar_poll_interval_sec", "unlock_max_points_per_item",
 		"unlock_min_balance_reserve", "daily_briefing_time",
 		"drive_min_interval_sec", "p115_target_dir", "guangya_target_dir",
-		"p123_target_dir", "hdhaven_api_base", "jying_host",
-		"re0_api_base", "re0_username", "log_retention_days",
-		"media_missing_min_interval_minutes", "hdhaven_app_key",
-		"hdhaven_access_token", "jying_token", "re0_password",
-		"re0_session", "pt_site_cookie_3",
+		"hdhaven_api_base", "jying_host",
+		"log_retention_days",
+		"media_missing_min_interval_minutes", "media_missing_integrity_gate",
+		"hdhaven_app_key",
+		"hdhaven_access_token", "jying_token", "pt_site_cookie_3",
 	} {
 		if _, ok := lookup(key); !ok {
 			t.Errorf("whitelist missing %s", key)
@@ -106,7 +106,7 @@ func TestValidators(t *testing.T) {
 
 // Unknown keys are rejected before the store is touched.
 func TestPutUnknownKey(t *testing.T) {
-	h := PutHandler(nil)
+	h := PutHandler(nil, nil)
 	req := httptest.NewRequest("PUT", "/api/settings/server_id",
 		strings.NewReader(`{"value":"x"}`))
 	req.SetPathValue("key", "server_id")

@@ -1,7 +1,7 @@
 // Package tgbot is Tesea's Telegram bot: a Bot API
 // client (getUpdates long polling with a persisted offset,
 // sendMessage, sendPhoto by URL), an admin-only link inbox
-// (HDHaven/RE0/聚影/115/光鸭/123 share links handed to an injected
+// (HDHaven/聚影/115/光鸭 share links handed to an injected
 // handler), rich archive notifications in Tesee's exact format,
 // and daily-brief sending.
 //
@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
@@ -88,7 +89,9 @@ func (c Config) NotifyTarget() int64 {
 // LinkHandler processes one detected link and returns the reply
 // text. Injected by the wiring layer (unlock/transfer/archive
 // live outside this package).
-type LinkHandler func(ctx context.Context, link Link) (string, error)
+// LinkHandler processes one detected link from a chat; chatID
+// binds any pending-confirmation stash to that chat (P3-12).
+type LinkHandler func(ctx context.Context, chatID int64, link Link) (string, error)
 
 // Bot is the Telegram bot. Store/Settings may be nil when
 // LoadConfig is injected (tests); offset persistence and the
@@ -131,8 +134,8 @@ func (b *Bot) LinkService() *LinkService {
 }
 
 // New builds a Bot wired to the store and settings. Batch-6
-// wiring: the default link handler (HDHaven/RE0 unlock via the
-// gated unlock engine, 115/光鸭/123 share transfer, 确认/取消
+// wiring: the default link handler (HDHaven unlock via the
+// gated unlock engine, 115/光鸭 share transfer, 确认/取消
 // confirmation flow) is installed here; polling itself stays off
 // until tg_poll_enabled=1 (409 protection),
 // and every write path additionally requires cloud_write_enabled.
@@ -181,7 +184,7 @@ func (b *Bot) httpClient() *http.Client {
 	if poll <= 0 {
 		poll = 25
 	}
-	return &http.Client{Timeout: time.Duration(poll+15) * time.Second}
+	return httpx.NewClient(time.Duration(poll+15) * time.Second)
 }
 
 func parseAdminIDs(raw string) []int64 {
@@ -310,16 +313,6 @@ func (b *Bot) sendMessage(ctx context.Context, cfg Config, chatID int64, text st
 	return err
 }
 
-// SendPhoto sends a photo by URL with a caption (truncated to
-// Telegram's 1024-rune caption limit).
-func (b *Bot) SendPhoto(ctx context.Context, chatID int64, photoURL, caption string) error {
-	cfg, err := b.Config(ctx)
-	if err != nil {
-		return err
-	}
-	return b.sendPhoto(ctx, cfg, chatID, photoURL, caption)
-}
-
 func (b *Bot) sendPhoto(ctx context.Context, cfg Config, chatID int64, photoURL, caption string) error {
 	if chatID == 0 || strings.TrimSpace(photoURL) == "" {
 		return ErrNotConfigured
@@ -364,6 +357,12 @@ type Message struct {
 	Chat    Chat   `json:"chat"`
 	Text    string `json:"text"`
 	Caption string `json:"caption"`
+	// Entities / CaptionEntities carry hidden text_link URLs —
+	// a forwarded channel post's 「直达链接」 anchor has no visible
+	// URL, the resource address lives only here.
+	Entities        []MessageEntity       `json:"entities"`
+	CaptionEntities []MessageEntity       `json:"caption_entities"`
+	ReplyMarkup     *InlineKeyboardMarkup `json:"reply_markup"`
 }
 
 type User struct {
@@ -378,10 +377,10 @@ type Chat struct {
 
 // HelpText is replied to admin messages without a recognized link
 // (and to /start, /help), mirroring Tesee's link-bot help.
-const HelpText = "Tesee 收链接转存\n" +
-	"把 115 / 光鸭 / 123 的分享链接发给我（可带提取码，一条消息可多条），我会自动转存并触发归档，完成后回复结果。\n" +
+const HelpText = "Tesea 收链接转存\n" +
+	"把 115 / 光鸭的分享链接发给我（可带提取码，一条消息可多条），我会自动转存并触发归档，完成后回复结果。\n" +
 	"HDHaven 帖子链接或帖子文本也可以直接发：我会解锁并转存（需积分时会先请你回复「确认」）。\n" +
-	"影巢（re0.me）资源链接也可以直接发：我会解锁并转存（需积分时会先请你回复「确认」）。\n" +
+	"频道帖子直接转发给我也行：「直达链接」这类隐藏链接我会自动爬出来解锁转存。\n" +
 	"聚影（jying.top）资源链接也可以直接发。"
 
 // HandleUpdate processes one update: admin private messages only —
@@ -405,10 +404,13 @@ func (b *Bot) HandleUpdate(ctx context.Context, cfg Config, upd Update) error {
 		b.log().Info("tgbot: 忽略非管理员消息", "user", userID)
 		return nil
 	}
-	text := strings.TrimSpace(msg.Text)
-	if text == "" {
-		text = strings.TrimSpace(msg.Caption)
+	rawText := msg.Text
+	entities := msg.Entities
+	if strings.TrimSpace(rawText) == "" {
+		rawText = msg.Caption
+		entities = msg.CaptionEntities
 	}
+	text := strings.TrimSpace(rawText)
 	chatID := msg.Chat.ID
 	if chatID == 0 {
 		chatID = msg.From.ID
@@ -429,9 +431,26 @@ func (b *Bot) HandleUpdate(ctx context.Context, cfg Config, upd Update) error {
 		}
 		return b.sendMessage(ctx, cfg, chatID, reply)
 	}
-	links := DetectLinks(text)
+	// Visible URLs plus hidden text_link entities / inline
+	// buttons: a forwarded channel post's 「直达链接」 anchor
+	// carries the resource URL only in the entities.
+	links, hidden := DetectMessageLinks(rawText, entities, msg.ReplyMarkup)
 	if len(links) == 0 {
+		if hidden > 0 {
+			return b.sendMessage(ctx, cfg, chatID,
+				"这条消息里有隐藏链接，但不是我认识的资源站（HDHaven/聚影/115/光鸭），未做处理。")
+		}
 		return b.sendMessage(ctx, cfg, chatID, HelpText)
+	}
+	// Unlock + transfer can take a while; acknowledge first so a
+	// forwarded post never looks ignored.
+	kinds := make([]string, 0, len(links))
+	for _, link := range links {
+		kinds = append(kinds, kindLabel(link.Kind))
+	}
+	if err := b.sendMessage(ctx, cfg, chatID,
+		"已识别 "+strings.Join(kinds, "、")+" 链接，解锁转存中…"); err != nil {
+		return err
 	}
 	for _, link := range links {
 		if b.Handler == nil {
@@ -441,7 +460,7 @@ func (b *Bot) HandleUpdate(ctx context.Context, cfg Config, upd Update) error {
 			}
 			continue
 		}
-		reply, err := b.Handler(ctx, link)
+		reply, err := b.Handler(ctx, chatID, link)
 		if err != nil {
 			reply = "处理失败：" + logx.Redact(err.Error())
 		}
