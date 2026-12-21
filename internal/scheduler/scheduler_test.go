@@ -696,9 +696,13 @@ func TestLastSuccessPersistedAndOldJobNamesPruned(t *testing.T) {
 	})
 	_ = s2.Add(scheduler.Job{Name: "checkin", DailyAt: "06:30",
 		Run: func(context.Context) error { return nil }})
+	_ = s2.Add(scheduler.Job{Name: "radar", Interval: 20 * time.Minute,
+		Run: func(context.Context) error { return nil }})
 	status := s2.Status()
-	if len(status) != 1 || status[0].LastSuccess.IsZero() ||
-		status[0].LastSuccess.Format("2006-01-02 15:04") != "2026-12-15 06:30" {
+	if len(status) != 2 || status[0].LastSuccess.IsZero() ||
+		status[0].LastSuccess.Format("2006-01-02 15:04") != "2026-12-15 06:30" ||
+		status[0].LastStatus != scheduler.StatusSuccess ||
+		status[1].LastStatus != scheduler.StatusFailed {
 		t.Fatalf("status after restart = %+v", status)
 	}
 	// Legacy-named rows pruned; registered + running rows kept.
@@ -734,5 +738,48 @@ func TestLastSuccessPersistedAndOldJobNamesPruned(t *testing.T) {
 	}
 	if strings.Join(left, ",") != "checkin,old_running,radar" {
 		t.Fatalf("remaining jobs = %v", left)
+	}
+}
+
+// P2-5 (2026-12-18 audit): a daily job that ignores its
+// timeout context but eventually succeeds must mark the day
+// done when it lands, not re-run on the retry tick.
+func TestDailyLateSuccessAfterTimeoutMarksDay(t *testing.T) {
+	settings := newMemSettings()
+	clock := &fakeClock{t: time.Date(2026, 12, 18, 8, 0, 0, 0, shanghai)}
+	s := newScheduler(clock, settings)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	err := s.Add(scheduler.Job{
+		Name: "late", DailyAt: "07:00", Timeout: 30 * time.Millisecond,
+		Run: func(context.Context) error {
+			calls.Add(1)
+			<-release // ignores ctx, succeeds late
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Trigger(context.Background(), "late"); !errors.Is(err, scheduler.ErrTimeout) {
+		t.Fatalf("Trigger = %v, want ErrTimeout", err)
+	}
+	close(release)
+	// Late bookkeeping lands from the job goroutine.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if v, _ := settings.Get(context.Background(), "sched_last_late", ""); v == "2026-12-18" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("late success did not mark the day done")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Same-day due check must not re-run it.
+	clock.advance(2 * time.Hour)
+	s.RunDue(context.Background())
+	if calls.Load() != 1 {
+		t.Fatalf("daily job re-ran after late success: calls=%d", calls.Load())
 	}
 }

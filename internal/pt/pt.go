@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -53,6 +54,10 @@ var ErrWriteDisabled = errors.New("pt: write paths disabled (cloud_write_enabled
 
 // ErrDisabled is returned while the master PT switch is off.
 var ErrDisabled = errors.New("PT 已关闭（可在 PT 页面重新开启）")
+
+// ErrInvalid marks caller-input validation failures (admin API
+// maps it to 400 instead of 500).
+var ErrInvalid = errors.New("pt: 输入无效")
 
 // ErrAlreadyPushed marks a torrent qBittorrent already has (HTTP
 // 409 on add); callers treat it as success.
@@ -185,7 +190,7 @@ func (s *Service) httpClient() *http.Client {
 	// Per-request ctx timeouts (site/checkin) bound normal
 	// calls; this is the backstop so a hung site connection
 	// cannot wedge a search/check-in goroutine forever.
-	return &http.Client{Timeout: 30 * time.Second}
+	return httpx.NewClient(30 * time.Second)
 }
 
 func (s *Service) log() *slog.Logger {

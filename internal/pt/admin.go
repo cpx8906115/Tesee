@@ -39,6 +39,21 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 		site, err := s.CreateSite(r.Context(), body.Name, body.BaseURL, enabled, body.Cookie)
 		writeResult(w, site, err)
 	})
+	// Edit a site incl. write-only cookie replacement
+	// ({"cookie":"..."} replaces, {"clear_cookie":true} deletes,
+	// omitted/empty keeps). The cookie is never echoed back.
+	handle("PUT /api/pt/sites/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		var body SiteUpdate
+		if !httpx.DecodeJSON(w, r, &body) {
+			return
+		}
+		site, err := s.UpdateSite(r.Context(), id, body)
+		writeResult(w, site, err)
+	})
 	handle("DELETE /api/pt/sites/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id, ok := pathID(w, r)
 		if !ok {
@@ -117,6 +132,41 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 		created, err := s.CreateSub(r.Context(), sub)
 		writeResult(w, created, err)
 	})
+	// Edit / pause-resume / delete one subscription. Record
+	// management only: no search or push, pt_enabled untouched.
+	handle("PUT /api/pt/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		var body SubUpdate
+		if !httpx.DecodeJSON(w, r, &body) {
+			return
+		}
+		sub, err := s.UpdateSub(r.Context(), id, body)
+		writeResult(w, sub, err)
+	})
+	handle("POST /api/pt/subs/{id}/status", func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		var body struct {
+			Status string `json:"status"`
+		}
+		if !httpx.DecodeJSON(w, r, &body) {
+			return
+		}
+		sub, err := s.SetSubStatus(r.Context(), id, body.Status)
+		writeResult(w, sub, err)
+	})
+	handle("DELETE /api/pt/subs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		writeResult(w, map[string]bool{"ok": true}, s.DeleteSub(r.Context(), id))
+	})
 	// Manual poll-all (the PT page's 立即轮询全部 button): checks
 	// every following subscription now, ignoring next_check_at;
 	// pushing still follows the cloud_write_enabled gate inside
@@ -142,6 +192,9 @@ func writeResult(w http.ResponseWriter, v any, err error) {
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			status = http.StatusNotFound
+		}
+		if errors.Is(err, ErrInvalid) {
+			status = http.StatusBadRequest
 		}
 		httpx.WriteJSON(w, status, map[string]string{"error": err.Error()})
 		return

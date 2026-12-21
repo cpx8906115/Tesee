@@ -94,7 +94,7 @@ func (s *Service) CreateSite(ctx context.Context, name, baseURL string, enabled 
 	name = strings.TrimSpace(name)
 	baseURL = NormalizeBaseURL(baseURL)
 	if name == "" || baseURL == "" {
-		return Site{}, errors.New("pt: 站点名称与地址不能为空")
+		return Site{}, fmt.Errorf("%w: 站点名称与地址不能为空", ErrInvalid)
 	}
 	site, err := scanSite(s.Store.Pool().QueryRow(ctx, `
 INSERT INTO pt_sites(name, base_url, enabled) VALUES($1,$2,$3)
@@ -173,11 +173,11 @@ func (s *Service) CreateSub(ctx context.Context, sub PTSub) (PTSub, error) {
 	if err := s.requireStore(); err != nil {
 		return PTSub{}, err
 	}
-	if strings.TrimSpace(sub.Title) == "" {
-		return PTSub{}, errors.New("pt: 订阅标题不能为空")
-	}
 	if sub.Status == "" {
 		sub.Status = "following"
+	}
+	if _, err := mergeSubUpdate(sub, SubUpdate{}); err != nil {
+		return PTSub{}, err
 	}
 	return scanSub(s.Store.Pool().QueryRow(ctx, `
 INSERT INTO pt_subs(title, tmdb_id, season, total_episodes, status, next_check_at)
@@ -253,6 +253,163 @@ UPDATE pt_subs SET status=$2, last_checked_at=$3, next_check_at=$4,
 		id, status, lastChecked, nextCheck, failStreak)
 	if err != nil {
 		return fmt.Errorf("pt: 更新订阅状态: %w", err)
+	}
+	return nil
+}
+
+// --- A组 CRUD completion (2026-12-20): edit/pause/delete --------
+// These are plain record management: they never search, check in
+// or push, and never touch the pt_enabled master switch.
+
+// SiteUpdate is a partial site edit; nil fields keep stored
+// values. Cookie is write-only: a non-empty value replaces the
+// stored secret, empty/nil leaves it, ClearCookie deletes it.
+type SiteUpdate struct {
+	Name        *string `json:"name"`
+	BaseURL     *string `json:"base_url"`
+	Enabled     *bool   `json:"enabled"`
+	Cookie      *string `json:"cookie"`
+	ClearCookie bool    `json:"clear_cookie"`
+}
+
+// UpdateSite applies a partial edit and returns the site (cookie
+// never echoed; HasCookie only). pgx.ErrNoRows when missing.
+func (s *Service) UpdateSite(ctx context.Context, id int64, up SiteUpdate) (Site, error) {
+	if err := s.requireStore(); err != nil {
+		return Site{}, err
+	}
+	site, err := s.GetSite(ctx, id)
+	if err != nil {
+		return Site{}, err
+	}
+	if up.Name != nil {
+		site.Name = strings.TrimSpace(*up.Name)
+	}
+	if up.BaseURL != nil {
+		site.BaseURL = NormalizeBaseURL(*up.BaseURL)
+	}
+	if up.Enabled != nil {
+		site.Enabled = *up.Enabled
+	}
+	if site.Name == "" || site.BaseURL == "" {
+		return Site{}, fmt.Errorf("%w: 站点名称与地址不能为空", ErrInvalid)
+	}
+	updated, err := scanSite(s.Store.Pool().QueryRow(ctx, `
+UPDATE pt_sites SET name=$2, base_url=$3, enabled=$4, updated_at=now()
+WHERE id=$1 RETURNING `+siteCols, id, site.Name, site.BaseURL, site.Enabled))
+	if err != nil {
+		return Site{}, err
+	}
+	switch {
+	case up.ClearCookie:
+		if err := s.SetSiteCookie(ctx, id, ""); err != nil {
+			return Site{}, err
+		}
+	case up.Cookie != nil && strings.TrimSpace(*up.Cookie) != "":
+		if err := s.SetSiteCookie(ctx, id, *up.Cookie); err != nil {
+			return Site{}, err
+		}
+	}
+	sites := []Site{updated}
+	s.fillHasCookie(ctx, sites)
+	return sites[0], nil
+}
+
+// SubUpdate is a partial subscription edit; nil fields keep
+// stored values.
+type SubUpdate struct {
+	Title         *string `json:"title"`
+	TMDBID        *int64  `json:"tmdb_id"`
+	Season        *int    `json:"season"`
+	TotalEpisodes *int    `json:"total_episodes"`
+	Status        *string `json:"status"`
+}
+
+// ValidSubStatus reports whether status is a known PT sub state.
+func ValidSubStatus(status string) bool {
+	switch status {
+	case "following", "paused", "completed":
+		return true
+	}
+	return false
+}
+
+// mergeSubUpdate applies up onto sub and validates. Pure.
+func mergeSubUpdate(sub PTSub, up SubUpdate) (PTSub, error) {
+	if up.Title != nil {
+		sub.Title = strings.TrimSpace(*up.Title)
+	}
+	if up.TMDBID != nil {
+		sub.TMDBID = *up.TMDBID
+	}
+	if up.Season != nil {
+		sub.Season = *up.Season
+	}
+	if up.TotalEpisodes != nil {
+		sub.TotalEpisodes = *up.TotalEpisodes
+	}
+	if up.Status != nil {
+		sub.Status = strings.ToLower(strings.TrimSpace(*up.Status))
+	}
+	if sub.Title == "" {
+		return sub, fmt.Errorf("%w: 订阅标题不能为空", ErrInvalid)
+	}
+	if sub.TMDBID < 0 || sub.Season < 0 || sub.TotalEpisodes < 0 {
+		return sub, fmt.Errorf("%w: tmdb_id/season/total_episodes 不能为负数", ErrInvalid)
+	}
+	if !ValidSubStatus(sub.Status) {
+		return sub, fmt.Errorf("%w: status 必须是 following、paused 或 completed", ErrInvalid)
+	}
+	return sub, nil
+}
+
+// UpdateSub applies a partial edit. Resuming (paused/completed ->
+// following) makes the sub due immediately; pausing keeps its
+// schedule fields so resume is lossless.
+func (s *Service) UpdateSub(ctx context.Context, id int64, up SubUpdate) (PTSub, error) {
+	if err := s.requireStore(); err != nil {
+		return PTSub{}, err
+	}
+	cur, err := s.GetSub(ctx, id)
+	if err != nil {
+		return PTSub{}, err
+	}
+	sub, err := mergeSubUpdate(cur, up)
+	if err != nil {
+		return PTSub{}, err
+	}
+	resume := cur.Status != "following" && sub.Status == "following"
+	return scanSub(s.Store.Pool().QueryRow(ctx, `
+UPDATE pt_subs SET title=$2, tmdb_id=$3, season=$4, total_episodes=$5,
+	status=$6,
+	next_check_at=CASE WHEN $7 THEN now() ELSE next_check_at END,
+	updated_at=now()
+WHERE id=$1 RETURNING `+subCols,
+		id, sub.Title, sub.TMDBID, sub.Season, sub.TotalEpisodes,
+		sub.Status, resume))
+}
+
+// SetSubStatus pauses/resumes/completes one subscription.
+func (s *Service) SetSubStatus(ctx context.Context, id int64, status string) (PTSub, error) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if !ValidSubStatus(status) {
+		return PTSub{}, fmt.Errorf("%w: status 必须是 following、paused 或 completed", ErrInvalid)
+	}
+	return s.UpdateSub(ctx, id, SubUpdate{Status: &status})
+}
+
+// DeleteSub removes one subscription (download ledger rows keep
+// their history via ON DELETE SET NULL). pgx.ErrNoRows when missing.
+func (s *Service) DeleteSub(ctx context.Context, id int64) error {
+	if err := s.requireStore(); err != nil {
+		return err
+	}
+	tag, err := s.Store.Pool().Exec(ctx, `DELETE FROM pt_subs WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
 	}
 	return nil
 }

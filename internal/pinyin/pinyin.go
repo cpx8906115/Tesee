@@ -4875,7 +4875,9 @@ func Positions(title string) []string {
 	return positions
 }
 
-// MatchPositions is Match over precomputed Positions.
+// MatchPositions reports whether query (ASCII initials) matches
+// precomputed Positions, tolerating polyphonic characters.
+// Tier: 2 = prefix match, 1 = substring, 0 = no match.
 func MatchPositions(positions []string, query string) int {
 	if query == "" || len(query) > len(positions) {
 		return 0
@@ -4897,14 +4899,4 @@ func MatchPositions(positions []string, query string) int {
 		}
 	}
 	return 0
-}
-
-// Match reports whether query (ASCII initials) matches title,
-// tolerating polyphonic characters (any reading per position).
-// Tier: 2 = prefix match, 1 = substring, 0 = no match.
-func Match(title, query string) int {
-	if query == "" {
-		return 0
-	}
-	return MatchPositions(Positions(title), query)
 }

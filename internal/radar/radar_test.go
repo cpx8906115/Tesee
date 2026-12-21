@@ -149,29 +149,29 @@ func TestFetchNew(t *testing.T) {
 	c := &Client{BaseURL: srv.URL}
 
 	// First run: newest page only.
-	posts, maxID, err := c.FetchNew(ctx, "chan_a", 0)
-	if err != nil || len(posts) != 2 || maxID != 11 {
+	posts, maxID, connected, err := c.FetchNew(ctx, "chan_a", 0)
+	if err != nil || !connected || len(posts) != 2 || maxID != 11 {
 		t.Fatalf("first = %v %d %v", posts, maxID, err)
 	}
 	// Incremental with paging back to lastID.
-	posts, maxID, err = c.FetchNew(ctx, "chan_a", 7)
-	if err != nil || len(posts) != 4 || maxID != 11 ||
+	posts, maxID, connected, err = c.FetchNew(ctx, "chan_a", 7)
+	if err != nil || !connected || len(posts) != 4 || maxID != 11 ||
 		posts[0].PostID != 8 || posts[3].PostID != 11 {
 		t.Fatalf("incremental = %v %d %v", posts, maxID, err)
 	}
 	// Nothing new.
-	posts, maxID, err = c.FetchNew(ctx, "chan_a", 11)
-	if err != nil || len(posts) != 0 || maxID != 11 {
+	posts, maxID, connected, err = c.FetchNew(ctx, "chan_a", 11)
+	if err != nil || !connected || len(posts) != 0 || maxID != 11 {
 		t.Fatalf("none = %v %d %v", posts, maxID, err)
 	}
 	// Honest degradation classes.
-	if _, _, err := c.FetchNew(ctx, "nopreview", 0); !errors.Is(err, ErrNoPreview) {
+	if _, _, _, err := c.FetchNew(ctx, "nopreview", 0); !errors.Is(err, ErrNoPreview) {
 		t.Fatalf("nopreview err = %v, want ErrNoPreview", err)
 	}
-	if _, _, err := c.FetchNew(ctx, "gone", 0); !errors.Is(err, ErrNotFound) {
+	if _, _, _, err := c.FetchNew(ctx, "gone", 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("gone err = %v, want ErrNotFound", err)
 	}
-	if _, _, err := c.FetchNew(ctx, "limited", 0); !errors.Is(err, ErrThrottled) ||
+	if _, _, _, err := c.FetchNew(ctx, "limited", 0); !errors.Is(err, ErrThrottled) ||
 		IsUnavailable(err) {
 		t.Fatalf("limited err = %v, want transient ErrThrottled", err)
 	}
@@ -438,5 +438,23 @@ func TestRunOnceAllChannelsFailed(t *testing.T) {
 	sum, err := svc.RunOnce(ctx, true)
 	if !errors.Is(err, ErrAllFailed) || sum.Channels != 1 || sum.Error == "" {
 		t.Fatalf("all-fail radar: sum=%+v err=%v", sum, err)
+	}
+}
+
+func TestChannelGroupInfer(t *testing.T) {
+	cases := map[string]string{
+		"oneonefivewpfx": "115", "guangya_hdhive": "guangya", "hdhavenpd": "multi",
+	}
+	for name, want := range cases {
+		if got := ChannelGroup(Channel{Name: name}); got != want {
+			t.Fatalf("%s group=%s want %s", name, got, want)
+		}
+	}
+	if got := ChannelGroup(Channel{Name: "x", Group: "115"}); got != "115" {
+		t.Fatalf("explicit group lost: %s", got)
+	}
+	chs := ParseChannels(`[{"name":"abc_chan","group":"guangya"}]`)
+	if len(chs) != 1 || chs[0].Group != "guangya" {
+		t.Fatalf("parse group: %+v", chs)
 	}
 }

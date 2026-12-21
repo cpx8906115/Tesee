@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/episodemark"
+	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,11 @@ const (
 	KeyChannels = "radar_channels"
 	KeyState    = "radar_state"
 	KeyInterval = "radar_poll_interval_sec"
+	// KeyPendingNotify persists matched-post notifications whose
+	// TG send failed, retried next round (candidates are already
+	// recorded and posts marked done, so retrying the text can
+	// neither duplicate candidates nor re-notify successes).
+	KeyPendingNotify = "radar_pending_notify"
 
 	// Legacy Tesee keys, unified into the canonical keys above by
 	// CleanupLegacyKeys and then deleted: radar_channel_names
@@ -60,6 +67,26 @@ type Channel struct {
 	Name    string `json:"name"`
 	Label   string `json:"label,omitempty"`
 	Enabled bool   `json:"enabled"`
+	// Group is the Sy-style channel bucket: multi （多盘聚合）,
+	// 115 （115网盘） or guangya （光鸭云盘）. Empty = inferred.
+	Group string `json:"group,omitempty"`
+}
+
+// ChannelGroup normalizes/infers a channel bucket.
+func ChannelGroup(c Channel) string {
+	switch c.Group {
+	case "multi", "115", "guangya":
+		return c.Group
+	}
+	hay := strings.ToLower(c.Name + " " + c.Label)
+	switch {
+	case strings.Contains(hay, "guangya") || strings.Contains(hay, "光鸭"):
+		return "guangya"
+	case strings.Contains(hay, "115") || strings.Contains(hay, "oneonefive"):
+		return "115"
+	default:
+		return "multi"
+	}
 }
 
 // channelState is the persisted per-channel state (radar_state).
@@ -69,6 +96,12 @@ type channelState struct {
 	Reason    string     `json:"reason,omitempty"`
 	CheckedAt *time.Time `json:"checked_at,omitempty"`
 	LastPosts int        `json:"last_posts"`
+	// DoneIDs are posts already processed successfully above
+	// LastID (P2-4): when a failed post or an unconnected
+	// fetch gap blocks watermark advance, the next poll
+	// re-fetches them and must neither re-process nor
+	// re-notify. Pruned once LastID passes them.
+	DoneIDs []int64 `json:"done_ids,omitempty"`
 }
 
 // ChannelStatus is one channel + its state, for the admin API/UI.
@@ -76,6 +109,7 @@ type ChannelStatus struct {
 	Name      string     `json:"name"`
 	Label     string     `json:"label,omitempty"`
 	Enabled   bool       `json:"enabled"`
+	Group     string     `json:"group"`
 	Status    string     `json:"status"`
 	Reason    string     `json:"reason,omitempty"`
 	LastID    int64      `json:"last_id"`
@@ -192,7 +226,7 @@ func ParseChannels(raw string) []Channel {
 	}
 	var out []Channel
 	seen := map[string]bool{}
-	add := func(name, label string, enabled bool) {
+	add := func(name, label string, enabled bool, group ...string) {
 		name = NormalizeChannel(name)
 		if name == "" || seen[name] {
 			return
@@ -201,7 +235,13 @@ func ParseChannels(raw string) []Channel {
 		if label == "" {
 			label = name
 		}
-		out = append(out, Channel{Name: name, Label: label, Enabled: enabled})
+		g := ""
+		if len(group) > 0 {
+			g = group[0]
+		}
+		ch := Channel{Name: name, Label: label, Enabled: enabled, Group: g}
+		ch.Group = ChannelGroup(ch)
+		out = append(out, ch)
 	}
 	if strings.HasPrefix(raw, "[") {
 		var items []json.RawMessage
@@ -216,6 +256,7 @@ func ParseChannels(raw string) []Channel {
 					Name    string          `json:"name"`
 					Channel string          `json:"channel"`
 					Label   string          `json:"label"`
+					Group   string          `json:"group"`
 					Enabled json.RawMessage `json:"enabled"`
 				}
 				if json.Unmarshal(item, &obj) == nil {
@@ -237,7 +278,7 @@ func ParseChannels(raw string) []Channel {
 							enabled = str != "0" && !strings.EqualFold(str, "false")
 						}
 					}
-					add(n, obj.Label, enabled)
+					add(n, obj.Label, enabled, obj.Group)
 				}
 			}
 			return out // "[]" deliberately yields no channels
@@ -272,18 +313,31 @@ func (s *Service) saveChannels(ctx context.Context, channels []Channel) error {
 // the channel shows 未扫描 until the next scan proves whether it
 // has a public preview.
 func (s *Service) AddChannel(ctx context.Context, name, label string) error {
-	// Strict: strip only the known dressings (@, t.me URL), then
-	// the whole remainder must be a channel name — NormalizeChannel
-	// truncating at the first space would silently accept garbage.
+	return s.AddChannelGroup(ctx, name, label, "")
+}
+
+// strictChannelName strips only the known dressings (@, t.me URL),
+// then the whole remainder must be a channel name —
+// NormalizeChannel truncating at the first space would silently
+// accept garbage.
+func strictChannelName(name string) (string, error) {
 	raw := strings.TrimSpace(name)
 	for _, p := range []string{"https://t.me/s/", "http://t.me/s/",
 		"https://t.me/", "http://t.me/", "t.me/s/", "t.me/", "@"} {
 		raw = strings.TrimPrefix(raw, p)
 	}
 	if !ValidChannel(raw) {
-		return fmt.Errorf("频道名不合法：%q（字母/数字/下划线，3-64 位）", name)
+		return "", fmt.Errorf("频道名不合法：%q（字母/数字/下划线，3-64 位）", name)
 	}
-	name = raw
+	return raw, nil
+}
+
+// AddChannelGroup is AddChannel with a Sy-style bucket.
+func (s *Service) AddChannelGroup(ctx context.Context, name, label, group string) error {
+	name, err := strictChannelName(name)
+	if err != nil {
+		return err
+	}
 	channels := s.Channels(ctx)
 	for _, c := range channels {
 		if c.Name == name {
@@ -293,8 +347,9 @@ func (s *Service) AddChannel(ctx context.Context, name, label string) error {
 	if label == "" {
 		label = name
 	}
-	return s.saveChannels(ctx, append(channels,
-		Channel{Name: name, Label: label, Enabled: true}))
+	ch := Channel{Name: name, Label: label, Enabled: true, Group: group}
+	ch.Group = ChannelGroup(ch)
+	return s.saveChannels(ctx, append(channels, ch))
 }
 
 // RemoveChannel drops a channel from the config (its state row is
@@ -308,6 +363,131 @@ func (s *Service) RemoveChannel(ctx context.Context, name string) error {
 		}
 	}
 	return s.saveChannels(ctx, kept)
+}
+
+// ChannelImportResult reports one import round.
+type ChannelImportResult struct {
+	Added   int              `json:"added"`
+	Updated int              `json:"updated"`
+	Skipped []map[string]any `json:"skipped"`
+	Mode    string           `json:"mode"`
+}
+
+// parseChannelImport decodes an import body: a bare JSON array or
+// {"channels":[...], "mode":"merge"|"replace"}. Items are bare
+// names or {name|channel,label,group,enabled} (enabled defaults
+// true; bool/number/string spellings as in ParseChannels).
+// Invalid items are collected as skipped, not fatal.
+func parseChannelImport(raw []byte) (items []Channel, mode string, skipped []map[string]any, err error) {
+	mode = "merge"
+	raw = []byte(strings.TrimSpace(string(raw)))
+	var list []json.RawMessage
+	if len(raw) > 0 && raw[0] == '{' {
+		var obj struct {
+			Channels []json.RawMessage `json:"channels"`
+			Mode     string            `json:"mode"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, mode, nil, fmt.Errorf("请求无效：需要频道数组或 {channels:[...]}")
+		}
+		list = obj.Channels
+		if obj.Mode != "" {
+			mode = strings.ToLower(strings.TrimSpace(obj.Mode))
+		}
+	} else if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, mode, nil, fmt.Errorf("请求无效：需要频道数组或 {channels:[...]}")
+	}
+	if mode != "merge" && mode != "replace" {
+		return nil, mode, nil, fmt.Errorf("mode 必须是 merge 或 replace")
+	}
+	if len(list) > 500 {
+		return nil, mode, nil, fmt.Errorf("一次最多导入 500 个频道")
+	}
+	seen := map[string]bool{}
+	for _, item := range list {
+		var name, label, group string
+		enabled := true
+		var bare string
+		if json.Unmarshal(item, &bare) == nil {
+			name = bare
+		} else {
+			var obj struct {
+				Name    string          `json:"name"`
+				Channel string          `json:"channel"`
+				Label   string          `json:"label"`
+				Group   string          `json:"group"`
+				Enabled json.RawMessage `json:"enabled"`
+			}
+			if json.Unmarshal(item, &obj) != nil {
+				skipped = append(skipped, map[string]any{
+					"name": string(item), "error": "频道条目无效"})
+				continue
+			}
+			name, label, group = obj.Name, obj.Label, obj.Group
+			if name == "" {
+				name = obj.Channel
+			}
+			if len(obj.Enabled) > 0 {
+				var b bool
+				var n float64
+				var str string
+				switch {
+				case json.Unmarshal(obj.Enabled, &b) == nil:
+					enabled = b
+				case json.Unmarshal(obj.Enabled, &n) == nil:
+					enabled = n != 0
+				case json.Unmarshal(obj.Enabled, &str) == nil:
+					enabled = str != "0" && !strings.EqualFold(str, "false")
+				}
+			}
+		}
+		clean, cerr := strictChannelName(name)
+		if cerr != nil {
+			skipped = append(skipped, map[string]any{
+				"name": name, "error": cerr.Error()})
+			continue
+		}
+		if seen[clean] {
+			skipped = append(skipped, map[string]any{
+				"name": clean, "error": "重复频道"})
+			continue
+		}
+		seen[clean] = true
+		if label == "" {
+			label = clean
+		}
+		ch := Channel{Name: clean, Label: label, Enabled: enabled, Group: group}
+		ch.Group = ChannelGroup(ch)
+		items = append(items, ch)
+	}
+	return items, mode, skipped, nil
+}
+
+// ImportChannels merges (default: add new, refresh label/group/
+// enabled of existing) or replaces the channel config. It does
+// not fetch; new channels show 未扫描 until the next scan.
+func (s *Service) ImportChannels(ctx context.Context, items []Channel, mode string) (ChannelImportResult, error) {
+	res := ChannelImportResult{Mode: mode, Skipped: []map[string]any{}}
+	if mode == "replace" {
+		res.Added = len(items)
+		return res, s.saveChannels(ctx, items)
+	}
+	channels := s.Channels(ctx)
+	byName := map[string]int{}
+	for i, c := range channels {
+		byName[c.Name] = i
+	}
+	for _, ch := range items {
+		if i, ok := byName[ch.Name]; ok {
+			channels[i] = ch
+			res.Updated++
+		} else {
+			byName[ch.Name] = len(channels)
+			channels = append(channels, ch)
+			res.Added++
+		}
+	}
+	return res, s.saveChannels(ctx, channels)
 }
 
 // CleanupLegacyKeys unifies the legacy Tesee radar keys into the
@@ -408,6 +588,53 @@ func (s *Service) loadState(ctx context.Context) map[string]channelState {
 	return out
 }
 
+func (s *Service) loadPendingNotify(ctx context.Context) []string {
+	if s.settings == nil {
+		return nil
+	}
+	raw, _ := s.settings.Get(ctx, KeyPendingNotify, "")
+	var out []string
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+func (s *Service) savePendingNotify(ctx context.Context, pending []string) {
+	if s.settings == nil {
+		return
+	}
+	if len(pending) > 20 {
+		pending = pending[len(pending)-20:]
+	}
+	b, err := json.Marshal(pending)
+	if err != nil {
+		return
+	}
+	if err := s.settings.Set(ctx, KeyPendingNotify, string(b)); err != nil {
+		s.log.Warn("radar pending notify save failed", "err", err)
+	}
+}
+
+// flushPendingNotify retries queued notifications; returns the
+// still-undelivered remainder.
+func (s *Service) flushPendingNotify(ctx context.Context) []string {
+	pending := s.loadPendingNotify(ctx)
+	if len(pending) == 0 || s.notify == nil {
+		return pending
+	}
+	var remain []string
+	for i, text := range pending {
+		if err := s.notify(ctx, text); err != nil {
+			s.log.Warn("radar matched notify retry failed", "err", err)
+			remain = append(remain, pending[i:]...)
+			break
+		}
+	}
+	s.savePendingNotify(ctx, remain)
+	return remain
+}
+
 func (s *Service) saveState(ctx context.Context, state map[string]channelState) {
 	if s.settings == nil {
 		return
@@ -427,7 +654,7 @@ func (s *Service) Status(ctx context.Context) []ChannelStatus {
 	out := []ChannelStatus{}
 	for _, c := range s.Channels(ctx) {
 		st, ok := state[c.Name]
-		cs := ChannelStatus{Name: c.Name, Label: c.Label, Enabled: c.Enabled,
+		cs := ChannelStatus{Name: c.Name, Label: c.Label, Enabled: c.Enabled, Group: ChannelGroup(c),
 			Status: StatusNever}
 		if ok && st.Status != "" {
 			cs.Status = st.Status
@@ -473,6 +700,8 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 	defer s.runMu.Unlock()
 
 	var sum Summary
+	// Retry last round's failed notifications first.
+	pendingNotify := s.flushPendingNotify(ctx)
 	var enabled []Channel
 	for _, c := range s.Channels(ctx) {
 		if c.Enabled {
@@ -507,7 +736,7 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 			continue
 		}
 		sum.Channels++
-		posts, maxID, err := s.client.FetchNew(ctx, ch.Name, st.LastID)
+		posts, maxID, connected, err := s.client.FetchNew(ctx, ch.Name, st.LastID)
 		now := s.now()
 		st.CheckedAt = &now
 		if err != nil {
@@ -528,18 +757,32 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 		res.Status = StatusOK
 		res.Posts = len(posts)
 		sum.Posts += len(posts)
-		batchOK := true
+		// Per-post progress (P2-4): successes are recorded in
+		// DoneIDs as they land, so one failed post no longer
+		// makes the whole batch re-process and re-notify on
+		// the next poll; only the failed post is retried.
+		done := map[int64]bool{}
+		for _, id := range st.DoneIDs {
+			if id > st.LastID {
+				done[id] = true
+			}
+		}
+		failed := false
 		for _, post := range posts {
+			if done[post.PostID] {
+				continue // processed in an earlier poll
+			}
 			matchedTitles, cands, err := s.processPost(ctx, post, following)
 			matched := len(matchedTitles)
 			if err != nil {
-				batchOK = false
+				failed = true
 				sum.Errors = append(sum.Errors,
 					fmt.Sprintf("%s/%d: %v", ch.Name, post.PostID, err))
 				s.log.Warn("radar post processing failed",
 					"channel", ch.Name, "post", post.PostID, "err", err)
 				continue
 			}
+			done[post.PostID] = true
 			if len(post.Links) == 0 {
 				continue
 			}
@@ -557,17 +800,51 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 		st.Status = StatusOK
 		st.Reason = ""
 		st.LastPosts = len(posts)
-		if batchOK && maxID > st.LastID {
-			st.LastID = maxID
+		if connected {
+			// Advance only through the contiguous successful
+			// prefix; a failed post blocks the watermark at
+			// its predecessor (later successes stay in
+			// DoneIDs). No failure: advance to maxID.
+			for _, post := range posts {
+				if !done[post.PostID] {
+					break
+				}
+				if post.PostID > st.LastID {
+					st.LastID = post.PostID
+				}
+			}
+			if !failed && maxID > st.LastID {
+				st.LastID = maxID
+			}
+		} else {
+			// Unseen stretch between LastID and the oldest
+			// fetched post: do not advance (P2-4), keep
+			// DoneIDs so processed posts are not repeated,
+			// and surface the gap instead of hiding it.
+			oldest := int64(0)
+			if len(posts) > 0 {
+				oldest = posts[0].PostID
+			}
+			st.Reason = fmt.Sprintf(
+				"新帖过多，翻页未接上水位（last_id=%d，最旧抓到 %d），已处理帖不重复通知，水位不推进待下轮继续",
+				st.LastID, oldest)
+			res.Reason = st.Reason
+			s.log.Warn("radar fetch gap: watermark not advanced",
+				"channel", ch.Name, "last_id", st.LastID,
+				"oldest_fetched", oldest, "max_id", maxID)
 		}
+		st.DoneIDs = pruneDoneIDs(done, st.LastID)
 		state[ch.Name] = st
 		s.saveState(ctx, state)
 		sum.Results = append(sum.Results, res)
 	}
 
 	if len(matchedPosts) > 0 && s.notify != nil {
-		if err := s.notify(ctx, matchedText(matchedPosts)); err != nil {
-			s.log.Warn("radar matched notify failed", "err", err)
+		text := matchedText(matchedPosts)
+		if err := s.notify(ctx, text); err != nil {
+			s.log.Warn("radar matched notify failed, queued for retry", "err", err)
+			s.savePendingNotify(ctx, append(pendingNotify, text))
+			sum.Errors = append(sum.Errors, "雷达通知发送失败，已排队下轮重试")
 		}
 	}
 	if sum.Channels > 0 {
@@ -584,6 +861,23 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 		}
 	}
 	return sum, nil
+}
+
+// pruneDoneIDs flattens the done set above lastID, capped to
+// the newest 2000 ids (a longer unconnected gap would already
+// be operator-visible via the channel Reason).
+func pruneDoneIDs(done map[int64]bool, lastID int64) []int64 {
+	var out []int64
+	for id := range done {
+		if id > lastID {
+			out = append(out, id)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) > 2000 {
+		out = out[len(out)-2000:]
+	}
+	return out
 }
 
 type matchedPost struct {
@@ -647,7 +941,7 @@ func TitlesMatch(subTitle string, post Post) bool {
 
 // candidateDetail mirrors subs' persisted detail shape so the
 // gated hand-off can reconstruct the link (pan_type carries the
-// tgbot link kind: 115/guangya/123 share, or hdhaven/re0/jying
+// tgbot link kind: 115/guangya share, or hdhaven/jying
 // resource page).
 type candidateDetail struct {
 	Slug         string `json:"slug,omitempty"`
@@ -796,6 +1090,52 @@ func matchedText(posts []matchedPost) string {
 
 // --- admin API ------------------------------------------------------------------
 
+// SearchHit is one aggregate-search result from a channel's
+// newest preview page （影视聚合搜索）.
+type SearchHit struct {
+	Channel string `json:"channel"`
+	Label   string `json:"label"`
+	Group   string `json:"group"`
+	PostID  int64  `json:"post_id"`
+	Title   string `json:"title"`
+	Date    string `json:"date,omitempty"`
+	Links   int    `json:"links"`
+	URL     string `json:"url"`
+}
+
+// SearchPosts fetches each enabled channel's newest page and
+// keeps posts whose title/text contains q (empty q = all).
+// Read-only: no watermark, candidate or notify side effects.
+func (s *Service) SearchPosts(ctx context.Context, q, only string) ([]SearchHit, []string) {
+	q = strings.ToLower(strings.TrimSpace(q))
+	hits := []SearchHit{}
+	var errs []string
+	for _, c := range s.Channels(ctx) {
+		if !c.Enabled || (only != "" && c.Name != only) {
+			continue
+		}
+		posts, err := s.client.FetchPage(ctx, c.Name, 0)
+		if err != nil {
+			errs = append(errs, "@"+c.Name+"："+err.Error())
+			continue
+		}
+		for i := len(posts) - 1; i >= 0; i-- {
+			post := posts[i]
+			if q != "" && !strings.Contains(strings.ToLower(post.TitleCandidate+" "+post.Text), q) {
+				continue
+			}
+			title := post.TitleCandidate
+			if title == "" {
+				title = strings.TrimSpace(strings.SplitN(post.Text, "\n", 2)[0])
+			}
+			hits = append(hits, SearchHit{Channel: c.Name, Label: c.Label,
+				Group: ChannelGroup(c), PostID: post.PostID, Title: title,
+				Date: post.Date, Links: len(post.Links), URL: post.URL()})
+		}
+	}
+	return hits, errs
+}
+
 // RegisterAdmin mounts the radar admin API behind requireAdmin.
 func (s *Service) RegisterAdmin(mux *http.ServeMux,
 	requireAdmin func(http.Handler) http.Handler) {
@@ -811,6 +1151,10 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux,
 	// today. The summary reports per-channel status/reason as-is;
 	// an unavailable channel is a 200 with status=unavailable,
 	// never a fake success.
+	reg("GET /api/radar/search", func(w http.ResponseWriter, r *http.Request) {
+		hits, errs := s.SearchPosts(r.Context(), r.URL.Query().Get("q"), r.URL.Query().Get("channel"))
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"hits": hits, "errors": errs})
+	})
 	reg("POST /api/radar/run", func(w http.ResponseWriter, r *http.Request) {
 		sum, err := s.RunOnce(r.Context(), true)
 		if errors.Is(err, ErrAllFailed) {
@@ -833,16 +1177,54 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux,
 		var body struct {
 			Name  string `json:"name"`
 			Label string `json:"label"`
+			Group string `json:"group"`
 		}
 		if !httpx.DecodeJSON(w, r, &body) {
 			return
 		}
-		if err := s.AddChannel(r.Context(), body.Name, body.Label); err != nil {
+		if err := s.AddChannelGroup(r.Context(), body.Name, body.Label, body.Group); err != nil {
 			httpx.WriteJSON(w, http.StatusBadRequest,
 				map[string]string{"error": err.Error()})
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"channels": s.Status(r.Context()),
+		})
+	})
+	// Bulk import: JSON array or {"channels":[...],"mode":
+	// "merge"|"replace"} (default merge). Invalid items are
+	// reported in skipped; valid ones still import.
+	reg("POST /api/radar/channels/import", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest,
+				map[string]string{"error": "请求无效"})
+			return
+		}
+		items, mode, skipped, err := parseChannelImport(raw)
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest,
+				map[string]string{"error": err.Error()})
+			return
+		}
+		if len(items) == 0 {
+			httpx.WriteJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "没有可导入的频道", "skipped": skipped})
+			return
+		}
+		res, err := s.ImportChannels(r.Context(), items, mode)
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": err.Error()})
+			return
+		}
+		res.Skipped = skipped
+		if res.Skipped == nil {
+			res.Skipped = []map[string]any{}
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"added": res.Added, "updated": res.Updated,
+			"skipped": res.Skipped, "mode": res.Mode,
 			"channels": s.Status(r.Context()),
 		})
 	})

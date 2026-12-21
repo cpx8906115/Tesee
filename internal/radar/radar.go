@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
 
@@ -85,7 +86,7 @@ func (c *Client) httpClient() *http.Client {
 	if c != nil && c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: 15 * time.Second}
+	return httpx.NewClient(15 * time.Second)
 }
 
 // NormalizeChannel strips @, whitespace and any t.me URL dressing
@@ -150,15 +151,27 @@ func (c *Client) FetchPage(ctx context.Context, channel string, before int64) ([
 	return posts, nil
 }
 
-// FetchNew returns posts with id > lastID (ascending) and the max
-// id seen. First run (lastID == 0) takes only the newest page —
-// no history backfill. If the whole first page is new it pages
-// older with ?before=, at most 5 pages total (Tesee parity). On
-// error nothing is returned and the caller must not advance state.
-func (c *Client) FetchNew(ctx context.Context, channel string, lastID int64) ([]Post, int64, error) {
+// fetchNewMaxPages bounds paging back towards lastID. 20 pages
+// (~400 posts) covers a busy channel between polls; beyond
+// that FetchNew reports connected=false instead of silently
+// skipping the unseen stretch (2026-12-18 audit P2-4: the old
+// 5-page cap still advanced the watermark to maxID, losing
+// every post between lastID and the oldest fetched page).
+const fetchNewMaxPages = 20
+
+// FetchNew returns posts with id > lastID (ascending), the max
+// id seen, and whether the fetched range connects back to
+// lastID (a page reached id <= lastID, or the channel start).
+// First run (lastID == 0) takes only the newest page — no
+// history backfill — and is trivially connected. When
+// connected is false the caller must NOT advance its watermark
+// to maxID: posts between lastID and the oldest fetched post
+// are still unseen. On error nothing is returned and the
+// caller must not advance state.
+func (c *Client) FetchNew(ctx context.Context, channel string, lastID int64) ([]Post, int64, bool, error) {
 	page, err := c.FetchPage(ctx, channel, 0)
 	if err != nil {
-		return nil, lastID, err
+		return nil, lastID, false, err
 	}
 	maxID := lastID
 	collected := map[int64]Post{}
@@ -173,12 +186,18 @@ func (c *Client) FetchNew(ctx context.Context, channel string, lastID int64) ([]
 		}
 	}
 	if lastID == 0 {
-		return sortedPosts(collected, 0), maxID, nil
+		return sortedPosts(collected, 0), maxID, true, nil
 	}
-	for pages := 1; minID > lastID && pages < 5; pages++ {
+	for pages := 1; minID > lastID && pages < fetchNewMaxPages; pages++ {
 		older, err := c.FetchPage(ctx, channel, minID)
 		if err != nil {
-			return nil, lastID, err
+			if errors.Is(err, ErrNoPreview) {
+				// First page worked but paging older hit
+				// an empty preview: channel start reached,
+				// the gap is deleted posts, not unseen ones.
+				return sortedPosts(collected, lastID), maxID, true, nil
+			}
+			return nil, lastID, false, err
 		}
 		if len(older) == 0 {
 			break
@@ -197,7 +216,7 @@ func (c *Client) FetchNew(ctx context.Context, channel string, lastID int64) ([]
 		}
 		minID = newMin
 	}
-	return sortedPosts(collected, lastID), maxID, nil
+	return sortedPosts(collected, lastID), maxID, minID <= lastID, nil
 }
 
 func sortedPosts(m map[int64]Post, after int64) []Post {

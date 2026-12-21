@@ -303,14 +303,14 @@ def main():
         "link,score,status,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         [(1, "hdhaven", "slug-abc", "示例剧 S01E03", "[3]", 1, 0,
           "https://example.invalid/share", 91.5, "pending", TS, TS),
-         (1, "re0", "slug-def", "示例剧 S01E04", "[4]", 1, 5, "", 40.0, "vetoed", TS, TS)])
+         (1, "jying", "slug-def", "示例剧 S01E04", "[4]", 1, 5, "", 40.0, "vetoed", TS, TS)])
 
     c.executemany(
         "INSERT INTO tesee_unlock_log(ts,source,sub_id,title,slug,pan_type,points_before,"
         "points_after,link,status) VALUES(?,?,?,?,?,?,?,?,?,?)",
         [(TS, "hdhaven", 1, "示例剧", "slug-abc", "guangya", 100, 100,
           "https://example.invalid/share", "success"),
-         (TS, "re0", 1, "示例剧", "slug-def", "115", 100, 95, "", "failed: timeout")])
+         (TS, "jying", 1, "示例剧", "slug-def", "115", 100, 95, "", "failed: timeout")])
     c.execute("INSERT INTO tesee_transfers(ts,unlock_id,pan,share_url,target_dir,status)"
               " VALUES(?,1,'guangya','https://example.invalid/share','来自：分享','success')", (TS,))
     c.execute("INSERT INTO history(source_path,file_name,status,tmdb_id,title,target_path,"
@@ -327,8 +327,8 @@ def main():
     c.execute("INSERT INTO pt_checkins(site_id,date,status,bonus,message,checked_at)"
               " VALUES(1,'2026-12-01','success','+10','签到成功',?)", (TS,))
     c.executemany("INSERT INTO tesee_checkin_log(site,day,ts,ok,message) VALUES(?,?,?,?,?)",
-                  [("re0", "2026-12-01", TS, 0, "失败"),
-                   ("re0", "2026-12-01", TS, 1, "已签到")])
+                  [("jying", "2026-12-01", TS, 0, "失败"),
+                   ("jying", "2026-12-01", TS, 1, "已签到")])
 
     # Far future: the committed fixture must not become a time bomb
     # when test-pg runs without regenerating it first.
@@ -348,7 +348,7 @@ def main():
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [(1, "电影规则", 1, 1, "movie", "", "枪版", "", "", "", "", 0, 0,
           "guangya", 0, 1, 1, 0, "", 0, 0, "", "", 0),
-         (2, "剧集规则", 2, 1, "tv", "国语", "", "1080p", "hdhaven,re0",
+         (2, "剧集规则", 2, 1, "tv", "国语", "", "1080p", "hdhaven,jying",
           "500MB", "18.6G", 8, 1, "guangya,115", 3, 1, 0, 1, "1080p",
           1, 24, "720p", "chi", 2)])
     c.executemany(

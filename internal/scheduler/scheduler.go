@@ -53,6 +53,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/cpx8906115/Tesee/core/cronx"
 	"github.com/cpx8906115/Tesee/core/logx"
 )
 
@@ -71,6 +72,10 @@ const (
 	// the last successful run (daily and interval jobs alike;
 	// survives restarts, unlike the in-memory LastRun).
 	KeyLastSuccessPrefix = "sched_last_success_"
+	// KeyLastStatusPrefix + job name -> terminal status of the
+	// last run; survives restarts so the logs page does not show
+	// 未知状态 for jobs that simply have not run since boot.
+	KeyLastStatusPrefix = "sched_last_status_"
 )
 
 // Job run statuses recorded in job_runs.status.
@@ -90,12 +95,18 @@ var (
 	ErrTimeout        = errors.New("scheduler: job timed out")
 )
 
-// Job is one scheduled unit of work. Exactly one of Interval / DailyAt
-// must be set.
+// Job is one scheduled unit of work. Exactly one of Interval /
+// DailyAt / Cron must be set.
 type Job struct {
 	Name string
 	// Interval > 0 makes an interval job.
 	Interval time.Duration
+	// Cron is a 5-field cron expression (local time in
+	// Options.Location); CronFunc resolves it dynamically (e.g.
+	// from settings) like DailyAtFunc. Cron jobs re-arm to the
+	// next cron fire after every run, success or failure.
+	Cron     string
+	CronFunc func(ctx context.Context) string
 	// DailyAt "HH:MM" (local time in Options.Location) makes a daily job.
 	DailyAt string
 	// DailyAtFunc, when set, resolves the daily "HH:MM" dynamically
@@ -166,6 +177,11 @@ type jobState struct {
 	// DailyAtFunc resolution cache (settings-backed times).
 	dailyAtCache   string
 	dailyAtCacheAt time.Time
+	// Cron resolution cache + the expression st.next was armed
+	// from (a settings change re-arms from now).
+	cronCache   string
+	cronCacheAt time.Time
+	cronArmed   string
 	// disabledLogged dedupes the "disabled by gate" info line: a
 	// fast interval job behind a closed gate would otherwise log
 	// every interval (qB monitor at 60s) for the whole gated period.
@@ -179,6 +195,7 @@ type jobState struct {
 	// once (lastSuccessLoaded) then maintained by execute.
 	lastSuccess       time.Time
 	lastSuccessLoaded bool
+	lastStatusLoaded  bool
 }
 
 // Scheduler owns a set of jobs and the loop that fires them.
@@ -253,8 +270,20 @@ func (s *Scheduler) Add(job Job) error {
 		return fmt.Errorf("scheduler: job %q has no Run func", job.Name)
 	}
 	daily := job.DailyAt != "" || job.DailyAtFunc != nil
-	if (job.Interval > 0) == daily {
-		return fmt.Errorf("scheduler: job %q must set exactly one of Interval/DailyAt", job.Name)
+	cron := job.Cron != "" || job.CronFunc != nil
+	kinds := 0
+	for _, on := range []bool{job.Interval > 0, daily, cron} {
+		if on {
+			kinds++
+		}
+	}
+	if kinds != 1 {
+		return fmt.Errorf("scheduler: job %q must set exactly one of Interval/DailyAt/Cron", job.Name)
+	}
+	if job.Cron != "" {
+		if _, err := cronx.Parse(job.Cron); err != nil {
+			return fmt.Errorf("scheduler: job %q: %w", job.Name, err)
+		}
 	}
 	if job.Timeout < 0 {
 		return fmt.Errorf("scheduler: job %q timeout is negative", job.Name)
@@ -453,6 +482,80 @@ func (s *Scheduler) dailyHM(ctx context.Context, st *jobState) (int, int) {
 	return st.hour, st.minute
 }
 
+func isCronJob(st *jobState) bool {
+	return st.job.Cron != "" || st.job.CronFunc != nil
+}
+
+// cronExpr resolves the job's cron expression (CronFunc wins,
+// cached briefly like DailyAtFunc; invalid results fall back to
+// the static Cron, then to a daily 02:30 default).
+func (s *Scheduler) cronExpr(ctx context.Context, st *jobState) *cronx.Expr {
+	raw := st.job.Cron
+	if st.job.CronFunc != nil {
+		s.mu.Lock()
+		if st.cronCache != "" && time.Since(st.cronCacheAt) < dailyAtCacheTTL {
+			raw = st.cronCache
+			s.mu.Unlock()
+		} else {
+			s.mu.Unlock()
+			if v := strings.TrimSpace(st.job.CronFunc(ctx)); v != "" {
+				raw = v
+				s.mu.Lock()
+				st.cronCache, st.cronCacheAt = v, time.Now()
+				s.mu.Unlock()
+			}
+		}
+	}
+	if e, err := cronx.Parse(raw); err == nil {
+		return e
+	}
+	if e, err := cronx.Parse(st.job.Cron); err == nil {
+		return e
+	}
+	e, _ := cronx.Parse("30 2 * * *")
+	return e
+}
+
+// armCron (re)computes st.next from the current expression and
+// persists it. Called on init, after every run, and when the
+// expression changed since the last arm.
+func (s *Scheduler) armCron(ctx context.Context, st *jobState, from time.Time) time.Time {
+	e := s.cronExpr(ctx, st)
+	next := e.Next(from.In(s.loc))
+	if next.IsZero() {
+		next = from.Add(24 * time.Hour)
+	}
+	s.mu.Lock()
+	st.next, st.cronArmed, st.initDone = next, e.String(), true
+	s.mu.Unlock()
+	s.persistNext(ctx, st, next)
+	return next
+}
+
+// ensureCronInit loads the persisted next once per process; a
+// changed expression re-arms from now instead of honoring the
+// stale persisted time.
+func (s *Scheduler) ensureCronInit(ctx context.Context, st *jobState, now time.Time) {
+	e := s.cronExpr(ctx, st)
+	s.mu.Lock()
+	init, armed := st.initDone, st.cronArmed
+	s.mu.Unlock()
+	if init && armed == e.String() {
+		return
+	}
+	if !init {
+		if raw, err := s.settings.Get(ctx, KeyNextPrefix+st.job.Name, ""); err == nil && raw != "" {
+			if parsed, perr := time.Parse(time.RFC3339, raw); perr == nil {
+				s.mu.Lock()
+				st.next, st.cronArmed, st.initDone = parsed, e.String(), true
+				s.mu.Unlock()
+				return
+			}
+		}
+	}
+	s.armCron(ctx, st, now)
+}
+
 // lastMarker reads sched_last_{job} through the in-memory cache.
 func (s *Scheduler) lastMarker(ctx context.Context, st *jobState) (string, error) {
 	s.mu.Lock()
@@ -489,6 +592,13 @@ func (s *Scheduler) isDue(ctx context.Context, st *jobState, now time.Time) bool
 		next := st.next
 		s.mu.Unlock()
 		return !now.Before(next)
+	}
+	if isCronJob(st) {
+		s.ensureCronInit(ctx, st, now)
+		s.mu.Lock()
+		next := st.next
+		s.mu.Unlock()
+		return !next.IsZero() && !now.Before(next)
 	}
 	// Daily: due once today's local time has passed and today has not
 	// already succeeded (settings is the restart-proof record).
@@ -588,7 +698,9 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 	if st.job.Enabled != nil && !st.job.Enabled(ctx) {
 		release()
 		now := s.now()
-		if st.job.Interval > 0 && !manual {
+		if isCronJob(st) && !manual {
+			s.armCron(ctx, st, now)
+		} else if st.job.Interval > 0 && !manual {
 			s.ensureInit(ctx, st, now)
 			next := now.Add(st.job.Interval)
 			s.mu.Lock()
@@ -616,6 +728,9 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 	if st.job.Interval > 0 {
 		s.ensureInit(ctx, st, s.now())
 	}
+	if isCronJob(st) {
+		s.ensureCronInit(ctx, st, s.now())
+	}
 
 	started := s.now()
 	quiet := st.job.QuietSuccess && !manual
@@ -631,11 +746,108 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 		defer cancel()
 	}
 	errCh := make(chan error, 1)
+	// Late-result handshake (2026-12-18 audit P2-5): when the
+	// timeout grace expires with the job still running, the
+	// goroutine claims the late result and applies its
+	// bookkeeping itself before releasing the per-job mutex —
+	// a daily job that eventually succeeds must mark its day
+	// done, not re-run on the retry tick. bookMu serializes
+	// that against execute's own timeout bookkeeping so
+	// neither overwrites the other; lateApplied tells execute
+	// the late success already landed.
+	var bookMu sync.Mutex
+	lateClaimed, resultClaimed, lateApplied := false, false, false
+	applyLate := func(runErr error) {
+		finished := s.now()
+		bookMu.Lock()
+		defer bookMu.Unlock()
+		if runErr == nil {
+			lateApplied = true
+			s.mu.Lock()
+			st.lastRun, st.lastStat, st.lastErr = started, StatusSuccess, ""
+			st.lastSuccess, st.lastSuccessLoaded = finished, true
+			st.retryAt = time.Time{}
+			s.mu.Unlock()
+			bg, bgCancel := bookkeepingCtx(ctx)
+			if err := s.settings.Set(bg, KeyLastSuccessPrefix+st.job.Name,
+				finished.Format(time.RFC3339)); err != nil {
+				s.log.Warn("scheduler: persist last-success failed",
+					"job", st.job.Name, "err", err)
+			}
+			bgCancel()
+			s.persistLastStatus(ctx, st.job.Name, StatusSuccess)
+			if isCronJob(st) {
+				s.armCron(ctx, st, finished)
+			} else if st.job.Interval > 0 {
+				next := finished.Add(st.job.Interval)
+				s.mu.Lock()
+				st.next = next
+				s.mu.Unlock()
+				s.persistNext(ctx, st, next)
+			} else {
+				day := started.In(s.loc).Format("2006-01-02")
+				bg, bgCancel := bookkeepingCtx(ctx)
+				if err := s.settings.Set(bg, KeyLastPrefix+st.job.Name, day); err != nil {
+					s.log.Warn("scheduler: persist last-run marker failed",
+						"job", st.job.Name, "err", err)
+				}
+				bgCancel()
+				s.mu.Lock()
+				st.lastMarker, st.lastMarkerAt = day, time.Now()
+				s.mu.Unlock()
+			}
+			if runID > 0 {
+				s.recordRun(ctx, runID, st.job.Name, StatusSuccess,
+					started, finished, "timeout 后迟到成功")
+			}
+			s.log.Warn("scheduler: job succeeded after timeout; day marked done",
+				"job", st.job.Name, "duration", finished.Sub(started).String())
+			return
+		}
+		// Late failure: push the retry/re-arm out to the actual
+		// finish so a long straggler does not make the next
+		// run fire immediately on release.
+		if isCronJob(st) {
+			s.armCron(ctx, st, finished)
+		} else if st.job.Interval > 0 {
+			interval := st.job.Interval
+			if st.job.FailureInterval > interval {
+				interval = st.job.FailureInterval
+			}
+			next := finished.Add(interval)
+			s.mu.Lock()
+			if next.After(st.next) {
+				st.next = next
+			} else {
+				next = st.next
+			}
+			s.mu.Unlock()
+			s.persistNext(ctx, st, next)
+		} else if !manual {
+			s.mu.Lock()
+			if retry := finished.Add(s.dailyRetry); retry.After(st.retryAt) {
+				st.retryAt = retry
+			}
+			s.mu.Unlock()
+		}
+		s.log.Warn("scheduler: job failed after timeout",
+			"job", st.job.Name, "err", truncate(logx.Redact(runErr.Error()), 1000))
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer release()
-		errCh <- runSafely(jobCtx, st.job.Run)
+		err := runSafely(jobCtx, st.job.Run)
+		bookMu.Lock()
+		late := lateClaimed
+		if !late {
+			resultClaimed = true
+		}
+		bookMu.Unlock()
+		if late {
+			applyLate(err)
+		}
+		errCh <- err
 	}()
 
 	var runErr error
@@ -657,8 +869,8 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 	case <-jobCtx.Done():
 		// Timeout or caller cancellation. Give a cooperative job a
 		// short grace to return its own error; after that report
-		// without it — the goroutine keeps the mutex until it exits
-		// and its eventual result is discarded.
+		// without it — the goroutine keeps the mutex until it
+		// exits and applies its late result itself (applyLate).
 		gotResult := false
 		grace := time.NewTimer(250 * time.Millisecond)
 		select {
@@ -666,9 +878,23 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 			gotResult = true
 			release()
 		case <-grace.C:
+			bookMu.Lock()
+			if resultClaimed {
+				// Finished as the grace expired: take the
+				// real result instead of discarding it.
+				bookMu.Unlock()
+				runErr = <-errCh
+				gotResult = true
+				release()
+			} else {
+				lateClaimed = true
+				bookMu.Unlock()
+			}
 		}
 		grace.Stop()
 		switch {
+		case gotResult && runErr == nil:
+			status = StatusSuccess // finished despite timeout/cancel
 		case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
 			status = StatusTimeout
 			if runErr != nil {
@@ -692,6 +918,14 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 	if runErr != nil {
 		errText = truncate(logx.Redact(runErr.Error()), 1000)
 	}
+	// Serialized against applyLate: if the late success
+	// already landed, its bookkeeping wins and the timeout
+	// verdict below must not overwrite marker/next/status.
+	bookMu.Lock()
+	defer bookMu.Unlock()
+	if lateApplied {
+		return runErr
+	}
 	if !(quiet && status == StatusSuccess &&
 		finished.Sub(started) < slowRunThreshold) {
 		s.recordRun(ctx, runID, st.job.Name, status, started, finished, errText)
@@ -699,10 +933,12 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 
 	s.mu.Lock()
 	st.lastRun, st.lastStat, st.lastErr = started, status, errText
+	st.lastStatusLoaded = true
 	if status == StatusSuccess {
 		st.lastSuccess, st.lastSuccessLoaded = finished, true
 	}
 	s.mu.Unlock()
+	s.persistLastStatus(ctx, st.job.Name, status)
 	if status == StatusSuccess {
 		bg, bgCancel := bookkeepingCtx(ctx)
 		if err := s.settings.Set(bg, KeyLastSuccessPrefix+st.job.Name,
@@ -715,6 +951,11 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 
 	// Schedule bookkeeping.
 	switch {
+	case isCronJob(st):
+		s.mu.Lock()
+		st.retryAt = time.Time{}
+		s.mu.Unlock()
+		s.armCron(ctx, st, finished)
 	case st.job.Interval > 0:
 		interval := st.job.Interval
 		if (status == StatusFailed || status == StatusTimeout) &&
@@ -776,6 +1017,14 @@ func bookkeepingCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
+func (s *Scheduler) persistLastStatus(ctx context.Context, job, status string) {
+	bg, cancel := bookkeepingCtx(ctx)
+	defer cancel()
+	if err := s.settings.Set(bg, KeyLastStatusPrefix+job, status); err != nil {
+		s.log.Warn("scheduler: persist last-status failed", "job", job, "err", err)
+	}
+}
+
 // recordRun inserts a job_runs row (runID==0) or finalizes an existing
 // one (runID>0), returning the row id. Recording failures are logged
 // and never block the job itself: if the initial "running" insert
@@ -818,6 +1067,7 @@ type JobStatus struct {
 	Running     bool
 	Interval    time.Duration
 	DailyAt     string
+	Cron        string
 	LastRun     time.Time
 	LastStatus  string
 	LastError   string
@@ -831,7 +1081,7 @@ func (s *Scheduler) Status() []JobStatus {
 	out := make([]JobStatus, 0)
 	for _, st := range s.snapshot() {
 		s.mu.Lock()
-		needLoad := !st.lastSuccessLoaded
+		needLoad := !st.lastSuccessLoaded || !st.lastStatusLoaded
 		s.mu.Unlock()
 		if needLoad {
 			// Restart recovery: last success lives in settings.
@@ -840,9 +1090,22 @@ func (s *Scheduler) Status() []JobStatus {
 				KeyLastSuccessPrefix+st.job.Name, ""); err == nil && raw != "" {
 				loaded, _ = time.Parse(time.RFC3339, raw)
 			}
+			loadedStatus, _ := s.settings.Get(context.Background(),
+				KeyLastStatusPrefix+st.job.Name, "")
 			s.mu.Lock()
 			if !st.lastSuccessLoaded {
 				st.lastSuccess, st.lastSuccessLoaded = loaded, true
+			}
+			if !st.lastStatusLoaded {
+				// Only trust known terminal statuses; anything else
+				// (legacy/corrupt) stays empty -> UI shows 未运行.
+				switch loadedStatus {
+				case StatusSuccess, StatusFailed, StatusTimeout, StatusCancelled, StatusSkipped:
+					if st.lastStat == "" {
+						st.lastStat = loadedStatus
+					}
+				}
+				st.lastStatusLoaded = true
 			}
 			s.mu.Unlock()
 		}
@@ -866,6 +1129,13 @@ func (s *Scheduler) Status() []JobStatus {
 				js.DailyAt = st.job.DailyAtFunc(context.Background())
 			}
 			js.NextRun = s.nextDaily(st, now)
+		}
+		if isCronJob(st) {
+			js.Cron = s.cronExpr(context.Background(), st).String()
+			s.ensureCronInit(context.Background(), st, now)
+			s.mu.Lock()
+			js.NextRun = st.next
+			s.mu.Unlock()
 		}
 		out = append(out, js)
 	}

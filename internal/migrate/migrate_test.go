@@ -399,7 +399,7 @@ WHERE torrent_id='103' AND sub_id IS NULL AND site_id IS NULL
 	var attempts int
 	var success bool
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT attempts, success FROM checkin_records WHERE source='re0'").
+		"SELECT attempts, success FROM checkin_records WHERE source='jying'").
 		Scan(&attempts, &success); err != nil || attempts != 2 || !success {
 		t.Fatalf("checkin = attempts %d success %v err=%v", attempts, success, err)
 	}
