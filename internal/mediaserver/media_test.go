@@ -110,9 +110,10 @@ func newFixture(t *testing.T) *fixture {
 	_ = settings.SetSecret(ctx, "tmdb_api_key", "test-key")
 	_ = settings.Set(ctx, "tmdb_base_url", tmdbSrv.URL)
 	_ = settings.Set(ctx, "tmdb_rate_ms", "0")
-	// Back-to-back scans in TestMissingTwoRounds; interval guard
-	// has its own tests (missing_guard_test.go).
+	// Back-to-back scans in TestMissingTwoRounds; interval and
+	// settle guards have their own tests (missing_guard_test.go).
 	_ = settings.Set(ctx, "media_missing_min_interval_minutes", "0")
+	_ = settings.Set(ctx, "media_missing_settle_hours", "0")
 
 	// Media tree: one local movie, one STRM movie, one series.
 	root := filepath.Join(dir, "media")

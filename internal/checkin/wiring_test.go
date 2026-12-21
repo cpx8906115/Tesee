@@ -1,6 +1,6 @@
 package checkin_test
 
-// Batch-6 wiring tests: four default sources, cloud_write_enabled
+// Batch-6 wiring tests: default sources, cloud_write_enabled
 // gate default-off, 115 points-sign endpoint against a mock, and
 // skipped semantics for unconfigured sources.
 
@@ -23,11 +23,11 @@ func TestDefaultSourcesAndGateOff(t *testing.T) {
 	st, settings := openDB(t)
 	ctx := context.Background()
 
-	// No explicit sources: engine self-wires the four sites and
+	// No explicit sources: engine self-wires the sites and
 	// the cloud_write_enabled gate (default off).
 	e := checkin.New(checkin.Options{Pool: st.Pool(), Settings: settings, Logger: quietLogger()})
 	names := e.Sources()
-	want := []string{"jying", "hdhaven", "re0", "p115"}
+	want := []string{"jying", "hdhaven", "p115"}
 	if len(names) != len(want) {
 		t.Fatalf("sources=%v want %v", names, want)
 	}

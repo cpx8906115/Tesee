@@ -57,7 +57,7 @@ SELECT id, poster_path, backdrop_path FROM (
          id, tmdb_id, poster_path, backdrop_path, added_at
   FROM items
   WHERE library_id=$1 AND parent_id IS NULL AND missing_rounds=0
-    AND type IN ('movie','series','video','folder')
+    AND type IN ('movie','series','video','folder','album','audiobook','audio')
     AND (poster_path <> '' OR backdrop_path <> '')
   ORDER BY COALESCE(NULLIF(tmdb_id,0), -id), added_at DESC, id DESC
 ) d ORDER BY added_at DESC, id DESC LIMIT 48`, libID)

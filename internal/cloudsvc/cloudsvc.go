@@ -11,7 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
@@ -28,19 +28,76 @@ const (
 	KeyUnlockDailyMax   = "unlock_daily_max"
 	KeyUnlockMaxPerRun  = "unlock_max_per_run"
 	KeyHDHavenMaxPoints = "hdhaven_direct_max_points"
-	KeyRE0MaxPoints     = "re0_direct_max_points"
 	KeyQBArchiveEnabled = "qb_archive_enabled"
 )
 
 // SecretKeys are login-state settings, encrypted at rest, never listed.
+// Several services keep their login state under more than one key
+// (Guangya access/refresh pair vs legacy session JSON); presence is
+// reported per service by LoginStatePresent, never per raw key.
 var SecretKeys = []string{
-	"p115_cookie", "guangya_session", "p123_token",
-	"hdhaven_access_token", "re0_password", "jying_token", "qb_password",
+	"p115_cookie",
+	"guangya_session", "guangya_access_token", "guangya_refresh_token",
+	"hdhaven_access_token", "hdhaven_app_key",
+	"jying_token", "jying_api_key",
+	"qb_url", "qb_username", "qb_password",
+	"tg_bot_token", "tmdb_api_key", "opensubtitles_api_key",
+	"ai_api_key",
+}
+
+// LoginStatePresent reports, per service, whether a usable login
+// state is stored. Keys are the canonical service names the admin
+// UI renders (settings extension status, rapid account tab); a service counts
+// as present when any of its credential keys holds a value.
+// Presence only: no secret is decrypted or returned.
+func (s *Service) LoginStatePresent(ctx context.Context) map[string]bool {
+	raw, _ := s.settings.PresentMany(ctx, SecretKeys)
+	anyOf := func(keys ...string) bool {
+		for _, k := range keys {
+			if raw[k] {
+				return true
+			}
+		}
+		return false
+	}
+	return map[string]bool{
+		"p115_cookie": raw["p115_cookie"],
+		"guangya_session": anyOf("guangya_session",
+			"guangya_access_token", "guangya_refresh_token"),
+		"hdhaven":       raw["hdhaven_access_token"],
+		"jying":         anyOf("jying_token", "jying_api_key"),
+		"qb":            raw["qb_url"] && anyOf("qb_username", "qb_password"),
+		"tg":            raw["tg_bot_token"],
+		"tmdb":          raw["tmdb_api_key"],
+		"opensubtitles": raw["opensubtitles_api_key"],
+		"ai":            raw["ai_api_key"],
+	}
 }
 
 type Service struct {
 	st       *store.Store
 	settings *store.Settings
+
+	// 115 QR login sessions (p115_qr.go); qrBases overrides the
+	// 115 hosts in tests.
+	qrMu               sync.Mutex
+	qrSessions         map[string]*p115QRSession
+	guangyaQRSessions  map[string]*guangyaQRSession
+	guangyaSMSSessions map[string]*guangyaSMSSession
+	guangyaSMSLastSend time.Time
+	p115PhoneSessions  map[string]*p115PhoneSession
+	qrBases            map[string]string
+
+	// Drive login-health probe cache (health.go).
+	healthMu   sync.Mutex
+	probeCache map[string]probeCacheEntry
+	probeLocks map[string]*sync.Mutex
+	// Test seams: probeOverride replaces the upstream probe,
+	// fingerprintOverride the credential fingerprint,
+	// healthNow the cache clock.
+	probeOverride       func(ctx context.Context, drive string) drives.AccountStatus
+	fingerprintOverride func(drive string) string
+	healthNow           func() time.Time
 }
 
 func New(st *store.Store, settings *store.Settings) *Service {
@@ -62,7 +119,6 @@ type Gates struct {
 	DailyMax         int  `json:"unlock_daily_max"`
 	PerRunMax        int  `json:"unlock_max_per_run"`
 	HDHavenMaxPoints int  `json:"hdhaven_direct_max_points"`
-	RE0MaxPoints     int  `json:"re0_direct_max_points"`
 	Paused           bool `json:"unlock_paused"`
 }
 
@@ -71,7 +127,7 @@ func (s *Service) Gates(ctx context.Context) Gates {
 	// queries on every cache expiry).
 	vals, _ := s.settings.GetMany(ctx, []string{
 		KeyWriteEnabled, KeyAutoUnlock, KeyUnlockDailyMax,
-		KeyUnlockMaxPerRun, KeyHDHavenMaxPoints, KeyRE0MaxPoints,
+		KeyUnlockMaxPerRun, KeyHDHavenMaxPoints,
 	})
 	intOf := func(key string, def int) int {
 		if n, err := strconv.Atoi(vals[key]); err == nil {
@@ -85,7 +141,6 @@ func (s *Service) Gates(ctx context.Context) Gates {
 		DailyMax:         intOf(KeyUnlockDailyMax, 0),
 		PerRunMax:        intOf(KeyUnlockMaxPerRun, 3),
 		HDHavenMaxPoints: intOf(KeyHDHavenMaxPoints, 0),
-		RE0MaxPoints:     intOf(KeyRE0MaxPoints, 0),
 	}
 	g.Paused = !g.WriteEnabled || !g.AutoUnlock || g.DailyMax <= 0 || g.PerRunMax <= 0
 	return g
@@ -112,23 +167,53 @@ func (s *Service) UnlocksToday(ctx context.Context) (int, error) {
 func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handler) http.Handler) {
 	mux.Handle("GET /api/cloud/status", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		// Presence only: one query, no secret decryption.
-		present, _ := s.settings.PresentMany(ctx, SecretKeys)
-		if present == nil {
-			present = map[string]bool{}
-		}
+		// Presence only, per service: one query, no decryption.
+		present := s.LoginStatePresent(ctx)
 		today, _ := s.UnlocksToday(ctx)
+		// drive_health is probe-judged (health.go), unlike
+		// login_state_present: an expired-but-stored cookie
+		// must not render as 已登录. Probes are cached /
+		// backoff-gated and run in parallel with a cap, so
+		// status stays fast and upstream sees at most one
+		// probe per drive per cache/backoff window.
+		health := map[string]driveHealthView{}
+		var healthMu sync.Mutex
+		var wg sync.WaitGroup
+		for drive, presentKey := range map[string]string{
+			"p115": "p115_cookie", "guangya": "guangya_session",
+		} {
+			wg.Add(1)
+			go func(drive, presentKey string) {
+				defer wg.Done()
+				pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				defer cancel()
+				view := s.driveHealth(pctx, drive, present[presentKey])
+				healthMu.Lock()
+				health[drive] = view
+				healthMu.Unlock()
+			}(drive, presentKey)
+		}
+		wg.Wait()
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"gates": s.Gates(ctx), "login_state_present": present,
-			"unlocks_today": today,
+			"drive_health": health, "unlocks_today": today,
 		})
 	})))
 	mux.Handle("POST /api/cloud/test", requireAdmin(http.HandlerFunc(s.handleTest)))
+	s.registerP115QR(mux, requireAdmin)
+	s.registerP115Phone(mux, requireAdmin)
+	s.registerGuangyaQR(mux, requireAdmin)
+	s.registerGuangyaSMS(mux, requireAdmin)
 
 }
 
-// handleTest probes one drive's saved login state read-only
+// handleTest probes one drive's saved login state (read-only
+// except Guangya token-rotation persistence, P1-2)
 // (settings page 测试连接). Never returns credential values.
+// For p115/guangya the manual test forces a probe (bypassing
+// the status cache and the auth backoff) and records the
+// outcome in the shared login-health tracker, so a successful
+// test also unblocks archive polling immediately.
 func (s *Service) handleTest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Drive string `json:"drive"`
@@ -136,39 +221,26 @@ func (s *Service) handleTest(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	get := func(k string) string { v, _ := s.settings.Get(ctx, k, ""); return strings.TrimSpace(v) }
 	var st drives.AccountStatus
+	var health *driveHealthView
 	switch body.Drive {
-	case "p115":
-		st, _ = drives.NewP115(drives.P115Config{Cookie: get("p115_cookie")}).CheckLogin(ctx)
-	case "guangya":
-		access, refresh := get("guangya_access_token"), get("guangya_refresh_token")
-		if access == "" && refresh == "" {
-			var sess struct {
-				AccessToken  string `json:"access_token"`
-				RefreshToken string `json:"refresh_token"`
-			}
-			if json.Unmarshal([]byte(get("guangya_session")), &sess) == nil {
-				access, refresh = sess.AccessToken, sess.RefreshToken
-			} else if v := get("guangya_session"); v != "" {
-				refresh = v
-			}
-		}
-		st = drives.NewGuangya(drives.GuangyaConfig{AccessToken: access, RefreshToken: refresh}).Status(ctx)
-	case "p123":
-		if get("p123_token") == "" && get("p123_username") != "" {
-			// Imported Tesee state has account+password but no
-			// token; say so instead of a bare "未登录".
-			st = drives.AccountStatus{Configured: true, NeedsLogin: true,
-				Message: "123 已保存账号密码，尚无登录令牌（扫码或粘贴令牌后可用）"}
-			break
-		}
-		st = drives.NewP123(drives.P123Config{Token: get("p123_token")}).Status(ctx)
+	case "p115", "guangya":
+		presentKey := map[string]string{
+			"p115": "p115_cookie", "guangya": "guangya_session",
+		}[body.Drive]
+		var view driveHealthView
+		st, view = s.probeHealth(ctx, body.Drive,
+			s.LoginStatePresent(ctx)[presentKey], true)
+		health = &view
 	default:
 		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "未知网盘"})
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok": st.OK, "configured": st.Configured, "message": st.Message,
-		"needs_login": st.NeedsLogin, "needs_manual": st.NeedsManual})
+		"needs_login": st.NeedsLogin, "needs_manual": st.NeedsManual}
+	if health != nil {
+		resp["drive_health"] = *health
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }

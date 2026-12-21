@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/logx"
 )
 
@@ -150,7 +151,7 @@ func (h *HTTPSource) Checkin(ctx context.Context) (Result, error) {
 
 	client := h.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = httpx.NewClient(30 * time.Second)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

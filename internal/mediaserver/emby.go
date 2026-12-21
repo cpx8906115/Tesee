@@ -3,6 +3,7 @@ package mediaserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/cpx8906115/Tesee/core/auth"
 	"github.com/cpx8906115/Tesee/core/loginlimit"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
@@ -79,6 +81,9 @@ func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 	reg("GET", "/Items", s.embyAuth(s.embyItems))
 	reg("GET", "/Items/Counts", s.embyAuth(s.embyCounts))
 	reg("GET", "/Items/{itemId}", s.embyAuth(s.embyItemDetail))
+	reg("GET", "/Collections", s.embyAuth(s.embyCollections))
+	reg("GET", "/Collections/{collectionId}", s.embyAuth(s.embyCollectionDetail))
+	reg("GET", "/Collections/{collectionId}/Items", s.embyAuth(s.embyCollectionItems))
 	reg("GET", "/Shows/NextUp", s.embyAuth(s.embyNextUp))
 	reg("GET", "/Shows/{seriesId}/Seasons", s.embyAuth(s.embySeasons))
 	reg("GET", "/Shows/{seriesId}/Episodes", s.embyAuth(s.embyEpisodes))
@@ -169,6 +174,14 @@ func (s *Service) embyAuth(fn embyHandlerFunc) http.HandlerFunc {
 		u, err := s.store.TokenUser(r.Context(), token)
 		if err != nil {
 			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		// Read-only API keys (scope=read, schema v33) may only
+		// use safe methods; session tokens and full keys carry
+		// no restriction. Expired keys never resolve above.
+		if auth.ReadOnlyAPIKey(u, r.Method) {
+			httpx.WriteJSON(w, http.StatusForbidden,
+				map[string]string{"error": "只读 API 密钥不能执行写操作"})
 			return
 		}
 		ctx := context.WithValue(r.Context(), embyTokenKey, token)
@@ -314,6 +327,22 @@ func (s *Service) embyAuthenticate(w http.ResponseWriter, r *http.Request) {
 			map[string]string{"error": "invalid username or password"})
 		return
 	}
+	// Two-factor accounts cannot log in here: Emby clients have
+	// no field for a TOTP code, and silently skipping the
+	// second factor would make it decorative. Refuse with the
+	// reason (the password already proved, so naming 2FA leaks
+	// nothing to a guesser) and point at the guest account,
+	// which is the intended player login. Not counted as a
+	// limiter failure — the password was correct, and a client
+	// auto-retrying its stored password must not lock the
+	// account out of the web login too. Existing session/API
+	// tokens are unaffected (they were issued before/without
+	// this password path).
+	if u.TOTPEnabled {
+		httpx.WriteJSON(w, http.StatusUnauthorized,
+			map[string]string{"error": "该账号已开启二次验证，Emby 客户端不支持验证码登录，请改用访客用户登录播放器，或在网页端关闭二次验证"})
+		return
+	}
 	limiter.Clear(key)
 	token, err := s.store.CreateSession(r.Context(), u.ID,
 		30*24*time.Hour, r.UserAgent())
@@ -383,6 +412,18 @@ func (s *Service) embyViews(w http.ResponseWriter, r *http.Request, u *store.Use
 		}
 		items = append(items, view)
 	}
+	// Rule libraries （规则动态分库） ride along as extra
+	// CollectionFolders after the physical libraries. A
+	// failure here (e.g. pre-v32 database during a rolling
+	// upgrade) must not blank the player's whole home screen:
+	// log and serve the physical views alone.
+	if rules, err := s.ListRuleLibraries(r.Context(), u.ID, true); err != nil {
+		s.log.Warn("rule libraries for views failed", "err", err)
+	} else {
+		for i := range rules {
+			items = append(items, ruleViewDTO(&rules[i], sid))
+		}
+	}
 	httpx.WriteJSON(w, 200, map[string]any{
 		"Items": items, "TotalRecordCount": len(items), "StartIndex": 0,
 	})
@@ -422,10 +463,14 @@ func embyTime(t time.Time) string {
 var embyTypeNames = map[string]string{
 	ItemMovie: "Movie", ItemSeries: "Series", ItemSeason: "Season",
 	ItemEpisode: "Episode", ItemVideo: "Video", ItemFolder: "Folder",
+	ItemAlbum: "MusicAlbum", ItemAudiobook: "AudioBook",
+	ItemAudio: "Audio",
 }
 var embyTypeReverse = map[string]string{
 	"Movie": ItemMovie, "Series": ItemSeries, "Season": ItemSeason,
 	"Episode": ItemEpisode, "Video": ItemVideo, "Folder": ItemFolder,
+	"MusicAlbum": ItemAlbum, "AudioBook": ItemAudiobook,
+	"Audio": ItemAudio,
 }
 
 // Clients send IncludeItemTypes in varying case (episode/Episode).
@@ -437,7 +482,25 @@ var embyTypeReverseLower = func() map[string]string {
 	return out
 }()
 
+// fieldsAskStreams reports whether the request's Fields
+// parameter asks for MediaSources/MediaStreams.
+func fieldsAskStreams(r *http.Request) bool {
+	fields := strings.ToLower(qget(r, "Fields", "fields"))
+	return strings.Contains(fields, "mediasources") ||
+		strings.Contains(fields, "mediastreams")
+}
+
 func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any {
+	return s.itemDTODetail(r, it, sid, false)
+}
+
+// itemDTODetail renders one item. List rows carry
+// MediaSources/MediaStreams only when Fields asks for them:
+// unconditionally attaching them made every list row pay for
+// (and players trust) placeholder stream data that was never
+// probed (2026-12-18 audit P1-4). Detail rows always carry
+// them, with real attached data.
+func (s *Service) itemDTODetail(r *http.Request, it *Item, sid string, detail bool) map[string]any {
 	dto := map[string]any{
 		"Name": it.Name, "ServerId": sid,
 		"Id":   strconv.FormatInt(it.ID, 10),
@@ -451,6 +514,11 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 		dto["ParentId"] = strconv.FormatInt(it.ParentID, 10)
 	} else {
 		dto["ParentId"] = libraryViewID(it.LibraryID)
+	}
+	if it.IsAudioFamily() {
+		dto["MediaType"] = "Audio"
+	} else if it.Playable() {
+		dto["MediaType"] = "Video"
 	}
 	if it.Overview != "" {
 		dto["Overview"] = it.Overview
@@ -487,28 +555,41 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 	}
 	if len(tags) > 0 {
 		dto["ImageTags"] = tags
-		if it.Type == ItemEpisode || it.Type == ItemVideo {
+		switch {
+		case it.Type == ItemEpisode || it.Type == ItemVideo:
 			dto["PrimaryImageAspectRatio"] = 16.0 / 9.0
-		} else {
+		case it.IsAudioFamily():
+			dto["PrimaryImageAspectRatio"] = 1.0
+		default:
 			dto["PrimaryImageAspectRatio"] = 2.0 / 3.0
 		}
 	}
 	if it.BackdropPath != "" {
 		dto["BackdropImageTags"] = []string{imageTag(it.BackdropPath, it.UpdatedAt)}
 	}
-	if it.ChildCount > 0 || it.Type == ItemSeries || it.Type == ItemSeason {
+	if it.ChildCount > 0 || it.Type == ItemSeries || it.Type == ItemSeason ||
+		it.Type == ItemAlbum || it.Type == ItemAudiobook {
 		dto["ChildCount"] = it.ChildCount
+	}
+	if it.Type == ItemAlbum || it.Type == ItemAudiobook {
+		dto["RecursiveItemCount"] = it.ChildCount
+		dto["LeafCount"] = it.ChildCount
 	}
 	// Episode-count badge fields (Emby BaseItemDto): players
 	// (SenPlayer/Infuse/Emby clients) draw the poster badge
-	// from UserData.UnplayedItemCount (see userDataDTO) and
-	// read the total from RecursiveItemCount, which for a
-	// series/season is the EPISODE (leaf) count — verified
-	// against live Jellyfin semantics (RecursiveItemCount =
-	// total episodes, watched = Recursive - Unplayed).
-	// Adding the season count (0.8.16) inflated every series
-	// badge by its season count （猎魔人 36 vs 32集）.
-	// ChildCount/SeasonCount carry the season count instead.
+	// from UserData.UnplayedItemCount (see userDataDTO).
+	// The user wants that badge to be the TOTAL episode count
+	// in the library (2026-12-19: 《沉默的荣耀》 badge read
+	// 24 unwatched, actual total 39), so every unplayed-count
+	// field carries EpisodeCount, not the real unwatched
+	// count. Real watch state still rides in
+	// UserData.Played/PlayedPercentage (computed from the
+	// true UnplayedCount in userDataDTO) and episode-level
+	// UserData; only the badge number is total.
+	// RecursiveItemCount is likewise the EPISODE (leaf)
+	// count — adding the season count (0.8.16) inflated
+	// every series badge by its season count （猎魔人 36 vs
+	// 32集）. ChildCount/SeasonCount carry the season count.
 	// Counts are sent even when zero so a player never falls
 	// back to a stale/ChildCount badge.
 	if it.Type == ItemSeries || it.Type == ItemSeason {
@@ -516,10 +597,10 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 			dto["SeasonCount"] = it.ChildCount
 		}
 		dto["RecursiveItemCount"] = it.EpisodeCount
-		dto["RecursiveUnplayedItemCount"] = it.UnplayedCount
+		dto["RecursiveUnplayedItemCount"] = it.EpisodeCount
 		dto["EpisodeCount"] = it.EpisodeCount
 		dto["LeafCount"] = it.EpisodeCount
-		dto["UnplayedItemCount"] = it.UnplayedCount
+		dto["UnplayedItemCount"] = it.EpisodeCount
 	}
 	switch it.Type {
 	case ItemEpisode:
@@ -531,6 +612,16 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 		}
 		if it.ParentID > 0 {
 			dto["SeasonId"] = strconv.FormatInt(it.ParentID, 10)
+		}
+	case ItemAudio:
+		// Track/chapter number; disc number (when the album
+		// flattened CD1/CD2 dirs) rides as ParentIndexNumber.
+		dto["IndexNumber"] = it.EpisodeNo
+		if it.SeasonNo > 0 {
+			dto["ParentIndexNumber"] = it.SeasonNo
+		}
+		if it.ParentID > 0 {
+			dto["AlbumId"] = strconv.FormatInt(it.ParentID, 10)
 		}
 	case ItemSeason:
 		dto["IndexNumber"] = it.SeasonNo
@@ -548,16 +639,24 @@ func (s *Service) itemDTO(r *http.Request, it *Item, sid string) map[string]any 
 	}
 	if it.Playable() {
 		dto["Path"] = displayPath(it.Path)
-		// combinedStreams + token extraction once per item
-		// (was twice: here and inside mediaSource).
-		token := extractToken(r)
-		streams, _ := combinedStreams(it, token)
-		dto["MediaSources"] = []any{s.mediaSourceWith(it, token, streams)}
-		dto["MediaStreams"] = streams
-		dto["VideoType"] = "VideoFile"
+		if it.Type != ItemAudio {
+			dto["VideoType"] = "VideoFile"
+		}
 		dto["LocationType"] = "FileSystem"
 		if it.IsStrm {
 			dto["LocationType"] = "Remote"
+		}
+		// An empty-source STRM has nothing to play: presenting
+		// a MediaSource for it advertised a playable copy that
+		// 404s (PlaybackInfo/stream now 404 it too).
+		emptySource := it.IsStrm && it.SourcePath == ""
+		if !emptySource && (detail || fieldsAskStreams(r)) {
+			// combinedStreams + token extraction once per item
+			// (was twice: here and inside mediaSource).
+			token := extractToken(r)
+			streams, _ := combinedStreams(it, token)
+			dto["MediaSources"] = []any{s.mediaSourceWith(it, token, streams)}
+			dto["MediaStreams"] = streams
 		}
 	}
 	return dto
@@ -595,7 +694,10 @@ func userDataDTO(it *Item) map[string]any {
 		"PlayedPercentage":      pct,
 	}
 	if it.Type == ItemSeries || it.Type == ItemSeason {
-		d["UnplayedItemCount"] = it.UnplayedCount
+		// Badge = total episodes (see itemDTODetail); Played
+		// and PlayedPercentage below still use the real
+		// unwatched count.
+		d["UnplayedItemCount"] = it.EpisodeCount
 		if it.EpisodeCount > 0 {
 			d["PlayedPercentage"] = float64(it.EpisodeCount-it.UnplayedCount) /
 				float64(it.EpisodeCount) * 100
@@ -614,34 +716,108 @@ func (s *Service) mediaSource(r *http.Request, it *Item) map[string]any {
 	return s.mediaSourceWith(it, token, streams)
 }
 
+// containerFromSource derives the container from a source
+// path/URL extension, or "" when it cannot be known. Unlike
+// mediaparse.ContainerOf it never defaults to mkv: reporting
+// mkv for an unknown container made players mis-handle the
+// stream (2026-12-18 audit P2-11).
+func containerFromSource(source string) string {
+	s := source
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	ext := ""
+	if i := strings.LastIndex(s, "."); i >= 0 &&
+		!strings.Contains(s[i:], "/") {
+		ext = strings.ToLower(s[i+1:])
+	}
+	return normalizeContainer(ext)
+}
+
+// normalizeContainer canonicalises a probed/derived container
+// name (ffprobe format names and extensions) or returns ""
+// for anything unrecognised.
+func normalizeContainer(c string) string {
+	c = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c, ".")))
+	// ffprobe format_name can be a comma list ("mov,mp4,m4a,…").
+	if i := strings.Index(c, ","); i >= 0 {
+		c = c[:i]
+	}
+	switch c {
+	case "mkv", "matroska":
+		return "mkv"
+	case "mp4", "m4v", "mov", "quicktime":
+		if c == "mov" || c == "quicktime" {
+			return "mov"
+		}
+		return c
+	case "ts", "mpegts", "m2ts", "mts":
+		if c == "m2ts" || c == "mts" {
+			return "m2ts"
+		}
+		return "ts"
+	case "avi", "wmv", "webm", "flv", "mpg", "mpeg", "rmvb", "asf", "3gp":
+		return c
+	case "mp3", "flac", "m4a", "m4b", "aac", "ogg", "opus", "wav",
+		"ape", "wma":
+		return c
+	}
+	return ""
+}
+
 func (s *Service) mediaSourceWith(it *Item, token string, streams []any) map[string]any {
 	source := it.SourcePath
 	if source == "" {
 		source = it.Path
 	}
-	container := containerOf(source)
-	direct := fmt.Sprintf("/Videos/%d/stream.%s", it.ID, container)
+	// Decide the container first (probed value wins over the
+	// source extension), then build DirectStreamUrl from it:
+	// the two used to disagree whenever the probed container
+	// differed from the extension, and unknown containers were
+	// reported as mkv.
+	container := ""
+	if it.Type == ItemAudio {
+		// Probed format names for m4a/m4b arrive as
+		// "mov,mp4,m4a,…" and would report mov; the source
+		// extension is the container players expect.
+		container = containerFromSource(source)
+	}
+	if container == "" && it.StreamInfo != nil {
+		container = normalizeContainer(it.StreamInfo.Container)
+	}
+	if container == "" {
+		container = containerFromSource(source)
+	}
+	direct := fmt.Sprintf("/Videos/%d/stream", it.ID)
+	if container != "" {
+		direct += "." + container
+	}
 	if token != "" {
 		direct += "?api_key=" + token
 	}
-	size := it.FileSize
-	if it.StreamInfo != nil {
-		if it.StreamInfo.Container != "" {
-			container = it.StreamInfo.Container
-		}
-		if it.StreamInfo.SizeBytes > 0 {
-			size = it.StreamInfo.SizeBytes
-		}
+	// Real size only: probed size_bytes, else local file size.
+	// An unprobed STRM's file_size is pointer-text length and
+	// must not be reported as the media size.
+	size := int64(0)
+	if it.StreamInfo != nil && it.StreamInfo.SizeBytes > 0 {
+		size = it.StreamInfo.SizeBytes
+	} else if !it.IsStrm {
+		size = it.FileSize
 	}
 	out := map[string]any{
 		"Id": strconv.FormatInt(it.ID, 10), "Name": it.Name,
 		"Path": displayPath(source), "Protocol": "Http",
-		"Type": "Default", "Container": container,
-		"Size": size, "RunTimeTicks": it.RuntimeTicks,
+		"Type": "Default", "RunTimeTicks": it.RuntimeTicks,
 		"SupportsDirectPlay": true, "SupportsDirectStream": true,
 		"SupportsTranscoding": false, "IsRemote": it.IsStrm,
 		"DirectStreamUrl": direct,
 		"MediaStreams":    streams,
+	}
+	if container != "" {
+		out["Container"] = container
+	}
+	if size > 0 {
+		out["Size"] = size
 	}
 	// Standard Emby field players use for buffer sizing /
 	// direct-play decisions; probed bitrate was stored but
@@ -695,10 +871,104 @@ func (s *Service) itemsResponse(w http.ResponseWriter, r *http.Request, items []
 	})
 }
 
+// parseIncludeTypes parses IncludeItemTypes into internal item
+// types plus whether BoxSet was requested. ok=false when the
+// parameter was present but named nothing known (caller returns
+// empty rather than unfiltered).
+func parseIncludeTypes(r *http.Request) (types []string, boxSet bool, present, ok bool) {
+	raw := qget(r, "IncludeItemTypes")
+	if raw == "" {
+		return nil, false, false, true
+	}
+	for _, t := range strings.Split(raw, ",") {
+		t = strings.TrimSpace(t)
+		if strings.EqualFold(t, "BoxSet") {
+			boxSet = true
+			continue
+		}
+		if mapped, hit := embyTypeReverseLower[strings.ToLower(t)]; hit {
+			types = append(types, mapped)
+		}
+	}
+	return types, boxSet, true, len(types) > 0 || boxSet
+}
+
+// qboolPtr parses an optional boolean query parameter:
+// nil when absent/unparseable, else its value. IsPlayed=false
+// and friends must filter, not be silently ignored.
+func qboolPtr(r *http.Request, names ...string) *bool {
+	v := strings.ToLower(strings.TrimSpace(qget(r, names...)))
+	switch v {
+	case "true", "1", "yes":
+		t := true
+		return &t
+	case "false", "0", "no":
+		f := false
+		return &f
+	}
+	return nil
+}
+
+// embySort maps SortBy/SortOrder to an internal sort. SortBy
+// may carry several comma-separated keys; the first wins (the
+// rest were previously compared verbatim and fell through to
+// the default). SortOrder applies to every key, not just
+// DateCreated. Defaults keep the historical directions
+// (newest/highest first) when SortOrder is absent.
+func embySort(r *http.Request) string {
+	sortBy := qget(r, "SortBy")
+	if i := strings.Index(sortBy, ","); i >= 0 {
+		sortBy = sortBy[:i]
+	}
+	asc := strings.EqualFold(qget(r, "SortOrder"), "Ascending")
+	desc := strings.EqualFold(qget(r, "SortOrder"), "Descending")
+	pick := func(defAsc bool, ascName, descName string) string {
+		if asc {
+			return ascName
+		}
+		if desc {
+			return descName
+		}
+		if defAsc {
+			return ascName
+		}
+		return descName
+	}
+	switch strings.TrimSpace(sortBy) {
+	case "SortName", "Name":
+		return pick(true, "name", "name_desc")
+	case "ProductionYear", "PremiereDate":
+		return pick(false, "year_asc", "year_desc")
+	case "CommunityRating", "CriticRating":
+		return pick(false, "rating_asc", "rating_desc")
+	case "DatePlayed":
+		return pick(false, "played_asc", "played_desc")
+	case "PlayCount":
+		return pick(false, "playcount_asc", "playcount_desc")
+	case "Runtime":
+		return pick(false, "runtime_asc", "runtime_desc")
+	case "DateLastContentAdded":
+		return pick(false, "latest_asc", "latest_desc")
+	case "IndexNumber", "ParentIndexNumber":
+		// Track/chapter (and episode) order.
+		return "episode"
+	case "Random":
+		return "random"
+	case "DateCreated", "":
+		return pick(false, "added_asc", "added_desc")
+	default:
+		return pick(false, "added_asc", "added_desc")
+	}
+}
+
 func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.User) {
 	f := ItemFilter{UserID: u.ID} // counts feed player badge
 	parent := qget(r, "ParentId", "parentId")
 	recursive := qbool(r, "Recursive")
+	// ruleParent: ParentId named a rule library; the rule spec
+	// rides in f.Rule and the usual IncludeItemTypes/SearchTerm/
+	// paging/sort parsing below applies on top of it.
+	ruleParent := false
 	if parent != "" {
 		if libID, ok := parseLibraryViewID(parent); ok && libID > 0 {
 			f.LibraryID = libID
@@ -706,6 +976,26 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 				zero := int64(0)
 				f.ParentID = &zero
 			}
+		} else if ruleID, ok := parseRuleViewID(parent); ok {
+			// ParentId=rule-{id} lists the rule's live matches.
+			// Absent/disabled/invalid rule ids answer empty,
+			// never the whole library.
+			rl, err := s.ruleLibraryForEmby(r.Context(), ruleID, u.ID, false)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					s.itemsResponse(w, r, []Item{}, 0, 0)
+					return
+				}
+				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+				return
+			}
+			spec := rl.Rules
+			f.Rule = &spec
+			ruleParent = true
+		} else if collID, ok := parseCollectionViewID(parent); ok && collID > 0 {
+			// ParentId=<boxset> lists its members.
+			s.embyCollectionItemsFor(w, r, u, collID)
+			return
 		} else if pid, err := strconv.ParseInt(parent, 10, 64); err == nil && pid > 0 {
 			f.ParentID = &pid
 			// ParentId=<series>&Recursive=true&IncludeItemTypes=Episode
@@ -718,75 +1008,281 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 			return
 		}
 	}
-	if types := qget(r, "IncludeItemTypes"); types != "" {
-		for _, t := range strings.Split(types, ",") {
-			if mapped, ok := embyTypeReverseLower[strings.ToLower(strings.TrimSpace(t))]; ok {
-				f.Types = append(f.Types, mapped)
-			}
-		}
-		if len(f.Types) == 0 {
-			// All requested types unknown: empty, not unfiltered.
-			s.itemsResponse(w, r, []Item{}, 0, 0)
-			return
-		}
+	types, wantBoxSet, typesPresent, typesOK := parseIncludeTypes(r)
+	if typesPresent && !typesOK {
+		// All requested types unknown: empty, not unfiltered.
+		s.itemsResponse(w, r, []Item{}, 0, 0)
+		return
 	}
+	f.Types = types
 	f.Search = qget(r, "SearchTerm", "searchTerm")
 	if ids := qget(r, "Ids"); ids != "" {
-		// Fetch specific ids in one query (clients batch details).
+		// Fetch specific ids (clients batch details), preserving
+		// REQUEST order across item/boxset/person ids, honouring
+		// IncludeItemTypes/SearchTerm/IsPlayed/IsFavorite filters
+		// and Limit/StartIndex paging. TotalRecordCount is the
+		// full filtered count.
 		sid := s.ServerID(r.Context())
+		type idRef struct {
+			kind string // item|boxset|person
+			id   int64
+		}
+		var refs []idRef
+		seenRef := map[string]bool{}
 		var idList []int64
 		for _, part := range strings.Split(ids, ",") {
-			if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
+			part = strings.TrimSpace(part)
+			if part == "" || seenRef[part] {
+				continue
+			}
+			seenRef[part] = true
+			if collID, ok := parseCollectionViewID(part); ok {
+				refs = append(refs, idRef{"boxset", collID})
+				continue
+			}
+			if ruleID, ok := parseRuleViewID(part); ok {
+				refs = append(refs, idRef{"rule", ruleID})
+				continue
+			}
+			if pid, ok := parsePersonViewID(part); ok {
+				refs = append(refs, idRef{"person", pid})
+				continue
+			}
+			if id, err := strconv.ParseInt(part, 10, 64); err == nil && id > 0 {
+				refs = append(refs, idRef{"item", id})
 				idList = append(idList, id)
 			}
-			if len(idList) >= 1000 {
+			if len(refs) >= 1000 {
 				break
 			}
 		}
 		items, _ := s.GetItemsByIDs(r.Context(), idList, u.ID)
 		s.attachForRequest(r, items)
-		out := make([]any, 0, len(items))
+		byID := map[int64]*Item{}
 		for i := range items {
-			out = append(out, s.itemDTO(r, &items[i], sid))
+			byID[items[i].ID] = &items[i]
+		}
+		filters := strings.ToLower(qget(r, "Filters"))
+		wantPlayed := qboolPtr(r, "IsPlayed")
+		if strings.Contains(filters, "isunplayed") {
+			f2 := false
+			wantPlayed = &f2
+		} else if strings.Contains(filters, "isplayed") {
+			t2 := true
+			wantPlayed = &t2
+		}
+		wantFav := qboolPtr(r, "IsFavorite")
+		if strings.Contains(filters, "isnotfavorite") {
+			f2 := false
+			wantFav = &f2
+		} else if strings.Contains(filters, "isfavorite") {
+			t2 := true
+			wantFav = &t2
+		}
+		typeSet := map[string]bool{}
+		for _, t := range types {
+			typeSet[t] = true
+		}
+		var out []any
+		for _, ref := range refs {
+			switch ref.kind {
+			case "boxset":
+				if typesPresent && !wantBoxSet {
+					continue
+				}
+				if dto, err := s.boxSetDTOByID(r.Context(), ref.id, sid); err == nil {
+					if f.Search == "" || strings.Contains(strings.ToLower(fmt.Sprint(dto["Name"])), strings.ToLower(f.Search)) {
+						out = append(out, dto)
+					}
+				}
+			case "rule":
+				// Same gate as boxset: a concrete item-types
+				// filter without BoxSet excludes folder views.
+				if typesPresent && !wantBoxSet {
+					continue
+				}
+				if rl, err := s.ruleLibraryForEmby(r.Context(), ref.id, u.ID, true); err == nil {
+					if f.Search == "" || strings.Contains(strings.ToLower(rl.Name), strings.ToLower(f.Search)) {
+						out = append(out, ruleViewDTO(rl, sid))
+					}
+				}
+			case "person":
+				if person, err := s.getPerson(r.Context(), ref.id); err == nil {
+					if f.Search == "" || strings.Contains(strings.ToLower(person.Name), strings.ToLower(f.Search)) {
+						out = append(out, s.personDTO(person, sid))
+					}
+				}
+			default:
+				it, ok := byID[ref.id]
+				if !ok {
+					continue
+				}
+				if len(typeSet) > 0 && !typeSet[it.Type] {
+					continue
+				}
+				if f.Search != "" && !strings.Contains(strings.ToLower(it.Name), strings.ToLower(f.Search)) &&
+					!strings.Contains(strings.ToLower(it.SortName), strings.ToLower(f.Search)) {
+					continue
+				}
+				if wantPlayed != nil && it.Played != *wantPlayed {
+					continue
+				}
+				if wantFav != nil && it.Favorite != *wantFav {
+					continue
+				}
+				out = append(out, s.itemDTO(r, it, sid))
+			}
+		}
+		limit, startIdx := pageParams(r, 1000)
+		total := len(out)
+		if startIdx > total {
+			startIdx = total
+		}
+		endIdx := startIdx + limit
+		if endIdx > total {
+			endIdx = total
+		}
+		page := out[startIdx:endIdx]
+		if page == nil {
+			page = []any{}
 		}
 		httpx.WriteJSON(w, 200, map[string]any{
-			"Items": out, "TotalRecordCount": len(out), "StartIndex": 0,
+			"Items": page, "TotalRecordCount": total, "StartIndex": startIdx,
 		})
 		return
 	}
+	// Filters=IsPlayed,IsFavorite,… and the standalone
+	// IsPlayed/IsFavorite/IsResumable parameters both apply;
+	// the standalone forms were silently ignored before
+	// (2026-12-18 audit P2-7).
 	filters := strings.ToLower(qget(r, "Filters"))
-	if strings.Contains(filters, "isplayed") {
-		t := true
-		f.Played = &t
-	}
 	if strings.Contains(filters, "isunplayed") {
 		t := false
 		f.Played = &t
+	} else if strings.Contains(filters, "isplayed") {
+		t := true
+		f.Played = &t
 	}
-	if strings.Contains(filters, "isfavorite") {
-		f.Favorite = true
+	if strings.Contains(filters, "isnotfavorite") {
+		t := false
+		f.FavoriteFilter = &t
+	} else if strings.Contains(filters, "isfavorite") {
+		t := true
+		f.FavoriteFilter = &t
 	}
 	if strings.Contains(filters, "isresumable") {
 		f.Resume = true
 	}
-	switch qget(r, "SortBy") {
-	case "SortName", "Name":
-		f.Sort = "name"
-	case "ProductionYear", "PremiereDate":
-		f.Sort = "year_desc"
-	case "CommunityRating":
-		f.Sort = "rating_desc"
-	case "DatePlayed":
-		f.Sort = "played_desc"
-	case "DateCreated":
-		f.Sort = "added_desc"
-		if strings.EqualFold(qget(r, "SortOrder"), "Ascending") {
-			f.Sort = "added_asc"
-		}
-	default:
-		f.Sort = "added_desc"
+	if v := qboolPtr(r, "IsPlayed"); v != nil {
+		f.Played = v
 	}
+	if v := qboolPtr(r, "IsFavorite"); v != nil {
+		f.FavoriteFilter = v
+	}
+	if v := qboolPtr(r, "IsResumable"); v != nil {
+		if *v {
+			f.Resume = true
+		} else {
+			f.ExcludeResume = true
+		}
+	}
+	// Genre/Genres, Years, PersonIds (all silently ignored
+	// before): comma-separated, any-of semantics.
+	for _, name := range []string{"Genres", "Genre"} {
+		for _, g := range strings.Split(qget(r, name), ",") {
+			if g = strings.TrimSpace(g); g != "" {
+				f.Genres = append(f.Genres, g)
+			}
+		}
+	}
+	for _, y := range strings.Split(qget(r, "Years"), ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(y)); err == nil && n > 0 {
+			f.Years = append(f.Years, n)
+		}
+	}
+	for _, name := range []string{"PersonIds", "PersonId"} {
+		for _, part := range strings.Split(qget(r, name), ",") {
+			part = strings.TrimSpace(part)
+			if pid, ok := parsePersonViewID(part); ok {
+				f.PersonIDs = append(f.PersonIDs, pid)
+			} else if pid, err := strconv.ParseInt(part, 10, 64); err == nil && pid > 0 {
+				f.PersonIDs = append(f.PersonIDs, pid)
+			}
+		}
+	}
+	f.Sort = embySort(r)
 	f.Limit, f.Offset = pageParams(r, 100)
+	if ruleParent && wantBoxSet && len(f.Types) == 0 {
+		// IncludeItemTypes=BoxSet inside a rule library: rule
+		// libraries contain works, not box sets — empty, and
+		// never the global collections page.
+		s.itemsResponse(w, r, []Item{}, 0, f.Offset)
+		return
+	}
+	if wantBoxSet && len(f.Types) == 0 {
+		s.embyCollectionsPage(w, r, f.Search, f.Limit, f.Offset)
+		return
+	}
+	if wantBoxSet && !ruleParent {
+		// Mixed IncludeItemTypes (e.g. Movie,BoxSet): one merged
+		// sequence (items in sort order, then box sets by name),
+		// paged as a whole. Fetch offset+limit from each side,
+		// merge, slice — previously a full item page PLUS all
+		// box sets repeated on every page and exceeded Limit.
+		// Totals first, then fetch only the ranges this page
+		// needs from each side (correct at any offset).
+		mf := f
+		mf.Limit, mf.Offset = 1, 0
+		_, itemTotal, err := s.listPage(r, mf)
+		if err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+			return
+		}
+		sid := s.ServerID(r.Context())
+		_, boxTotal, berr := s.boxSetDTOs(r.Context(), sid, f.Search, 0, 0)
+		if berr != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+			return
+		}
+		total := itemTotal + boxTotal
+		var out []any
+		if f.Limit > 0 && f.Offset < itemTotal {
+			n := f.Limit
+			if f.Offset+n > itemTotal {
+				n = itemTotal - f.Offset
+			}
+			mf.Limit, mf.Offset = n, f.Offset
+			items, _, err := s.listPage(r, mf)
+			if err != nil {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+				return
+			}
+			s.attachForRequest(r, items)
+			for i := range items {
+				out = append(out, s.itemDTO(r, &items[i], sid))
+			}
+		}
+		if remain := f.Limit - len(out); remain > 0 {
+			boxOffset := f.Offset - itemTotal
+			if boxOffset < 0 {
+				boxOffset = 0
+			}
+			boxes, _, berr := s.boxSetDTOs(r.Context(), sid, f.Search, remain, boxOffset)
+			if berr != nil {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+				return
+			}
+			out = append(out, boxes...)
+		}
+		page := out
+		if page == nil {
+			page = []any{}
+		}
+		httpx.WriteJSON(w, 200, map[string]any{
+			"Items": page, "TotalRecordCount": total, "StartIndex": f.Offset,
+		})
+		return
+	}
 	items, total, err := s.listPage(r, f)
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -796,6 +1292,15 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 }
 
 func (s *Service) embyItemDetail(w http.ResponseWriter, r *http.Request, u *store.User) {
+	if ruleID, ok := parseRuleViewID(r.PathValue("itemId")); ok {
+		rl, err := s.ruleLibraryForEmby(r.Context(), ruleID, u.ID, true)
+		if err != nil {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "规则库不存在"})
+			return
+		}
+		httpx.WriteJSON(w, 200, ruleViewDTO(rl, s.ServerID(r.Context())))
+		return
+	}
 	if pid, ok := parsePersonViewID(r.PathValue("itemId")); ok {
 		p, err := s.getPerson(r.Context(), pid)
 		if err != nil {
@@ -826,8 +1331,12 @@ func (s *Service) embyItemDetail(w http.ResponseWriter, r *http.Request, u *stor
 		}()
 	}
 	items := []Item{*it}
+	// Detail ids canonicalize like list rows: a season/episode
+	// of a non-canonical shell must report the canonical
+	// ParentId/SeriesId/SeasonId (audit P2-5).
+	s.canonicalizePresentation(r.Context(), items)
 	s.attachPeopleStreams(r.Context(), items, true, true)
-	httpx.WriteJSON(w, 200, s.itemDTO(r, &items[0], s.ServerID(r.Context())))
+	httpx.WriteJSON(w, 200, s.itemDTODetail(r, &items[0], s.ServerID(r.Context()), true))
 }
 
 // pageParams normalizes Emby Limit/StartIndex: absent/invalid/
@@ -867,10 +1376,18 @@ func (s *Service) listPage(r *http.Request, f ItemFilter) ([]Item, int, error) {
 
 func (s *Service) embyResume(w http.ResponseWriter, r *http.Request, u *store.User) {
 	limit, start := pageParams(r, 20)
-	items, total, err := s.listPage(r, ItemFilter{
+	f := ItemFilter{
 		UserID: u.ID, Resume: true, Sort: "played_desc",
 		Limit: limit, Offset: start,
-	})
+	}
+	if types, _, present, ok := parseIncludeTypes(r); present {
+		if !ok || len(types) == 0 {
+			s.itemsResponse(w, r, []Item{}, 0, start)
+			return
+		}
+		f.Types = types
+	}
+	items, total, err := s.listPage(r, f)
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
@@ -880,16 +1397,42 @@ func (s *Service) embyResume(w http.ResponseWriter, r *http.Request, u *store.Us
 
 func (s *Service) embyLatest(w http.ResponseWriter, r *http.Request, u *store.User) {
 	zero := int64(0)
-	limit, _ := pageParams(r, 20)
+	limit, start := pageParams(r, 20)
 	f := ItemFilter{
 		UserID: u.ID, ParentID: &zero, Sort: "latest_desc",
 		SkipTotal: true,
-		Limit:     limit,
-		Types:     []string{ItemMovie, ItemSeries, ItemVideo},
+		Limit:     limit, Offset: start,
+		Types: []string{ItemMovie, ItemSeries, ItemVideo,
+			ItemAlbum, ItemAudiobook, ItemAudio},
+	}
+	if types, _, present, ok := parseIncludeTypes(r); present {
+		if !ok || len(types) == 0 {
+			httpx.WriteJSON(w, 200, []any{})
+			return
+		}
+		f.Types = types
+		// Episodes/seasons are not top-level rows: keeping the
+		// parent_id IS NULL restriction would empty the list.
+		for _, t := range types {
+			if t == ItemEpisode || t == ItemSeason || t == ItemAudio {
+				f.ParentID = nil
+			}
+		}
 	}
 	if parent := qget(r, "ParentId"); parent != "" {
 		if libID, ok := parseLibraryViewID(parent); ok && libID > 0 {
 			f.LibraryID = libID
+		} else if ruleID, ok := parseRuleViewID(parent); ok {
+			// Latest inside a rule library: rule spec ANDs
+			// with the top-level/type defaults above.
+			// Absent/disabled rule -> empty, never global.
+			rl, err := s.ruleLibraryForEmby(r.Context(), ruleID, u.ID, false)
+			if err != nil {
+				httpx.WriteJSON(w, 200, []any{})
+				return
+			}
+			spec := rl.Rules
+			f.Rule = &spec
 		} else {
 			httpx.WriteJSON(w, 200, []any{})
 			return
@@ -955,8 +1498,9 @@ WITH grp AS (
 ), cand AS (
   SELECT i.id, g.gkey, st.last_activity, i.season_no, i.episode_no,
          ROW_NUMBER() OVER (PARTITION BY g.gkey, i.season_no, i.episode_no
-           ORDER BY `+episodeStateRank("i", "$1")+` DESC,
-                    i.file_size DESC, i.id) AS copy_rn
+           ORDER BY `+copyPlayableRank("i")+` DESC,
+                    `+episodeStateRank("i", "$1")+` DESC,
+                    `+copySizeExpr("i")+` DESC, i.id) AS copy_rn
   FROM items i
   JOIN grp g ON g.series_id=i.series_id
   JOIN started st ON st.gkey=g.gkey
@@ -1032,7 +1576,7 @@ func (s *Service) embyEpisodes(w http.ResponseWriter, r *http.Request, u *store.
 		s.itemsResponse(w, r, nil, 0, 0)
 		return
 	}
-	limit, start := pageParams(r, 500)
+	limit, start := pageParams(r, 1000)
 	f := ItemFilter{
 		UserID: u.ID, SeriesID: seriesID, Types: []string{ItemEpisode},
 		Sort: "episode", Limit: limit, Offset: start,
@@ -1120,14 +1664,19 @@ SELECT EXISTS (
 func (s *Service) embyCounts(w http.ResponseWriter, r *http.Request, u *store.User) {
 	counts, _ := s.Stats(r.Context())
 	var boxSets int
-	_ = s.pool.QueryRow(r.Context(),
-		`SELECT count(*) FROM collections`).Scan(&boxSets)
+	if err := s.pool.QueryRow(r.Context(),
+		`SELECT count(*) FROM collections`).Scan(&boxSets); err != nil {
+		s.log.Warn("boxset count failed", "err", err)
+	}
 	httpx.WriteJSON(w, 200, map[string]any{
 		"MovieCount": counts[ItemMovie], "SeriesCount": counts[ItemSeries],
 		"EpisodeCount": counts[ItemEpisode], "VideoCount": counts[ItemVideo],
 		"FolderCount": counts[ItemFolder], "BoxSetCount": boxSets,
+		"AlbumCount": counts[ItemAlbum], "SongCount": counts[ItemAudio],
+		"AudioBookCount": counts[ItemAudiobook],
 		"ItemCount": counts[ItemMovie] + counts[ItemSeries] +
-			counts[ItemEpisode] + counts[ItemVideo],
+			counts[ItemEpisode] + counts[ItemVideo] +
+			counts[ItemAlbum] + counts[ItemAudiobook] + counts[ItemAudio],
 	})
 }
 
@@ -1139,6 +1688,10 @@ func (s *Service) embyImage(w http.ResponseWriter, r *http.Request, u *store.Use
 	}
 	if libID, ok := parseLibraryViewID(raw); ok {
 		s.serveLibraryCover(w, r, libID, r.PathValue("imageType"))
+		return
+	}
+	if collID, ok := parseCollectionViewID(raw); ok {
+		s.serveCollectionCover(w, r, collID)
 		return
 	}
 	id, err := strconv.ParseInt(raw, 10, 64)
@@ -1157,7 +1710,9 @@ func (s *Service) embyImage(w http.ResponseWriter, r *http.Request, u *store.Use
 func (s *Service) embyPlaybackInfo(w http.ResponseWriter, r *http.Request, u *store.User) {
 	id, _ := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
 	it, err := s.playbackInfoItem(r.Context(), id)
-	if err != nil || !it.Playable() {
+	if err != nil || !it.Playable() || (it.IsStrm && it.SourcePath == "") {
+		// Empty-source STRM: nothing to play, say so here
+		// instead of handing out a DirectStreamUrl that 404s.
 		httpx.WriteJSON(w, 404, map[string]string{"error": "item not playable"})
 		return
 	}
@@ -1207,10 +1762,9 @@ func (s *Service) embyStream(w http.ResponseWriter, r *http.Request, u *store.Us
 			return
 		}
 	}
-	if r.Method == http.MethodGet {
+	if s.serveStream(w, r, it) && r.Method == http.MethodGet {
 		s.RecordPlayStartAsync(r.Context(), u.ID, it.ID, r.UserAgent())
 	}
-	s.serveStream(w, r, it)
 }
 
 func (s *Service) embySessionPlaying(event string) embyHandlerFunc {
@@ -1218,6 +1772,7 @@ func (s *Service) embySessionPlaying(event string) embyHandlerFunc {
 		var body struct {
 			ItemID        string `json:"ItemId"`
 			PositionTicks int64  `json:"PositionTicks"`
+			RunTimeTicks  int64  `json:"RunTimeTicks"`
 			PlaySessionID string `json:"PlaySessionId"`
 			MediaSourceID string `json:"MediaSourceId"`
 		}
@@ -1232,12 +1787,14 @@ func (s *Service) embySessionPlaying(event string) embyHandlerFunc {
 			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 			return
 		}
-		if event == "start" {
-			s.RecordPlayStart(r.Context(), u.ID, it.ID, r.UserAgent())
-		}
+		// No RecordPlayStart here: the session declaration
+		// precedes the stream GET, and counting it charged a
+		// play even when the stream then failed to resolve.
+		// The stream handler records after a successful
+		// 302/local serve (dedup window covers both orders).
 		if body.PositionTicks > 0 || event != "start" {
-			_ = s.UpdateProgress(r.Context(), u.ID, it,
-				body.PositionTicks, event, r.UserAgent())
+			_ = s.UpdateProgressWithDuration(r.Context(), u.ID, it,
+				body.PositionTicks, body.RunTimeTicks, event, r.UserAgent())
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -1246,7 +1803,20 @@ func (s *Service) embySessionPlaying(event string) embyHandlerFunc {
 func (s *Service) embyMarkPlayed(played bool) embyHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, u *store.User) {
 		id, _ := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
-		if err := s.SetPlayed(r.Context(), u.ID, id, played); err != nil {
+		var datePlayed *time.Time
+		if v := qget(r, "DatePlayed"); v != "" && played {
+			t, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				httpx.WriteJSON(w, 400, map[string]string{"error": "invalid DatePlayed"})
+				return
+			}
+			datePlayed = &t
+		}
+		if err := s.SetPlayedAt(r.Context(), u.ID, id, played, datePlayed); err != nil {
+			if err == ErrNotFound {
+				httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+				return
+			}
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return
 		}
@@ -1263,6 +1833,10 @@ func (s *Service) embyMarkFavorite(fav bool) embyHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, u *store.User) {
 		id, _ := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
 		if err := s.SetFavorite(r.Context(), u.ID, id, fav); err != nil {
+			if err == ErrNotFound {
+				httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+				return
+			}
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return
 		}

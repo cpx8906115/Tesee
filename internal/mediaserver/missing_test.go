@@ -41,9 +41,11 @@ func newMissingFixture(t *testing.T) *missingFixture {
 		t.Fatal(err)
 	}
 	// Two-round convergence tests scan back-to-back; the
-	// min-interval guard (default 60m) is exercised separately
-	// in missing_guard_test.go.
+	// min-interval guard (default 60m) and the settle delay
+	// (default 24h) are exercised separately in
+	// missing_guard_test.go.
 	_ = settings.Set(ctx, "media_missing_min_interval_minutes", "0")
+	_ = settings.Set(ctx, "media_missing_settle_hours", "0")
 	svc := New(st, settings, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	svc.SetPlaybackResolver(nil)
 	lib, err := svc.CreateLibrary(ctx, "测试库", LibraryMixed)
@@ -274,14 +276,14 @@ func TestMissingEnumErrorSkipsAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer seen.close()
-	missing, removed, note := f.svc.applyMissing(ctx, f.root, seen, 1, 1)
+	missing, removed, note, _ := f.svc.applyMissing(ctx, f.root, []fileEntry{{path: keep}}, seen, 1, 1)
 	if missing != 0 || removed != 0 || !strings.Contains(note, "路径读取失败") {
 		t.Fatalf("enum-error applyMissing = %d/%d %q", missing, removed, note)
 	}
 	if rounds, ok := f.itemState(t, gone); !ok || rounds != 0 {
 		t.Fatalf("rounds=%d exists=%v after poisoned pass", rounds, ok)
 	}
-	missing, _, _ = f.svc.applyMissing(ctx, f.root, seen, 1, 0)
+	missing, _, _, _ = f.svc.applyMissing(ctx, f.root, []fileEntry{{path: keep}}, seen, 1, 0)
 	if missing != 1 {
 		t.Fatalf("clean applyMissing missing=%d, want 1", missing)
 	}

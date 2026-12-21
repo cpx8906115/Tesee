@@ -45,6 +45,19 @@ func normalizeSort(sort string) string {
 	}
 }
 
+// cursorSortSupported reports whether keysetCond can page the
+// sort exactly. Emby-only sorts (random, playcount, ascending
+// variants…) page by OFFSET; a cursor with one of those must
+// error instead of silently keyset-paging by added_desc.
+func cursorSortSupported(sort string) bool {
+	switch sort {
+	case "", "added_desc", "added_asc", "name", "year_desc",
+		"rating_desc", "played_desc", "episode":
+		return true
+	}
+	return false
+}
+
 // CursorFor builds the next-page cursor from a page's last item.
 func CursorFor(sort string, it *Item) string {
 	c := listCursor{

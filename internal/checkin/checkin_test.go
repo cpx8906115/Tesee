@@ -151,7 +151,7 @@ func TestAlreadyDoneCountsAsSuccess(t *testing.T) {
 
 func TestFailureCapAndRetryInterval(t *testing.T) {
 	clock := morningClock()
-	src := &mockSource{name: "123", results: []mockResult{
+	src := &mockSource{name: "mock", results: []mockResult{
 		{err: errors.New("network boom")},
 	}}
 	e := newEngine(clock, src)
@@ -196,6 +196,46 @@ func TestFailureCapAndRetryInterval(t *testing.T) {
 	sum, _ = e.RunOnce(ctx, false)
 	if o := sum.Outcomes[0]; o.Status != checkin.StatusFailed || o.Attempts != 1 {
 		t.Fatalf("next day = %+v", o)
+	}
+}
+
+// 风控防续撞 (2026-12-20): a NoRetry restriction failure is
+// terminal for the day — PendingRetry stays false after the 6h
+// cooldown would have expired, brief does not say 待重试， and
+// the next local day gets exactly one fresh attempt.
+func TestNoRetryRestrictionTerminalForDay(t *testing.T) {
+	clock := morningClock()
+	src := &mockSource{name: "hdhaven", results: []mockResult{
+		{res: checkin.Result{NoRetry: true,
+			Detail: "风控限制，今日不再重试，明日只试一次"},
+			err: errors.New("操作行为异常，已暂时限制")},
+		{res: checkin.Result{Points: 3, Detail: "签到成功"}},
+	}}
+	e := newEngine(clock, src)
+	ctx := context.Background()
+	sum, _ := e.RunOnce(ctx, false)
+	o := sum.Outcomes[0]
+	if o.Status != checkin.StatusFailed || !o.Terminal() ||
+		!o.NextRetryAt.IsZero() || o.Attempts != 1 {
+		t.Fatalf("restriction outcome = %+v", o)
+	}
+	if pending, err := e.PendingRetry(ctx); pending || err != nil {
+		t.Fatalf("PendingRetry after restriction = %v, %v", pending, err)
+	}
+	brief, err := e.BuildBrief(ctx)
+	if err != nil || strings.Contains(brief, "待重试") ||
+		!strings.Contains(brief, "今日不再重试") {
+		t.Fatalf("brief = %q err=%v", brief, err)
+	}
+	// Cooldown expiry later the same day must not re-hit upstream
+	// via the retry path (PendingRetry gate above); next day the
+	// single fresh probe succeeds.
+	clock.advance(24 * time.Hour)
+	sum, err = e.RunOnce(ctx, false)
+	if err != nil || sum.Outcomes[0].Status != checkin.StatusSuccess ||
+		src.callCount() != 2 {
+		t.Fatalf("next day probe = %+v err=%v calls=%d",
+			sum.Outcomes[0], err, src.callCount())
 	}
 }
 
@@ -260,7 +300,7 @@ func TestBriefDedupeForceAndFailure(t *testing.T) {
 
 func TestRunBriefsImmediatelyRetriesNonBlocking(t *testing.T) {
 	clock := morningClock()
-	flaky := &mockSource{name: "RE0", results: []mockResult{
+	flaky := &mockSource{name: "聚影", results: []mockResult{
 		{err: errors.New("boom")},
 		{err: errors.New("boom again")},
 		{res: checkin.Result{Points: 8, Detail: "签到成功"}},
@@ -275,7 +315,7 @@ func TestRunBriefsImmediatelyRetriesNonBlocking(t *testing.T) {
 		MaxAttempts: 3, RetryInterval: 30 * time.Minute,
 		SendBrief: func(_ context.Context, text string) error {
 			briefs.Add(1)
-			if !strings.Contains(text, "RE0") || !strings.Contains(text, "HDHaven") ||
+			if !strings.Contains(text, "聚影") || !strings.Contains(text, "HDHaven") ||
 				!strings.Contains(text, "待重试（1/3）") {
 				return fmt.Errorf("brief missing pending sources: %q", text)
 			}

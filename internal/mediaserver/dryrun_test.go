@@ -71,8 +71,8 @@ INSERT INTO file_index(root_id,path,size,mtime_ns) VALUES($1,$2,$3,$4),($1,$5,99
 		{filepath.Join(root, "Gone0.mkv"), 0},
 	} {
 		if _, err := pool.Exec(ctx, `
-INSERT INTO items(library_id,root_id,type,name,path,missing_rounds)
-VALUES($1,$2,'movie','x',$3,$4)`,
+INSERT INTO items(library_id,root_id,type,name,path,missing_rounds,missing_since)
+VALUES($1,$2,'movie','x',$3,$4, now() - interval '48 hours')`,
 			lib.ID, rootRow.ID, it.path, it.rounds); err != nil {
 			t.Fatal(err)
 		}

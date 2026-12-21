@@ -556,7 +556,7 @@ func (s *Service) PreviewRestore(ctx context.Context, name string, mode Mode) (P
 
 	// Pass 2: compare against live rows.
 	preview := Preview{Name: name, Mode: mode, SHA256: sum, BackupSchema: backupSchema}
-	preview.SchemaVersion, _ = s.store.SchemaVersion(ctx)
+	preview.SchemaVersion = s.schemaVersion(ctx)
 	if backupSchema != 0 && backupSchema != preview.SchemaVersion {
 		preview.Warnings = append(preview.Warnings, fmt.Sprintf(
 			"backup schema v%d, current schema v%d; common columns only are compared/restored",
@@ -740,7 +740,7 @@ func (s *Service) Restore(ctx context.Context, name string, mode Mode, token str
 	result := RestoreResult{Name: name, Mode: mode,
 		Applied: map[string]int{}, Deleted: map[string]int{}}
 	if mode == ModeOverwrite {
-		pre, err := s.createLocked(ctx, "pre-restore")
+		pre, err := s.createLocked(ctx, "pre-restore", "")
 		if err != nil {
 			return RestoreResult{}, fmt.Errorf("pre-restore backup: %w", err)
 		}

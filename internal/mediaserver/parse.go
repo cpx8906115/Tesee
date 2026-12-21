@@ -8,9 +8,11 @@ import "github.com/cpx8906115/Tesee/core/mediaparse"
 type Parsed = mediaparse.Parsed
 
 var (
-	ParseName   = mediaparse.ParseName
-	SeasonDirNo = mediaparse.SeasonDirNo
-	isVideoFile = mediaparse.IsVideoFile
-	isStrmFile  = mediaparse.IsStrmFile
-	containerOf = mediaparse.ContainerOf
+	ParseName      = mediaparse.ParseName
+	SeasonDirNo    = mediaparse.SeasonDirNo
+	isVideoFile    = mediaparse.IsVideoFile
+	isAudioFile    = mediaparse.IsAudioFile
+	isStrmFile     = mediaparse.IsStrmFile
+	containerOf    = mediaparse.ContainerOf
+	parseAudioName = mediaparse.ParseAudioName
 )

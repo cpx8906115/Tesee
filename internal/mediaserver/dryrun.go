@@ -35,7 +35,7 @@ type DryRunRoot struct {
 	// Error is set when the root could not be enumerated at all
 	// (missing/unmounted); counts are then meaningless zeros.
 	Error string `json:"error,omitempty"`
-	// Seen counts video/STRM files enumerated (same rules as a
+	// Seen counts media files enumerated for this library type (same rules as a
 	// real scan). Truncated means Limit stopped enumeration
 	// early; missing estimates are then omitted (WouldMissing
 	// stays 0 and Note says why) because a partial enumeration
@@ -125,10 +125,10 @@ func (s *Service) dryRunRoot(ctx context.Context, lib *Library, root Root, limit
 		if strings.HasPrefix(name, ".") {
 			return nil
 		}
-		if !isVideoFile(name) && !isStrmFile(name) {
+		if !libraryCollectsFile(lib.Type, name) {
 			return nil
 		}
-		if isSampleOrTrailer(name) {
+		if !isAudioFile(name) && isSampleOrTrailer(name) {
 			return nil
 		}
 		fi, err := entryInfo(path, d)
@@ -218,7 +218,7 @@ func (s *Service) dryRunRoot(ctx context.Context, lib *Library, root Root, limit
 	}
 	// Same predicate as applyMissing's increment, as a SELECT.
 	mrows, err := s.pool.Query(ctx, `
-SELECT path, missing_rounds FROM items i
+SELECT path, missing_rounds, missing_since FROM items i
 WHERE i.root_id=$1
   AND (i.path = $3 OR starts_with(i.path, $4))
   AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) sp
@@ -233,15 +233,19 @@ ORDER BY path`, root.ID, seenPaths, rootPath, prefix)
 		return rep
 	}
 	defer s.logRowsClose("dry-run missing", mrows)
+	settle := s.missingSettle(ctx)
 	for mrows.Next() {
 		var path string
 		var rounds int
-		if err := mrows.Scan(&path, &rounds); err != nil {
+		var since *time.Time
+		if err := mrows.Scan(&path, &rounds, &since); err != nil {
 			s.log.Warn("dry-run missing scan failed", "err", err)
 			continue
 		}
 		rep.WouldMissing++
-		if rounds >= 1 {
+		// Mirror applyMissing's settle gate: only streaks aged
+		// past the settle delay would actually delete.
+		if rounds >= 1 && (settle <= 0 || (since != nil && time.Since(*since) >= settle)) {
 			rep.WouldDelete++
 		}
 		if len(rep.SampleMissing) < 10 {

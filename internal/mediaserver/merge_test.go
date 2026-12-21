@@ -185,8 +185,8 @@ func TestMergedSeriesPresentation(t *testing.T) {
 		t.Fatalf("seasons = %+v, want 2", page)
 	}
 	if page.Items[0].Id != strconv.FormatInt(m.aSeason1, 10) ||
-		page.Items[0].EpisodeCount != 5 || page.Items[0].UnplayedItemCount != 2 {
-		t.Fatalf("season1 = %+v, want canonical season 5 eps 2 unplayed", page.Items[0])
+		page.Items[0].EpisodeCount != 5 || page.Items[0].UnplayedItemCount != 5 {
+		t.Fatalf("season1 = %+v, want canonical season 5 eps, badge=total 5", page.Items[0])
 	}
 	if page.Items[1].Id != strconv.FormatInt(m.bSeason2, 10) ||
 		page.Items[1].EpisodeCount != 1 {
@@ -322,8 +322,8 @@ func TestMergedSeriesPresentation(t *testing.T) {
 		f.userID, m.libID))
 	if page.TotalRecordCount != 1 || len(page.Items) != 1 ||
 		page.Items[0].RecursiveItemCount != 6 ||
-		page.Items[0].UserData.UnplayedItemCount != 3 {
-		t.Fatalf("recursive series search = %+v, want 1 merged 6/3", page)
+		page.Items[0].UserData.UnplayedItemCount != 6 {
+		t.Fatalf("recursive series search = %+v, want 1 merged 6 eps, badge=total 6", page)
 	}
 
 	// Library/stats counts use merged presentation.

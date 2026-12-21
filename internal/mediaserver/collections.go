@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/tmdb"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // collectionMu serializes auto-generation runs: the background
@@ -227,7 +232,7 @@ FROM (
          tmdb_collection_id, tmdb_collection_name, tmdb_id,
          id AS item_id, year, name
   FROM items
-  WHERE type='movie' AND tmdb_collection_id > 0
+  WHERE type='movie' AND tmdb_collection_id > 0 AND missing_rounds=0
     AND ($1::bigint[] IS NULL OR tmdb_collection_id = ANY($1))
   ORDER BY tmdb_collection_id, tmdb_id, id
 ) reps
@@ -363,4 +368,248 @@ SELECT (SELECT COUNT(*) FROM collections WHERE source='tmdb'),
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// --- Emby BoxSet presentation -------------------------------------
+//
+// Counts advertised BoxSetCount=508 while every BoxSet query
+// returned empty (2026-12-18 audit P2-6): collections existed
+// only in the web API. Box sets now present through Emby too:
+// IncludeItemTypes=BoxSet, /Collections, /Collections/{id},
+// /Collections/{id}/Items and ParentId=<boxset>. Ids carry a
+// "collection-" prefix (like lib-/person-) so they can never
+// collide with item ids; bare numeric ids are accepted on the
+// /Collections routes.
+
+func collectionViewID(id int64) string { return fmt.Sprintf("collection-%d", id) }
+
+func parseCollectionViewID(v string) (int64, bool) {
+	if strings.HasPrefix(v, "collection-") {
+		n, err := strconv.ParseInt(strings.TrimPrefix(v, "collection-"), 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+type boxSetRow struct {
+	id         int64
+	name       string
+	overview   string
+	childCount int
+	coverItem  int64
+	createdAt  time.Time
+	updatedAt  time.Time
+}
+
+// boxSetQuery selects collections with live-member counts and a
+// cover member (first member with a poster). The count in
+// /Items/Counts uses the same FROM so the advertised number
+// always matches the listable sets.
+const boxSetSelect = `
+SELECT c.id, c.name, c.overview, c.created_at, c.updated_at,
+  (SELECT COUNT(*) FROM collection_items ci
+   JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
+   WHERE ci.collection_id=c.id),
+  COALESCE((SELECT ci.item_id FROM collection_items ci
+   JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
+     AND i.poster_path<>''
+   WHERE ci.collection_id=c.id ORDER BY ci.sort, ci.added_at LIMIT 1),0)
+FROM collections c`
+
+func (s *Service) boxSetDTO(row boxSetRow, sid string) map[string]any {
+	dto := map[string]any{
+		"Name": row.name, "ServerId": sid,
+		"Id": collectionViewID(row.id), "Type": "BoxSet",
+		"IsFolder": true, "ChildCount": row.childCount,
+		"RecursiveItemCount": row.childCount,
+		"DateCreated":        embyTime(row.createdAt),
+		"DateLastModified":   embyTime(row.updatedAt),
+		"ImageTags":          map[string]any{},
+		"UserData":           emptyUserData(),
+	}
+	if row.overview != "" {
+		dto["Overview"] = row.overview
+	}
+	if row.coverItem > 0 {
+		dto["ImageTags"] = map[string]any{
+			"Primary": imageTag(row.name, row.updatedAt),
+		}
+		dto["PrimaryImageAspectRatio"] = 2.0 / 3.0
+	}
+	return dto
+}
+
+func scanBoxSet(rows interface{ Scan(...any) error }) (boxSetRow, error) {
+	var row boxSetRow
+	err := rows.Scan(&row.id, &row.name, &row.overview,
+		&row.createdAt, &row.updatedAt, &row.childCount, &row.coverItem)
+	return row, err
+}
+
+// boxSetDTOs lists box sets (name order), optionally
+// search-filtered, paged by limit/offset. Total is the full
+// filtered count.
+func (s *Service) boxSetDTOs(ctx context.Context, sid, search string, limit, offset int) ([]any, int, error) {
+	where := ""
+	args := []any{}
+	if search != "" {
+		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(search)
+		args = append(args, "%"+esc+"%")
+		where = ` WHERE c.name ILIKE $1 ESCAPE '\'`
+	}
+	var total int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM collections c`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, limit, offset)
+	rows, err := s.pool.Query(ctx, boxSetSelect+where+
+		fmt.Sprintf(` ORDER BY lower(c.name), c.id LIMIT $%d OFFSET $%d`,
+			len(args)-1, len(args)), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []any{}
+	for rows.Next() {
+		row, err := scanBoxSet(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, s.boxSetDTO(row, sid))
+	}
+	return out, total, rows.Err()
+}
+
+func (s *Service) boxSetDTOByID(ctx context.Context, id int64, sid string) (map[string]any, error) {
+	row, err := scanBoxSet(s.pool.QueryRow(ctx,
+		boxSetSelect+` WHERE c.id=$1`, id))
+	if err != nil {
+		return nil, err
+	}
+	return s.boxSetDTO(row, sid), nil
+}
+
+func (s *Service) embyCollectionsPage(w http.ResponseWriter, r *http.Request, search string, limit, offset int) {
+	out, total, err := s.boxSetDTOs(r.Context(), s.ServerID(r.Context()), search, limit, offset)
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	httpx.WriteJSON(w, 200, map[string]any{
+		"Items": out, "TotalRecordCount": total, "StartIndex": offset,
+	})
+}
+
+func (s *Service) embyCollections(w http.ResponseWriter, r *http.Request, u *store.User) {
+	limit, start := pageParams(r, 100)
+	s.embyCollectionsPage(w, r, qget(r, "SearchTerm", "searchTerm"), limit, start)
+}
+
+func parseCollectionPathID(r *http.Request) int64 {
+	raw := r.PathValue("collectionId")
+	if id, ok := parseCollectionViewID(raw); ok {
+		return id
+	}
+	id, _ := strconv.ParseInt(raw, 10, 64)
+	return id
+}
+
+func (s *Service) embyCollectionDetail(w http.ResponseWriter, r *http.Request, u *store.User) {
+	dto, err := s.boxSetDTOByID(r.Context(), parseCollectionPathID(r), s.ServerID(r.Context()))
+	if err != nil {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "collection not found"})
+		return
+	}
+	httpx.WriteJSON(w, 200, dto)
+}
+
+func (s *Service) embyCollectionItems(w http.ResponseWriter, r *http.Request, u *store.User) {
+	s.embyCollectionItemsFor(w, r, u, parseCollectionPathID(r))
+}
+
+// embyCollectionItemsFor lists a box set's live members in
+// collection sort order, honouring IncludeItemTypes and
+// Limit/StartIndex over the member list.
+func (s *Service) embyCollectionItemsFor(w http.ResponseWriter, r *http.Request, u *store.User, collID int64) {
+	if collID <= 0 {
+		s.itemsResponse(w, r, []Item{}, 0, 0)
+		return
+	}
+	if _, err := s.boxSetDTOByID(r.Context(), collID, ""); err != nil {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "collection not found"})
+		return
+	}
+	rows, err := s.pool.Query(r.Context(), `
+SELECT ci.item_id FROM collection_items ci
+JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
+WHERE ci.collection_id=$1
+ORDER BY ci.sort, ci.added_at, ci.item_id`, collID)
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	items, err := s.GetItemsByIDs(r.Context(), ids, u.ID)
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	if types, _, present, ok := parseIncludeTypes(r); present {
+		if !ok {
+			s.itemsResponse(w, r, []Item{}, 0, 0)
+			return
+		}
+		if len(types) > 0 {
+			want := map[string]bool{}
+			for _, t := range types {
+				want[t] = true
+			}
+			kept := items[:0]
+			for _, it := range items {
+				if want[it.Type] {
+					kept = append(kept, it)
+				}
+			}
+			items = kept
+		}
+	}
+	total := len(items)
+	limit, start := pageParams(r, 100)
+	if start > len(items) {
+		start = len(items)
+	}
+	items = items[start:]
+	if limit < len(items) {
+		items = items[:limit]
+	}
+	s.itemsResponse(w, r, items, total, start)
+}
+
+// serveCollectionCover serves the cover member's poster for a
+// box set image request.
+func (s *Service) serveCollectionCover(w http.ResponseWriter, r *http.Request, collID int64) {
+	var poster string
+	err := s.pool.QueryRow(r.Context(), `
+SELECT i.poster_path FROM collection_items ci
+JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
+  AND i.poster_path<>''
+WHERE ci.collection_id=$1
+ORDER BY ci.sort, ci.added_at LIMIT 1`, collID).Scan(&poster)
+	if err != nil || poster == "" {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	s.serveImageFile(w, r, poster)
 }

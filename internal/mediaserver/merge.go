@@ -146,9 +146,48 @@ func episodeStateRank(alias, userParam string) string {
 		WHERE p.item_id=` + alias + `.id AND p.user_id=` + userParam + `),0)`
 }
 
+// copySizeExpr is a copy's real media size in bytes: the probed
+// media_streams.size_bytes when known, else the local file size.
+// items.file_size must never rank STRM copies — for a .strm it
+// is the length of the pointer text, so ranking by it picked
+// the copy with the longest URL, not the largest media (618
+// duplicate episodes presented the wrong copy, 2026-12-18
+// audit P1-1). Unprobed STRMs therefore size 0 and fall through
+// to the id tiebreaker instead of a fabricated size.
+func copySizeExpr(alias string) string {
+	return `COALESCE(NULLIF((SELECT ms.size_bytes FROM media_streams ms
+		WHERE ms.item_id=` + alias + `.id),0),
+		CASE WHEN ` + alias + `.is_strm THEN 0 ELSE ` + alias + `.file_size END)`
+}
+
+// copyPlayableRank is 1 for a copy with a playable source, 0
+// for an empty-source row (dangling-symlink STRM ingested
+// without a target): empty-source copies always rank last, so
+// a playable sibling wins dedupe/NextUp/next-episode even when
+// the empty copy carries play state.
+func copyPlayableRank(alias string) string {
+	// A local file plays via path even when source_path is
+	// empty (imported rows); only a STRM without a target is
+	// unplayable.
+	return `(CASE WHEN ` + alias + `.is_strm
+		AND COALESCE(` + alias + `.source_path,'')='' THEN 0 ELSE 1 END)`
+}
+
+// copyRankTuple is the full duplicate-copy ranking shared by
+// episode dedupe, NextUp, next-episode, versions and prefetch:
+// playable source first, then user state (resume survives),
+// then real size, then lowest id. Playable outranks state: an
+// in-progress empty-source copy cannot play at all, while its
+// playable sibling can (state cascades mark both played).
+func copyRankTuple(alias, userParam string) string {
+	return `(` + copyPlayableRank(alias) + `, ` +
+		episodeStateRank(alias, userParam) + `, ` +
+		copySizeExpr(alias) + `, -` + alias + `.id)`
+}
+
 // episodeDedupePred keeps one copy per (season, episode) in a
 // merge group (or per shell when tmdb-less), ranked by
-// episodeStateRank, then file size, then lowest id.
+// copyRankTuple (playable source, user state, real size, id).
 // Non-episode rows and orphan episodes always pass.
 func episodeDedupePred(alias, userParam string) string {
 	// episode_no=0 rows have no identity to fold on (specials /
@@ -163,8 +202,8 @@ func episodeDedupePred(alias, userParam string) string {
 				OR (isr.tmdb_id=0 AND g.id=isr.id))
 		WHERE o.type='episode' AND o.missing_rounds=0 AND o.season_no=` + alias + `.season_no
 		AND o.episode_no=` + alias + `.episode_no AND o.id<>` + alias + `.id
-		AND (` + episodeStateRank("o", userParam) + `, o.file_size, -o.id)
-			> (` + episodeStateRank(alias, userParam) + `, ` + alias + `.file_size, -` + alias + `.id)))`
+		AND ` + copyRankTuple("o", userParam) + `
+			> ` + copyRankTuple(alias, userParam) + `))`
 }
 
 // presentationKeyExpr is the distinct-counting form of the
@@ -246,7 +285,8 @@ func groupEpisodes(epAlias string) string {
 //   - season: child = episode = distinct episodes of that
 //     season across shells (plus direct children), unplayed
 //     likewise;
-//   - folder: child = direct children, episode/unplayed = 0;
+//   - folder/album/audiobook: child = direct children,
+//     episode/unplayed = 0;
 //   - anything else: all zero (branches filter on i.type, so
 //     movie/episode rows never scan episodes).
 //
@@ -258,7 +298,7 @@ func itemCountsLateral() string {
 	return `
 LEFT JOIN LATERAL (
 	SELECT
-		CASE WHEN i.type='folder' THEN
+		CASE WHEN i.type IN ('folder','album','audiobook') THEN
 			(SELECT COUNT(*) FROM items c WHERE c.parent_id=i.id AND c.missing_rounds=0)
 		WHEN i.type='series' THEN (SELECT COUNT(*) FROM (
 			SELECT DISTINCT season_no FROM (
@@ -364,6 +404,10 @@ func artFallback(col string) string {
 			(SELECT o.` + col + ` FROM items o
 				WHERE o.id=i.parent_id AND o.` + col + `<>''),
 			'')
+	WHEN i.type='audio' AND i.` + col + `='' THEN
+		COALESCE((SELECT o.` + col + ` FROM items o
+			WHERE o.id=i.parent_id AND o.` + col + `<>''),
+			'')
 	ELSE i.` + col + ` END`
 }
 
@@ -374,6 +418,58 @@ func artFallback(col string) string {
 // rows keep their stored ids (still playable, unions still
 // resolve through any shell).
 func (s *Service) canonicalizePresentation(ctx context.Context, items []Item) {
+	// Orphan seasons (parent_id points at an old season row, not
+	// a series) and their episodes: the stored SeriesID/ParentID
+	// named that old row, so DTOs pointed at a non-series. The
+	// episodes' series_id is the real series; rewrite from it
+	// before canonical-shell mapping.
+	{
+		var orphanSeasonIDs []int64
+		for _, it := range items {
+			if it.Type == ItemSeason {
+				orphanSeasonIDs = append(orphanSeasonIDs, it.ID)
+			}
+			if it.Type == ItemEpisode && it.ParentID > 0 {
+				orphanSeasonIDs = append(orphanSeasonIDs, it.ParentID)
+			}
+		}
+		if len(orphanSeasonIDs) > 0 {
+			rows, err := s.pool.Query(ctx, `
+SELECT sn.id,
+       (SELECT e.series_id FROM items e
+        WHERE e.parent_id=sn.id AND e.type='episode'
+          AND e.series_id IS NOT NULL AND e.series_id>0
+        ORDER BY e.id LIMIT 1)
+FROM items sn
+WHERE sn.id=ANY($1) AND sn.type='season'
+  AND NOT EXISTS (SELECT 1 FROM items p
+                  WHERE p.id=sn.parent_id AND p.type='series')`, orphanSeasonIDs)
+			if err == nil {
+				realSeries := map[int64]int64{}
+				for rows.Next() {
+					var seasonID int64
+					var seriesID *int64
+					if err := rows.Scan(&seasonID, &seriesID); err == nil && seriesID != nil && *seriesID > 0 {
+						realSeries[seasonID] = *seriesID
+					}
+				}
+				rows.Close()
+				for i := range items {
+					if items[i].Type == ItemSeason {
+						if sid, ok := realSeries[items[i].ID]; ok {
+							items[i].SeriesID = sid
+							items[i].ParentID = sid
+						}
+					}
+					if items[i].Type == ItemEpisode {
+						if sid, ok := realSeries[items[i].ParentID]; ok && items[i].SeriesID == 0 {
+							items[i].SeriesID = sid
+						}
+					}
+				}
+			}
+		}
+	}
 	seriesIDs := map[int64]bool{}
 	seasonIDs := map[int64]bool{}
 	for _, it := range items {

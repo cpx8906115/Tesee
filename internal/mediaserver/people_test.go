@@ -41,6 +41,10 @@ VALUES($1,$2,$3,$4,0)`, q.item, personID, q.role, q.kind); err != nil {
 	}
 	subPath := filepath.Join(f.root, "movies", "第一滴血3.zh.srt")
 	writeFile(t, subPath, "1\n00:00:01,000 --> 00:00:02,000\n你好\n")
+	// Both subtitle files must exist: attach filters rows
+	// whose file is absent (no dead DeliveryUrls).
+	writeFile(t, filepath.Join(f.root, "movies", "第一滴血3.en.ass"),
+		"[Script Info]\nTitle: en\n")
 	streams := fmt.Sprintf(`[
 	  {"Type":"Video","Codec":"HEVC","Index":0,"Width":3840,"Height":2160,"IsDefault":true},
 	  {"Type":"Audio","Codec":"eac3","Index":1,"Channels":6,"Language":"chi"},

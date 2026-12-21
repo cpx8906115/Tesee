@@ -12,6 +12,9 @@
 //     Result.AlreadyDone, or an error/detail containing an
 //     explicit already-checked-in phrase (已签到 / already signed
 //     in / ...; bare 已签/already do not count).
+//   - A Result.NoRetry failure (upstream 风控 restriction) is
+//     terminal for the day: no retry-job re-hit after the shared
+//     cooldown expires; the next local day gets one fresh attempt.
 //   - Failures retry at most MaxAttempts times per day (default 3),
 //     at least RetryInterval apart (default 30m). Run makes ONE pass
 //     and sends the brief immediately (a failed source shows 待重试）;
@@ -83,9 +86,21 @@ type Source interface {
 type Result struct {
 	AlreadyDone bool
 	Skipped     bool
-	Points      int
-	Detail      string
+	// NoRetry marks a failure/skip that must not be retried again
+	// today (upstream 风控 restriction): the retry job stays quiet
+	// and the next local day gets exactly one fresh attempt.
+	// 2026-12-20: a check-in hit 操作行为异常 at 06:30, the 6h
+	// cooldown expired at 12:30 and the retry job re-hit upstream
+	// at 12:45, re-seeding the cooldown — 防续撞.
+	NoRetry bool
+	Points  int
+	Detail  string
 }
+
+// noRetryMarker prefixes the persisted detail of a NoRetry
+// outcome so PendingRetry / brief survive restarts without a
+// schema change. It is human-readable on purpose (records page).
+const noRetryMarker = "[风控今日停试] "
 
 // Outcome statuses.
 const (
@@ -223,7 +238,7 @@ type Engine struct {
 
 func New(opts Options) *Engine {
 	// Batch-6 wiring: with real settings and no explicit sources,
-	// default to the four cloud/resource sites （聚影/HDHaven/影巢/115)
+	// default to the cloud/resource sites （聚影/HDHaven/115)
 	// and gate execution on cloud_write_enabled unless the
 	// caller supplied its own gate.
 	if len(opts.Sources) == 0 && opts.Settings != nil {
@@ -398,6 +413,9 @@ func (e *Engine) attempt(ctx context.Context, src Source, date string, force boo
 	skipped := result.Skipped && callErr == nil && !already
 	success := (callErr == nil && !result.Skipped) || already
 	detail := composeDetail(result, callErr, already)
+	if result.NoRetry && !success && !strings.HasPrefix(detail, noRetryMarker) {
+		detail = noRetryMarker + detail
+	}
 
 	bg, bgCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	var ferr error
@@ -428,7 +446,7 @@ func (e *Engine) attempt(ctx context.Context, src Source, date string, force boo
 	default:
 		out.Status = StatusFailed
 		out.Err = callErr
-		if attempts < e.maxAttempts {
+		if attempts < e.maxAttempts && !result.NoRetry {
 			out.NextRetryAt = e.now().Add(e.retryInterval)
 		}
 	}
@@ -538,7 +556,8 @@ func (e *Engine) PendingRetry(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	for _, r := range records {
-		if !r.Success && r.Attempts > 0 && r.Attempts < e.maxAttempts {
+		if !r.Success && r.Attempts > 0 && r.Attempts < e.maxAttempts &&
+			!strings.HasPrefix(r.Detail, noRetryMarker) {
 			return true, nil
 		}
 	}
@@ -591,6 +610,9 @@ func (e *Engine) BuildBrief(ctx context.Context) (string, error) {
 				detail = "签到成功"
 			}
 			fmt.Fprintf(&b, "✅ %s：%s", r.Source, detail)
+		case strings.HasPrefix(r.Detail, noRetryMarker):
+			fmt.Fprintf(&b, "❌ %s：风控限制，今日不再重试%s",
+				r.Source, suffixDetail(strings.TrimPrefix(r.Detail, noRetryMarker)))
 		case r.Attempts >= e.maxAttempts:
 			fmt.Fprintf(&b, "❌ %s：失败（%d/%d）%s",
 				r.Source, r.Attempts, e.maxAttempts, suffixDetail(r.Detail))

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -45,7 +46,42 @@ var (
 // combinedStreams is people.CombinedStreams over this item's
 // batch-loaded stream/subtitle data.
 func combinedStreams(it *Item, token string) ([]any, map[int]ExternalSubtitle) {
-	return people.CombinedStreams(it.ID, it.StreamInfo, it.Subtitles, token)
+	streams, mapping := people.CombinedStreams(it.ID, it.StreamInfo, it.Subtitles, token)
+	if it.Type == ItemAudio {
+		// Unprobed audio has no stored streams; advertise
+		// the one audio stream the container implies so
+		// players do not treat the leaf as stream-less.
+		hasAudio := false
+		next := 0
+		for _, st := range streams {
+			if m, ok := st.(map[string]any); ok {
+				if m["Type"] == "Audio" {
+					hasAudio = true
+				}
+				if idx, ok := m["Index"].(int); ok && idx >= next {
+					next = idx + 1
+				}
+			}
+		}
+		if !hasAudio {
+			source := it.SourcePath
+			if source == "" {
+				source = it.Path
+			}
+			codec := containerFromSource(source)
+			if codec == "m4a" || codec == "m4b" {
+				codec = "aac"
+			}
+			if codec == "" {
+				codec = "mp3"
+			}
+			streams = append(streams, map[string]any{
+				"Type": "Audio", "Codec": codec, "Index": next,
+				"IsDefault": true, "IsExternal": false,
+			})
+		}
+	}
+	return streams, mapping
 }
 
 // attachForRequest loads People / streams onto items when the
@@ -102,12 +138,79 @@ func (s *Service) attachStreams(ctx context.Context, items []Item) {
 	infos, subs := people.StreamsForItems(ctx, s.pool, itemRefs(items))
 	for i := range items {
 		if infos[i] != nil {
+			infos[i].Streams = s.dropMissingExternalSubs(infos[i].Streams)
 			items[i].StreamInfo = infos[i]
 		}
 		if subs[i] != nil {
-			items[i].Subtitles = subs[i]
+			// Only advertise subtitles whose file is actually
+			// deliverable: 105/112 stored rows pointed at
+			// cloud-mount paths absent locally, so nearly
+			// every DeliveryUrl 404ed (2026-12-18 audit P1-3).
+			kept := subs[i][:0]
+			for _, sub := range subs[i] {
+				if s.subtitleFileExists(sub.Path) {
+					kept = append(kept, sub)
+				}
+			}
+			items[i].Subtitles = kept
 		}
 	}
+}
+
+// dropMissingExternalSubs removes probed external-subtitle
+// streams whose file is gone; left in, they present as a
+// selectable track with no DeliveryUrl behind it.
+func (s *Service) dropMissingExternalSubs(streams []map[string]any) []map[string]any {
+	out := streams[:0]
+	for _, st := range streams {
+		if st["Type"] == "Subtitle" && st["IsExternal"] == true {
+			if path, _ := st["Path"].(string); path != "" &&
+				!s.subtitleFileExists(path) {
+				continue
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// subtitleExistTTL bounds how long an existence verdict is
+// cached. Long enough that poster-wall/detail bursts stat each
+// path once, short enough that a subtitle landing (or a mount
+// appearing) shows up without a restart.
+const subtitleExistTTL = 10 * time.Minute
+
+// subtitleFileExists stats a subtitle path through the
+// existence cache. Only regular local files count: the
+// delivery endpoint serves local files only, so http/cloud
+// logical paths are not deliverable even when "valid".
+func (s *Service) subtitleFileExists(path string) bool {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return false
+	}
+	now := time.Now()
+	s.subMu.Lock()
+	if s.subExists == nil {
+		s.subExists = map[string]subExistEntry{}
+	}
+	if e, ok := s.subExists[path]; ok && now.Before(e.expires) {
+		s.subMu.Unlock()
+		return e.exists
+	}
+	s.subMu.Unlock()
+	fi, err := os.Stat(path)
+	exists := err == nil && !fi.IsDir()
+	s.subMu.Lock()
+	if len(s.subExists) > 4096 {
+		for k, e := range s.subExists {
+			if now.After(e.expires) {
+				delete(s.subExists, k)
+			}
+		}
+	}
+	s.subExists[path] = subExistEntry{exists: exists, expires: now.Add(subtitleExistTTL)}
+	s.subMu.Unlock()
+	return exists
 }
 
 // --- Persons endpoints --------------------------------------------------
@@ -120,25 +223,24 @@ func (s *Service) personDTO(p *personRow, sid string) map[string]any {
 
 func (s *Service) embyPersons(w http.ResponseWriter, r *http.Request, u *store.User) {
 	search := qget(r, "SearchTerm", "searchTerm")
-	limit := qint(r, 100, "Limit")
-	if limit <= 0 || limit > 1000 {
-		limit = 100
-	}
-	offset := qint(r, 0, "StartIndex")
-	if offset < 0 {
-		offset = 0 // negative OFFSET is a PG error, not a page
-	}
-	where, args := "1=1", []any{}
+	// Same Limit/StartIndex semantics as item lists (Limit=0 is
+	// an empty page with real total, cap 1000).
+	limit, offset := pageParams(r, 100)
+	// Exclude orphan people with no credits (92 in production):
+	// they never surface anywhere else.
+	where, args := "EXISTS (SELECT 1 FROM item_people ip WHERE ip.person_id=people.id)", []any{}
 	if search != "" {
 		esc := strings.NewReplacer(
 			`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(search)
 		args = append(args, "%"+esc+"%")
-		where = `name ILIKE $1 ESCAPE '\'`
+		where += ` AND name ILIKE $1 ESCAPE '\'`
 	}
 	var total int
 	if err := s.pool.QueryRow(r.Context(),
 		"SELECT count(*) FROM people WHERE "+where, args...).Scan(&total); err != nil {
 		s.log.Warn("people count failed", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
 	}
 	args = append(args, limit, offset)
 	rows, err := s.pool.Query(r.Context(), fmt.Sprintf(`

@@ -1,16 +1,14 @@
 package checkin
 
-// Batch-6 wiring: the four daily check-in sources from Tesee —
-// 聚影 (jying), HDHaven, 影巢 (re0) and 115 （枫叶） — in Tesee's
-// order and with its source names, so imported checkin history
-// lines up. HDHaven/RE0/聚影 reuse the unlock clients' Checkin;
-// 115's points-sign endpoint is implemented here (the drives
-// package has no check-in yet).
+// Batch-6 wiring: the daily check-in sources — 聚影 (jying),
+// HDHaven and 115 （枫叶） — with Tesee's source names, so
+// imported checkin history lines up. HDHaven/聚影 reuse the
+// unlock clients' Checkin; 115's points-sign endpoint is
+// implemented here (the drives package has no check-in yet).
 //
 // Execution stays behind the engine's Enabled gate, wired to
-// cloud_write_enabled (the master cloud-write gate).
-// Per-source toggles mirror
-// Tesee: p115_checkin_enabled / re0_checkin_enabled, default on.
+// cloud_write_enabled (the master cloud-write gate). The 115
+// toggle mirrors Tesee: p115_checkin_enabled, default on.
 // A source whose login state is absent reports Skipped instead of
 // failing the day.
 
@@ -28,6 +26,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/unlock"
@@ -37,11 +36,10 @@ import (
 const (
 	SourceJying   = "jying"
 	SourceHDHaven = "hdhaven"
-	SourceRE0     = "re0"
 	SourceP115    = "p115"
 )
 
-// defaultWiring builds the four sources and the write gate from
+// defaultWiring builds the sources and the write gate from
 // settings. Returns nil sources when settings is not the real
 // store (tests inject their own sources).
 func defaultWiring(settings Settings) ([]Source, func(ctx context.Context) bool) {
@@ -54,15 +52,13 @@ func defaultWiring(settings Settings) ([]Source, func(ctx context.Context) bool)
 	}
 }
 
-// DefaultSources returns the four production check-in sources.
+// DefaultSources returns the production check-in sources.
 // Login state is re-read from settings on every attempt, so a
 // re-login applies without restart.
 func DefaultSources(settings *store.Settings) []Source {
 	return []Source{
 		&unlockCheckinSource{name: SourceJying, source: unlock.SourceJying, settings: settings},
 		&unlockCheckinSource{name: SourceHDHaven, source: unlock.SourceHDHaven, settings: settings},
-		&unlockCheckinSource{name: SourceRE0, source: unlock.SourceRE0, settings: settings,
-			toggleKey: "re0_checkin_enabled", label: "影巢"},
 		&P115Source{Settings: settings},
 	}
 }
@@ -77,11 +73,9 @@ func toggleOn(ctx context.Context, settings *store.Settings, key string) bool {
 
 // unlockCheckinSource adapts an unlock.Client's Checkin.
 type unlockCheckinSource struct {
-	name      string
-	source    string // unlock source id
-	label     string
-	toggleKey string
-	settings  *store.Settings
+	name     string
+	source   string // unlock source id
+	settings *store.Settings
 	// clientsOverride lets tests inject mock-backed clients.
 	clientsOverride *subs.UnlockClients
 }
@@ -89,13 +83,6 @@ type unlockCheckinSource struct {
 func (s *unlockCheckinSource) Name() string { return s.name }
 
 func (s *unlockCheckinSource) Checkin(ctx context.Context) (Result, error) {
-	if !toggleOn(ctx, s.settings, s.toggleKey) {
-		label := s.label
-		if label == "" {
-			label = s.name
-		}
-		return Result{Skipped: true, Detail: label + "自动签到已关闭"}, nil
-	}
 	clients := s.clientsOverride
 	if clients == nil {
 		clients = subs.NewUnlockClients(ctx, s.settings)
@@ -103,8 +90,28 @@ func (s *unlockCheckinSource) Checkin(ctx context.Context) (Result, error) {
 	if !clients.Configured(s.source) {
 		return Result{Skipped: true, Detail: "未配置登录态，跳过"}, nil
 	}
+	// A known 风控 restriction (shared cooldown) must not be
+	// re-hit by check-in at all today — not even after the 6h
+	// cooldown expires (2026-12-20: expiry 12:30, retry job
+	// re-hit at 12:45 and re-seeded the cooldown to 18:45).
+	// NoRetry makes it terminal for the local day; tomorrow's
+	// daily pass is the single fresh probe. Attempt refunded.
+	if until := subs.SourceCooldownUntil(ctx, s.settings, clients,
+		s.source, s.settings.Pool()); until.After(time.Now()) {
+		return Result{Skipped: true, NoRetry: true,
+			Detail: "风控冷却中（至 " + until.Format("15:04") +
+				"），今日不再重试，明日只试一次"}, nil
+	}
 	res, err := clients.Client(s.source).Checkin(ctx)
 	if err != nil {
+		if _, restricted := subs.MaybeStartSourceCooldown(ctx,
+			s.settings, clients, s.source, err); restricted {
+			// The probe itself hit the restriction: seed the
+			// shared cooldown (above) and stop for today, so
+			// the retry job cannot re-hit after expiry.
+			return Result{NoRetry: true,
+				Detail: "风控限制，今日不再重试，明日只试一次"}, err
+		}
 		return Result{}, err
 	}
 	return Result{AlreadyDone: res.Already, Points: res.Points, Detail: res.Message}, nil
@@ -147,7 +154,7 @@ func (s *P115Source) httpClient() *http.Client {
 	if s.Client != nil {
 		return s.Client
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return httpx.NewClient(30 * time.Second)
 }
 
 type p115Payload struct {

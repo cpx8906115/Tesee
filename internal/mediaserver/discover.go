@@ -62,14 +62,19 @@ func (s *Service) ServePersonPoster(w http.ResponseWriter, r *http.Request, id i
 
 // PersonDetail returns one person plus their credited works
 // (movie/series/video only, one entry per item with the primary
-// credit), newest first. limit <= 0 means 200, capped at 500.
-func (s *Service) PersonDetail(ctx context.Context, id, userID int64, limit int) (*Person, []PersonWork, error) {
+// credit), newest first, and the REAL total number of credited
+// works — decoupled from limit, so the person page no longer
+// has to pass off len(items) (capped at limit) as the count.
+// limit <= 0 means 200, capped at 500. Missing items are
+// excluded from both the page and the total (GetItemsByIDs
+// drops them anyway; they previously also ate limit slots).
+func (s *Service) PersonDetail(ctx context.Context, id, userID int64, limit int) (*Person, []PersonWork, int, error) {
 	p, err := s.getPerson(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil, ErrNotFound
+		return nil, nil, 0, ErrNotFound
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	if limit <= 0 {
 		limit = 200
@@ -77,19 +82,29 @@ func (s *Service) PersonDetail(ctx context.Context, id, userID int64, limit int)
 	if limit > 500 {
 		limit = 500
 	}
+	var total int
+	if err := s.pool.QueryRow(ctx, `
+SELECT COUNT(DISTINCT i.id)
+FROM item_people l JOIN items i ON i.id = l.item_id
+WHERE l.person_id = $1 AND i.type IN ('movie','series','video')
+  AND i.missing_rounds=0
+  AND `+canonicalSeriesPred("i"), id).Scan(&total); err != nil {
+		return nil, nil, 0, err
+	}
 	rows, err := s.pool.Query(ctx, `
 SELECT item_id, role, kind FROM (
   SELECT DISTINCT ON (i.id) i.id AS item_id, l.role, l.kind,
          i.year, i.community_rating, i.name
   FROM item_people l JOIN items i ON i.id = l.item_id
   WHERE l.person_id = $1 AND i.type IN ('movie','series','video')
+    AND i.missing_rounds=0
     AND `+canonicalSeriesPred("i")+`
   ORDER BY i.id, l.sort_order, l.kind, l.role
 ) w
 ORDER BY year DESC, community_rating DESC, name
 LIMIT $2`, id, limit)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	type credit struct{ role, kind string }
 	var ids []int64
@@ -99,23 +114,32 @@ LIMIT $2`, id, limit)
 		var c credit
 		if err := rows.Scan(&itemID, &c.role, &c.kind); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
 		ids = append(ids, itemID)
 		credits[itemID] = c
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	items, err := s.GetItemsByIDs(ctx, ids, userID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	works := make([]PersonWork, 0, len(items))
 	for _, it := range items {
-		it.PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=342", it.ID)
-		it.BackdropURL = fmt.Sprintf("/api/media/items/%d/backdrop?w=780", it.ID)
+		// Conditional URLs like the poster wall (no 404
+		// links for art-less items) and no full paths:
+		// person pages are ordinary-account reads.
+		if it.PosterPath != "" || it.SeriesID > 0 {
+			it.PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=342", it.ID)
+		}
+		if it.BackdropPath != "" || it.SeriesID > 0 {
+			it.BackdropURL = fmt.Sprintf("/api/media/items/%d/backdrop?w=780", it.ID)
+		}
+		it.Path = displayPath(it.Path)
+		it.SourcePath = ""
 		c := credits[it.ID]
 		works = append(works, PersonWork{Item: it, Role: c.role, Kind: c.kind})
 	}
@@ -127,10 +151,13 @@ LIMIT $2`, id, limit)
 		}
 		return works[i].CommunityRating > works[j].CommunityRating
 	})
-	return &Person{
+	person := &Person{
 		ID: p.ID, Name: p.Name, Overview: p.Overview, TmdbID: p.TmdbID,
-		PosterURL: fmt.Sprintf("/api/people/%d/poster?w=342", p.ID),
-	}, works, nil
+	}
+	if p.PosterPath != "" {
+		person.PosterURL = fmt.Sprintf("/api/people/%d/poster?w=342", p.ID)
+	}
+	return person, works, total, nil
 }
 
 // SimilarItems returns local recommendations for one item: same
@@ -232,6 +259,10 @@ func (s *Service) similarItemsByIDs(ctx context.Context, ids []int64, userID int
 		return nil, err
 	}
 	FillImageURLs(items)
+	for i := range items {
+		items[i].Path = displayPath(items[i].Path)
+		items[i].SourcePath = ""
+	}
 	if items == nil {
 		items = []Item{}
 	}
