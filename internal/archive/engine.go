@@ -81,6 +81,7 @@ func (e Engine) ArchiveLocal(ctx context.Context, task Task, source string, rec 
 			}
 			res.Status = StatusSuccess
 			res.AlreadyInCloud = true
+			res.Detail = "目标已有同名同大小文件（未核实内容一致），源文件留置未删：" + source
 			return res
 		}
 		res.Status = StatusSkippedConflict

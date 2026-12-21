@@ -243,19 +243,61 @@ func (s *PGStore) TryLock(ctx context.Context, key string) (func(), bool, error)
 // inflight, same target+strm) in the same transaction: intent
 // written before the move + success record after it = the move
 // is fully accounted; either write failing leaves the intent
-// visible for reconciliation.
+// visible for reconciliation. A success likewise soft-hides
+// earlier failed rows for the same target_path: a transient
+// failure (cloud network blip, match miss) that a later run
+// superseded must not stay in the pending badge forever.
+// Keyed by target_path, not title (2026-12-18 audit P3-15):
+// same-title different-episode failures are distinct work and
+// must not be hidden by another episode's success. A staged
+// record (two-stage flow: landing -> sylink, no STRM yet) also
+// closes its intent: that move is complete and accounted, and
+// the sylink stage writes its own intent for the archive move.
+// Without this every staged file surfaced an hour later as a
+// stuck pending item even though it had long been archived
+// (2026-12-20: 攻壳机动队 S01E03-E07, pending 5).
 func (s *PGStore) RecordArchive(ctx context.Context, ev RecordEvent) error {
 	detail, err := json.Marshal(map[string]string{"detail": ev.Detail})
 	if err != nil {
 		return err
 	}
 	success := ev.Status == string(StatusSuccess) || ev.Status == "archived"
+	closesIntent := success || ev.Status == string(StatusStaged)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	duplicate := false
+	// unmatched/skipped_conflict for the same title repeat every
+	// poll round (production: 60/35 rows = 12/7 titles x5).
+	// Collapse same source+title+status within a day into the
+	// existing row, bumping its repeat count + timestamp.
+	if ev.Status == string(StatusUnmatched) || ev.Status == string(StatusSkippedConflict) {
+		var existingID int64
+		var existingDetail []byte
+		err := tx.QueryRow(ctx, `
+SELECT id, detail FROM archive_records
+WHERE source=$1 AND title=$2 AND status=$3 AND NOT hidden
+  AND created_at >= date_trunc('day', now())
+ORDER BY id DESC LIMIT 1`, ev.Source, ev.Title, ev.Status).Scan(&existingID, &existingDetail)
+		if err == nil {
+			var prev map[string]any
+			_ = json.Unmarshal(existingDetail, &prev)
+			repeats := 1
+			if v, ok := prev["repeats"].(float64); ok {
+				repeats = int(v) + 1
+			}
+			merged, _ := json.Marshal(map[string]any{"detail": ev.Detail, "repeats": repeats})
+			if _, err := tx.Exec(ctx, `
+UPDATE archive_records SET created_at=now(), detail=$2::jsonb,
+  target_path=$3, strm_path=$4 WHERE id=$1`,
+				existingID, string(merged), ev.TargetPath, ev.StrmPath); err != nil {
+				return fmt.Errorf("archive: record dedupe: %w", err)
+			}
+			return tx.Commit(ctx)
+		}
+	}
 	if success {
 		var exists bool
 		err = tx.QueryRow(ctx, `
@@ -277,12 +319,19 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
 			return fmt.Errorf("archive: record: %w", err)
 		}
 	}
-	if success && ev.TargetPath != "" {
+	if closesIntent && ev.TargetPath != "" {
 		if _, err := tx.Exec(ctx, `
 DELETE FROM archive_orphans
 WHERE status='inflight' AND target_path=$1 AND strm_path=$2`,
 			ev.TargetPath, ev.StrmPath); err != nil {
 			return fmt.Errorf("archive: close intent: %w", err)
+		}
+	}
+	if success && ev.TargetPath != "" {
+		if _, err := tx.Exec(ctx, `
+UPDATE archive_records SET hidden=TRUE
+WHERE status='failed' AND NOT hidden AND target_path=$1`, ev.TargetPath); err != nil {
+			return fmt.Errorf("archive: hide superseded failures: %w", err)
 		}
 	}
 	return tx.Commit(ctx)

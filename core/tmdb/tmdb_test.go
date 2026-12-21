@@ -47,6 +47,16 @@ func TestTMDBCandidatesAndBearer(t *testing.T) {
 		t.Fatalf("bearer auth header=%q api_key=%q", authHeader, apiKeyParam)
 	}
 
+	// Meta (Details) carries OriginCountry too (movie
+	// production_countries fallback) for items.countries.
+	meta, err := client.Details(context.Background(), "movie", 202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.OriginCountry) != 1 || meta.OriginCountry[0] != "CN" {
+		t.Fatalf("meta origin = %v", meta.OriginCountry)
+	}
+
 	// v3 key: query param, no Authorization. Details carry genre
 	// ids and production-country origin fallback.
 	client.APIKey = "v3key"
@@ -69,8 +79,11 @@ func TestConfidence(t *testing.T) {
 		t.Errorf("exact+year confidence %v", c)
 	}
 	wrongYear := SearchResult{Title: "第一滴血3", ReleaseDate: "2008-01-01"}
-	if c := Confidence("第一滴血3", 1988, wrongYear); c >= 0.8 {
-		t.Errorf("year mismatch should penalize, got %v", c)
+	// Movie exact title >1 year off must fall below the 0.5
+	// apply threshold (it used to score 0.55 and auto-apply
+	// the remake/sequel).
+	if c := Confidence("第一滴血3", 1988, wrongYear); c >= 0.5 {
+		t.Errorf("movie year mismatch should be <0.5, got %v", c)
 	}
 	other := SearchResult{Title: "完全不同的片", ReleaseDate: "1988-01-01"}
 	if c := Confidence("第一滴血3", 1988, other); c >= 0.5 {
@@ -136,6 +149,75 @@ func TestFromSettingsReuseAndErrorSanitized(t *testing.T) {
 	}
 }
 
+// Substring matches score by length ratio, not a flat 0.55:
+// a short title inside a much longer one stays below the apply
+// threshold even with a matching year, a near-complete
+// containment still passes, and the movie year rule catches
+// the sequel containment when the year is known.
+func TestConfidenceSubstringByLengthRatio(t *testing.T) {
+	short := SearchResult{Title: "金关大冒险传奇", ReleaseDate: "2026-01-01"}
+	if c := Confidence("金关", 2026, short); c >= 0.5 {
+		t.Errorf("short-in-long substring confidence %v, want <0.5", c)
+	}
+	near := SearchResult{Title: "流浪地球", ReleaseDate: "2019-02-05"}
+	if c := Confidence("流浪地球2", 0, near); c < 0.5 {
+		t.Errorf("near-complete containment confidence %v, want >=0.5", c)
+	}
+	if c := Confidence("流浪地球2", 2023, near); c >= 0.5 {
+		t.Errorf("sequel containment with year clash %v, want <0.5", c)
+	}
+	// Ratio ordering: closer containment scores higher.
+	mid := Confidence("误杀2", 0, SearchResult{Title: "误杀"})
+	far := Confidence("误杀2", 0, SearchResult{Title: "误"})
+	if !(mid > far) {
+		t.Errorf("substring ratio ordering mid=%v far=%v", mid, far)
+	}
+	// Original-title containment counts too.
+	orig := SearchResult{Title: "第一滴血3", OriginalTitle: "Rambo III"}
+	if c := Confidence("Rambo", 0, orig); c < 0.5 {
+		t.Errorf("original substring confidence %v, want >=0.5", c)
+	}
+}
+
+// TV parsed years are often the season's year, so an exact TV
+// title >1 year off still applies; a known season ≥2 softens
+// the dent further (substring + season year).
+func TestConfidenceTVSeasonYear(t *testing.T) {
+	show := SearchResult{Name: "遮天", FirstAirDate: "2023-05-03"}
+	if c := ConfidenceFor("tv", -1, "遮天", 2026, show); c < 0.5 {
+		t.Errorf("tv exact with season year %v, want >=0.5", c)
+	}
+	if c := ConfidenceFor("movie", -1, "遮天", 2026,
+		SearchResult{Title: "遮天", ReleaseDate: "2023-05-03"}); c >= 0.5 {
+		t.Errorf("movie exact with year clash %v, want <0.5", c)
+	}
+	// 8-rune title contained in a 10-rune candidate (ratio
+	// 0.8): unknown season + year clash drops below threshold,
+	// known season 2 (season year) stays above.
+	cand := SearchResult{Name: "凡人修仙传之风起天南", FirstAirDate: "2020-07-25"}
+	if c := ConfidenceFor("tv", -1, "凡人修仙传之风起", 2024, cand); c >= 0.5 {
+		t.Errorf("tv substring unknown season %v, want <0.5", c)
+	}
+	if c := ConfidenceFor("tv", 2, "凡人修仙传之风起", 2024, cand); c < 0.5 {
+		t.Errorf("tv substring season year %v, want >=0.5", c)
+	}
+}
+
+func TestTitleSimilarity(t *testing.T) {
+	if s := TitleSimilarity("Rambo III", "Rambo: III"); s != 1 {
+		t.Errorf("punctuation-folded similarity %v, want 1", s)
+	}
+	if s := TitleSimilarity("第一滴血3", "完全不同的片"); s >= 0.2 {
+		t.Errorf("unrelated similarity %v, want <0.2", s)
+	}
+	if s := TitleSimilarity("庆余年", "庆余年第二季"); s < 0.5 {
+		t.Errorf("containment similarity %v, want >=0.5", s)
+	}
+	if s := TitleSimilarity("", "庆余年"); s != 0 {
+		t.Errorf("empty similarity %v, want 0", s)
+	}
+}
+
 func TestConfidenceEmptyCandidateTitle(t *testing.T) {
 	// strings.Contains(want, "") is true: a title-less result
 	// must not score above the 0.5 apply threshold.
@@ -159,5 +241,108 @@ func TestSearchMovieYearFallback(t *testing.T) {
 	res, err := client.Search(context.Background(), "movie", "误杀2", 2020)
 	if err != nil || len(res) != 1 || res[0].ID != 42 {
 		t.Fatalf("year fallback = %+v err=%v", res, err)
+	}
+}
+
+// SeasonEpisodes parses per-episode runtimes (null -> 0) and
+// surfaces a missing season as ErrNotFound.
+func TestSeasonEpisodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/tv/1001/season/1" {
+			_, _ = w.Write([]byte(`{"season_number":1,"episodes":[
+				{"season_number":1,"episode_number":1,"runtime":24,"name":"一"},
+				{"season_number":1,"episode_number":2,"runtime":null,"name":"二"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := &Client{BaseURL: srv.URL, APIKey: "k"}
+	eps, err := client.SeasonEpisodes(context.Background(), 1001, 1)
+	if err != nil || len(eps) != 2 {
+		t.Fatalf("episodes = %+v err=%v", eps, err)
+	}
+	if eps[0].RuntimeMin != 24 || eps[0].EpisodeNumber != 1 || eps[1].RuntimeMin != 0 {
+		t.Fatalf("episodes = %+v", eps)
+	}
+	if _, err := client.SeasonEpisodes(context.Background(), 1001, 9); err != ErrNotFound {
+		t.Fatalf("missing season err = %v, want ErrNotFound", err)
+	}
+}
+
+// DetailsWithCredits appends credits (movie) / aggregate_credits
+// (TV) to the detail request and normalizes cast+crew to the
+// library kinds, deduped by person+kind, headshots carried.
+func TestDetailsWithCredits(t *testing.T) {
+	var appends []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		appends = append(appends, r.URL.Query().Get("append_to_response"))
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/movie/") {
+			_, _ = w.Write([]byte(`{"id":21,"title":"示例电影","poster_path":"/p.jpg",
+				"credits":{"cast":[
+					{"id":501,"name":"演员甲","character":"主角","order":0,"profile_path":"/a.jpg"},
+					{"id":502,"name":"演员乙","character":"配角","order":1,"profile_path":null},
+					{"id":501,"name":"演员甲","character":"客串","order":2,"profile_path":"/a.jpg"}],
+				"crew":[
+					{"id":601,"name":"导演甲","job":"Director","profile_path":"/d.jpg"},
+					{"id":602,"name":"编剧甲","job":"Screenplay","profile_path":"/w.jpg"},
+					{"id":603,"name":"摄影甲","job":"Director of Photography","profile_path":"/c.jpg"},
+					{"id":604,"name":"制片甲","job":"Executive Producer","profile_path":null}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":22,"name":"示例剧","poster_path":"/s.jpg",
+			"created_by":[{"id":701,"name":"主创甲","profile_path":"/cr.jpg"}],
+			"aggregate_credits":{"cast":[
+				{"id":801,"name":"演员丙","order":0,"profile_path":"/e.jpg",
+				 "roles":[{"character":"男一"}]}],
+			"crew":[
+				{"id":802,"name":"导演乙","profile_path":"/f.jpg",
+				 "jobs":[{"job":"Director"}]}]}}`))
+	}))
+	defer srv.Close()
+	client := &Client{BaseURL: srv.URL, APIKey: "k"}
+
+	m, err := client.DetailsWithCredits(context.Background(), "movie", 21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Credit{
+		{TmdbID: 501, Name: "演员甲", Role: "主角", Kind: "Actor", ProfilePath: "/a.jpg", Order: 0},
+		{TmdbID: 502, Name: "演员乙", Role: "配角", Kind: "Actor", ProfilePath: "", Order: 1},
+		{TmdbID: 601, Name: "导演甲", Kind: "Director", ProfilePath: "/d.jpg", Order: 2},
+		{TmdbID: 602, Name: "编剧甲", Kind: "Writer", ProfilePath: "/w.jpg", Order: 3},
+		{TmdbID: 604, Name: "制片甲", Kind: "Producer", ProfilePath: "", Order: 4},
+	}
+	if len(m.Credits) != len(want) {
+		t.Fatalf("movie credits = %+v, want %+v", m.Credits, want)
+	}
+	for i := range want {
+		if m.Credits[i] != want[i] {
+			t.Errorf("credit %d = %+v, want %+v", i, m.Credits[i], want[i])
+		}
+	}
+
+	m, err = client.DetailsWithCredits(context.Background(), "tv", 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Credits) != 3 ||
+		m.Credits[0].Role != "男一" || m.Credits[0].ProfilePath != "/e.jpg" ||
+		m.Credits[1].Kind != "Director" ||
+		m.Credits[2].Kind != "Creator" || m.Credits[2].Name != "主创甲" {
+		t.Fatalf("tv credits = %+v", m.Credits)
+	}
+	if len(appends) != 2 || appends[0] != "credits" || appends[1] != "aggregate_credits" {
+		t.Fatalf("append_to_response = %v", appends)
+	}
+
+	// Plain Details never asks for credits.
+	if _, err := client.Details(context.Background(), "movie", 21); err != nil {
+		t.Fatal(err)
+	}
+	if appends[2] != "" {
+		t.Fatalf("plain Details append_to_response = %q", appends[2])
 	}
 }

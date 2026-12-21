@@ -23,4 +23,8 @@ func New(s *store.Store, secure bool) *Service {
 var (
 	HashPassword    = core.HashPassword
 	UserFromContext = core.UserFromContext
+	WithUser        = core.WithUser
+	// ReadOnlyAPIKey reports a read-scope API key attempting
+	// a write method (schema v33).
+	ReadOnlyAPIKey = core.ReadOnlyAPIKey
 )

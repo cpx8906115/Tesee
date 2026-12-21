@@ -59,10 +59,18 @@ const TeseeCategory = "tesee"
 type Status string
 
 const (
-	StatusPlanned         Status = "planned"
-	StatusSuccess         Status = "success"
+	StatusPlanned Status = "planned"
+	StatusSuccess Status = "success"
+	// StatusStaged: recognized + renamed + moved into the sylink
+	// staging dir; the sylink archive task finishes the job
+	// (STRM + library) on the fast follow-up poll.
+	StatusStaged          Status = "staged"
 	StatusDryRun          Status = "dry_run"
 	StatusSkippedConflict Status = "skipped_conflict"
+	// StatusSkippedExisting: the episode/work is already in the
+	// library (fixed-mapping task with skip_existing); terminal,
+	// source left in place, no retry, no notification.
+	StatusSkippedExisting Status = "skipped_existing"
 	StatusUnmatched       Status = "unmatched"
 	StatusFailed          Status = "failed"
 	// StatusThrottled means a previous cloud failure is still inside
@@ -147,6 +155,15 @@ type Result struct {
 	// FallbackPath is the local copy retained after a cloud failure.
 	FallbackPath string
 	Error        string
+	// Detail is a non-error note for the history record, e.g.
+	// same-name+same-size already at target with the source
+	// retained un-deleted (P3-15: that must be explicit, not
+	// a silent success).
+	Detail string
+	// DisplayTitle is the readable work title for history
+	// records when the source filename carries none (garbled
+	// TOKEN-subscription dirs); empty = use the filename.
+	DisplayTitle string
 }
 
 // CategoryRule is one ordered category-directory rule. Empty fields

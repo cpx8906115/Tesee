@@ -20,14 +20,33 @@ var errNoRows = pgx.ErrNoRows
 // (which must never echo the DSN: it contains a password).
 // lockKey serializes migrations across instances (pg advisory
 // lock); each app keeps its historical key.
+// BeforeMigrateFunc runs after the applied schema version is
+// known and before any pending migration executes, under the
+// migration advisory lock. Returning an error aborts the
+// migration (schema untouched). It receives the pool so it
+// can take the pre-migration permanent backup; the pool is
+// guaranteed at least 2 connections when a hook is set (the
+// lock holder plus the backup's own queries).
+type BeforeMigrateFunc func(ctx context.Context, pool *pgxpool.Pool, fromVersion, toVersion int) error
+
 func OpenPool(ctx context.Context, envPrefix, dsn string, maxConns int,
 	migrations []string, lockKey int64) (*pgxpool.Pool, int, error) {
+	return OpenPoolWithHook(ctx, envPrefix, dsn, maxConns, migrations, lockKey, nil)
+}
+
+// OpenPoolWithHook is OpenPool with a pre-migration hook
+// (permanent backup before schema upgrade; nil = no hook).
+func OpenPoolWithHook(ctx context.Context, envPrefix, dsn string, maxConns int,
+	migrations []string, lockKey int64, beforeMigrate BeforeMigrateFunc) (*pgxpool.Pool, int, error) {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, 0, errors.New("parse " + envPrefix + "_DATABASE_URL: invalid DSN")
 	}
 	if maxConns > 0 {
 		poolCfg.MaxConns = int32(maxConns)
+	}
+	if beforeMigrate != nil && poolCfg.MaxConns < 2 {
+		poolCfg.MaxConns = 2
 	}
 	poolCfg.MinConns = 1
 	poolCfg.MaxConnLifetime = 30 * time.Minute
@@ -39,11 +58,18 @@ func OpenPool(ctx context.Context, envPrefix, dsn string, maxConns int,
 	if err != nil {
 		return nil, 0, fmt.Errorf("connect db: %w", err)
 	}
-	if err := waitReady(ctx, pool); err != nil {
+	// Waiting for PostgreSQL to accept connections is capped
+	// at a minute even when the caller allows longer overall
+	// (the pre-migration backup may legitimately take
+	// minutes; a database that never comes up must not).
+	waitCtx, waitCancel := context.WithTimeout(ctx, time.Minute)
+	err = waitReady(waitCtx, pool)
+	waitCancel()
+	if err != nil {
 		pool.Close()
 		return nil, 0, err
 	}
-	ver, err := migrate(ctx, pool, migrations, lockKey)
+	ver, err := migrate(ctx, pool, migrations, lockKey, beforeMigrate)
 	if err != nil {
 		pool.Close()
 		return nil, 0, err
@@ -69,7 +95,7 @@ func waitReady(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func migrate(ctx context.Context, pool *pgxpool.Pool,
-	migrations []string, lockKey int64) (int, error) {
+	migrations []string, lockKey int64, beforeMigrate BeforeMigrateFunc) (int, error) {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return 0, err
@@ -91,6 +117,16 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if err := conn.QueryRow(ctx,
 		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
 		return 0, err
+	}
+	if beforeMigrate != nil && version > 0 && version < len(migrations) {
+		// Schema upgrade of an existing database: the hook
+		// (permanent backup) must succeed first. A fresh
+		// install (version 0) has nothing to protect and
+		// skips it; an up-to-date database never calls it.
+		if err := beforeMigrate(ctx, pool, version, len(migrations)); err != nil {
+			return 0, fmt.Errorf("迁移前永久备份失败，已中止迁移（schema 仍为 v%d，未执行 v%d 升级）: %w",
+				version, len(migrations), err)
+		}
 	}
 	for i := version; i < len(migrations); i++ {
 		tx, err := conn.Begin(ctx)

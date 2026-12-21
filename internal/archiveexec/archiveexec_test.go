@@ -320,8 +320,10 @@ func TestRecognizerThresholdHintAndCache(t *testing.T) {
 	if out.Recognition.Match != nil {
 		t.Fatalf("unknown should be unmatched: %+v", out.Recognition)
 	}
-	// Path hint direct.
-	out = r.Recognize(ctx, "/x/随便什么名字 {tmdb-101}/E03.mkv")
+	// Path hint direct (title must agree with the hinted entry;
+	// a mismatched hint no longer direct-matches, see
+	// recognize_test.go).
+	out = r.Recognize(ctx, "/x/示例剧 {tmdb-101}/E03.mkv")
 	if out.Recognition.Match == nil || out.Confidence != 1.0 {
 		t.Fatalf("hint = %+v conf=%v", out.Recognition, out.Confidence)
 	}

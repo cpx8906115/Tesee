@@ -326,6 +326,7 @@ func (c CloudFirst) uploadAndVerify(ctx context.Context, req CloudRequest, plan 
 			return errConflict
 		}
 		res.AlreadyInCloud = true
+		res.Detail = "云端目标已有同名同大小文件（未核实内容一致），未重复上云，源文件留置：" + req.SourcePath
 		return nil
 	}
 	if err := c.Uploader.Upload(ctx, req.SourcePath, plan.TargetPath, size); err != nil {

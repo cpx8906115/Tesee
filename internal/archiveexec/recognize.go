@@ -3,12 +3,15 @@ package archiveexec
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/cpx8906115/Tesee/internal/ai"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 
@@ -21,6 +24,28 @@ import (
 // than a file waiting in the watch dir.
 const DefaultThreshold = 0.6
 
+// ambiguityMargin: two distinct candidates whose scores (and
+// title similarities) land within this gap are ambiguous — the
+// file stays unmatched instead of popularity picking a winner
+// between same-title works (remakes / tv-vs-movie namesakes).
+const ambiguityMargin = 0.05
+
+// aiConfidenceFloor is the model confidence an AI pick must
+// clear before it may archive. Below it the file stays
+// unmatched: a wrong move into the library is worse than a
+// file waiting in the watch dir.
+const aiConfidenceFloor = 0.8
+
+// aiCandidateCap bounds candidates offered to the model.
+const aiCandidateCap = 12
+
+// directTitleFloor is the title-similarity floor a {tmdb-…}
+// hint candidate must clear against the parsed title before the
+// hint may direct-match at confidence 1.0. Exact / original-
+// title / bilingual-tail matches clear it easily; a same-id
+// entry from the wrong namespace (unrelated title) does not.
+const directTitleFloor = 0.6
+
 // tmdbSearcher is the recognizer's TMDB surface
 // (*mediaserver.TMDBClient satisfies it; rate limiting lives in
 // the client, configured from tmdb_rate_ms).
@@ -30,25 +55,53 @@ type tmdbSearcher interface {
 }
 
 // Recognizer turns a source path into an archive.Recognition:
-// mediaserver filename parsing, {tmdb-…} path hints straight to
-// details (confidence 1.0), otherwise tv+movie TMDB search scored
-// the Tesee way (0.65 title similarity + 0.20 year + 0.15 type,
-// popularity tie-break) against the threshold. Search results are
-// cached per recognizer (one run), so a season of episodes costs
-// one search. AI-assisted re-search (Tesee use_ai) is not wired:
-// low-confidence files stay unmatched for the operator instead of
-// being guessed into the library.
+// mediaserver filename parsing, {tmdb-…} path hints to details
+// (confidence 1.0, but only after namespace + title/year
+// validation — TMDB ids collide across the tv/movie namespaces
+// and an unvalidated hint was a recurring mis-scrape source),
+// a local exact-title direct hit (year-validated), otherwise
+// tv+movie TMDB search scored the Tesee way (0.65 title
+// similarity + 0.20 year + 0.15 type) against the threshold,
+// with hard year/type vetoes and an ambiguity margin: near-tied
+// distinct candidates stay unmatched rather than popularity
+// guessing. Search results are cached per recognizer (one run),
+// so a season of episodes costs one search. When the rule path
+// leaves a file unmatched and the task's use_ai is on, the AI
+// assistant gets one shot (aiFallback): pick from the real TMDB
+// candidates, or suggest alternative search titles and pick
+// from the re-search. The pick must clear aiConfidenceFloor and
+// the same year/type vetoes — the model cannot override them.
 type Recognizer struct {
 	tmdb      tmdbSearcher
 	threshold float64
+	// ExactOnly （通用配置「启用相似度匹配」关）: only an exact
+	// normalized-title candidate is acceptable; similarity
+	// scoring still ranks, but a near title never matches.
+	ExactOnly bool
+	// Persist, when set, is the cross-run TMDB search cache
+	// （启用 TMDB 信息持久化）; nil = per-run memory cache only.
+	Persist SearchCacheStore
 	// LocalLookup resolves an exact library title to its TMDB
 	// id (wired from the items table): a new episode of a show
 	// already in the library must not depend on TMDB search
 	// ranking (遮天 E194 lost to 遮天剧场版 on year filtering).
 	LocalLookup func(ctx context.Context, title string, episode bool) (int64, string, bool)
+	// AI is the assistant identifier (nil = AI fallback off).
+	AI interface {
+		Identify(ctx context.Context, req ai.IdentifyRequest) (ai.IdentifyResult, error)
+	}
 
-	mu    sync.Mutex
-	cache map[string][]mediaserver.TMDBCandidate
+	mu      sync.Mutex
+	cache   map[string][]mediaserver.TMDBCandidate
+	aiCache map[string]aiCacheEntry
+}
+
+// aiCacheEntry memoizes one title's AI verdict for the run, so
+// a season of unmatched episodes costs one model call.
+type aiCacheEntry struct {
+	match *archive.Match // nil = AI did not confirm
+	conf  float64
+	note  string
 }
 
 // NewRecognizer builds a recognizer; tmdb may be nil (no API key:
@@ -59,7 +112,14 @@ func NewRecognizer(tmdb tmdbSearcher, threshold float64) *Recognizer {
 		threshold = DefaultThreshold
 	}
 	return &Recognizer{tmdb: tmdb, threshold: threshold,
-		cache: map[string][]mediaserver.TMDBCandidate{}}
+		cache:   map[string][]mediaserver.TMDBCandidate{},
+		aiCache: map[string]aiCacheEntry{}}
+}
+
+// SearchCacheStore is the persistent TMDB search cache seam.
+type SearchCacheStore interface {
+	Get(ctx context.Context, key string) ([]mediaserver.TMDBCandidate, bool)
+	Put(ctx context.Context, key string, cands []mediaserver.TMDBCandidate)
 }
 
 // Outcome is one recognition attempt.
@@ -118,17 +178,43 @@ func extractHint(sourcePath string) *tmdbHint {
 	return nil
 }
 
-// Recognize identifies one file by its (logical or local) path.
-// It never returns an error: external failures degrade to
-// unmatched with a note, and the monitor's throttle/cap bounds
-// retries.
+// Recognize identifies one file by its (logical or local) path,
+// rule path only. It never returns an error: external failures
+// degrade to unmatched with a note, and the monitor's
+// throttle/cap bounds retries.
 func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
+	return r.recognize(ctx, sourcePath, false)
+}
+
+// RecognizeTask is Recognize plus the AI-assistant fallback for
+// rule-unmatched files when the task's use_ai is on.
+func (r *Recognizer) RecognizeTask(ctx context.Context, sourcePath string, useAI bool) Outcome {
+	return r.recognize(ctx, sourcePath, useAI)
+}
+
+func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI bool) Outcome {
 	slash := strings.ReplaceAll(sourcePath, "\\", "/")
 	name := path.Base(slash)
 	parsed := mediaserver.ParseName(name)
-	if strings.TrimSpace(parsed.Title) == "" {
-		// Episode-only filenames ("E05.mkv") carry the title in
-		// the parent folder (skipping a Season dir).
+	// Parent-folder title (skipping a Season dir): the fallback
+	// title when the filename carries none, and an extra TMDB
+	// search / AI-candidate source when the filename title fails.
+	parentTitle := ""
+	{
+		dir := path.Dir(slash)
+		if mediaserver.SeasonDirNo(path.Base(dir)) >= 0 {
+			dir = path.Dir(dir)
+		}
+		if p := mediaserver.ParseName(path.Base(dir)); usableParentTitle(p.Title) {
+			parentTitle = stripReleaseTags(p.Title)
+		}
+	}
+	if titleNeedsParent(parsed) {
+		// Episode-only filenames ("E05.mkv") and year-only
+		// episode names ("2026.S01E03.第3集.1080p.mkv", title
+		// parsed as the bare year "2026") carry the real title
+		// in the parent folder (skipping a Season dir). Searching
+		// TMDB for "2026" only finds same-named works and ties.
 		dir := path.Dir(slash)
 		if mediaserver.SeasonDirNo(path.Base(dir)) >= 0 {
 			if !parsed.SeasonSet && parsed.IsEpisode {
@@ -136,11 +222,17 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 			}
 			dir = path.Dir(dir)
 		}
-		if parent := mediaserver.ParseName(path.Base(dir)); parent.Title != "" {
-			parsed.Title = parent.Title
+		if parent := mediaserver.ParseName(path.Base(dir)); usableParentTitle(parent.Title) {
 			if parsed.Year == 0 {
-				parsed.Year = parent.Year
+				// The discarded numeric title is the year.
+				if y, err := strconv.Atoi(strings.TrimSpace(parsed.Title)); err == nil &&
+					y >= 1900 && y <= 2099 {
+					parsed.Year = y
+				} else {
+					parsed.Year = parent.Year
+				}
 			}
+			parsed.Title = parent.Title
 			if parsed.TmdbID == 0 {
 				parsed.TmdbID = parent.TmdbID
 			}
@@ -168,51 +260,107 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 		return finish(nil, 0, "TMDB API key 未配置，无法识别")
 	}
 
-	// Path TMDB marker wins outright.
+	// rejectNotes records why a direct path (hint / local) was
+	// refused, appended to whatever outcome follows so a wrong
+	// marker is visible instead of silently overridden.
+	var rejectNotes []string
+	noteSuffix := func() string {
+		if len(rejectNotes) == 0 {
+			return ""
+		}
+		seen := map[string]bool{}
+		var uniq []string
+		for _, n := range rejectNotes {
+			if !seen[n] {
+				seen[n] = true
+				uniq = append(uniq, n)
+			}
+		}
+		return "；" + strings.Join(uniq, "；")
+	}
+
+	// Path TMDB marker: direct only after validation. The
+	// namespace is the hint's explicit type, else decided by
+	// IsEpisode (episode -> tv, otherwise movie) — never "try
+	// tv first": TMDB ids exist in both namespaces, so a movie
+	// id resolved as tv hangs the file on an unrelated show.
+	// The resolved candidate must also agree with the parsed
+	// title (when there is one) and survive the year veto;
+	// otherwise fall through to local/search.
 	hint := extractHint(slash)
 	if hint == nil && parsed.TmdbID > 0 {
 		hint = &tmdbHint{id: parsed.TmdbID}
 	}
 	if hint != nil {
-		order := []string{"tv", "movie"}
-		if hint.mediaType == "movie" {
-			order = []string{"movie", "tv"}
-		} else if hint.mediaType == "tv" {
-			order = []string{"tv"}
-		}
-		for _, mediaType := range order {
-			cand, err := r.tmdb.CandidateDetails(ctx, mediaType, hint.id)
-			if err == nil && cand != nil {
-				if hint.season > 0 {
-					season = hint.season
-				}
-				return finish(matchOf(*cand), 1.0, "路径 TMDB 标记直达")
+		mediaType := hint.mediaType
+		if mediaType == "" {
+			mediaType = "movie"
+			if looksTV(parsed) {
+				mediaType = "tv"
 			}
 		}
-		// Marker unresolvable: fall through to search.
+		cand, err := r.tmdb.CandidateDetails(ctx, mediaType, hint.id)
+		vetoReason, titleSim := "", 1.0
+		if err == nil && cand != nil {
+			// An explicit type= overrides the episode/movie
+			// type check (operator-placed marker), never the
+			// year veto.
+			vetoReason = candidateVeto(*cand, parsed, hint.mediaType == "")
+			if strings.TrimSpace(parsed.Title) != "" {
+				titleSim = directTitleSimilarity(parsed.Title, *cand)
+			}
+		}
+		switch {
+		case err != nil || cand == nil:
+			rejectNotes = append(rejectNotes, fmt.Sprintf(
+				"路径 TMDB 标记 {tmdb-%d} 在 %s 命名空间无此条目，未直达", hint.id, mediaType))
+		case vetoReason != "":
+			rejectNotes = append(rejectNotes, fmt.Sprintf(
+				"路径 TMDB 标记 {tmdb-%d} 未直达：%s", hint.id, vetoReason))
+		case titleSim < directTitleFloor:
+			rejectNotes = append(rejectNotes, fmt.Sprintf(
+				"路径 TMDB 标记 {tmdb-%d} 未直达：标题《%s》与候选《%s》相似度 %.2f 过低",
+				hint.id, parsed.Title, cand.Title, titleSim))
+		default:
+			if hint.season > 0 {
+				season = hint.season
+			}
+			return finish(matchOf(*cand), 1.0, "路径 TMDB 标记直达（命名空间/标题/年份校验通过）")
+		}
 	}
 
 	if strings.TrimSpace(parsed.Title) == "" {
-		return finish(nil, 0, "文件名无法解析出标题，未匹配")
+		return finish(nil, 0, "文件名无法解析出标题，未匹配"+noteSuffix())
 	}
 	// Local exact-title direct hit first. Release titles often
 	// carry an English tail ("遮天 Shrounding The Heavens"), so
-	// also try the leading CJK run and the first field.
+	// also try the leading CJK run and the first field. The
+	// local entry's TMDB candidate must survive the same
+	// year/type veto as search candidates: a same-title remake
+	// already in the library must not capture the new file
+	// (TV season-year exception applies, see candidateVeto).
 	if r.LocalLookup != nil {
 		for _, variant := range titleVariants(parsed.Title) {
 			id, mediaType, ok := r.LocalLookup(ctx, variant, parsed.IsEpisode)
 			if !ok || id <= 0 {
 				continue
 			}
-			order := []string{mediaType}
 			if mediaType == "" {
-				order = []string{"tv", "movie"}
-			}
-			for _, mt := range order {
-				if cand, err := r.tmdb.CandidateDetails(ctx, mt, id); err == nil && cand != nil {
-					return finish(matchOf(*cand), 1.0, "本地同名剧 TMDB 直达")
+				mediaType = "movie"
+				if looksTV(parsed) {
+					mediaType = "tv"
 				}
 			}
+			cand, err := r.tmdb.CandidateDetails(ctx, mediaType, id)
+			if err != nil || cand == nil {
+				continue
+			}
+			if reason := candidateVeto(*cand, parsed, true); reason != "" {
+				rejectNotes = append(rejectNotes, fmt.Sprintf(
+					"本地同名《%s》未直达：%s", variant, reason))
+				continue
+			}
+			return finish(matchOf(*cand), 1.0, "本地同名剧 TMDB 直达（年份校验通过）")
 		}
 	}
 	candidates, searchErr := r.search(ctx, parsed.Title, parsed.Year)
@@ -221,28 +369,254 @@ func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
 		// in the release name): retry unfiltered.
 		candidates, searchErr = r.search(ctx, parsed.Title, 0)
 	}
+	// Parent-folder title as an extra candidate source: the
+	// folder often carries the Chinese title while the filename
+	// is an English/numeric release name. Its candidates join
+	// the rule pick (scored against the parent title) and, when
+	// still unmatched, the AI candidate pool.
+	parentParsed := parsed
+	parentParsed.Title = parentTitle
+	searchParent := func() []mediaserver.TMDBCandidate {
+		if parentTitle == "" ||
+			titlesim.NormalizePlain(parentTitle) == titlesim.NormalizePlain(parsed.Title) {
+			return nil
+		}
+		found, err := r.search(ctx, parentTitle, parsed.Year)
+		if len(found) == 0 && parsed.Year > 0 {
+			found, err = r.search(ctx, parentTitle, 0)
+		}
+		if err != nil {
+			return nil
+		}
+		return found
+	}
+	if len(candidates) == 0 {
+		if found := searchParent(); len(found) > 0 {
+			candidates, searchErr = found, nil
+		}
+	}
 	if len(candidates) == 0 {
 		if searchErr != nil {
-			return finish(nil, 0, "TMDB 搜索失败，未匹配（待重试）："+searchErr.Error())
+			// Transient TMDB failure: retry next round, do not
+			// spend an AI call on an empty candidate list.
+			return finish(nil, 0, "TMDB 搜索失败，未匹配（待重试）："+searchErr.Error()+noteSuffix())
 		}
-		return finish(nil, 0, "TMDB 无搜索结果，未匹配")
+		note := "TMDB 无搜索结果，未匹配" + noteSuffix()
+		if useAI {
+			return r.aiFallback(ctx, slash, parsed, nil, 0, note, finish)
+		}
+		return finish(nil, 0, note)
 	}
-	best, conf := pickBest(candidates, parsed)
-	if (best == nil || conf < r.threshold) && parsed.Year > 0 {
+	pick := pickBest(candidates, parsed, r.threshold)
+	acceptable := func(p pickResult) bool {
+		if p.best == nil || p.ambiguous || p.score < r.threshold {
+			return false
+		}
+		// 相似度匹配关： only exact titles match.
+		return !r.ExactOnly || p.titleSim >= 0.999
+	}
+	if parsed.Year > 0 && !acceptable(pick) {
 		if retry, rerr := r.search(ctx, parsed.Title, 0); rerr == nil && len(retry) > 0 {
-			if b2, c2 := pickBest(retry, parsed); c2 > conf {
-				best, conf = b2, c2
+			candidates = mergeCandidates(candidates, retry)
+			if rp := pickBest(retry, parsed, r.threshold); acceptable(rp) ||
+				(!pick.ambiguous && !rp.ambiguous && rp.score > pick.score) {
+				pick = rp
 			}
 		}
 	}
-	if best != nil && conf >= r.threshold {
-		return finish(matchOf(*best), conf, "TMDB 规则搜索命中")
+	if acceptable(pick) {
+		return finish(matchOf(*pick.best), pick.score, "TMDB 规则搜索命中"+noteSuffix())
 	}
-	note := fmt.Sprintf("TMDB 未达置信阈值（%.2f < %.2f），未匹配", conf, r.threshold)
-	if best != nil {
-		note += fmt.Sprintf("；最佳候选《%s》(%d)", best.Title, best.Year)
+	if found := searchParent(); len(found) > 0 {
+		candidates = mergeCandidates(candidates, found)
+		if pp := pickBest(found, parentParsed, r.threshold); acceptable(pp) {
+			return finish(matchOf(*pp.best), pp.score,
+				"TMDB 父目录标题搜索命中"+noteSuffix())
+		}
 	}
-	return finish(nil, conf, note)
+	var note string
+	switch {
+	case pick.ambiguous:
+		note = fmt.Sprintf("TMDB 候选歧义，未匹配：《%s》(%d,%s) 与 《%s》(%d,%s) 分数接近（%.2f）",
+			pick.best.Title, pick.best.Year, pick.best.MediaType,
+			pick.runnerUp.Title, pick.runnerUp.Year, pick.runnerUp.MediaType,
+			pick.score)
+	case pick.best == nil && pick.vetoed != nil:
+		note = fmt.Sprintf("TMDB 候选被防错规则否决，未匹配；最佳被否决候选《%s》(%d,%s)：%s",
+			pick.vetoed.Title, pick.vetoed.Year, pick.vetoed.MediaType, pick.vetoReason)
+	default:
+		note = fmt.Sprintf("TMDB 未达置信阈值（%.2f < %.2f），未匹配", pick.score, r.threshold)
+		if pick.best != nil {
+			note += fmt.Sprintf("；最佳候选《%s》(%d)", pick.best.Title, pick.best.Year)
+		}
+	}
+	note += noteSuffix()
+	if useAI {
+		return r.aiFallback(ctx, slash, parsed, candidates, pick.score, note, finish)
+	}
+	return finish(nil, pick.score, note)
+}
+
+// mergeCandidates unions two candidate lists by mediaType/id.
+func mergeCandidates(a, b []mediaserver.TMDBCandidate) []mediaserver.TMDBCandidate {
+	seen := map[string]bool{}
+	out := a[:0:0]
+	for _, list := range [][]mediaserver.TMDBCandidate{a, b} {
+		for _, c := range list {
+			key := c.MediaType + "/" + strconv.FormatInt(c.ID, 10)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// aiFallback gives the AI assistant one shot at a rule-unmatched
+// file: pick from the searched candidates, or suggest search
+// titles and pick from the re-search (one extra round). A pick
+// archives only when it names a real candidate, clears
+// aiConfidenceFloor, and passes the same year/type veto as the
+// rule path. Every other outcome stays unmatched with the AI
+// verdict appended to the rule note.
+func (r *Recognizer) aiFallback(ctx context.Context, filename string, parsed mediaserver.Parsed,
+	candidates []mediaserver.TMDBCandidate, ruleScore float64, ruleNote string,
+	finish func(*archive.Match, float64, string) Outcome) Outcome {
+	if r.AI == nil {
+		return finish(nil, ruleScore, ruleNote)
+	}
+	cacheKey := titlesim.NormalizePlain(parsed.Title) + "|" +
+		strconv.Itoa(parsed.Year) + "|" + strconv.FormatBool(looksTV(parsed))
+	r.mu.Lock()
+	cached, hit := r.aiCache[cacheKey]
+	r.mu.Unlock()
+	if hit {
+		if cached.match != nil {
+			if reason := candidateVeto(matchCandidate(*cached.match), parsed, true); reason == "" {
+				return finish(cached.match, cached.conf, cached.note)
+			}
+		}
+		return finish(nil, ruleScore, ruleNote+"；"+cached.note)
+	}
+	entry := r.aiIdentify(ctx, filename, parsed, candidates)
+	r.mu.Lock()
+	if r.aiCache == nil {
+		r.aiCache = map[string]aiCacheEntry{}
+	}
+	r.aiCache[cacheKey] = entry
+	r.mu.Unlock()
+	if entry.match != nil {
+		return finish(entry.match, entry.conf, entry.note+"；规则未命中："+ruleNote)
+	}
+	return finish(nil, ruleScore, ruleNote+"；"+entry.note)
+}
+
+// aiIdentify runs the model round(s) and validates the verdict.
+func (r *Recognizer) aiIdentify(ctx context.Context, filename string, parsed mediaserver.Parsed,
+	candidates []mediaserver.TMDBCandidate) aiCacheEntry {
+	ask := func(cands []mediaserver.TMDBCandidate) (ai.IdentifyResult, error) {
+		req := ai.IdentifyRequest{
+			Filename: filename, ParsedTitle: parsed.Title,
+			Year: parsed.Year, IsEpisode: parsed.IsEpisode,
+			Season: parsed.Season, Episode: parsed.Episode,
+		}
+		for _, c := range rankForAI(cands, parsed) {
+			overview := []rune(c.Overview)
+			if len(overview) > 120 {
+				overview = overview[:120]
+			}
+			req.Candidates = append(req.Candidates, ai.IdentifyCandidate{
+				ID: c.ID, Title: c.Title, OriginalTitle: c.OriginalTitle,
+				Year: c.Year, MediaType: c.MediaType,
+				Overview: string(overview),
+			})
+		}
+		return r.AI.Identify(ctx, req)
+	}
+	validate := func(res ai.IdentifyResult, cands []mediaserver.TMDBCandidate) aiCacheEntry {
+		if res.TMDBID <= 0 {
+			return aiCacheEntry{note: fmt.Sprintf(
+				"AI助手未确认（置信 %.2f）：%s", res.Confidence, res.Reason)}
+		}
+		for _, c := range cands {
+			if c.ID != res.TMDBID || (res.MediaType != "" && c.MediaType != res.MediaType) {
+				continue
+			}
+			if reason := candidateVeto(c, parsed, true); reason != "" {
+				return aiCacheEntry{note: fmt.Sprintf(
+					"AI助手选了《%s》(%d,%s) 但被防错规则否决：%s，未归档",
+					c.Title, c.Year, c.MediaType, reason)}
+			}
+			if res.Confidence < aiConfidenceFloor {
+				return aiCacheEntry{note: fmt.Sprintf(
+					"AI助手倾向《%s》(%d) 但置信 %.2f < %.2f，未归档：%s",
+					c.Title, c.Year, res.Confidence, aiConfidenceFloor, res.Reason)}
+			}
+			return aiCacheEntry{
+				match: matchOf(c), conf: res.Confidence,
+				note: fmt.Sprintf("AI助手识别命中《%s》(%d,%s，置信 %.2f)：%s",
+					c.Title, c.Year, c.MediaType, res.Confidence, res.Reason),
+			}
+		}
+		return aiCacheEntry{note: fmt.Sprintf(
+			"AI助手选的 tmdb-%d 不在候选列表，未归档", res.TMDBID)}
+	}
+
+	res, err := ask(candidates)
+	if err != nil {
+		return aiCacheEntry{note: "AI助手识别失败，未归档：" + err.Error()}
+	}
+	if entry := validate(res, candidates); entry.match != nil || res.TMDBID > 0 {
+		return entry
+	}
+	// No pick: try the suggested search titles once.
+	var extra []mediaserver.TMDBCandidate
+	for _, title := range res.SearchTitles {
+		title = strings.TrimSpace(title)
+		if title == "" || titlesim.NormalizePlain(title) == titlesim.NormalizePlain(parsed.Title) {
+			continue
+		}
+		found, serr := r.search(ctx, title, parsed.Year)
+		if len(found) == 0 && parsed.Year > 0 {
+			found, serr = r.search(ctx, title, 0)
+		}
+		if serr == nil {
+			extra = mergeCandidates(extra, found)
+		}
+	}
+	if len(extra) == 0 {
+		return aiCacheEntry{note: fmt.Sprintf(
+			"AI助手未确认（置信 %.2f），建议搜索词无结果，未归档：%s",
+			res.Confidence, res.Reason)}
+	}
+	all := mergeCandidates(candidates, extra)
+	res2, err := ask(all)
+	if err != nil {
+		return aiCacheEntry{note: "AI助手识别失败，未归档：" + err.Error()}
+	}
+	return validate(res2, all)
+}
+
+// rankForAI orders candidates for the model (rule score desc,
+// vetoed last) and caps the list.
+func rankForAI(cands []mediaserver.TMDBCandidate, parsed mediaserver.Parsed) []mediaserver.TMDBCandidate {
+	ranked := append([]mediaserver.TMDBCandidate(nil), cands...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return scoreCandidate(ranked[i], parsed) > scoreCandidate(ranked[j], parsed)
+	})
+	if len(ranked) > aiCandidateCap {
+		ranked = ranked[:aiCandidateCap]
+	}
+	return ranked
+}
+
+// matchCandidate rebuilds a veto-checkable candidate from a
+// cached match.
+func matchCandidate(m archive.Match) mediaserver.TMDBCandidate {
+	return mediaserver.TMDBCandidate{
+		ID: m.ID, Title: m.Title, Year: m.Year, MediaType: m.MediaType,
+	}
 }
 
 func matchOf(c mediaserver.TMDBCandidate) *archive.Match {
@@ -265,6 +639,14 @@ func (r *Recognizer) search(ctx context.Context, title string, year int) ([]medi
 		return cached, nil
 	}
 	r.mu.Unlock()
+	if r.Persist != nil {
+		if cached, ok := r.Persist.Get(ctx, key); ok {
+			r.mu.Lock()
+			r.cache[key] = cached
+			r.mu.Unlock()
+			return cached, nil
+		}
+	}
 
 	var all []mediaserver.TMDBCandidate
 	var firstErr error
@@ -286,28 +668,125 @@ func (r *Recognizer) search(ctx context.Context, title string, year int) ([]medi
 	r.mu.Lock()
 	r.cache[key] = all
 	r.mu.Unlock()
+	if r.Persist != nil {
+		r.Persist.Put(ctx, key, all)
+	}
 	return all, nil
 }
 
-// pickBest scores candidates the Tesee way; popularity breaks ties.
-func pickBest(candidates []mediaserver.TMDBCandidate, parsed mediaserver.Parsed) (*mediaserver.TMDBCandidate, float64) {
-	var best *mediaserver.TMDBCandidate
-	bestScore := -1.0
-	for i := range candidates {
-		c := &candidates[i]
-		score := scoreCandidate(*c, parsed)
-		if score > bestScore ||
-			(score == bestScore && best != nil && c.Popularity > best.Popularity) {
-			best, bestScore = c, score
+// looksTV reports whether the filename carries TV structure:
+// an episode marker, or an explicit season marker (season
+// pack). It decides the hint namespace and the movie-candidate
+// type veto.
+func looksTV(parsed mediaserver.Parsed) bool {
+	return parsed.IsEpisode || parsed.SeasonSet
+}
+
+// candidateVeto is the hard anti-mis-scrape gate shared by the
+// hint, local and search paths. It returns "" when the candidate
+// may match, else a Chinese reason. Rules:
+//
+//   - Type: an episode/season-pack file never matches a movie
+//     candidate
+//     (strictType; an explicit {tmdbid=…;type=movie} marker
+//     overrides this, the year rule below still applies). A
+//     non-episode file may still be a season pack, so tv
+//     candidates are not vetoed for it.
+//   - Year: |file year - candidate year| > 1 vetoes, except the
+//     TV season-year case: a later season/episode of a running
+//     show carries its own release year, years after the
+//     series' first-air year TMDB reports (遮天 2026 episode vs
+//     2023 series; also S02+ season packs). That exception
+//     needs an episode or season>1 marker and a file year after
+//     the candidate year — a file predating the series, a
+//     first-season pack years off, and any movie years off
+//     (remake/sequel namesake) all veto. Unknown years never
+//     veto.
+func candidateVeto(c mediaserver.TMDBCandidate, parsed mediaserver.Parsed, strictType bool) string {
+	if strictType && looksTV(parsed) && c.MediaType == "movie" {
+		return "剧集文件与电影候选类型不合"
+	}
+	if parsed.Year > 0 && c.Year > 0 {
+		diff := parsed.Year - c.Year
+		if diff > 1 || diff < -1 {
+			if c.MediaType == "tv" && diff > 1 && (parsed.IsEpisode || parsed.Season > 1) {
+				return "" // season year of a running show
+			}
+			return fmt.Sprintf("年份不合（文件 %d，候选 %d）", parsed.Year, c.Year)
 		}
 	}
-	if best == nil {
-		return nil, 0
+	return ""
+}
+
+// pickResult is pickBest's outcome: the winning candidate, the
+// closest distinct runner-up, whether the two are ambiguous,
+// and the best vetoed candidate (for the unmatched note).
+type pickResult struct {
+	best       *mediaserver.TMDBCandidate
+	runnerUp   *mediaserver.TMDBCandidate
+	vetoed     *mediaserver.TMDBCandidate
+	vetoReason string
+	score      float64
+	titleSim   float64
+	ambiguous  bool
+}
+
+// pickBest scores candidates the Tesee way, excluding vetoed
+// ones. Ranking is score, then title similarity — popularity
+// no longer breaks ties: when a distinct runner-up also clears
+// the threshold and lands within ambiguityMargin on both score
+// and title similarity (same-title remake / tv-vs-movie
+// namesake), the pick is ambiguous and the caller leaves the
+// file unmatched. A runner-up with clearly worse title
+// similarity does not create ambiguity: the title evidence
+// itself breaks that tie.
+func pickBest(candidates []mediaserver.TMDBCandidate, parsed mediaserver.Parsed, threshold float64) pickResult {
+	type scored struct {
+		cand     *mediaserver.TMDBCandidate
+		score    float64
+		titleSim float64
 	}
-	return best, bestScore
+	var ranked []scored
+	var res pickResult
+	vetoedSim := -1.0
+	for i := range candidates {
+		c := &candidates[i]
+		sim := titleSimilarity(parsed.Title, *c)
+		if reason := candidateVeto(*c, parsed, true); reason != "" {
+			if sim > vetoedSim {
+				res.vetoed, res.vetoReason, vetoedSim = c, reason, sim
+			}
+			continue
+		}
+		ranked = append(ranked, scored{c, scoreCandidate(*c, parsed), sim})
+	}
+	if len(ranked) == 0 {
+		return res
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].titleSim > ranked[j].titleSim
+	})
+	res.best, res.score, res.titleSim = ranked[0].cand, ranked[0].score, ranked[0].titleSim
+	for _, r := range ranked[1:] {
+		if r.cand.ID == res.best.ID && r.cand.MediaType == res.best.MediaType {
+			continue // duplicate of the winner, not an alternative
+		}
+		res.runnerUp = r.cand
+		res.ambiguous = r.score >= threshold &&
+			res.score-r.score <= ambiguityMargin+1e-9 &&
+			math.Abs(ranked[0].titleSim-r.titleSim) <= ambiguityMargin+1e-9
+		break
+	}
+	return res
 }
 
 func scoreCandidate(c mediaserver.TMDBCandidate, parsed mediaserver.Parsed) float64 {
+	if candidateVeto(c, parsed, true) != "" {
+		return 0
+	}
 	titleSim := titleSimilarity(parsed.Title, c)
 	yearScore := 0.5
 	if parsed.Year > 0 && c.Year > 0 {
@@ -317,11 +796,14 @@ func scoreCandidate(c mediaserver.TMDBCandidate, parsed mediaserver.Parsed) floa
 		case diff == 1 || diff == -1:
 			yearScore = 0.5
 		default:
+			// Only reachable for the TV season-year exception
+			// (everything else vetoed above): no year credit,
+			// exact title + type must carry it (0.65+0.15).
 			yearScore = 0
 		}
 	}
 	hint := ""
-	if parsed.IsEpisode {
+	if looksTV(parsed) {
 		hint = "tv"
 	}
 	typeScore := 0.5
@@ -343,9 +825,88 @@ func scoreCandidate(c mediaserver.TMDBCandidate, parsed mediaserver.Parsed) floa
 }
 
 // titleSimilarity: recognize profile in core/titlesim
-// (exact=1, containment floor 0.85, LCS ratio; golden corpus pins it).
+// (exact=1, length-ratio-scaled containment, LCS ratio; golden
+// corpus pins it).
 func titleSimilarity(parsedTitle string, c mediaserver.TMDBCandidate) float64 {
 	return titlesim.RecognizeSimilarity(parsedTitle, c.Title, c.OriginalTitle)
+}
+
+// directTitleSimilarity is titleSimilarity for validating a
+// {tmdb-…} hint, additionally trying the parsed title's
+// leading CJK run so a bilingual release title ("遮天
+// Shrounding The Heavens") validates against 《遮天》. The
+// first-field variant used for local lookup is deliberately
+// excluded: a lone "The" must not validate a hint.
+func directTitleSimilarity(parsedTitle string, c mediaserver.TMDBCandidate) float64 {
+	best := titleSimilarity(parsedTitle, c)
+	if run := leadingCJKRun(parsedTitle); run != "" && run != parsedTitle {
+		if sim := titleSimilarity(run, c); sim > best {
+			best = sim
+		}
+	}
+	return best
+}
+
+// leadingCJKRun returns the title's leading CJK run when it is
+// at least 2 runes, else "".
+func leadingCJKRun(title string) string {
+	runes := []rune(title)
+	end := 0
+	for end < len(runes) && runes[end] >= 0x4e00 && runes[end] <= 0x9fff {
+		end++
+	}
+	if end >= 2 {
+		return string(runes[:end])
+	}
+	return ""
+}
+
+// titleNeedsParent reports whether the filename title cannot
+// identify the work: empty, or — for episode/season files only —
+// purely numeric (a bare year like "2026" from
+// "2026.S01E03.第3集…"). Numeric movie titles ("1917") are real
+// titles and never trigger the parent fallback.
+func titleNeedsParent(parsed mediaserver.Parsed) bool {
+	title := strings.TrimSpace(parsed.Title)
+	if title == "" {
+		return true
+	}
+	if !looksTV(parsed) {
+		return false
+	}
+	for _, r := range title {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// genericParentDirs are staging/category folders that must never
+// become a search title when a file sits directly inside them.
+var genericParentDirs = map[string]bool{
+	"sylink": true, "最近接收": true, "来自：分享": true,
+	"来自：离线": true, "来自:分享": true, "来自:离线": true,
+	"media": true, "媒体": true, "电影": true, "电视剧": true,
+	"动漫": true, "国漫": true, "综艺": true, "纪录片": true,
+	"cloudnas": true, "115open": true, "guangya": true,
+	"season": true, ".": true, "/": true,
+}
+
+// usableParentTitle reports whether a parent-folder title may
+// stand in for a missing filename title.
+func usableParentTitle(title string) bool {
+	title = strings.TrimSpace(title)
+	if title == "" || genericParentDirs[strings.ToLower(title)] {
+		return false
+	}
+	// A purely numeric parent is no better than the filename.
+	for _, r := range title {
+		if r < '0' || r > '9' {
+			return true
+		}
+	}
+	return false
 }
 
 var reLeadingTag = regexp.MustCompile(`^[\[【][^\]】]*[\]】]\s*`)
@@ -376,16 +937,77 @@ func titleVariants(title string) []string {
 			out = append(out, v)
 		}
 	}
-	runes := []rune(title)
-	end := 0
-	for end < len(runes) && runes[end] >= 0x4e00 && runes[end] <= 0x9fff {
-		end++
-	}
-	if end >= 2 {
-		add(string(runes[:end]))
-	}
+	add(leadingCJKRun(title))
 	if fields := strings.Fields(title); len(fields) > 1 {
 		add(fields[0])
 	}
 	return out
 }
+
+// RecognizeFixed resolves a file under a fixed-mapping task
+// (schema v29): the work is pinned by the operator, so only the
+// season/episode numbers are parsed from the path — a pure
+// numeric filename ("24.mp4") is the episode, a "-S01" parent
+// dir or the task's fixed season gives the season. The garbled
+// source name never reaches TMDB search or the AI fallback, so
+// it cannot be mis-scraped onto another work. A TV file with no
+// parseable episode stays unmatched (never guessed as E01).
+func (r *Recognizer) RecognizeFixed(ctx context.Context, sourcePath string,
+	tmdbID int64, mediaType string, fixedSeason int) Outcome {
+	slash := strings.ReplaceAll(sourcePath, "\\", "/")
+	name := path.Base(slash)
+	parsed := mediaserver.ParseName(name)
+	season, episode := parsed.Season, parsed.Episode
+	if episode <= 0 {
+		stem := strings.TrimSuffix(name, path.Ext(name))
+		if n, err := strconv.Atoi(strings.TrimSpace(stem)); err == nil && n > 0 {
+			episode = n
+		}
+	}
+	if season <= 0 {
+		// Parent dir season marker: "…-S01", "Season 1", "第1季".
+		if n := mediaserver.SeasonDirNo(path.Base(path.Dir(slash))); n >= 0 {
+			season = n
+		} else if m := reFixedSeasonSuffix.FindStringSubmatch(path.Base(path.Dir(slash))); m != nil {
+			season, _ = strconv.Atoi(m[1])
+		}
+	}
+	if season <= 0 {
+		season = fixedSeason
+	}
+	if season <= 0 {
+		season = 1
+	}
+	out := Outcome{Parsed: parsed}
+	finish := func(match *archive.Match, conf float64, note string) Outcome {
+		out.Confidence = conf
+		out.Recognition = archive.Recognition{Match: match, Note: note}
+		if match != nil && match.MediaType == "tv" {
+			s, e := season, episode
+			out.Recognition.Season = &s
+			out.Recognition.Episode = &e
+		}
+		return out
+	}
+	if mediaType != "tv" && mediaType != "movie" {
+		mediaType = "tv"
+		if episode <= 0 {
+			mediaType = "movie"
+		}
+	}
+	if mediaType == "tv" && episode <= 0 {
+		return finish(nil, 0, "固定映射任务：文件名无法解析集号，未归档（不猜测集号）")
+	}
+	if r.tmdb == nil {
+		return finish(nil, 0, "TMDB API key 未配置，无法识别")
+	}
+	cand, err := r.tmdb.CandidateDetails(ctx, mediaType, tmdbID)
+	if err != nil || cand == nil {
+		return finish(nil, 0, fmt.Sprintf(
+			"固定映射 tmdb-%d（%s）详情获取失败，未归档（待重试）", tmdbID, mediaType))
+	}
+	return finish(matchOf(*cand), 1.0, fmt.Sprintf(
+		"固定映射直达《%s》{tmdb-%d}（目录名不可读，人工确认）", cand.Title, tmdbID))
+}
+
+var reFixedSeasonSuffix = regexp.MustCompile(`(?i)[-_. ]S(\d{1,2})$`)

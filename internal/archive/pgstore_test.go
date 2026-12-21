@@ -88,6 +88,22 @@ func TestPGStoreRoundTripAndLock(t *testing.T) {
 	release2()
 
 	// RecordArchive: success deduplicated, failures append.
+	// A transient failure superseded by a later success for the
+	// same target_path is soft-hidden (pending badge must not
+	// keep counting it); a same-title failure for a DIFFERENT
+	// target (another episode, P3-15) and a failure after the
+	// success stay visible.
+	failEv := RecordEvent{Source: "poll", Drive: "115", Title: "ep.mkv",
+		TargetPath: "/cloud/ep.mkv",
+		Status:     "failed", Detail: "cloud network blip"}
+	if err := pg.RecordArchive(ctx, failEv); err != nil {
+		t.Fatal(err)
+	}
+	otherFail := failEv
+	otherFail.TargetPath = "/cloud/ep2.mkv"
+	if err := pg.RecordArchive(ctx, otherFail); err != nil {
+		t.Fatal(err)
+	}
 	ev := RecordEvent{Source: "poll", Drive: "115", Title: "ep.mkv",
 		TargetPath: "/cloud/ep.mkv", Status: "success", FileCount: 1}
 	if err := pg.RecordArchive(ctx, ev); err != nil {
@@ -96,13 +112,19 @@ func TestPGStoreRoundTripAndLock(t *testing.T) {
 	if err := pg.RecordArchive(ctx, ev); err != nil {
 		t.Fatal(err)
 	}
+	var pending int
+	if err := st.Pool().QueryRow(ctx, `
+SELECT count(*) FROM archive_records WHERE status='failed' AND NOT hidden`).
+		Scan(&pending); err != nil || pending != 1 {
+		t.Fatalf("visible failures = %d err=%v, want 1 (same-title other episode only)", pending, err)
+	}
 	ev.Status = "failed"
 	if err := pg.RecordArchive(ctx, ev); err != nil {
 		t.Fatal(err)
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		`SELECT count(*) FROM archive_records`).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("archive_records = %d err=%v, want 2", n, err)
+		`SELECT count(*) FROM archive_records`).Scan(&n); err != nil || n != 4 {
+		t.Fatalf("archive_records = %d err=%v, want 4", n, err)
 	}
 }

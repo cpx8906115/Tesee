@@ -106,3 +106,29 @@ func TestOrphanIntentSurvivesFailureRecord(t *testing.T) {
 		t.Fatalf("intent closed by failure record: %+v", rows)
 	}
 }
+
+// A staged record (two-stage flow: landing -> sylink, strm_path
+// empty) closes its intent too; otherwise every staged file
+// surfaces an hour later as a stuck pending item even after the
+// sylink stage archived it (2026-12-20 pending-5 incident).
+func TestOrphanIntentClosedByStagedRecord(t *testing.T) {
+	pg, _ := openPGStore(t)
+	ctx := context.Background()
+	o := Orphan{Drive: "guangya", TaskID: 2,
+		SourcePath: "/CloudNAS/光鸭云盘/来自：分享/show/2026.S01E03.mkv",
+		TargetPath: "/CloudNAS/光鸭云盘/sylink/电视剧/show (2026) {tmdb-1}/Season 1/show.S01E03.mkv",
+		StrmPath:   "", FileID: "f3", Size: 100}
+	if err := pg.BeginIntent(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.RecordArchive(ctx, RecordEvent{
+		Source: "poll", Drive: "guangya", Title: "show S01E03",
+		TargetPath: o.TargetPath, StrmPath: o.StrmPath,
+		Status: string(StatusStaged)}); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := pg.ListOrphans(ctx, 10)
+	if len(rows) != 0 {
+		t.Fatalf("intent not closed by staged record: %+v", rows)
+	}
+}

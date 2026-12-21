@@ -72,20 +72,9 @@ func (c *config) driveFor(kind string) (cloudDrive, error) {
 			Config:      drives.Config{MinInterval: minInterval},
 			AccessToken: c.gyAccess, RefreshToken: c.gyRefresh,
 			PathCache: playback.NewPathCacheStore(c.pool, c.log()),
-			// Post-cutover Tesea owns this session: persist
-			// rotated tokens so the next run/restart does not
-			// present a dead refresh token.
-			OnTokens: func(access, refresh string, _ int64) {
-				ctx, cancel := context.WithTimeout(
-					context.Background(), 10*time.Second)
-				defer cancel()
-				if access != "" {
-					_ = settings.SetSecret(ctx, "guangya_access_token", access)
-				}
-				if refresh != "" {
-					_ = settings.SetSecret(ctx, "guangya_refresh_token", refresh)
-				}
-			},
+			// Persist rotated tokens via the shared
+			// persister (serialized, stale-client guard).
+			OnTokens: drives.PersistGuangyaTokens(settings, c.gyRefresh),
 		})}, nil
 	}
 	return nil, fmt.Errorf("未知网盘类型 %q", kind)

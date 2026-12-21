@@ -55,6 +55,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/internal/ai"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -81,6 +82,12 @@ type Task struct {
 	DryRun         bool
 	DeleteEmptyDir bool
 	IntervalMin    int
+	// Fixed mapping (schema v29): pin this watch dir to one
+	// TMDB work; 0 = normal recognition.
+	FixedTMDBID    int64
+	FixedMediaType string
+	FixedSeason    int
+	SkipExisting   bool
 }
 
 // archiveTask converts to the planner's task shape.
@@ -113,7 +120,8 @@ func (t Task) label() string {
 func loadTasks(ctx context.Context, pool *pgxpool.Pool, enabledOnly bool) ([]Task, error) {
 	q := `SELECT id, name, drive, watch_dir, target_root, strm_root,
        category_rules, enabled, use_ai, dry_run, delete_empty_dir,
-       interval_minutes
+       interval_minutes, fixed_tmdb_id, fixed_media_type,
+       fixed_season, skip_existing
 FROM archive_tasks`
 	if enabledOnly {
 		q += ` WHERE enabled`
@@ -131,7 +139,8 @@ FROM archive_tasks`
 		if err := rows.Scan(&t.ID, &t.Name, &t.Drive, &t.WatchDir,
 			&t.TargetRoot, &t.StrmRoot, &rulesRaw, &t.Enabled,
 			&t.UseAI, &t.DryRun, &t.DeleteEmptyDir,
-			&t.IntervalMin); err != nil {
+			&t.IntervalMin, &t.FixedTMDBID, &t.FixedMediaType,
+			&t.FixedSeason, &t.SkipExisting); err != nil {
 			return nil, err
 		}
 		t.CategoryRules = parseCategoryRules(rulesRaw)
@@ -200,10 +209,16 @@ type config struct {
 	gyAccess   string
 	gyRefresh  string
 
-	tmdb       *mediaserver.TMDBClient
-	threshold  float64
-	qbTaskID   int64
-	qbDownload string
+	tmdb      *mediaserver.TMDBClient
+	threshold float64
+	// 通用配置/搜索设置 snapshot: similarity off = exact-title
+	// only; tmdbPersist + cacheHours back the persistent TMDB
+	// search cache (tmdb_search_cache, migration v31).
+	similarityOn bool
+	tmdbPersist  bool
+	cacheHours   int
+	qbTaskID     int64
+	qbDownload   string
 
 	// pool backs the archive orphan/intent ledger; nil in unit
 	// tests that construct config directly (legacy behaviour).
@@ -263,6 +278,12 @@ func loadConfig(ctx context.Context, settings *store.Settings) *config {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
 			c.threshold = f
 		}
+	}
+	c.similarityOn = boolx.Parse(get("search_similarity_enabled", "1"), true)
+	c.tmdbPersist = boolx.Parse(get("search_tmdb_persist", "0"), false)
+	c.cacheHours = 24
+	if n, err := strconv.Atoi(get("search_cache_hours", "")); err == nil && n >= 1 && n <= 720 {
+		c.cacheHours = n
 	}
 	if n, err := strconv.ParseInt(get("qb_archive_task_id", "0"), 10, 64); err == nil {
 		c.qbTaskID = n
@@ -442,6 +463,16 @@ func (c *config) recognizerFor() *Recognizer {
 		searcher = c.tmdb
 	}
 	c.recognizer = NewRecognizer(searcher, c.threshold)
+	c.recognizer.ExactOnly = !c.similarityOn
+	if c.tmdbPersist && c.pool != nil {
+		c.recognizer.Persist = &pgSearchCache{pool: c.pool,
+			ttl: time.Duration(c.cacheHours) * time.Hour}
+	}
+	if c.settings != nil {
+		// AI fallback for rule-unmatched files; per-task use_ai
+		// gates it at the call sites, ai_* settings configure it.
+		c.recognizer.AI = ai.NewIdentifier(c.settings)
+	}
 	if c.pool != nil {
 		pool := c.pool
 		c.recognizer.LocalLookup = func(ctx context.Context, title string, episode bool) (int64, string, bool) {
@@ -461,6 +492,55 @@ ORDER BY id LIMIT 1`, typ, title).Scan(&id)
 		}
 	}
 	return c.recognizer
+}
+
+// pgSearchCache is the persistent TMDB search cache
+// (tmdb_search_cache, v31) behind 通用配置「启用 TMDB 信息
+// 持久化」. Errors degrade to a cache miss / skipped write —
+// recognition must never fail because the cache did.
+type pgSearchCache struct {
+	pool *pgxpool.Pool
+	ttl  time.Duration
+}
+
+func (p *pgSearchCache) Get(ctx context.Context, key string) ([]mediaserver.TMDBCandidate, bool) {
+	var raw []byte
+	err := p.pool.QueryRow(ctx, `
+SELECT payload FROM tmdb_search_cache
+WHERE cache_key=$1 AND expires_at > now()`, key).Scan(&raw)
+	if err != nil {
+		return nil, false
+	}
+	var out []mediaserver.TMDBCandidate
+	if json.Unmarshal(raw, &out) != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func (p *pgSearchCache) Put(ctx context.Context, key string, cands []mediaserver.TMDBCandidate) {
+	raw, err := json.Marshal(cands)
+	if err != nil {
+		return
+	}
+	_, _ = p.pool.Exec(ctx, `
+INSERT INTO tmdb_search_cache(cache_key, payload, expires_at, updated_at)
+VALUES($1, $2::jsonb, now() + $3::interval, now())
+ON CONFLICT(cache_key) DO UPDATE
+SET payload=EXCLUDED.payload, expires_at=EXCLUDED.expires_at,
+    updated_at=now()`, key, string(raw),
+		fmt.Sprintf("%d seconds", int(p.ttl.Seconds())))
+}
+
+// PurgeExpiredSearchCache deletes expired persistent-cache rows
+// (search-rules-refresh cron job). Returns rows removed.
+func PurgeExpiredSearchCache(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	tag, err := pool.Exec(ctx,
+		`DELETE FROM tmdb_search_cache WHERE expires_at <= now()`)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // orphanSink returns the intent/orphan ledger, or nil when no
@@ -555,6 +635,9 @@ func (c *config) validateTaskRules(tasks []Task) {
 		return
 	}
 	for _, task := range tasks {
+		if isStagingTask(task) {
+			continue // staging lands in sylink, not a library root
+		}
 		rules := task.CategoryRules
 		if len(rules) == 0 {
 			rules = archive.DefaultCategoryRules()

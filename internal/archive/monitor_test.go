@@ -215,6 +215,15 @@ func TestQBMonitorIdempotentAndGate(t *testing.T) {
 	if err != nil || sum.Skipped != 1 || calls != 1 {
 		t.Fatalf("rerun sum=%+v err=%v calls=%d", sum, err, calls)
 	}
+	// Dismissed (operator-closed terminal failure) never retries.
+	states.m["h1"] = QBState{Hash: "h1", Name: "Show", Status: "dismissed", Attempts: 5}
+	sum, err = mon.Run(ctx)
+	if err != nil || sum.Skipped != 1 || calls != 1 {
+		t.Fatalf("dismissed rerun sum=%+v err=%v calls=%d", sum, err, calls)
+	}
+	if st := states.m["h1"]; st.Status != "dismissed" {
+		t.Fatalf("dismissed state overwritten: %+v", st)
+	}
 }
 
 func TestQBMonitorFailureThrottleCapPartial(t *testing.T) {

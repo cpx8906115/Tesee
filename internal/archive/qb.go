@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -98,7 +99,7 @@ func (c *QBClient) client() *http.Client {
 	}
 	if c.http == nil {
 		jar, _ := cookiejar.New(nil)
-		c.http = &http.Client{Jar: jar, Timeout: 15 * time.Second}
+		c.http = httpx.NewClientWithJar(15*time.Second, jar)
 	}
 	return c.http
 }
@@ -217,20 +218,6 @@ func (c *QBClient) ListTorrents(ctx context.Context, category string) ([]Torrent
 // archive monitor's working set.
 func (c *QBClient) ListTesee(ctx context.Context) ([]Torrent, error) {
 	return c.ListTorrents(ctx, TeseeCategory)
-}
-
-// GetTorrent returns one torrent by hash, or nil if absent.
-func (c *QBClient) GetTorrent(ctx context.Context, hash string) (*Torrent, error) {
-	rows, err := c.ListTorrents(ctx, "")
-	if err != nil {
-		return nil, err
-	}
-	for i := range rows {
-		if rows[i].Hash == hash {
-			return &rows[i], nil
-		}
-	}
-	return nil, nil
 }
 
 // postRenamed handles the qB 5.x endpoint rename (pause→stop,

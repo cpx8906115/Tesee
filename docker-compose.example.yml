@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     # 资源预算：单容器(含PG) 1.2/6 核 = 20%，≤29% 内。
     # 内存 1GB 内分配（entrypoint.sh PG 参数与此配套）：
-    # PG shared_buffers 192MB + autovacuum ≤2x64MB +
+    # PG shared_buffers 96MB + autovacuum ≤2x64MB +
     # work_mem 4MB/节点（连接池 10），余量给 Go 应用与页缓存。
     cpus: 1.2
     mem_limit: 1024m
@@ -16,6 +16,13 @@ services:
     # (config defaults / Dockerfile ENV) — not repeated here.
     environment:
       TZ: Asia/Shanghai
+      # 出站代理（可选，取消注释并改成自己的代理地址）：
+      # HTTP_PROXY: http://host.docker.internal:7890
+      # HTTPS_PROXY: http://host.docker.internal:7890
+      # NO_PROXY 固定行：内网/本机不走代理（qB 等宿主机服务
+      # 经 172.17.0.1 访问）。程序也会默认补这四项；其他内网
+      # 地址（如 NAS IP、局域网 AI）请追加到这一行。
+      NO_PROXY: localhost,127.0.0.1,::1,172.17.0.1
     ports:
       - "8220:8220"
       - "8240:8240"
@@ -23,6 +30,9 @@ services:
       - "8340:8340"
     volumes:
       - ./data:/data
+      # 媒体卷 ro/rw：只扫描/播放用 :ro 即可；归档要往媒体
+      # 目录写 STRM 时必须 rw，或把归档任务的 strm_root
+      # 放到 /data 下（如 /data/strm）保持媒体卷只读。
       - /path/to/media:/media:ro
     logging:
       driver: json-file

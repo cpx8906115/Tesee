@@ -91,6 +91,9 @@ type monitorBase struct {
 	Now             func() time.Time
 	Logger          *slog.Logger
 	Record          func(ctx context.Context, ev RecordEvent) error
+	// Accept filters poll candidates by path; nil = IsVideo.
+	// Subtitle-only mode sets archive.IsSubtitle.
+	Accept func(path string) bool
 
 	mu sync.Mutex
 }
@@ -114,6 +117,13 @@ func (b *monitorBase) maxPerRun() int {
 		return b.MaxPerRun
 	}
 	return DefaultMaxPerRun
+}
+
+func (b *monitorBase) accept(path string) bool {
+	if b.Accept != nil {
+		return b.Accept(path)
+	}
+	return IsVideo(path)
 }
 
 func (b *monitorBase) throttle() time.Duration {
@@ -240,7 +250,7 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 		if bs, ok := m.States.(BatchStateStore); ok {
 			paths := make([]string, 0, len(obs))
 			for _, o := range obs {
-				if IsVideo(o.Path) {
+				if m.accept(o.Path) {
 					paths = append(paths, o.Path)
 				}
 			}
@@ -252,7 +262,7 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 			}
 		}
 		for _, o := range obs {
-			if !IsVideo(o.Path) {
+			if !m.accept(o.Path) {
 				continue
 			}
 			sum.Checked++
@@ -368,13 +378,13 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		res = Result{Status: StatusFailed, SourcePath: o.Path, Error: aerr.Error()}
 	}
 	ev := RecordEvent{
-		Source: "poll", Drive: src.Name, Title: filepath.Base(o.Path),
+		Source: "poll", Drive: src.Name, Title: firstNonEmptyDetail(res.DisplayTitle, filepath.Base(o.Path)),
 		TargetPath: res.TargetPath, StrmPath: res.StrmPath,
 		FileCount: 1, TotalSize: o.Size, Status: string(res.Status),
-		Detail: res.Error,
+		Detail: firstNonEmptyDetail(res.Detail, res.Error),
 	}
 	switch res.Status {
-	case StatusSuccess:
+	case StatusSuccess, StatusStaged:
 		next.Processed = true
 		next.FailCount = 0
 		next.LastFailedAt = time.Time{}
@@ -398,6 +408,18 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 			m.log().Warn("archive poll: conflict retry cap reached, stopping until file changes",
 				"path", o.Path, "attempts", next.FailCount, "err", res.Error)
 		}
+		if err := m.States.PutState(ctx, next); err != nil {
+			return pollNotCandidate, err
+		}
+		m.record(ctx, ev)
+		return pollSkipped, nil
+	case StatusSkippedExisting:
+		// Already in library: terminal until the file
+		// changes; record once, never notify/retry.
+		next.Processed = true
+		next.FailCount = 0
+		next.LastFailedAt = time.Time{}
+		next.LastError = ""
 		if err := m.States.PutState(ctx, next); err != nil {
 			return pollNotCandidate, err
 		}
@@ -436,7 +458,7 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 type QBState struct {
 	Hash        string
 	Name        string
-	Status      string // archived / partial / failed / dry_run / pending
+	Status      string // archived / partial / failed / dry_run / pending / dismissed
 	Detail      string
 	Attempts    int
 	LastAttempt *time.Time
@@ -566,6 +588,12 @@ func (m *QBMonitor) qbTorrent(ctx context.Context, t Torrent) (qbOutcome, error)
 	if found && prev.Status == "archived" {
 		return qbSkipped, nil // idempotent: never re-archive
 	}
+	if found && prev.Status == "dismissed" {
+		// Operator closed a terminal failure (content already
+		// in the library via another channel, duplicate
+		// version, …): never retry, never count as pending.
+		return qbSkipped, nil
+	}
 	if found && (prev.Status == "failed" || prev.Status == "partial") {
 		if prev.Attempts >= m.retryMax() {
 			return qbThrottled, nil
@@ -630,8 +658,8 @@ func (m *QBMonitor) qbTorrent(ctx context.Context, t Torrent) (qbOutcome, error)
 			failed++
 		}
 		d := fmt.Sprintf("%s: %s", filepath.Base(f), res.Status)
-		if res.Error != "" {
-			d += "（" + res.Error + "）"
+		if note := firstNonEmptyDetail(res.Detail, res.Error); note != "" {
+			d += "（" + note + "）"
 		}
 		details = append(details, d)
 	}
@@ -696,4 +724,11 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "…"
+}
+
+func firstNonEmptyDetail(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

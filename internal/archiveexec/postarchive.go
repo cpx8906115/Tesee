@@ -38,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/imagex"
 	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
@@ -127,7 +128,7 @@ func eventFor(task Task, kind string, out Outcome, res archive.Result,
 		ev.Title, ev.Year, ev.MediaType = m.Title, m.Year, m.MediaType
 		ev.TMDBID, ev.Rating, ev.Synopsis = m.ID, m.Rating, m.Overview
 		if strings.HasPrefix(m.PosterPath, "/") {
-			ev.PosterURL = "https://image.tmdb.org/t/p/w500" + m.PosterPath
+			ev.PosterURL = imagex.TMDBImageURL("w500", m.PosterPath)
 		}
 	}
 	if ev.Title == "" {

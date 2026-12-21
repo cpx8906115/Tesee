@@ -103,6 +103,15 @@ func NewSettings(pool *pgxpool.Pool, envPrefix, keyB64, keyPath string) (*Settin
 		gen: map[string]uint64{}}, nil
 }
 
+// Pool returns the underlying pool (nil-safe) for callers that
+// need a read alongside settings (e.g. cooldown seeding).
+func (st *Settings) Pool() *pgxpool.Pool {
+	if st == nil {
+		return nil
+	}
+	return st.pool
+}
+
 func (st *Settings) cacheGet(key string) (string, bool, bool) {
 	st.mu.RLock()
 	defer st.mu.RUnlock()

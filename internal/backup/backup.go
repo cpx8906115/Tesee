@@ -87,7 +87,7 @@ type Options struct {
 
 // Service creates, lists, previews and restores backups.
 type Service struct {
-	store    *store.Store
+	pool_    *pgxpool.Pool
 	settings *store.Settings
 	dir      string
 	version  string
@@ -101,18 +101,48 @@ type Service struct {
 
 // New builds the backup service.
 func New(st *store.Store, settings *store.Settings, opts Options) *Service {
+	var pool *pgxpool.Pool
+	if st != nil {
+		pool = st.Pool()
+	}
+	svc := NewWithPool(pool, opts)
+	svc.settings = settings
+	return svc
+}
+
+// NewWithPool builds a backup service directly on a pool, for
+// the pre-migration permanent backup: at that point the Store
+// does not exist yet (migrations run inside store.Open), only
+// the pool does. Settings are nil (no retention pruning —
+// permanent backups are never pruned).
+func NewWithPool(pool *pgxpool.Pool, opts Options) *Service {
 	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
 	return &Service{
-		store: st, settings: settings, dir: opts.Dir,
+		pool_: pool, dir: opts.Dir,
 		version: opts.Version, pgDump: opts.PgDumpPath, now: now,
 		tokens: map[string]*previewToken{},
 	}
 }
 
-func (s *Service) pool() *pgxpool.Pool { return s.store.Pool() }
+func (s *Service) pool() *pgxpool.Pool { return s.pool_ }
+
+// schemaVersion reads the applied migration version straight
+// from schema_migrations (the table may not exist on a fresh
+// database: then 0).
+func (s *Service) schemaVersion(ctx context.Context) int {
+	if s.pool_ == nil {
+		return 0
+	}
+	var v int
+	if err := s.pool_.QueryRow(ctx,
+		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&v); err != nil {
+		return 0
+	}
+	return v
+}
 
 // Manifest is the sidecar metadata written next to each .sql file.
 type Manifest struct {
@@ -219,7 +249,7 @@ func (s *Service) Create(ctx context.Context) (Entry, error) {
 		return Entry{}, ErrBusy
 	}
 	defer s.mu.Unlock()
-	ent, err := s.createLocked(ctx, "manual")
+	ent, err := s.createLocked(ctx, "manual", "")
 	if err != nil {
 		return Entry{}, err
 	}
@@ -234,7 +264,10 @@ func (s *Service) Create(ctx context.Context) (Entry, error) {
 // ErrBusy is returned when a backup or restore is already running.
 var ErrBusy = errors.New("a backup or restore is already running")
 
-func (s *Service) createLocked(ctx context.Context, kind string) (Entry, error) {
+// createLocked writes one backup. fixedName (pre-migration
+// permanent backups) pins the file name instead of the
+// timestamped manual name, and also writes a .sha256 sidecar.
+func (s *Service) createLocked(ctx context.Context, kind, fixedName string) (Entry, error) {
 	if s.dir == "" {
 		return Entry{}, errors.New("backup directory not configured")
 	}
@@ -246,12 +279,15 @@ func (s *Service) createLocked(ctx context.Context, kind string) (Entry, error) 
 	if kind == "pre-restore" {
 		prefix = "tesea-prerestore-"
 	}
-	name := prefix + now.Format("20060102-150405") + ".sql"
-	for i := 2; ; i++ {
-		if _, err := os.Stat(filepath.Join(s.dir, name)); errors.Is(err, os.ErrNotExist) {
-			break
+	name := fixedName
+	if name == "" {
+		name = prefix + now.Format("20060102-150405") + ".sql"
+		for i := 2; ; i++ {
+			if _, err := os.Stat(filepath.Join(s.dir, name)); errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			name = fmt.Sprintf("%s%s-%d.sql", prefix, now.Format("20060102-150405"), i)
 		}
-		name = fmt.Sprintf("%s%s-%d.sql", prefix, now.Format("20060102-150405"), i)
 	}
 	tmp := filepath.Join(s.dir, "."+name+".tmp")
 	defer os.Remove(tmp)
@@ -291,20 +327,141 @@ func (s *Service) createLocked(ctx context.Context, kind string) (Entry, error) 
 	if err != nil {
 		return Entry{}, err
 	}
-	if err := os.Rename(tmp, filepath.Join(s.dir, name)); err != nil {
-		return Entry{}, err
-	}
-	schema, _ := s.store.SchemaVersion(ctx)
+	schema := s.schemaVersion(ctx)
 	man := Manifest{
 		Name: name, CreatedAt: now, Size: size, SHA256: sum,
 		Generator: generator, Version: s.version,
 		SchemaVersion: schema, Kind: kind, Tables: counts,
 	}
 	raw, _ := json.MarshalIndent(man, "", "  ")
-	if err := os.WriteFile(filepath.Join(s.dir, manifestName(name)), raw, 0o600); err != nil {
+	// Sidecars are staged next to the dump and renamed into
+	// place with it, so a failure never leaves a .sql that
+	// looks complete but has no manifest/checksum (the
+	// pre-migration gate treats that as corrupt and aborts).
+	manTmp := filepath.Join(s.dir, "."+manifestName(name)+".tmp")
+	defer os.Remove(manTmp)
+	if err := os.WriteFile(manTmp, raw, 0o600); err != nil {
 		return Entry{}, err
 	}
+	shaTmp := ""
+	if fixedName != "" {
+		shaTmp = filepath.Join(s.dir, "."+name+".sha256.tmp")
+		defer os.Remove(shaTmp)
+		line := sum + "  " + name + "\n"
+		if err := os.WriteFile(shaTmp, []byte(line), 0o600); err != nil {
+			return Entry{}, err
+		}
+	}
+	final := filepath.Join(s.dir, name)
+	if err := os.Rename(tmp, final); err != nil {
+		return Entry{}, err
+	}
+	cleanup := func(err error) (Entry, error) {
+		// Roll the whole set back: a partial permanent backup
+		// must not block the next attempt as "already exists".
+		os.Remove(final)
+		os.Remove(filepath.Join(s.dir, manifestName(name)))
+		os.Remove(filepath.Join(s.dir, name+".sha256"))
+		return Entry{}, err
+	}
+	if err := os.Rename(manTmp, filepath.Join(s.dir, manifestName(name))); err != nil {
+		return cleanup(err)
+	}
+	if shaTmp != "" {
+		if err := os.Rename(shaTmp, filepath.Join(s.dir, name+".sha256")); err != nil {
+			return cleanup(err)
+		}
+	}
 	return Entry{Manifest: man, HasManifest: true}, nil
+}
+
+// PreMigrationName is the deterministic permanent-backup file
+// name for a schema upgrade from->to.
+func PreMigrationName(from, to int) string {
+	return fmt.Sprintf("tesea-pre-migration-v%d-to-v%d.sql", from, to)
+}
+
+// CreatePermanentPreMigration writes the permanent backup that
+// must exist before schema migrations from->to run, into
+// s.dir (data/backups/permanent in production; never pruned,
+// not listed/deletable via the backup admin API). If a backup
+// for this exact upgrade already exists and its SHA256
+// sidecar verifies, it is kept as-is (created=false) —
+// restarts and retries do not pile up copies. An existing
+// file whose checksum is missing or mismatched is an error,
+// never silently overwritten: the caller aborts the
+// migration and the operator inspects it.
+func (s *Service) CreatePermanentPreMigration(ctx context.Context, from, to int) (ent Entry, created bool, err error) {
+	if from <= 0 || to <= from {
+		return Entry{}, false, fmt.Errorf("pre-migration backup: invalid upgrade v%d -> v%d", from, to)
+	}
+	if s.dir == "" {
+		return Entry{}, false, errors.New("pre-migration backup: directory not configured")
+	}
+	if !s.mu.TryLock() {
+		return Entry{}, false, ErrBusy
+	}
+	defer s.mu.Unlock()
+	name := PreMigrationName(from, to)
+	final := filepath.Join(s.dir, name)
+	if _, statErr := os.Stat(final); statErr == nil {
+		existing, verr := s.verifyPermanent(name)
+		if verr != nil {
+			return Entry{}, false, verr
+		}
+		return existing, false, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Entry{}, false, statErr
+	}
+	ent, err = s.createLocked(ctx, "pre-migration", name)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	// Re-verify what landed on disk before the migration is
+	// allowed to proceed.
+	if _, verr := s.verifyPermanent(name); verr != nil {
+		return Entry{}, false, verr
+	}
+	return ent, true, nil
+}
+
+// verifyPermanent checks a permanent backup's .sha256 sidecar
+// against the file and returns its manifest entry.
+func (s *Service) verifyPermanent(name string) (Entry, error) {
+	final := filepath.Join(s.dir, name)
+	raw, err := os.ReadFile(final + ".sha256")
+	if err != nil {
+		return Entry{}, fmt.Errorf("迁移前永久备份 %s 缺少 SHA256 校验文件，已中止迁移，请人工检查 %s: %w", name, s.dir, err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return Entry{}, fmt.Errorf("迁移前永久备份 %s 的 SHA256 校验文件为空，已中止迁移", name)
+	}
+	want := strings.ToLower(fields[0])
+	sum, size, err := hashFile(final)
+	if err != nil {
+		return Entry{}, err
+	}
+	if sum != want {
+		return Entry{}, fmt.Errorf("迁移前永久备份 %s SHA256 不一致（文件 %s，校验文件 %s），已中止迁移，请人工检查", name, sum, want)
+	}
+	ent := Entry{HasManifest: false}
+	ent.Name = name
+	ent.Size = size
+	ent.SHA256 = sum
+	ent.Kind = "pre-migration"
+	if mraw, err := os.ReadFile(filepath.Join(s.dir, manifestName(name))); err == nil {
+		var man Manifest
+		if json.Unmarshal(mraw, &man) == nil {
+			ent.Manifest = man
+			ent.Name = name
+			ent.HasManifest = true
+		}
+	}
+	if info, err := os.Stat(final); err == nil && ent.CreatedAt.IsZero() {
+		ent.CreatedAt = info.ModTime()
+	}
+	return ent, nil
 }
 
 // prune deletes oldest backups beyond the retention count. The

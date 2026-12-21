@@ -54,12 +54,19 @@ func QBArchiver(ctx context.Context, st *store.Store, settings *store.Settings) 
 func chooseTask(tasks []Task, cfg *config, contentPath, file string) *Task {
 	// Disabled tasks never archive: disabling every task must
 	// actually stop qB archiving (previously the fallback picked
-	// tasks[0] even when disabled).
+	// tasks[0] even when disabled). Only 115 tasks are eligible
+	// at all: qB 先上云再归档 means a 光鸭/local task chosen by
+	// prefix/fallback must not silently local-archive instead.
+	// No enabled 115 task => nil => explicit failure upstream.
 	enabled := tasks[:0:0]
 	for _, t := range tasks {
-		if t.Enabled {
-			enabled = append(enabled, t)
+		if !t.Enabled {
+			continue
 		}
+		if kind, _ := cfg.mode(t); kind != DriveP115 {
+			continue
+		}
+		enabled = append(enabled, t)
 	}
 	tasks = enabled
 	if cfg.qbTaskID > 0 {
@@ -108,10 +115,10 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 	res := archive.Result{Status: archive.StatusFailed, SourcePath: file}
 	task := chooseTask(tasks, cfg, t.ContentPath, file)
 	if task == nil {
-		res.Error = "未找到可用归档任务，请先导入/创建归档任务"
+		res.Error = "未找到可用的 115 归档任务（qB 先上云再归档）：未做本地归档，请先创建/启用 115 归档任务后重试"
 		return res
 	}
-	out := cfg.recognizerFor().Recognize(ctx, file)
+	out := cfg.recognizerFor().RecognizeTask(ctx, file, task.UseAI)
 	if plan := task.planner().PlanTarget(task.archiveTask(), filepath.Base(file), out.Recognition); plan.Status == archive.StatusPlanned && !task.DryRun && !cfg.planCoveredByRoot(plan) {
 		return archive.Result{Status: archive.StatusFailed, SourcePath: file, Plan: plan,
 			TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
@@ -163,7 +170,11 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 			Recognition: out.Recognition,
 		})
 	} else {
-		res = archiveQBLocal(ctx, cfg, *task, file, out)
+		// Unreachable while chooseTask only returns 115 tasks;
+		// fail explicitly rather than local-archiving if that
+		// invariant ever breaks.
+		res.Error = "归档任务不是 115 任务，未做本地归档（qB 先上云再归档）"
+		return res
 	}
 	if res.Status == archive.StatusSuccess {
 		var size int64

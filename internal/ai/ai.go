@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -74,7 +75,7 @@ type Service struct {
 func New(st *store.Store, settings *store.Settings, opts Options) *Service {
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 120 * time.Second}
+		client = httpx.NewClient(120 * time.Second)
 	}
 	now := opts.Now
 	if now == nil {
@@ -168,9 +169,11 @@ type toolCall struct {
 }
 
 type wireRequest struct {
-	Model    string        `json:"model"`
-	Messages []wireMessage `json:"messages"`
-	Tools    []toolDef     `json:"tools,omitempty"`
+	Model       string        `json:"model"`
+	Messages    []wireMessage `json:"messages"`
+	Tools       []toolDef     `json:"tools,omitempty"`
+	Temperature *float64      `json:"temperature,omitempty"`
+	MaxTokens   int           `json:"max_tokens,omitempty"`
 }
 
 type toolDef struct {

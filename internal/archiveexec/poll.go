@@ -2,6 +2,7 @@ package archiveexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -102,6 +103,11 @@ type taskSource struct {
 	dirIndex map[string]string       // logical dir -> cloud dir id
 }
 
+// subtitleOnly guards the typed-nil settings in unit tests.
+func (s *taskSource) subtitleOnly(ctx context.Context) bool {
+	return s.cfg.settings != nil && archive.SubtitleOnlyEnabled(ctx, s.cfg.settings)
+}
+
 func (s *taskSource) name() string {
 	display := map[string]string{
 		DriveP115: "115", DriveGuangya: "光鸭", DriveLocal: "本地",
@@ -110,11 +116,48 @@ func (s *taskSource) name() string {
 }
 
 func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
+	// 115 911 manual-verification pause: do not keep hitting
+	// a captcha-gated account every cycle. One recheck
+	// attempt is allowed after ManualRecheckInterval; a
+	// success clears the pause (RecordSuccess below), a
+	// repeated 911 re-pauses and re-alerts at most per 6h.
+	if s.kind == DriveP115 && drives.ManualVerificationPaused(s.kind) {
+		snap := drives.LoginHealthSnapshot(s.kind)
+		s.cfg.log().Debug("archive poll skipped: 115 manual verification pause",
+			"task", s.task.label(),
+			"since", snap.ManualSince.Format("2006-01-02 15:04:05"),
+			"recheck_at", snap.ManualRecheckAt.Format("2006-01-02 15:04:05"))
+		return nil, nil
+	}
+	if s.kind == DriveP115 || s.kind == DriveGuangya {
+		// Auth-failure backoff (core/drives/health.go): a
+		// drive whose login just failed auth is not re-listed
+		// every poll cycle — that was one job_runs failure +
+		// global-log WARN per cycle (45 in a day for an
+		// expired 115 login). Skip quietly until NextProbe;
+		// then one list runs and re-judges (a re-login via QR
+		// or a successful manual test resets the tracker and
+		// polling resumes at once). Checked before taskDue so
+		// a skipped cycle does not consume the task interval.
+		if !drives.ShouldProbeLogin(s.kind) {
+			snap := drives.LoginHealthSnapshot(s.kind)
+			s.cfg.log().Debug("archive poll skipped: drive login in auth backoff",
+				"drive", s.kind, "task", s.task.label(),
+				"consecutive_failures", snap.Consecutive,
+				"expired", snap.Expired,
+				"next_probe", snap.NextProbe.Format("2006-01-02 15:04:05"))
+			return nil, nil
+		}
+	}
 	if !taskDue(s.task, time.Now()) {
 		return nil, nil
 	}
 	if s.kind == DriveLocal {
-		obs, err := archive.DiscoverLocal(s.task.WatchDir)
+		discover := archive.DiscoverLocal
+		if s.subtitleOnly(ctx) {
+			discover = archive.DiscoverLocalSubtitles
+		}
+		obs, err := discover(s.task.WatchDir)
 		if err != nil {
 			return nil, err
 		}
@@ -126,7 +169,25 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 		}
 		return obs, nil
 	}
-	return s.listCloud(ctx)
+	obs, err := s.listCloud(ctx)
+	if err != nil {
+		// Record auth failures in the shared login-health
+		// tracker so the panel stops showing 已登录 and the
+		// backoff above gates the next cycles. Non-auth
+		// errors say nothing about the login and are not
+		// recorded.
+		if isLoginExpiredError(err) {
+			drives.RecordAuthFailure(s.kind, err)
+		}
+		// Login expiry （请重新登录/登录超时） alerts over TG,
+		// deduped per source (login_alert.go); other errors
+		// are ignored there.
+		s.cfg.observeLoginError(ctx, s.kind, err)
+		return nil, err
+	}
+	drives.RecordSuccess(s.kind)
+	s.cfg.observeLoginOK(s.kind)
+	return obs, nil
 }
 
 const (
@@ -192,6 +253,20 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 			obs = append(obs, o)
 		}
 	}
+	if isSylinkTask(s.task) {
+		// 清理 sylink 旧文件 (empty dirs / old junk / stale
+		// processed videos) before this round archives.
+		if s.cleanupSylink(ctx, drv, entries, dirIndex, watchLogical, time.Now()) > 0 {
+			obs = obs[:0]
+			for logical, e := range entries {
+				o := archive.FileObs{Path: logical, Size: e.Size}
+				if e.Modified > 0 {
+					o.Mtime = time.Unix(e.Modified, 0).UTC()
+				}
+				obs = append(obs, o)
+			}
+		}
+	}
 	sort.Slice(obs, func(i, j int) bool { return obs[i].Path < obs[j].Path })
 	s.mu.Lock()
 	s.entries, s.dirIndex = entries, dirIndex
@@ -208,6 +283,16 @@ func (s *taskSource) archiveOne(ctx context.Context, obs archive.FileObs) (archi
 	} else {
 		res, out = s.archiveCloud(ctx, obs)
 	}
+	if s.kind != DriveLocal {
+		// A login can also die mid-archive (list succeeded,
+		// move/rename then hit 请重新登录）; Result.Error is
+		// flattened text, classified in login_alert.go.
+		if res.Status == archive.StatusSuccess {
+			s.cfg.observeLoginOK(s.kind)
+		} else if res.Error != "" {
+			s.cfg.observeLoginError(ctx, s.kind, errors.New(res.Error))
+		}
+	}
 	if res.Status == archive.StatusSuccess {
 		// Non-blocking follow-up: debounced library scan + TG
 		// rich notice (see postarchive.go). AlreadyInCloud
@@ -218,8 +303,66 @@ func (s *taskSource) archiveOne(ctx context.Context, obs archive.FileObs) (archi
 	return res, nil
 }
 
+// recognize routes fixed-mapping tasks (schema v29) to the
+// pinned work; everything else keeps normal recognition.
+func (s *taskSource) recognize(ctx context.Context, p string) Outcome {
+	if s.task.FixedTMDBID > 0 {
+		return s.cfg.recognizerFor().RecognizeFixed(ctx, p,
+			s.task.FixedTMDBID, s.task.FixedMediaType, s.task.FixedSeason)
+	}
+	return s.cfg.recognizerFor().RecognizeTask(ctx, p, s.task.UseAI)
+}
+
+// alreadyInLibrary reports whether this recognition's episode
+// (or movie) is already in items, or its STRM already exists —
+// the skip_existing gate for fixed-mapping追更 sources whose
+// back-catalogue overlaps the library.
+func (s *taskSource) alreadyInLibrary(ctx context.Context, out Outcome, plan archive.Plan) bool {
+	if !s.task.SkipExisting || out.Recognition.Match == nil {
+		return false
+	}
+	if plan.StrmPath != "" {
+		if _, err := os.Stat(plan.StrmPath); err == nil {
+			return true
+		}
+	}
+	if s.cfg.pool == nil {
+		return false
+	}
+	m := out.Recognition.Match
+	var exists bool
+	var err error
+	if m.MediaType == "tv" && out.Recognition.Season != nil && out.Recognition.Episode != nil {
+		err = s.cfg.pool.QueryRow(ctx, `
+SELECT EXISTS(SELECT 1 FROM items
+WHERE tmdb_id=$1 AND type='episode' AND season_no=$2 AND episode_no=$3)`,
+			m.ID, *out.Recognition.Season, *out.Recognition.Episode).Scan(&exists)
+	} else {
+		err = s.cfg.pool.QueryRow(ctx, `
+SELECT EXISTS(SELECT 1 FROM items WHERE tmdb_id=$1 AND type IN ('movie','series'))`,
+			m.ID).Scan(&exists)
+	}
+	return err == nil && exists
+}
+
+func displayTitle(out Outcome) string {
+	if out.Recognition.Match == nil {
+		return ""
+	}
+	t := out.Recognition.Match.Title
+	if out.Recognition.Season != nil && out.Recognition.Episode != nil {
+		t += fmt.Sprintf(" S%02dE%02d", *out.Recognition.Season, *out.Recognition.Episode)
+	}
+	return t
+}
+
 func (s *taskSource) archiveLocal(ctx context.Context, obs archive.FileObs) (archive.Result, Outcome) {
-	out := s.cfg.recognizerFor().Recognize(ctx, obs.Path)
+	out := s.recognize(ctx, obs.Path)
+	if s.subtitleOnly(ctx) {
+		engine := archive.Engine{Enabled: true, Planner: s.task.planner(),
+			Orphans: s.cfg.orphanSink(), Drive: DriveLocal, TaskID: s.task.ID}
+		return engine.ArchiveSubtitleLocal(ctx, s.task.archiveTask(), obs.Path, out.Recognition), out
+	}
 	if plan := s.task.planner().PlanTarget(s.task.archiveTask(), path.Base(obs.Path), out.Recognition); plan.Status == archive.StatusPlanned && !s.task.DryRun && !s.cfg.planCoveredByRoot(plan) {
 		return archive.Result{Status: archive.StatusFailed, SourcePath: obs.Path, Plan: plan,
 			TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
@@ -239,6 +382,12 @@ func (s *taskSource) archiveLocal(ctx context.Context, obs archive.FileObs) (arc
 // has left the watch dir, so no later poll sees it again).
 func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (archive.Result, Outcome) {
 	res := archive.Result{Status: archive.StatusFailed, SourcePath: obs.Path, Cloud: true}
+	if s.subtitleOnly(ctx) {
+		res.Status = archive.StatusSkipped
+		res.Error = "仅字幕模式：云盘字幕暂不支持自动归档（本地字幕可归档），未移动源文件"
+		res.Detail = res.Error
+		return res, Outcome{}
+	}
 	s.mu.Lock()
 	entry, ok := s.entries[obs.Path]
 	dirIndex := s.dirIndex
@@ -247,15 +396,25 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 		res.Error = "源文件已不在 watch 列表（待下轮重新列举）"
 		return res, Outcome{}
 	}
-	out := s.cfg.recognizerFor().Recognize(ctx, obs.Path)
+	staging := isStagingTask(s.task)
+	out := s.recognize(ctx, obs.Path)
 	plan := s.task.planner().PlanTarget(s.task.archiveTask(),
 		path.Base(obs.Path), out.Recognition)
+	if staging {
+		plan.StrmPath = "" // STRM is written by the sylink stage
+	}
 	res.Plan, res.TargetPath, res.StrmPath = plan, plan.TargetPath, plan.StrmPath
+	res.DisplayTitle = displayTitle(out)
 	if plan.Status != archive.StatusPlanned {
 		res.Status, res.Error = plan.Status, plan.Error
 		return res, out
 	}
-	if !s.task.DryRun && !s.cfg.planCoveredByRoot(plan) {
+	if s.alreadyInLibrary(ctx, out, plan) {
+		res.Status = archive.StatusSkippedExisting
+		res.Detail = "已在媒体库中，跳过不重复归档，源文件留置：" + obs.Path
+		return res, out
+	}
+	if !staging && !s.task.DryRun && !s.cfg.planCoveredByRoot(plan) {
 		res.Error = "归档落点不在任何媒体库根目录内（检查 category_rules 与库根对齐），未移动源文件：" + plan.StrmPath
 		return res, out
 	}
@@ -286,6 +445,11 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 		if e.Name != targetName {
 			continue
 		}
+		if s.task.SkipExisting && !e.IsDir && e.ID != entry.ID {
+			res.Status = archive.StatusSkippedExisting
+			res.Detail = "目标已有同名文件，跳过不重复归档，源文件留置：" + obs.Path
+			return res, out
+		}
 		if e.ID == entry.ID && !e.IsDir {
 			// A previous run moved it and crashed before
 			// recording: idempotent success, just ensure STRM.
@@ -307,6 +471,15 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 					plan.TargetPath, plan.StrmPath)
 			}
 			res.Status = archive.StatusSuccess
+			if staging {
+				res.Status = archive.StatusStaged
+				mtime := obs.Mtime
+				if e.Modified > 0 {
+					mtime = time.Unix(e.Modified, 0).UTC()
+				}
+				s.seedStability(ctx, plan.TargetPath, entry.Size, mtime)
+				triggerArchiveSoon()
+			}
 			res.AlreadyInCloud = true
 			return res, out
 		}
@@ -321,6 +494,35 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 			}
 			res.Status = archive.StatusSuccess
 			res.AlreadyInCloud = true
+			if staging || isSylinkTask(s.task) {
+				// Two-stage flow: the renamed copy already
+				// sits in sylink / the library, so this
+				// duplicate source is sylink/landing junk.
+				// Delete it (recycle bin, emptied 12-hourly)
+				// instead of leaving it to be re-listed.
+				if err := drv.Delete(ctx, entry.ID); err != nil {
+					res.Detail = "目标已有同名同大小文件，重复源删除失败：" + err.Error()
+				} else {
+					res.Detail = "目标已有同名同大小文件，重复源已清理：" + obs.Path
+				}
+				if staging {
+					res.Status = archive.StatusStaged
+					mtime := obs.Mtime
+					if e.Modified > 0 {
+						mtime = time.Unix(e.Modified, 0).UTC()
+					}
+					s.seedStability(ctx, plan.TargetPath, e.Size, mtime)
+					triggerArchiveSoon()
+				}
+				return res, out
+			}
+			// Source retained explicitly (P3-15): same
+			// name+size is not proof of same content, so
+			// neither copy is deleted; the record/log
+			// must say the source was left in place.
+			res.Detail = "目标已有同名同大小文件（未核实内容一致），源文件留置未删：" + obs.Path
+			slog.Default().Warn("archive poll: same name+size at target, source retained",
+				"source", obs.Path, "target", plan.TargetPath, "size", entry.Size)
 			return res, out
 		}
 		res.Status = archive.StatusSkippedConflict
@@ -384,12 +586,23 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 				"云盘重命名失败：%v", err), out
 		}
 	}
-	if !s.verifyLanded(ctx, drv, targetDirID, entry.ID, targetName) {
+	landed, landedMtime := s.verifyLanded(ctx, drv, targetDirID, entry.ID, targetName)
+	if !landed {
 		return fail(archive.OrphanMovedUnverified,
 			"移动后未在目标目录核实到文件"), out
 	}
 	if s.task.DeleteEmptyDir {
 		s.pruneEmptyDirs(ctx, drv, obs.Path, dirIndex)
+	}
+	if staging {
+		res.Status = archive.StatusStaged
+		res.Detail = "已识别重命名并转移到 sylink，30-60 秒后触发归档"
+		if landedMtime.IsZero() {
+			landedMtime = obs.Mtime
+		}
+		s.seedStability(ctx, plan.TargetPath, entry.Size, landedMtime)
+		triggerArchiveSoon()
+		return res, out
 	}
 	res.Status = archive.StatusSuccess
 	return res, out
@@ -405,7 +618,7 @@ func writeStrmIfConfigured(plan archive.Plan) error {
 // verifyLanded lists the target directory until the moved entry
 // shows under its final name (3 attempts, Tesee parity).
 func (s *taskSource) verifyLanded(ctx context.Context, drv cloudDrive,
-	dirID, fileID, name string) bool {
+	dirID, fileID, name string) (bool, time.Time) {
 	delay := s.cfg.verifyDelay
 	if delay == 0 {
 		delay = 500 * time.Millisecond
@@ -414,7 +627,7 @@ func (s *taskSource) verifyLanded(ctx context.Context, drv cloudDrive,
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return false
+				return false, time.Time{}
 			case <-time.After(delay):
 			}
 		}
@@ -424,11 +637,14 @@ func (s *taskSource) verifyLanded(ctx context.Context, drv cloudDrive,
 		}
 		for _, e := range entries {
 			if e.ID == fileID && e.Name == name {
-				return true
+				if e.Modified > 0 {
+					return true, time.Unix(e.Modified, 0).UTC()
+				}
+				return true, time.Time{}
 			}
 		}
 	}
-	return false
+	return false, time.Time{}
 }
 
 // pruneEmptyDirs deletes emptied source directories upward from

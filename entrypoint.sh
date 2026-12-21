@@ -16,8 +16,10 @@ fi
 
 # PG tuning for the 1GB / 1.2-core single container shared with
 # the Go app (pool = 10 conns, GOMAXPROCS=1): shared_buffers
-# 192MB (~19% of the cgroup; hot items/people/item_people
-# indexes) leaves the app + OS page cache the rest, which
+# 96MB (lowered from 192MB 2026-12-20 after isolated A/B:
+# ~100MiB less displayed memory, no measured page regression;
+# 64MB showed search thrash) leaves the app + OS page cache
+# the rest, which
 # effective_cache_size=512MB tells the planner to assume.
 # work_mem stays 4MB: 10 pooled connections x several sort/hash
 # nodes each must not multiply into the app's headroom.
@@ -29,7 +31,7 @@ fi
 # defaults (unlock/transfer ledgers); do not weaken for speed.
 gosu postgres pg_ctl -D "$PGDATA" -l /data/pg.log -w \
   -o "-c listen_addresses=localhost -p 5432 -k /run/postgresql \
-      -c shared_buffers=192MB -c effective_cache_size=512MB \
+      -c shared_buffers=96MB -c effective_cache_size=512MB \
       -c work_mem=4MB -c maintenance_work_mem=64MB \
       -c max_connections=20 -c wal_compression=on \
       -c random_page_cost=1.1 -c effective_io_concurrency=200 \

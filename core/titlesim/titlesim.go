@@ -6,8 +6,11 @@
 //     normalization (noise/year/season/episode stripped), Dice
 //     bigram coefficient, containment boost 0.85+0.15*ratio.
 //   - Recognize (archive TMDB matching): plain normalization,
-//     LCS ratio (difflib stand-in), containment floor 0.85 when
-//     the shorter side has >= 2 runes.
+//     LCS ratio (difflib stand-in), containment floor scaled by
+//     the length ratio and direction (see RecognizeSimilarity;
+//     the old flat 0.85 floor let a short title contained in a
+//     sequel/subtitle candidate score as a near-exact match and
+//     was a recurring mis-scrape source, tightened 2026-12-19).
 //   - Subtitle (OpenSubtitles candidate scoring): plain
 //     normalization done by the caller, Dice, flat containment
 //     0.8.
@@ -18,6 +21,7 @@
 package titlesim
 
 import (
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -186,6 +190,25 @@ func SubsSimilarity(a, b string) float64 {
 
 // RecognizeSimilarity: archive TMDB matching口径. Best over the
 // candidate's title and original title; empty candidates skipped.
+//
+// Containment is direction-aware and scaled by the length ratio
+// r = short/long (shorter side >= 2 runes), replacing the old
+// flat 0.85 floor:
+//   - candidate contains the parsed title (《三体》 file vs
+//     《三体：地球往事》 candidate): the extra candidate text is
+//     a sequel/subtitle marker, i.e. probably a different work,
+//     so the floor decays hard: 0.85*sqrt(r) (2-in-6 runes:
+//     0.49, under the 0.5 LCS ratio; near-equal lengths keep
+//     ~0.8).
+//   - parsed title contains the candidate (《星际穿越
+//     Interstellar》 file vs 《星际穿越》 candidate): the extra
+//     filename text is usually a bilingual tail / season suffix
+//     on the same work, so the floor decays gently:
+//     0.60+0.25*r. The mirror sequel-file risk (《三体：地球
+//     往事》 file vs 《三体》 candidate) is left to the year
+//     veto and ambiguity margin in archiveexec, and an exact
+//     sequel candidate in the same result set outscores it by
+//     far more than that margin.
 func RecognizeSimilarity(parsedTitle string, candidates ...string) float64 {
 	target := NormalizePlain(parsedTitle)
 	if target == "" {
@@ -201,9 +224,18 @@ func RecognizeSimilarity(parsedTitle string, candidates ...string) float64 {
 			return 1
 		}
 		ratio := LCSRatio(target, norm)
-		if (strings.Contains(norm, target) || strings.Contains(target, norm)) &&
-			min(runeLen(target), runeLen(norm)) >= 2 && ratio < 0.85 {
-			ratio = 0.85
+		if short := min(runeLen(target), runeLen(norm)); short >= 2 {
+			r := float64(short) / float64(max(runeLen(target), runeLen(norm)))
+			var floor float64
+			switch {
+			case strings.Contains(norm, target):
+				floor = 0.85 * math.Sqrt(r)
+			case strings.Contains(target, norm):
+				floor = 0.60 + 0.25*r
+			}
+			if floor > ratio {
+				ratio = floor
+			}
 		}
 		if ratio > best {
 			best = ratio
