@@ -6,15 +6,17 @@ import (
 	"github.com/cpx8906115/Tesee/core/episodemark"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Jying （聚影） client. Login state is the caller-supplied
-// X-App-User-Token; the server rotates it via the x-refreshed-token
+// Jying （聚影） client. Two credentials: the personal API Key
+// (unbound-AppID scope per the account integration page: GET/HEAD
+// queries plus the check-in POST) and the caller-supplied
+// X-App-User-Token login state, which unlock POSTs still need.
+// The server rotates the login token via the x-refreshed-token
 // response header, captured here and reported through OnTokenRefresh
 // so the caller can persist it. On a proven auth failure Relogin (if
 // set) is called once and the request retried once — the caller owns
@@ -26,7 +28,12 @@ import (
 type Jying struct {
 	BaseURL string // default https://www.jying.top
 	Token   string
-	HTTP    *http.Client
+	// APIKey is the personal API Key from the account integration
+	// page. Preferred for queries/check-in (it does not expire
+	// like the login token); never sent on unlock POSTs, which
+	// the unbound key is not scoped for.
+	APIKey string
+	HTTP   *http.Client
 	// OnTokenRefresh persists a rotated token.
 	OnTokenRefresh func(token string)
 	// Relogin returns a fresh token after an auth failure.
@@ -96,8 +103,47 @@ func (c *Jying) setToken(tok string) {
 	}
 }
 
+// apiKeyPath maps an app path to the personal-Key surface
+// (developer guide, verified live 2026-12-20): read queries live
+// under /api/read/v1/, own check-in under /api/key/v1/. The key
+// does NOT authenticate /api/app/ paths. ok=false means the key
+// cannot carry this request (profile, bonus pool, unlock).
+func apiKeyPath(method, path string) (string, bool) {
+	switch {
+	case method == http.MethodGet && path == "/api/app/movies/":
+		return "/api/read/v1/movies/", true
+	case method == http.MethodGet && strings.HasPrefix(path, "/api/app/movie/") &&
+		strings.HasSuffix(path, "/resources/"):
+		return "/api/read/v1/movie/" +
+			strings.TrimSuffix(strings.TrimPrefix(path, "/api/app/movie/"), "/resources/") +
+			"/resources/", true
+	case method == http.MethodPost && path == "/api/app/checkin/do/":
+		return "/api/key/v1/checkin/do/", true
+	}
+	return "", false
+}
+
 func (c *Jying) request(ctx context.Context, method, path string,
 	query url.Values, body any, retryAuth bool) (map[string]any, error) {
+	if c.APIKey != "" {
+		if keyPath, ok := apiKeyPath(method, path); ok {
+			out, err := c.requestAuth(ctx, method, keyPath, query, body, false, true)
+			if err == nil {
+				return out, nil
+			}
+			// Key rejected (revoked / disabled): fall back to the
+			// login token on the app path when one is stored, so
+			// a bad key never breaks a working login.
+			if AsError(err).Kind != KindAuth || c.token() == "" {
+				return nil, err
+			}
+		}
+	}
+	return c.requestAuth(ctx, method, path, query, body, retryAuth, false)
+}
+
+func (c *Jying) requestAuth(ctx context.Context, method, path string,
+	query url.Values, body any, retryAuth, useAPIKey bool) (map[string]any, error) {
 	u := c.base() + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -113,7 +159,10 @@ func (c *Jying) request(ctx context.Context, method, path string,
 		"Origin":           {c.base()},
 		"Referer":          {c.base() + "/"},
 	}
-	if tok := c.token(); tok != "" {
+	if useAPIKey {
+		// Canonical personal-Key header per the developer guide.
+		headers.Set("X-API-Key", c.APIKey)
+	} else if tok := c.token(); tok != "" {
 		headers.Set("X-App-User-Token", tok)
 	}
 	client := c.HTTP
@@ -124,7 +173,7 @@ func (c *Jying) request(ctx context.Context, method, path string,
 	if err != nil {
 		return nil, err
 	}
-	if refreshed := resp.Header.Get("x-refreshed-token"); refreshed != "" {
+	if refreshed := resp.Header.Get("x-refreshed-token"); refreshed != "" && !useAPIKey {
 		c.setToken(refreshed)
 	}
 	if resp.Status == http.StatusTooManyRequests {
@@ -144,9 +193,9 @@ func (c *Jying) request(ctx context.Context, method, path string,
 				if err := c.relogin(ctx); err != nil {
 					return nil, err
 				}
-				return c.request(ctx, method, path, query, body, false)
+				return c.requestAuth(ctx, method, path, query, body, false, useAPIKey)
 			}
-			e := newError(SourceJying, KindAuth, "聚影登录已失效，请重新登录")
+			e := newError(SourceJying, KindAuth, jyingAuthMessage(useAPIKey))
 			e.StatusCode = 401
 			return nil, e
 		}
@@ -177,9 +226,9 @@ func (c *Jying) request(ctx context.Context, method, path string,
 				if err := c.relogin(ctx); err != nil {
 					return nil, err
 				}
-				return c.request(ctx, method, path, query, body, false)
+				return c.requestAuth(ctx, method, path, query, body, false, useAPIKey)
 			}
-			e := newError(SourceJying, KindAuth, "聚影登录已失效，请重新登录")
+			e := newError(SourceJying, KindAuth, jyingAuthMessage(useAPIKey))
 			e.StatusCode = resp.Status
 			return nil, e
 		}
@@ -198,6 +247,13 @@ func (c *Jying) request(ctx context.Context, method, path string,
 		return nil, e
 	}
 	return bodyMap, nil
+}
+
+func jyingAuthMessage(useAPIKey bool) string {
+	if useAPIKey {
+		return "聚影个人 API Key 无效或无此权限，请核对设置中的 Key"
+	}
+	return "聚影登录已失效，请重新登录"
 }
 
 func (c *Jying) relogin(ctx context.Context) error {
@@ -294,7 +350,7 @@ func (c *Jying) movieResources(ctx context.Context, movie map[string]any, mediaT
 	for page := 1; page <= 3; page++ {
 		body, err := c.request(ctx, http.MethodGet,
 			"/api/app/movie/"+url.PathEscape(movieID)+"/resources/",
-			url.Values{"page": {strconv.Itoa(page)}, "page_size": {"100"}}, nil, true)
+			url.Values{"page": {strconv.Itoa(page)}, "page_size": {"50"}}, nil, true)
 		if err != nil {
 			return nil, err
 		}
@@ -322,26 +378,33 @@ func (c *Jying) movieResources(ctx context.Context, movie map[string]any, mediaT
 				firstStr(res, "title", "resource_description", "description", "name"), movieTitle)
 			sizeRaw, _ := firstValue(res, "file_size", "size", "size_text")
 			points, priceKnown := firstIntKnown(res, "points", "cost", "price", "point")
+			// Read-API resources expose share_link directly: no
+			// unlock spend. App-API resources hide it behind the
+			// access POST (NeedsUnlock).
+			link := firstStr(res, "share_link", "link", "url", "target")
+			needsUnlock := link == ""
 			out = append(out, Candidate{
 				Source:       SourceJying,
 				Slug:         movieID + ":" + rid,
 				Title:        title,
-				MediaType:    firstNonEmpty(mediaType, firstStr(movie, "media_type", "type")),
+				MediaType:    firstNonEmpty(mediaType, firstStr(movie, "media_type", "type", "tmdb_media_type")),
 				TMDBID:       firstStr(movie, "tmdb_id"),
-				Year:         firstInt(movie, 0, "year"),
+				Year:         firstInt(movie, 0, "year", "release_year"),
 				EpisodeRange: jyingEpisodes(title),
-				Resolution:   jyingRes(title),
+				Resolution:   firstNonEmpty(firstStr(res, "resolution"), jyingRes(title)),
 				SizeBytes:    ParseSizeToBytes(sizeRaw),
 				SizeText:     stringify(sizeRaw),
 				Uploader:     firstStr(res, "uploader", "username", "user"),
 				PanType: GuessJyingPan(
-					firstStr(res, "link", "url", "target"),
+					link,
 					firstStr(res, "resource_type", "type")),
 				Points:       points,
-				PriceUnknown: !priceKnown,
+				Link:         link,
+				AccessCode:   firstStr(res, "extraction_code", "access_code", "code"),
+				PriceUnknown: needsUnlock && !priceKnown,
 				ResourceID:   rid,
 				Ticket:       firstStr(res, "access_ticket", "ticket"),
-				NeedsUnlock:  true,
+				NeedsUnlock:  needsUnlock,
 			})
 		}
 		hasMore := firstBool(body, false, "has_more")
@@ -365,8 +428,6 @@ func jyingRes(text string) string {
 	return ""
 }
 
-var jying123HostRe = regexp.MustCompile(`123(pan|684|865|912|yun)`)
-
 // GuessJyingPan infers the pan from an unlocked link or resource type.
 func GuessJyingPan(target, resourceType string) string {
 	lower := strings.ToLower(target)
@@ -386,8 +447,6 @@ func GuessJyingPan(target, resourceType string) string {
 		return "115"
 	case strings.Contains(host, "guangyapan"):
 		return "guangya"
-	case jying123HostRe.MatchString(host):
-		return "123"
 	case strings.Contains(host, "aliyun") || strings.Contains(host, "alipan"):
 		return "aliyun"
 	case strings.Contains(host, "baidu"):
@@ -407,8 +466,6 @@ func GuessJyingPan(target, resourceType string) string {
 		return "ed2k"
 	case strings.Contains(rtype, "115"):
 		return "115"
-	case strings.Contains(rtype, "123"):
-		return "123"
 	case strings.Contains(rtype, "guangya") || strings.Contains(resourceType, "光鸭"):
 		return "guangya"
 	}
@@ -468,6 +525,12 @@ func (c *Jying) Unlock(ctx context.Context, cand Candidate, maxPoints int) (Resu
 	}
 	c.mu.Unlock()
 
+	if c.token() == "" {
+		// Unbound personal Key cannot spend points; do not send
+		// the access POST with it and risk a misleading failure.
+		return Result{}, newError(SourceJying, KindAuth,
+			"聚影解锁需登录令牌（个人 API Key 未绑定 AppID 只能查询与签到），请在设置填聚影令牌")
+	}
 	if err := c.unlockLimiter.wait(ctx, c.UnlockInterval); err != nil {
 		return Result{}, err
 	}
@@ -520,7 +583,7 @@ func (c *Jying) Checkin(ctx context.Context) (CheckinResult, error) {
 		}
 	} else {
 		message = firstNonEmpty(firstStr(body, "message", "msg"), "签到成功")
-		points += firstInt(body, 0, "points", "point", "added_points", "reward")
+		points += firstInt(body, 0, "points", "point", "added_points", "reward", "reward_points")
 		if points == 0 {
 			points += firstInt(asMap(body["data"]), 0, "points", "point")
 		}
@@ -529,32 +592,37 @@ func (c *Jying) Checkin(ctx context.Context) (CheckinResult, error) {
 		}
 	}
 	already := message == "今日已签到"
-	if poolBody, err := c.request(ctx, http.MethodGet, "/api/app/checkin/bonus-pool/", nil, nil, true); err == nil {
-		pool := asMap(poolBody["pool"])
-		if pool == nil {
-			pool = asMap(asMap(poolBody["data"])["pool"])
-		}
-		if pool != nil && firstBool(pool, false, "can_draw") {
-			if draw, err := c.request(ctx, http.MethodPost,
-				"/api/app/checkin/bonus-pool/draw/", nil,
-				map[string]any{"pool_id": pool["id"]}, true); err == nil {
-				drawPoints := firstInt(draw, 0, "points", "point", "reward")
-				if drawPoints == 0 {
-					drawPoints = firstInt(asMap(draw["data"]), 0, "points", "point")
-				}
-				points += drawPoints
-				if drawPoints > 0 {
-					message += "；奖池 +" + strconv.Itoa(drawPoints) + " 积分"
-				}
-				if v, ok := firstValue(draw, "total", "total_points", "balance"); ok {
-					total = intPtr(toInt(v, 0))
+	// Bonus pool + profile are login-token surfaces, outside the
+	// personal-Key scope; skip them when a key is configured so
+	// an expired token cannot noise up a working key check-in.
+	if c.APIKey == "" {
+		if poolBody, err := c.request(ctx, http.MethodGet, "/api/app/checkin/bonus-pool/", nil, nil, true); err == nil {
+			pool := asMap(poolBody["pool"])
+			if pool == nil {
+				pool = asMap(asMap(poolBody["data"])["pool"])
+			}
+			if pool != nil && firstBool(pool, false, "can_draw") {
+				if draw, err := c.request(ctx, http.MethodPost,
+					"/api/app/checkin/bonus-pool/draw/", nil,
+					map[string]any{"pool_id": pool["id"]}, true); err == nil {
+					drawPoints := firstInt(draw, 0, "points", "point", "reward")
+					if drawPoints == 0 {
+						drawPoints = firstInt(asMap(draw["data"]), 0, "points", "point")
+					}
+					points += drawPoints
+					if drawPoints > 0 {
+						message += "；奖池 +" + strconv.Itoa(drawPoints) + " 积分"
+					}
+					if v, ok := firstValue(draw, "total", "total_points", "balance"); ok {
+						total = intPtr(toInt(v, 0))
+					}
 				}
 			}
 		}
-	}
-	if total == nil {
-		if prof, err := c.Profile(ctx); err == nil {
-			total = intPtr(prof.Points)
+		if total == nil {
+			if prof, err := c.Profile(ctx); err == nil {
+				total = intPtr(prof.Points)
+			}
 		}
 	}
 	if message == "" {

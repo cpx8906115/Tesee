@@ -1,5 +1,5 @@
 // Package unlock ports Tesee's resource-site unlock layer:
-// HDHaven / RE0 / 聚影 clients, the unlock gate semantics, points caps
+// HDHaven / 聚影 clients, the unlock gate semantics, points caps
 // and the anti-double-spend ledger.
 //
 // Login state is supplied by the caller (tokens / cookies / headers /
@@ -10,11 +10,12 @@
 // Gate semantics are preserved exactly from Tesee: auto_unlock off, or
 // unlock_daily_max / unlock_max_per_run == 0, pauses unlocking —
 // manual unlocks included. 0 never means unlimited there. The direct
-// points caps (hdhaven_direct_max_points / re0_direct_max_points,
-// default 0) are a different knob: 0 means only free (0-point)
+// points cap (hdhaven_direct_max_points, default 0) is a
+// different knob: 0 means only free (0-point)
 // resources auto-unlock, anything pricier needs confirmation. The
-// subscription per-item cap (unlock_max_points_per_item) is the one
-// place where 0 means unlimited.
+// subscription per-item cap (unlock_max_points_per_item) is an
+// additional cap on top of the per-source direct caps (which apply
+// to subscription unlocks too); there 0 means no extra cap.
 package unlock
 
 import (
@@ -23,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"io"
 	"net/http"
 	"regexp"
@@ -36,7 +38,6 @@ import (
 // unlock_ledger.source values.
 const (
 	SourceHDHaven = "hdhaven"
-	SourceRE0     = "re0"
 	SourceJying   = "jying"
 )
 
@@ -54,7 +55,7 @@ type Candidate struct {
 	SizeBytes    int64
 	SizeText     string
 	Uploader     string
-	PanType      string // 115 / guangya / 123 / magnet / ed2k / quark / ...
+	PanType      string // 115 / guangya / magnet / ed2k / quark / ...
 	Points       int    // unlock price in points
 	Link         string // already-visible share link, if any
 	AccessCode   string
@@ -82,10 +83,6 @@ func SplitLinks(link string) []string {
 	}
 	return out
 }
-
-// IsFree reports whether the candidate costs nothing and needs no
-// unlock call.
-func (c Candidate) IsFree() bool { return c.Points <= 0 && !c.NeedsUnlock }
 
 // ResourceKey is the ledger identity of a candidate: the slug (or
 // resource id), canonicalised for HDHaven so the compact 32-hex and
@@ -141,7 +138,7 @@ type SearchQuery struct {
 	IncludeUnlocked bool // keep already-owned candidates
 }
 
-// Client is one resource site. Implementations: HDHaven, RE0, Jying.
+// Client is one resource site. Implementations: HDHaven, Jying.
 type Client interface {
 	Source() string
 	Profile(ctx context.Context) (Profile, error)
@@ -150,6 +147,15 @@ type Client interface {
 	// client-side; the gate layer normally passes a concrete cap).
 	Unlock(ctx context.Context, cand Candidate, maxPoints int) (Result, error)
 	Checkin(ctx context.Context) (CheckinResult, error)
+}
+
+// PriceRefresher is implemented by clients with a resource-detail
+// endpoint (HDHaven): Service re-checks the price right before
+// spending, because a persisted subscription candidate's price
+// may be days old. 聚影 has no detail endpoint; the subs layer
+// freshness-gates its candidates instead.
+type PriceRefresher interface {
+	RefreshCandidate(ctx context.Context, cand Candidate) (Candidate, error)
 }
 
 // ---------------------------------------------------------------------
@@ -245,6 +251,38 @@ func IsSourceRestricted(err error) bool {
 	return false
 }
 
+// IsCooldownRestriction reports whether err is an explicit
+// upstream rate/risk restriction （风控： 操作行为异常，已暂时限制 /
+// 429 throttle) that must start the shared 6h source cooldown.
+// Narrower than IsSourceRestricted on purpose: 页面过期/权限不足
+// are recoverable session states with their own refresh/re-login
+// handling, and a dead login (KindAuth) needs re-binding, not a
+// timed pause that silently expires into the same failure.
+func IsCooldownRestriction(err error) bool {
+	e := AsError(err)
+	if e == nil {
+		return false
+	}
+	if e.Kind == KindThrottle {
+		return true
+	}
+	return IsCooldownRestrictionText(e.Message)
+}
+
+// IsCooldownRestrictionText is IsCooldownRestriction over a plain
+// message (e.g. a persisted ledger error string).
+func IsCooldownRestrictionText(msg string) bool {
+	for _, kw := range []string{
+		"操作行为异常", "已暂时限制", "暂时限制", "操作频繁",
+		"请求过于频繁", "账号受限", "风控限制",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsInvalidLink reports whether err is a *proven* dead link
 // (all slug forms verified gone), as opposed to a parse/network
 // failure where the link may still be fine.
@@ -261,7 +299,7 @@ type httpDoer interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
-func defaultHTTPClient() *http.Client { return &http.Client{Timeout: 20 * time.Second} }
+func defaultHTTPClient() *http.Client { return httpx.NewClient(20 * time.Second) }
 
 // rateLimiter enforces a minimum gap between request starts.
 type rateLimiter struct {
@@ -485,29 +523,6 @@ func firstBool(m map[string]any, def bool, keys ...string) bool {
 	return def
 }
 
-// findValue searches nested maps/arrays depth-first for any of keys
-// (RE0 payloads bury fields at varying depths).
-func findValue(obj any, keys ...string) (any, bool) {
-	switch t := obj.(type) {
-	case map[string]any:
-		if v, ok := firstValue(t, keys...); ok {
-			return v, true
-		}
-		for _, v := range t {
-			if got, ok := findValue(v, keys...); ok {
-				return got, true
-			}
-		}
-	case []any:
-		for _, v := range t {
-			if got, ok := findValue(v, keys...); ok {
-				return got, true
-			}
-		}
-	}
-	return nil, false
-}
-
 func asMap(v any) map[string]any {
 	if m, ok := v.(map[string]any); ok {
 		return m
@@ -529,12 +544,11 @@ func asList(v any) []any {
 var panAliases = map[string]string{
 	"115": "115", "p115": "115", "115pan": "115",
 	"guangya": "guangya", "guangyapan": "guangya", "光鸭": "guangya",
-	"123": "123", "123pan": "123", "p123": "123",
 	"ed2k": "ed2k", "magnet": "magnet",
 }
 
 // NormalizePan maps a site pan label (or a link) to the canonical pan
-// name: 115 / guangya / 123 / magnet / ed2k, or "" when unknown.
+// name: 115 / guangya / magnet / ed2k, or "" when unknown.
 func NormalizePan(value, link string) string {
 	raw := strings.ToLower(strings.TrimSpace(value))
 	if p, ok := panAliases[raw]; ok {
@@ -547,9 +561,6 @@ func NormalizePan(value, link string) string {
 		return "115"
 	case strings.Contains(text, "guangyapan"):
 		return "guangya"
-	case strings.Contains(text, "123pan"), strings.Contains(text, "123684"),
-		strings.Contains(text, "123865"), strings.Contains(text, "123912"):
-		return "123"
 	case strings.Contains(text, "magnet:"):
 		return "magnet"
 	case strings.Contains(text, "ed2k://"):
@@ -559,12 +570,12 @@ func NormalizePan(value, link string) string {
 }
 
 // FoldAccessCode appends the extraction code to a share link using
-// the pan's parameter name (115: password=, guangya: code=, 123: pwd=).
+// the pan's parameter name (115: password=, guangya: code=).
 func FoldAccessCode(url, code, pan string) string {
 	if url == "" || code == "" {
 		return url
 	}
-	param := map[string]string{"115": "password=", "guangya": "code=", "123": "pwd="}[pan]
+	param := map[string]string{"115": "password=", "guangya": "code="}[pan]
 	if param == "" {
 		return url
 	}

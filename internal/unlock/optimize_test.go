@@ -32,8 +32,11 @@ func (c *countingClient) Profile(context.Context) (Profile, error) {
 // passes the same stale Usage{Today:0}.
 func TestBudgetClaimAtomicConcurrent(t *testing.T) {
 	ledger := NewMemoryLedger()
+	// HDHavenDirectMaxPoints covers the 5-point candidates:
+	// since P1-1 the subscription path obeys the direct cap.
 	svc := &Service{Ledger: ledger, Gate: GateConfig{
-		AutoUnlock: true, DailyMax: 2, PerRunMax: 10}}
+		AutoUnlock: true, DailyMax: 2, PerRunMax: 10,
+		HDHavenDirectMaxPoints: 8}}
 	client := &countingClient{}
 	var wg sync.WaitGroup
 	var okCount, gateCount atomic.Int32
@@ -69,14 +72,14 @@ func TestCountSinceByUpdatedAt(t *testing.T) {
 	ledger := NewMemoryLedger()
 	ctx := context.Background()
 	old := time.Now().AddDate(0, 0, -3)
-	ledger.rows[ledgerKey("re0", "k")] = Entry{
-		Source: "re0", ResourceKey: "k", Status: StatusFailed,
+	ledger.rows[ledgerKey(SourceHDHaven, "k")] = Entry{
+		Source: SourceHDHaven, ResourceKey: "k", Status: StatusFailed,
 		CreatedAt: old, UpdatedAt: old}
 	midnight := time.Now().Truncate(24 * time.Hour)
 	if n, _ := ledger.CountSince(ctx, midnight); n != 0 {
 		t.Fatalf("failed old row counted: %d", n)
 	}
-	if claimed, _, err := ledger.Claim(ctx, Entry{Source: "re0", ResourceKey: "k", Points: 5}); err != nil || !claimed {
+	if claimed, _, err := ledger.Claim(ctx, Entry{Source: SourceHDHaven, ResourceKey: "k", Points: 5}); err != nil || !claimed {
 		t.Fatalf("reclaim: %v %v", claimed, err)
 	}
 	if n, _ := ledger.CountSince(ctx, midnight); n != 1 {
@@ -86,22 +89,41 @@ func TestCountSinceByUpdatedAt(t *testing.T) {
 
 func TestIsSourceRestricted(t *testing.T) {
 	for _, err := range []error{
-		newError(SourceRE0, KindManual, "操作行为异常"),
-		newError(SourceRE0, KindThrottle, "请求过于频繁"),
-		newError(SourceRE0, KindAuth, "页面已过期"),
-		newError(SourceRE0, KindNetwork, "页面过期，请刷新"),
+		newError(SourceHDHaven, KindManual, "操作行为异常"),
+		newError(SourceHDHaven, KindThrottle, "请求过于频繁"),
+		newError(SourceHDHaven, KindAuth, "页面已过期"),
+		newError(SourceHDHaven, KindNetwork, "页面过期，请刷新"),
 	} {
 		if !IsSourceRestricted(err) {
 			t.Errorf("not restricted: %v", err)
 		}
 	}
 	for _, err := range []error{
-		newError(SourceRE0, KindNetwork, "影巢请求失败（HTTP 500）"),
-		newError(SourceRE0, KindInvalid, "影巢资源不存在"),
+		newError(SourceHDHaven, KindNetwork, "栖影请求失败（HTTP 500）"),
+		newError(SourceHDHaven, KindInvalid, "栖影资源不存在"),
 		nil,
 	} {
 		if IsSourceRestricted(err) {
 			t.Errorf("wrongly restricted: %v", err)
 		}
+	}
+}
+
+func TestIsCooldownRestrictionNarrow(t *testing.T) {
+	if !IsCooldownRestriction(newError(SourceHDHaven, KindManual, "操作行为异常，已暂时限制")) {
+		t.Fatal("risk restriction must start cooldown")
+	}
+	if !IsCooldownRestriction(newError(SourceJying, KindThrottle, "请求过于频繁")) {
+		t.Fatal("throttle must start cooldown")
+	}
+	// Recoverable session states and dead logins must not start a
+	// timed cooldown (they have refresh/re-login handling).
+	for _, msg := range []string{"抱歉页面过期请刷新页面", "权限不足"} {
+		if IsCooldownRestriction(newError(SourceHDHaven, KindManual, msg)) {
+			t.Fatalf("%q must not start cooldown", msg)
+		}
+	}
+	if IsCooldownRestriction(newError(SourceHDHaven, KindAuth, "登录已失效")) {
+		t.Fatal("auth failure must not start cooldown")
 	}
 }

@@ -95,12 +95,14 @@ func (l *PGLedger) Complete(ctx context.Context, source, resourceKey string, res
 		Link: res.Link, PanType: res.PanType,
 		PointsBefore: res.PointsBefore, PointsAfter: res.PointsAfter,
 	})
-	// Status guard: only a pending row may complete. Points keep
-	// the claimed/gate price when the measured cost is unknown
-	// (effectiveCompletePoints), never dropping a paid row to 0.
+	// Status guard: only a pending/charged_no_link row may
+	// complete (the latter via the visible-link self-recovery in
+	// Service.Unlock). Points keep the claimed/gate price when
+	// the measured cost is unknown (effectiveCompletePoints),
+	// never dropping a paid row to 0.
 	tag, err := l.Pool.Exec(ctx, `
 UPDATE unlock_ledger SET status='unlocked', points=$3, detail=$4::jsonb, updated_at=now()
-WHERE source=$1 AND resource_key=$2 AND status='pending'`,
+WHERE source=$1 AND resource_key=$2 AND status IN ('pending','charged_no_link')`,
 		source, resourceKey, effectiveCompletePoints(res, price), string(raw))
 	if err != nil {
 		return err
@@ -117,6 +119,18 @@ WHERE source=$1 AND resource_key=$2 AND status='pending'`,
 	}
 	return fmt.Errorf("%w: %s/%s status=%q", ErrLedgerStateConflict,
 		source, resourceKey, existing.Status)
+}
+
+// AnnotatePending records the uncertain outcome on a pending row
+// without touching status or updated_at (claim time / daily
+// budget attribution stay put).
+func (l *PGLedger) AnnotatePending(ctx context.Context, source, resourceKey, errMsg string) error {
+	_, err := l.Pool.Exec(ctx, `
+UPDATE unlock_ledger
+SET detail = detail || jsonb_build_object('error', $3::text)
+WHERE source=$1 AND resource_key=$2 AND status='pending'`,
+		source, resourceKey, errMsg)
+	return err
 }
 
 func (l *PGLedger) Fail(ctx context.Context, source, resourceKey, errMsg string) error {

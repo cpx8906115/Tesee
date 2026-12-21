@@ -1,9 +1,9 @@
 'use strict';
-/* Tesea Web UI — 0.7.27 redesign: desktop top command bar +
-   horizontal grouped topnav (no left sidebar), mobile brand
-   bar + bottom tab bar + drawer for the full nav tree.
-   Nav groups/order/copy unchanged （概览/追更/归档/播放/工具 +
-   设置 standalone); compact cards, local time MM-DD HH:MM:SS. */
+/* Tesea Web UI — 2026-12-18 redesign: desktop grouped left
+   rail + slim topbar (search/status/user), mobile brand bar +
+   bottom tab bar + drawer. One nav tree, two presentations.
+   Nav groups follow Symedia （总览/订阅/链接/归档/系统）;
+   compact cards, local time MM-DD HH:MM:SS. */
 const $=s=>document.querySelector(s), el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const page=document.body.dataset.page||'', version=document.body.dataset.version||'', assetV=document.body.dataset.assetV||'';
@@ -22,6 +22,17 @@ function toast(m,kind){const root=$('#toast-root');if(!root)return;
  setTimeout(()=>{t.classList.add('is-leaving');setTimeout(()=>t.remove(),220)},
   kind==='error'?4200:2600)}
 const toastError=m=>toast(m,'error');
+/* Backend/browser errors must never reach the UI as raw
+   English ("Failed to fetch", "internal", "HTTP 500", or a
+   Chinese message with an English key parenthetical). */
+const friendlyErr=m=>{
+ let msg=String(m??'').trim();
+ if(!msg||msg==='internal'||msg==='Internal Server Error')return'服务器内部错误，请稍后重试';
+ if(/failed to fetch|load failed|networkerror|network request failed/i.test(msg))
+  return'网络连接失败，请检查网络后重试';
+ msg=msg.replace(/（[a-z][a-z0-9_]*=[^）]*）/g,'');
+ if(/^HTTP \d+$/.test(msg))return'请求失败（'+msg.slice(5)+'），请稍后重试';
+ return msg};
 async function api(path,opt={}){
  const{timeout=30000,signal:outerSignal,...rest}=opt;
  const ctl=new AbortController();let timedOut=false;
@@ -29,18 +40,25 @@ async function api(path,opt={}){
  if(outerSignal){if(outerSignal.aborted)ctl.abort();
   else outerSignal.addEventListener('abort',()=>ctl.abort(),{once:true})}
  let r;try{r=await fetch(path,{headers:{'Content-Type':'application/json'},...rest,signal:ctl.signal})}
- catch(e){if(timedOut)throw new Error('请求超时，请重试');throw e}
+ catch(e){
+  /* Network failure is NOT "not logged in": tag it so shell()
+     renders an error state instead of bouncing to /login
+     (offline that looped forever on a white screen). */
+  const err=new Error(timedOut?'请求超时，请重试':'网络连接失败，请检查网络后重试');
+  err.network=true;err.timedOut=timedOut;throw err}
  finally{if(timer)clearTimeout(timer)}
- if(r.status===401&&page!=='login'&&page!=='setup'){location.href='/login';throw new Error('未登录')}
+ if(r.status===401&&page!=='login'&&page!=='setup'){location.href='/login';
+  const err=new Error('未登录');err.status=401;throw err}
  const txt=await r.text();let data=null;try{data=JSON.parse(txt)}catch(e){}
- if(!r.ok){const err=new Error((data&&data.error)||('HTTP '+r.status));
+ if(!r.ok){const err=new Error(friendlyErr((data&&data.error)||('HTTP '+r.status)));
   err.status=r.status;err.data=data;throw err}
  return data}
 /* three-state helpers: loading / error(+retry) / empty are
    distinct; a failed fetch must never render as empty/default. */
-const loadingState=(t='加载中…')=>emptyState(t,true);
+const loadingState=(t='加载中…')=>
+ `<div class="empty-state empty-state-sm is-loading" role="status"><p class="empty-state-title">${esc(t)}</p></div>`;
 function errorState(msg,retry){
- const wrap=el('div','empty-state empty-state-sm');
+ const wrap=el('div','empty-state empty-state-sm is-error');
  wrap.append(el('p','empty-state-title','加载失败：'+String(msg||'未知错误')));
  if(retry){const b=el('button','btn btn-sm','重试');b.type='button';
   b.onclick=()=>{b.disabled=true;Promise.resolve().then(retry).catch(e=>toastError(e.message))};
@@ -57,7 +75,9 @@ function onBusy(btn,fn){btn.onclick=async e=>{
  finally{delete btn.dataset.busy;btn.removeAttribute('aria-busy');
   if(!btn.dataset.done)btn.disabled=false}};
  return btn}
-const fmtTime=s=>{if(!s)return'—';const d=new Date(s);if(isNaN(d))return'—';
+const fmtTime=s=>{if(!s)return'—';const d=new Date(s);
+ /* Go zero time (0001-01-01) means "never": show —, not 01-01. */
+ if(isNaN(d)||d.getFullYear()<=1)return'—';
  const p=n=>String(n).padStart(2,'0');return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`};
 const fmtSize=b=>{b=+b||0;if(!b)return'—';const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(b>=100?0:1)+' '+u[i]};
 const fmtDur=sec=>{sec=+sec||0;const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
@@ -77,63 +97,95 @@ const ICON={
  box:svg('<path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>'),
  history:svg('<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5M12 8v4l3 2"/>'),
  play:svg('<circle cx="12" cy="12" r="9"/><path d="M10 8.5l6 3.5-6 3.5z"/>'),
- server:svg('<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>'),
  sparkles:svg('<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"/>'),
  file:svg('<path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4M9 12h6M9 16h6"/>'),
  sliders:svg('<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/>'),
  cpu:svg('<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/>'),
  db:svg('<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'),
- bolt:svg('<path d="M13 2L4 14h6l-1 8 9-12h-6z"/>'),
  compass:svg('<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>'),
  subtitles:svg('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 12h4M13 12h4M7 16h7"/>'),
  recognize:svg('<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><circle cx="12" cy="12" r="3"/>'),
  layers:svg('<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>'),
+ list:svg('<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>'),
+ cloud:svg('<path d="M7 18h10a4 4 0 0 0 .6-7.96A6 6 0 0 0 6.2 8.6 4.5 4.5 0 0 0 7 18z"/>'),
+ plus:svg('<path d="M12 5v14M5 12h14"/>'),
+ gear:svg('<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>'),
+ chart:svg('<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>'),
+ folder:svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
 };
 
-/* Sidebar: exact Tesee structure/order (base.html): 5 groups
-   （概览/追更/归档/播放/工具） + 设置 standalone. 备份 lives in 设置. */
+/* Sidebar groups follow Symedia （总览/订阅/链接/归档/系统）,
+   mapped onto Tesea pages (2026-12-18, 用户: 按 sy 改）:
+   发现/电影/电视剧 are the discover tabs, 我的订阅 the subs
+   list; 链接 = 转存记录/秒传/媒体库同步管理； 归档 keeps
+   归档刮削/历史记录/直链缓存（Sy 永久缓存）; 设置+备份 in 系统. */
 const NAV=[
- ['overview','概览',[
+ ['overview','总览',[
    ['','仪表盘','/',ICON.grid],
-   ['media','媒体库','media:',ICON.film]]],
- ['tesee','追更',[
-   ['subs','发现订阅','/subs?tab=discover',ICON.compass],
-   ['pt','PT','/pt',ICON.download],
-   ['checkin','签到','/checkin',ICON.calendar],
-   ['records','记录','/records',ICON.swap]]],
+   ['media','媒体库','media:',ICON.film],
+   ['plugins','插件','/plugins',ICON.box],
+   ['logs','日志','/logs',ICON.file]]],
+ ['subs','订阅',[
+   ['subs-discover','发现','/subs?tab=discover',ICON.compass],
+   ['search','搜索','/search',ICON.recognize],
+   ['subs-movie','电影','/subs?tab=discover&dtab=movie',ICON.film],
+   ['subs-tv','电视剧','/subs?tab=discover&dtab=tv',ICON.play],
+   ['subs-calendar','订阅日历','/subs?tab=calendar',ICON.calendar],
+   ['subs-mine','我的订阅','/subs',ICON.layers]]],
+ ['links','链接',[
+   ['libraries-sync','链接同步','/libraries?mode=sync',ICON.list],
+   ['pan-p115','115网盘','/settings?pan=p115',ICON.cloud],
+   ['pan-guangya','光鸭云盘','/settings?pan=guangya',ICON.cloud],
+   ['libraries-add','添加同步','/libraries?mode=add',ICON.plus]]],
  ['archive','归档',[
-   ['tasks','归档任务','/tasks',ICON.box],
-   ['records-archive','历史','/records?kind=archive',ICON.history],
-   ['downloads','下载','/downloads',ICON.download],
-   ['subtitles','字幕补全','/subtitles',ICON.subtitles],
-   ['recognize','识别测试','/recognize',ICON.recognize]]],
- ['playback','播放',[
-   ['records-play','播放记录','/records?kind=play',ICON.play],
-   ['cache','直链缓存','/cache',ICON.layers],
-   ['libraries','媒体库管理','/libraries',ICON.server]]],
- ['tools','工具',[
-   ['rapid','115 秒传','/rapid',ICON.bolt],
-   ['ai','助手','/ai',ICON.sparkles],
-   ['logs','全局日志','/logs',ICON.file]]],
+   ['tasks','归档刮削','/tasks',ICON.list],
+   ['meta-weight','权重洗版','/meta-weight',ICON.chart],
+   ['archive-settings','通用配置','/archive-settings',ICON.gear],
+   ['records-archive','历史记录','/records?kind=archive',ICON.history],
+   ['cache','永久缓存','/cache',ICON.db],
+   ['files','文件管理','/files',ICON.folder]]],
+ ['system','系统',[
+   ['settings','设置','/settings',ICON.gear]]],
 ];
-const CRUMB={'':'概览',discover:'追更',media:'概览',item:'概览',libraries:'播放',
- subs:'追更',pt:'追更',checkin:'追更',records:'追更',tasks:'归档',downloads:'归档',
- subtitles:'归档',recognize:'归档',cache:'播放',play:'播放',rapid:'工具',ai:'工具',
- backup:'工具',logs:'工具',settings:''};
+const CRUMB={'':'总览',plugins:'总览',extensions:'系统',logs:'总览',discover:'订阅',search:'订阅',
+ subs:'订阅',libraries:'链接',tasks:'归档','meta-weight':'归档','archive-settings':'归档',
+ records:'归档',cache:'归档',files:'归档',settings:'系统',media:'总览',item:'总览',play:'总览',
+ pt:'总览',checkin:'总览',downloads:'总览',subtitles:'归档',recognize:'归档',rapid:'链接',
+ ai:'总览',backup:'系统'};
 function navActive(p){
+ if(p==='plugins')return ['plugins','pt','checkin','downloads','subtitles','recognize','ai','backup','rapid'].includes(page)
+  ||(page==='records'&&qs.get('kind')!=='archive');
+ if(p==='subs-mine')return page==='subs'&&!['discover','calendar'].includes(qs.get('tab')||'subs');
  if(p==='records-archive')return page==='records'&&qs.get('kind')==='archive';
- if(p==='records-play')return page==='records'&&qs.get('kind')==='play';
- if(p==='records')return page==='records'&&!['archive','play'].includes(qs.get('kind'));
  if(p==='media')return page==='media'||page==='item';
+ if(p==='libraries-sync')return page==='libraries'&&qs.get('mode')!=='add';
+ if(p==='pan-p115')return page==='settings'&&qs.get('pan')==='p115';
+ if(p==='pan-guangya')return page==='settings'&&qs.get('pan')==='guangya';
+ if(p==='archive-settings')return page==='archive-settings';
+ if(p==='settings')return page==='settings'&&!qs.get('pan');
+ if(p==='libraries-add')return page==='libraries'&&qs.get('mode')==='add';
+ if(p==='subs-calendar')return page==='subs'&&qs.get('tab')==='calendar';
+ /* 底栏：发现=热榜，订阅=订阅列表/电影/电视剧/日历（Sy 口径） */
+ if(p==='tab-discover')return page==='subs'&&qs.get('tab')==='discover'&&!['movie','tv'].includes(qs.get('dtab')||'hot');
+ if(p==='tab-subs')return page==='subs'&&(qs.get('tab')!=='discover'||['movie','tv'].includes(qs.get('dtab')||'hot'));
+ if(p.startsWith('subs-')){
+  if(page!=='subs')return false;
+  const tab=qs.get('tab')||'subs',dtab=qs.get('dtab')||'hot';
+  if(p==='subs-movie')return tab==='discover'&&dtab==='movie';
+  if(p==='subs-tv')return tab==='discover'&&dtab==='tv';
+  if(p==='subs-discover')return tab==='discover'&&dtab!=='movie'&&dtab!=='tv';
+  return false}
  return p===page;
 }
-const SEARCH_PAGES=[['仪表盘','/'],['发现订阅','/subs?tab=discover'],['媒体库','/media'],
- ['我的订阅','/subs'],['PT','/pt'],['签到','/checkin'],['记录','/records'],
- ['归档任务','/tasks'],['历史','/records?kind=archive'],['下载','/downloads'],
- ['字幕补全','/subtitles'],['识别测试','/recognize'],
- ['播放记录','/records?kind=play'],['直链缓存','/cache'],
- ['媒体库管理','/libraries'],['115 秒传','/rapid'],['助手','/ai'],
- ['备份','/backup'],['全局日志','/logs'],['设置','/settings']];
+const SEARCH_PAGES=[['仪表盘','/'],['媒体库','/media'],['插件','/plugins'],['日志','/logs'],
+ ['发现','/subs?tab=discover'],['搜索','/search'],['电影','/subs?tab=discover&dtab=movie'],
+ ['电视剧','/subs?tab=discover&dtab=tv'],['订阅日历','/subs?tab=calendar'],['我的订阅','/subs'],
+ ['链接同步','/libraries?mode=sync'],['添加同步','/libraries?mode=add'],['115网盘登录','/settings?pan=p115'],['光鸭云盘登录','/settings?pan=guangya'],
+ ['归档刮削','/tasks'],['权重洗版','/meta-weight'],['通用配置','/archive-settings'],
+ ['历史记录','/records?kind=archive'],['永久缓存','/cache'],['文件管理','/files'],['设置','/settings'],
+ ['播放记录','/records?kind=play'],['PT','/pt'],['签到','/checkin'],
+ ['记录','/records'],['115 秒传','/rapid'],['qB归档记录','/downloads'],['字幕补全','/subtitles'],
+ ['识别测试','/recognize'],['助手','/ai'],['备份','/backup']];
 
 /* /media entries jump straight to Tesea (2026-12-15 A组):
    dashboard/search/play links used to land on the /media
@@ -144,6 +196,7 @@ document.addEventListener('click',e=>{
  const a=e.target.closest&&e.target.closest('a[href="/media"]');
  if(!a||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
  e.preventDefault();gotoMedia()});
+let currentMe=null; /* set by shell(); pages gate admin-only ops on it */
 let statusPromise=null;
 const loadStatus=()=>statusPromise||(statusPromise=api('/api/system-status')
  .catch(()=>{statusPromise=null;return null}));
@@ -164,15 +217,22 @@ const invalidateSettings=()=>{settingsPromise=null};
    同页跳转是因为飞牛 App 内置浏览器会吞 window.open('_blank')。
    media_url 设置可覆盖同主机 :8320 默认地址。 */
 const mediaBase=()=>`${location.protocol}//${location.hostname}:8320`;
+async function resolvedMediaBase(){
+ let base=mediaBase();
+ try{const entries=await Promise.race([loadSettings(),
+   new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),1500))]);
+  const tu=(entries||[]).find(e=>e.key==='media_url');
+  if(tu&&tu.value)base=String(tu.value).replace(/\/+$/,'')}catch(_){}
+ return base}
 async function gotoMedia(target){
- let base=(target||'').replace(/\/+$/,'');
- if(!base){
-  base=mediaBase();
-  try{const entries=await Promise.race([loadSettings(),
-    new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),1500))]);
-   const tu=(entries||[]).find(e=>e.key==='media_url');
-   if(tu&&tu.value)base=String(tu.value).replace(/\/+$/,'')}catch(_){}}
+ const base=(target||'').replace(/\/+$/,'')||await resolvedMediaBase();
  location.assign(base+'/');
+}
+/* 8220 详情深链 8320 对应条目（收藏/演职员在 8320 详情页）：
+   mediaweb 是 hash 路由 SPA，条目详情为 #/item/{id}，同页跳转。 */
+async function gotoMediaItem(id){
+ const base=await resolvedMediaBase();
+ location.assign(base+'/#/item/'+encodeURIComponent(id));
 }
 
 /* Nav link builder shared by the desktop topnav, the mobile
@@ -180,7 +240,8 @@ async function gotoMedia(target){
    Tesea same-page via gotoMedia (see above). */
 function navLink(p,label,href,icon){
  const a=el('a',navActive(p)?'active':'',
-  `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`);
+  `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`+
+  (p==='settings'?'<span class="dot dot-muted" data-drive-dot aria-hidden="true"></span>':''));
  if(href==='media:'){
   a.href=mediaBase()+'/';
   a.dataset.mediaLink=''; /* media_url setting may override href */
@@ -197,13 +258,18 @@ function navLink(p,label,href,icon){
  }else{a.href=href;a.title=label}
  return a;
 }
-/* One NAV tree, two presentations (0.7.27 redesign): desktop
-   renders it as a horizontal topnav (group clusters separated
-   by dividers, labels on wide screens); mobile keeps it as the
-   collapsible drawer behind the tab bar's 更多. */
+/* One NAV tree, two presentations (2026-12-18 redesign):
+   desktop left rail and the mobile drawer behind the tab
+   bar's 更多 share this collapsible grouped tree. */
 function buildNav(mode){
  const nav=el('nav','nav');
+ /* Non-admin: only the media entry is usable; the rest of the
+    tree (and its badges) is admin-only and used to render as
+    dead links / permanent zeros. */
+ const isAdmin=!currentMe||currentMe.is_admin;
  for(const[key,group,items]of NAV){
+  const visible=isAdmin?items:items.filter(([p])=>p==='media');
+  if(!visible.length)continue;
   const block=el('div','nav-group-block');block.dataset.navGroup=key;
   if(mode==='drawer'&&localStorage.getItem('tesea-nav-'+key)==='0')
    block.classList.add('is-collapsed');
@@ -217,17 +283,30 @@ function buildNav(mode){
     head.setAttribute('aria-expanded',String(!c));
     localStorage.setItem('tesea-nav-'+key,c?'0':'1')}};
   const list=el('div','nav-group-items');
-  for(const[p,label,href,icon]of items)list.append(navLink(p,label,href,icon));
+  for(const[p,label,href,icon]of visible)list.append(navLink(p,label,href,icon));
   block.append(head,list);nav.append(block)}
- const settings=el('a','nav-standalone'+(page==='settings'?' active':''),
-  `<span class="nav-icon">${ICON.sliders}</span><span class="nav-label">设置</span><span class="dot dot-muted" data-drive-dot aria-hidden="true"></span>`);
- settings.href='/settings';settings.title='设置';nav.append(settings);
  return nav;
 }
 
 async function shell(title,opts={}){
- const me=await api('/api/auth/me').catch(()=>null);
- if(!me){location.href='/login';return null}
+ if(title)document.title=title+' · Tesea';
+ let me;
+ try{me=await api('/api/auth/me')}
+ catch(e){
+  /* api() already redirected on a real 401. Anything else
+     (offline / timeout / 5xx) is an error state with retry —
+     sending it to /login looped offline on a white screen. */
+  if(e.status===401)return null;
+  const app=$('#app');app.innerHTML='';
+  const card=el('div','card');
+  card.innerHTML='<h2>无法连接服务器</h2>';
+  card.append(el('p','muted',esc(e.message||'网络连接失败，请检查网络后重试')));
+  const row=el('div','btn-row');
+  const retry=el('button','btn btn-primary','重试');
+  retry.onclick=()=>location.reload();
+  row.append(retry);card.append(row);app.append(card);
+  return null}
+ currentMe=me;
  const app=$('#app');app.innerHTML='';
  if(!me.is_admin&&!['media','item','play'].includes(page)){
   /* Non-admin: management pages/APIs are admin-only; showing
@@ -251,9 +330,6 @@ async function shell(title,opts={}){
  const top=el('header','topbar');
  top.innerHTML=`
   <div class="topbar-row">
-  <button class="icon-btn menu-btn" id="drawer-toggle" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="打开导航菜单">
-   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-  </button>
   <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="${iconURL('icon-192.png')}" alt="" width="34" height="34"><span class="brand-word">Te<span class="grad">sea</span></span></a>
   <div class="topbar-title"><nav class="breadcrumb" aria-label="面包屑">${group?`<span class="crumb-group">${group}</span>`:''}</nav></div>
   <div class="global-search" id="global-search">
@@ -267,34 +343,27 @@ async function shell(title,opts={}){
    </div>
    <div class="global-search-results" id="global-search-results" role="listbox" aria-label="搜索结果" hidden></div>
   </div>
-  <div class="topbar-badges">
+  <div class="topbar-badges"${me.is_admin?'':' hidden'}>
    <a class="tb-badge tb-play" href="/records?kind=play" title="今日播放"><span class="tb-label">今日播放</span><span class="tb-value" data-bind="today-play">0</span></a>
-   <a class="tb-badge tb-pending" id="tb-pending" href="/" title="待处理计数（归档失败/待转存/待解锁）"><span class="tb-label">待处理</span><span class="tb-value" data-bind="pending">0</span></a>
+   <a class="tb-badge tb-pending" id="tb-pending" href="/logs?view=pending" title="待处理清单（登录过期/风控冷却/签到与归档失败/待转存/待解锁）"><span class="tb-label">待处理</span><span class="tb-value" data-bind="pending">0</span></a>
    <div class="tb-drives" role="group" aria-label="网盘登录状态">
-    <a class="tb-drive" href="/settings" title="115 网盘"><span class="dot dot-muted" data-drive="p115_cookie"></span><span>115</span></a>
-    <a class="tb-drive" href="/settings" title="光鸭云盘"><span class="dot dot-muted" data-drive="guangya_session"></span><span>光鸭</span></a>
-    <a class="tb-drive" href="/settings" title="123 云盘"><span class="dot dot-muted" data-drive="p123_token"></span><span>123</span></a>
+    <a class="tb-drive" href="/settings?pan=p115" title="115 网盘登录"><span class="dot dot-muted" data-drive="p115_cookie"></span><span>115</span></a>
+    <a class="tb-drive" href="/settings?pan=guangya" title="光鸭云盘登录"><span class="dot dot-muted" data-drive="guangya_session,guangya_access_token,guangya_refresh_token"></span><span>光鸭</span></a>
    </div>
   </div>
   <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="切换深色 / 浅色主题" title="切换深色 / 浅色主题">
    <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
    <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
   </button>
-  <div class="topbar-user"><span class="muted sidebar-user">${esc(me.username)}</span><button class="btn btn-ghost btn-sm" id="logout-btn" type="button">退出</button></div>
   </div>`;
- const topnav=el('div','topnav');
- const topnavInner=el('div','topnav-inner');
- topnavInner.append(buildNav('top'));
- topnav.append(topnavInner);
- top.append(topnav);
- /* mobile drawer: full nav tree + status + account */
+ /* desktop left rail / mobile drawer: same element, full
+    nav tree + status + account */
  const side=el('aside','sidebar');side.id='sidebar';side.setAttribute('aria-label','主导航');
  side.innerHTML=`<div class="sidebar-head">
    <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="${iconURL('icon-192.png')}" alt="" width="32" height="32"><span class="brand-word">Te<span class="grad">sea</span></span></a>
   </div>
-  <div class="drawer-status" aria-label="状态概览">
+  <div class="drawer-status" aria-label="状态概览"${me.is_admin?'':' hidden'}>
    <div class="drawer-status-row"><span>今日播放</span><strong data-bind="today-play">0</strong></div>
-   <div class="drawer-status-row"><span>待处理</span><strong data-bind="pending">0</strong></div>
   </div>`;
  side.append(buildNav('drawer'));
  const foot=el('div','sidebar-foot',
@@ -303,7 +372,6 @@ async function shell(title,opts={}){
  foot.append(out);side.append(foot);
  const doLogout=async()=>{await api('/api/auth/logout',{method:'POST'});location.href='/login'};
  out.onclick=doLogout;
- top.querySelector('#logout-btn').onclick=doLogout;
  const overlay=el('div','drawer-overlay');overlay.id='drawer-overlay';
  /* content: main + footer (full width, no left rail) */
  const content=el('div','content');
@@ -319,8 +387,9 @@ async function shell(title,opts={}){
  content.append(main,footer);
  /* mobile bottom tab bar: primary destinations + 更多 drawer */
  const tabbar=el('nav','tabbar');tabbar.setAttribute('aria-label','底部导航');
- const tabDefs=[['','仪表盘','/',ICON.grid],['subs','发现订阅','/subs?tab=discover',ICON.compass],
-  ['media','媒体库','media:',ICON.film],['records','记录','/records',ICON.swap]];
+ const tabDefs=me.is_admin?[['','仪表盘','/',ICON.grid],['tab-discover','发现','/subs?tab=discover',ICON.compass],
+  ['tab-subs','订阅','/subs',ICON.play],['logs','日志','/logs',ICON.file]]
+  :[['media','媒体库','media:',ICON.film]];
  let tabActive=false;
  for(const[p,label,href,icon]of tabDefs){
   const a=navLink(p,label,href,icon);a.className='tab-item'+(navActive(p)?' active':'');
@@ -332,10 +401,10 @@ async function shell(title,opts={}){
  more.setAttribute('aria-label','打开全部导航');
  tabbar.append(more);
  layout.append(top,side,overlay,content,tabbar);app.append(layout);
- /* keep the active topnav entry visible when the row scrolls */
- const activeTop=topnav.querySelector('a.active');
- if(activeTop&&window.innerWidth>860)
-  activeTop.scrollIntoView({inline:'center',block:'nearest'});
+ /* keep the active rail entry visible on short screens */
+ const activeSide=side.querySelector('a.active');
+ if(activeSide&&window.innerWidth>860)
+  activeSide.scrollIntoView({block:'nearest'});
  /* shortcuts overlay */
  const shortcuts=el('div','shortcuts-overlay',`
   <div class="shortcuts-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
@@ -355,10 +424,9 @@ async function shell(title,opts={}){
    </dl></div>`);
  shortcuts.hidden=true;app.append(shortcuts);
  /* drawer / theme */
- const menuBtn=top.querySelector('#drawer-toggle');
  const setDrawer=open=>{document.body.classList.toggle('drawer-open',open);
-  menuBtn.setAttribute('aria-expanded',String(open))};
- menuBtn.onclick=()=>setDrawer(!document.body.classList.contains('drawer-open'));
+  more.setAttribute('aria-expanded',String(open))};
+ more.setAttribute('aria-expanded','false');
  more.onclick=()=>setDrawer(!document.body.classList.contains('drawer-open'));
  overlay.onclick=()=>setDrawer(false);
  side.querySelectorAll('a').forEach(a=>a.addEventListener('click',()=>setDrawer(false)));
@@ -367,7 +435,7 @@ async function shell(title,opts={}){
   document.documentElement.dataset.theme=next;
   localStorage.setItem('tesea-theme',next);
   const meta=document.querySelector('meta[name="theme-color"]');
-  if(meta)meta.setAttribute('content',next==='light'?'#faf6ef':'#100d0a')};
+  if(meta)meta.setAttribute('content',next==='light'?'#f5f3ee':'#0a0c10')};
  footer.querySelector('#shortcuts-open').onclick=()=>shortcuts.hidden=false;
  shortcuts.querySelector('#shortcuts-close').onclick=()=>shortcuts.hidden=true;
  shortcuts.addEventListener('click',e=>{if(e.target===shortcuts)shortcuts.hidden=true});
@@ -397,7 +465,8 @@ async function shell(title,opts={}){
  input.addEventListener('input',()=>{clearTimeout(deb);
   const q=input.value.trim();if(!q){closeResults();return}
   deb=setTimeout(async()=>{
-   const pagesFound=SEARCH_PAGES.filter(([l])=>l.includes(q));
+   const pagesFound=SEARCH_PAGES.filter(([l])=>l.includes(q)&&
+    (me.is_admin||l==='媒体库'));
    let items=[];
    try{const d=await api('/api/media/items?limit=8&search='+encodeURIComponent(q));
     items=d.items||[]}catch(e){}
@@ -425,20 +494,27 @@ async function shell(title,opts={}){
    if(e.key==='d')location.href='/';
    else if(e.key==='s')location.href='/settings';
    else if(e.key==='p')location.href='/records?kind=play'}});
- /* badges + dots from real status */
- loadStatus().then(s=>{if(!s)return;
+ /* badges + dots from real status (admin-only APIs; a
+    non-admin fetch just 403s and leaves permanent zeros) */
+ if(me.is_admin)loadStatus().then(s=>{if(!s)return;
   document.querySelectorAll('[data-bind="today-play"]').forEach(n=>n.textContent=s.today_play??0);
   document.querySelectorAll('[data-bind="pending"]').forEach(n=>n.textContent=s.pending_total??0);
   const pending=top.querySelector('#tb-pending');
   if(pending)pending.classList.toggle('is-alert',(s.pending_total||0)>0);
-  const warnGroups=(s.pending_total||0)>0?['overview','tesee','archive']:[];
+  const warnGroups=[];
+  if((s.pending_subs||0)>0)warnGroups.push('subs');
+  if((s.pending_archive||0)>0)warnGroups.push('archive');
+  if((s.pending_links||0)>0)warnGroups.push('links');
   document.querySelectorAll('[data-group-dot]').forEach(d=>{
    d.className='dot '+(warnGroups.includes(d.dataset.groupDot)?'dot-warn':'dot-ok')})});
- loadSettings().then(entries=>{
+ if(me.is_admin)loadSettings().then(entries=>{
   const byKey={};(entries||[]).forEach(e=>byKey[e.key]=e);
   let anyMissing=false;
   document.querySelectorAll('[data-drive]').forEach(d=>{
-   const set=byKey[d.dataset.drive]&&byKey[d.dataset.drive].has_value;
+   /* data-drive may list several credential keys (Guangya keeps
+      access/refresh tokens, not only the legacy session JSON);
+      any one present counts as set. */
+   const set=d.dataset.drive.split(',').some(k=>byKey[k]&&byKey[k].has_value);
    if(!set)anyMissing=true;
    d.className='dot '+(set?'dot-ok':'dot-warn');
    d.parentElement.title+='：'+(set?'已设置':'未设置')});
@@ -449,16 +525,11 @@ async function shell(title,opts={}){
  }).catch(()=>{});
  return body;
 }
-function tabs(body,defs,onPick,initial){const bar=el('div','tabs');
- let cur=initial&&defs.some(d=>d[0]===initial)?initial:defs[0][0];
- for(const[v,label]of defs){const b=el('button','btn btn-sm'+(v===cur?' is-active':''),label);
-  b.onclick=()=>{cur=v;[...bar.children].forEach(x=>x.classList.toggle('is-active',x===b));onPick(v)};bar.append(b)}
- body.append(bar);return cur}
 function subnav(body,defs,current){const bar=el('div','btn-row subnav');
  for(const[v,label,href]of defs){const a=el('a','btn btn-sm'+(v===current?' btn-primary':''),label);
   a.href=href;if(v===current)a.setAttribute('aria-current','page');bar.append(a)}
  body.append(bar);return bar}
-const SUBS_TABS=[['discover','发现','/subs?tab=discover'],['subs','我的订阅','/subs'],['rules','规则','/subs?tab=rules'],
+const SUBS_TABS=[['discover','发现','/subs?tab=discover'],['subs','我的订阅','/subs'],['calendar','订阅日历','/subs?tab=calendar'],['rules','规则','/subs?tab=rules'],
  ['scan','缺集扫描','/subs?tab=scan'],['radar','雷达','/subs?tab=radar'],
  ['settings','追更设置','/subs?tab=settings']];
 const PT_TABS=[['search','搜索','/pt'],['subs','订阅','/pt?tab=subs'],
@@ -485,6 +556,22 @@ const opBtn=(label,fn,cls)=>{const b=el('button','btn btn-sm'+(cls?' '+cls:''),l
       stay disabled instead of re-arming a duplicate submit. */
    if(!b.dataset.done)b.disabled=false}};
  return b};
+/* 真开关（左文右开关）：复用 .mw-switch 轨道样式，靠右对齐
+   用 inline style（CSS 另有任务）。input 必须紧贴 track，
+   :checked + .mw-switch-track 才生效。 */
+function makeSwitch(checked,ariaLabel){
+ const sw=el('label','mw-switch');
+ sw.style.cssText='margin-left:auto;flex:none;cursor:pointer';
+ const cb=el('input');cb.type='checkbox';cb.checked=!!checked;
+ if(ariaLabel)cb.setAttribute('aria-label',ariaLabel);
+ sw.append(cb,el('span','mw-switch-track'));
+ return{sw,cb}}
+function switchRowEl(label,checked){
+ const row=el('div','setting-row');
+ row.style.cssText='display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:14px';
+ const{sw,cb}=makeSwitch(checked,label);
+ row.append(el('span','',esc(label)),sw);
+ return{row,cb}}
 const STATUS_LABEL={ok:'正常',done:'完成',success:'完成',failed:'失败',error:'失败',
  pending:'待处理',following:'追更中',paused:'已暂停',completed:'已完成',
  unlocked:'已解锁',rejected:'已拒绝',running:'运行中',skipped:'跳过',
@@ -501,45 +588,70 @@ const STATUS_LABEL={ok:'正常',done:'完成',success:'完成',failed:'失败',e
  skipped_conflict:'冲突跳过',throttled:'已节流',unmatched:'未匹配',
  planned:'已规划',gate_closed:'门控关闭',gate_paused:'门控暂停',
  not_configured:'未配置',unsupported:'不支持',invalid_link:'链接无效',
- parse_failed:'解析失败',unlock_failed:'解锁失败',
+ parse_failed:'解析失败',unlock_failed:'解锁失败',cooldown:'风控冷却',
  transfer_failed:'转存失败',skipped_success:'今日已完成',
  skipped_wait:'等待重试',skipped_exhausted:'今日次数已满',
  needs_login:'需登录',accepted:'已接受',reused:'复用链接',
  charged_no_link:'已扣·无链接'};
 /* Unknown statuses render 未知状态， never the raw English code
    (raw value stays in title for debugging). */
-const statusTag=s=>{const ok=['ok','done','success','unlocked','following','completed','archived','transferred','start','valid','enabled','pushed','added'].includes(s);
+const statusTag=s=>{if(!s||s==='—'||s==='-')return '<span class="tag warn">未运行</span>';
+ const ok=['ok','done','success','unlocked','following','completed','archived','transferred','start','valid','enabled','pushed','added'].includes(s);
  const bad=['failed','error','rejected','unavailable','expired','missing','timeout'].includes(s);
  return `<span class="tag ${ok?'ok':bad?'bad':'warn'}"${s&&!STATUS_LABEL[s]?` title="${esc(s)}"`:''}>${esc(STATUS_LABEL[s]||(s?'未知状态':'—'))}</span>`};
-const LIB_TYPE_LABEL={movies:'电影',tvshows:'剧集',homevideos:'家庭视频',mixed:'混合',music:'音乐'};
+const LIB_TYPE_LABEL={movies:'电影',tvshows:'剧集',homevideos:'家庭视频',mixed:'混合',music:'音乐',audiobooks:'有声书'};
 const libTypeLabel=t=>LIB_TYPE_LABEL[t]||'其他';
 const KIND_LABEL={transfer:'转存',unlock:'解锁',archive:'归档',play:'播放',
  job:'任务',scan:'扫描',checkin:'签到','pt-checkin':'PT 签到',qb:'qB 归档',
  moved_strm_missing:'归档文件缺失',orphan:'孤儿记录'};
 const kindLabel=k=>KIND_LABEL[k]||'其他';
-const SOURCE_LABEL={hdhaven:'HDHaven',re0:'影巢',jying:'聚影',radar:'雷达',
- p115:'115',guangya:'光鸭',p123:'123',pt:'PT',manual:'手动'};
-const sourceLabel=s=>SOURCE_LABEL[s]||s||'';
-const ITEM_TYPE_LABEL={movie:'电影',series:'剧集',season:'季',episode:'集',video:'视频'};
+const SOURCE_LABEL={hdhaven:'HDHaven',jying:'聚影',radar:'雷达',
+ p115:'115',guangya:'光鸭',pt:'PT',manual:'手动'};
+const sourceLabel=s=>SOURCE_LABEL[s]||(s?'其他':'');
+const ITEM_TYPE_LABEL={movie:'电影',series:'剧集',season:'季',episode:'集',video:'视频',
+ album:'专辑',audiobook:'有声书',audio:'音频'};
 const itemTypeLabel=t=>ITEM_TYPE_LABEL[t]||'其他';
+/* Music / audiobooks: album+audiobook parents, audio leaves
+   (tracks / chapters ordered by episode_no). */
+const isAudioParent=it=>!!it&&(it.type==='album'||it.type==='audiobook');
+const isAudioLeaf=it=>!!it&&it.type==='audio';
+const isAudioType=t=>['album','audiobook','audio','music','audiobooks'].includes(t);
+const audioUnit=it=>it&&it.type==='audiobook'?'章':'首';
+const audioListLabel=it=>it&&it.type==='audiobook'?'章节':'曲目';
+const AUDIO_ICON={
+ music:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>',
+ headphones:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="2.5" y="14" width="4.5" height="7" rx="2"/><rect x="17" y="14" width="4.5" height="7" rx="2"/></svg>'};
+const audioIcon=t=>AUDIO_ICON[t==='audiobook'||t==='audiobooks'?'headphones':'music'];
+const posterFallback=it=>isAudioType(it.type)?audioIcon(it.type):esc((it.name||'?').slice(0,1));
+const clockText=ticks=>{const sec=Math.round((+ticks||0)/1e7);if(!sec)return'';
+ const p=n=>String(n).padStart(2,'0');
+ return sec>=3600?`${Math.floor(sec/3600)}:${p(Math.floor(sec%3600/60))}:${p(sec%60)}`
+  :`${Math.floor(sec/60)}:${p(sec%60)}`};
+const sortAudio=items=>(items||[]).filter(isAudioLeaf).slice().sort((a,b)=>
+ ((a.episode_no||0)-(b.episode_no||0))||
+ String(a.name||'').localeCompare(String(b.name||''),'zh-Hans-CN'));
 
 /* poster card (Tesee .media-card) with episode-count badge toggle */
 function posterCard(it){
  const a=el('a','media-card-link');a.href='/item?id='+it.id;a.setAttribute('aria-label',it.name||'');
  const n=it.type==='series'?(badgeMode()==='unplayed'?it.unplayed_count:it.episode_count)
-  :it.type==='season'?it.child_count:0;
+  :(it.type==='season'||isAudioParent(it))?it.child_count:0;
+ const unit=isAudioParent(it)?audioUnit(it):'集';
  const pct=it.runtime_ticks&&it.position_ticks?
   Math.min(100,Math.round(it.position_ticks/it.runtime_ticks*100)):0;
- a.innerHTML=`<span class="media-poster-wrap">
-   <span class="media-poster-fallback" aria-hidden="true">${esc((it.name||'?').slice(0,1))}</span>
-   ${it.poster_url?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(it.poster_url)}" alt="${esc(it.name||'')} 海报" onerror="this.classList.add('is-broken')">`:''}
+ a.innerHTML=`<span class="media-poster-wrap${it.poster_url?' is-loading':''}">
+   <span class="media-poster-fallback${isAudioType(it.type)?' media-poster-fallback-audio':''}" aria-hidden="true">${posterFallback(it)}</span>
+   ${it.poster_url?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(it.poster_url)}" alt="${esc(it.name||'')} 海报" onload="this.parentElement.classList.remove('is-loading');this.parentElement.classList.add('is-loaded')" onerror="this.parentElement.classList.remove('is-loading');this.parentElement.classList.add('is-error');this.classList.add('is-broken')">`:''}
    ${it.played?'<span class="badge badge-ok media-played-badge">已播</span>':''}
-   ${n?`<span class="media-count-badge${badgeMode()==='unplayed'&&it.type==='series'?' media-count-badge-unplayed':''}" title="${badgeMode()==='unplayed'&&it.type==='series'?'未看':'已入库'} ${n} 集">${badgeMode()==='unplayed'&&it.type==='series'?'未看':''}${n}集</span>`:''}
+   ${n?`<span class="media-count-badge${badgeMode()==='unplayed'&&it.type==='series'?' media-count-badge-unplayed':''}" title="${badgeMode()==='unplayed'&&it.type==='series'?'未看':'已入库'} ${n} ${unit}">${badgeMode()==='unplayed'&&it.type==='series'?'未看':''}${n}${unit}</span>`:''}
+   ${(it.quality_badges||[]).length?`<span class="media-quality-badges">${it.quality_badges.slice(0,3).map(b=>`<span class="media-quality-badge">${esc(b)}</span>`).join('')}</span>`:''}
    ${pct?`<span class="media-progress" aria-hidden="true"><span class="media-progress-fill" style="width:${pct}%"></span></span>`:''}
   </span>
   <span class="media-card-body">
    <span class="media-card-title">${esc(it.name)}</span>
-   <span class="media-card-meta">${it.year||''}${it.community_rating?' · <span class="media-rating">★ '+Number(it.community_rating).toFixed(1)+'</span>':''}</span>
+   <span class="media-card-meta">${[it.year||'',isAudioType(it.type)?itemTypeLabel(it.type):'',
+    isAudioParent(it)&&it.child_count?it.child_count+' '+audioUnit(it):'',
+    isAudioLeaf(it)?clockText(it.runtime_ticks):''].filter(Boolean).join(' · ')}${it.community_rating?' · <span class="media-rating">★ '+Number(it.community_rating).toFixed(1)+'</span>':''}</span>
   </span>`;
  const card=el('article','media-card');card.append(a);return card;
 }
@@ -551,7 +663,16 @@ const badgeBtn=onToggle=>{
 
 /* ---------- auth ---------- */
 async function authPage(setup){
- const st=await api('/api/auth/status').catch(()=>({}));
+ let st;
+ try{st=await api('/api/auth/status')}
+ catch(e){const app=$('#app');app.innerHTML='';
+  const card=el('div','card');
+  card.innerHTML='<h2>无法连接服务器</h2>';
+  card.append(el('p','muted',esc(e.message||'网络连接失败，请检查网络后重试')));
+  const row=el('div','btn-row');
+  const retry=el('button','btn btn-primary','重试');
+  retry.onclick=()=>location.reload();
+  row.append(retry);card.append(row);app.append(card);return}
  if(setup&&!st.setup_required){location.href='/login';return}
  if(!setup&&st.setup_required){location.href='/setup';return}
  if(st.authenticated&&!setup){location.href='/';return}
@@ -561,18 +682,26 @@ async function authPage(setup){
   <form class="form" id="auth-form">
    <label>用户名<input type="text" id="u" autocomplete="username"></label>
    <label>密码<input type="password" id="p" autocomplete="${setup?'new-password':'current-password'}"></label>
+   ${setup?'':'<label id="totp-wrap" hidden>二次验证码<input type="text" id="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="验证器 App 的 6 位码"></label>'}
    ${setup?'':'<label class="auth-check"><input type="checkbox" id="r" checked>记住我</label>'}
    <button class="btn btn-primary btn-block" type="submit" id="go">${setup?'创建管理员':'登录'}</button>
   </form>
   <p class="auth-version">Tesea v${esc(version)}</p></div></div>`;
  const saved=localStorage.getItem('username');if(saved)$('#u').value=saved;
+ let authBusy=false;
  $('#auth-form').addEventListener('submit',async e=>{e.preventDefault();
+  if(authBusy)return;authBusy=true;$('#go').disabled=true;
   try{
    await api(setup?'/api/auth/setup':'/api/auth/login',{method:'POST',
     body:JSON.stringify({username:$('#u').value.trim(),password:$('#p').value,
+     totp_code:setup?'':($('#totp')?$('#totp').value.trim():''),
      remember:setup?true:$('#r').checked})});
    localStorage.setItem('username',$('#u').value.trim());location.href='/';
-  }catch(err){toastError(err.message)}});
+  }catch(err){
+   if(err.data&&err.data.totp_required){const w=$('#totp-wrap');
+    if(w){w.hidden=false;$('#totp').focus()}}
+   toastError(err.message)}
+  finally{authBusy=false;const g=$('#go');if(g)g.disabled=false}});
 }
 
 

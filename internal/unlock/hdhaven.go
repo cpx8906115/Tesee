@@ -2,6 +2,8 @@ package unlock
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -33,7 +35,17 @@ type HDHaven struct {
 	// DailyMax is the self-imposed daily call cap (default 200 via
 	// NewHDHaven; 0 = no cap when set explicitly on the struct).
 	DailyMax int
+}
 
+// hdhavenShared is the process-wide per-account throttling
+// state (2026-12-18 audit P3-14): rate limiters, the daily
+// call count and the profile cache used to live on each
+// HDHaven instance, but callers rebuild clients freely
+// (tgbot builds fresh clients per link), resetting the 1s /
+// 6s spacing and the 200/day self cap every time. Keyed by
+// base URL + credential fingerprint, so a re-login (new
+// token) starts fresh while same-account instances share.
+type hdhavenShared struct {
 	limiter       rateLimiter
 	unlockLimiter rateLimiter
 	mu            sync.Mutex
@@ -41,6 +53,30 @@ type HDHaven struct {
 	callCount     int
 	profileCache  *Profile
 	profileCached time.Time
+}
+
+var (
+	hdhavenSharedMu  sync.Mutex
+	hdhavenSharedMap = map[string]*hdhavenShared{}
+)
+
+func (c *HDHaven) shared() *hdhavenShared {
+	sum := sha1.Sum([]byte(c.base() + "\x00" + c.AppKey + "\x00" + c.AccessToken))
+	key := hex.EncodeToString(sum[:])
+	hdhavenSharedMu.Lock()
+	defer hdhavenSharedMu.Unlock()
+	if st, ok := hdhavenSharedMap[key]; ok {
+		return st
+	}
+	if len(hdhavenSharedMap) >= 64 {
+		// Token rotations accumulate keys; resetting the
+		// registry only loses spacing/count state, never
+		// correctness of the unlock ledger.
+		hdhavenSharedMap = map[string]*hdhavenShared{}
+	}
+	st := &hdhavenShared{}
+	hdhavenSharedMap[key] = st
+	return st
 }
 
 const hdhavenDefaultBase = "https://hdhaven.com/api/openapi/v1"
@@ -148,14 +184,15 @@ func (c *HDHaven) countCall() error {
 	if c.DailyMax <= 0 {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	st := c.shared()
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	today := time.Now().Format("2006-01-02")
-	if today != c.callDay {
-		c.callDay, c.callCount = today, 0
+	if today != st.callDay {
+		st.callDay, st.callCount = today, 0
 	}
-	c.callCount++
-	if c.callCount > c.DailyMax {
+	st.callCount++
+	if st.callCount > c.DailyMax {
 		e := newError(SourceHDHaven, KindThrottle, "HDHaven 今日调用已达自设上限，已停止")
 		e.Retryable = false
 		return e
@@ -180,9 +217,10 @@ func (c *HDHaven) request(ctx context.Context, method, path string,
 	if err := c.countCall(); err != nil {
 		return nil, err
 	}
-	lim, interval := &c.limiter, c.MinInterval
+	st := c.shared()
+	lim, interval := &st.limiter, c.MinInterval
 	if unlock {
-		lim, interval = &c.unlockLimiter, c.UnlockInterval
+		lim, interval = &st.unlockLimiter, c.UnlockInterval
 	}
 	if err := lim.wait(ctx, interval); err != nil {
 		return nil, err
@@ -335,13 +373,14 @@ func (c *HDHaven) Profile(ctx context.Context) (Profile, error) {
 }
 
 func (c *HDHaven) profile(ctx context.Context, fresh bool) (Profile, error) {
-	c.mu.Lock()
-	if !fresh && c.profileCache != nil && time.Since(c.profileCached) < 10*time.Minute {
-		prof := *c.profileCache
-		c.mu.Unlock()
+	st := c.shared()
+	st.mu.Lock()
+	if !fresh && st.profileCache != nil && time.Since(st.profileCached) < 10*time.Minute {
+		prof := *st.profileCache
+		st.mu.Unlock()
 		return prof, nil
 	}
-	c.mu.Unlock()
+	st.mu.Unlock()
 	data, err := c.request(ctx, http.MethodGet, "/me", nil, nil, false)
 	if err != nil {
 		return Profile{}, err
@@ -352,9 +391,9 @@ func (c *HDHaven) profile(ctx context.Context, fresh bool) (Profile, error) {
 		Points:       firstInt(data, 0, "points", "balance"),
 		CheckinToday: firstBool(data, false, "checkin_today"),
 	}
-	c.mu.Lock()
-	c.profileCache, c.profileCached = &prof, time.Now()
-	c.mu.Unlock()
+	st.mu.Lock()
+	st.profileCache, st.profileCached = &prof, time.Now()
+	st.mu.Unlock()
 	return prof, nil
 }
 
@@ -507,6 +546,12 @@ func (c *HDHaven) ResourceDetail(ctx context.Context, slug string) (Candidate, e
 			"栖影资源详情未返回 slug（暂时无法确认）")
 	}
 	return cand, nil
+}
+
+// RefreshCandidate re-fetches the resource detail for the
+// pre-spend price re-check (PriceRefresher).
+func (c *HDHaven) RefreshCandidate(ctx context.Context, cand Candidate) (Candidate, error) {
+	return c.ResourceDetail(ctx, firstNonEmpty(cand.Slug, cand.ResourceID))
 }
 
 // ResolveSlug verifies a slug against upstream trying equivalent

@@ -71,6 +71,15 @@ type Ledger interface {
 	CountSince(ctx context.Context, since time.Time) (int, error)
 }
 
+// PendingAnnotator is implemented by ledgers that can record why
+// a row was left pending (uncertain upstream outcome) without
+// changing its status. Without it the stuck row carried no error
+// at all (detail={}) and neither the user nor the operator could
+// tell a 403 refusal from a lost response (2026-12-18).
+type PendingAnnotator interface {
+	AnnotatePending(ctx context.Context, source, resourceKey, errMsg string) error
+}
+
 // BudgetLedger is implemented by ledgers that can make the gate
 // budget判定 and the Claim atomic: under one lock/transaction the
 // daily count is re-read, the gate re-evaluated, and only then is
@@ -141,14 +150,23 @@ var ErrLedgerStateConflict = errors.New("unlock ledger row is not pending")
 // the daily cap — writing 0 there bypassed the cap for every
 // later unlock that day. already_owned/reused genuinely cost 0.
 func effectiveCompletePoints(res Result, price int) int {
-	if res.Status == "already_owned" || res.Reused {
-		return 0
-	}
+	// A measured/recorded cost wins even on the already_owned
+	// recovery path (pending row completed from a now-visible
+	// link: the earlier attempt did spend the claimed price).
 	if res.PointsCost > 0 {
 		return res.PointsCost
 	}
+	if res.Status == "already_owned" || res.Reused {
+		return 0
+	}
 	return max0(price)
 }
+
+// ErrPriceRecheckFailed: the pre-spend price re-check (detail
+// endpoint) failed or returned a different resource, so the
+// unlock was deferred without spending. Callers treat it as a
+// deferral, not a subscription failure streak.
+var ErrPriceRecheckFailed = errors.New("unlock price recheck failed")
 
 // ErrUnlockPending means a ledger row is pending: a previous attempt
 // may already have spent points, so upstream must not be called again
@@ -165,6 +183,11 @@ type Options struct {
 	// BudgetSince is the local-midnight boundary for the atomic
 	// daily-budget recount; zero = today Asia/Shanghai.
 	BudgetSince time.Time
+	// SkipPriceRecheck: the caller just fetched this candidate
+	// from the detail endpoint itself (TG/manual direct link
+	// resolve), so Service must not fetch it again. Subscription
+	// candidates (persisted, possibly stale) never set this.
+	SkipPriceRecheck bool
 }
 
 // Service wires gate, points caps, ledger and a site client together
@@ -202,6 +225,21 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 		}
 		if existing.Status == StatusPending ||
 			existing.Status == StatusChargedNoLink {
+			// Self-recovery: the earlier attempt may have spent
+			// the points and only the response was lost. If the
+			// freshly resolved candidate now shows the link as
+			// already owned, that proves the spend landed —
+			// complete the stuck row from the visible link
+			// instead of blocking every retry forever behind
+			// pending (2026-12-18 新西游历险记).
+			if cand.Link != "" && !cand.NeedsUnlock {
+				res := Result{Link: cand.Link, PanType: cand.PanType,
+					Status: "already_owned", PointsCost: existing.Points}
+				if err := s.completeLedger(ctx, cand.Source, key, res, existing.Points); err != nil {
+					return res, fmt.Errorf("recover pending ledger row: %w", err)
+				}
+				return res, nil
+			}
 			return Result{}, pendingError(cand.Source, key, existing)
 		}
 		// failed row: fall through, Claim will re-claim it.
@@ -255,6 +293,7 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 		res, err := client.Unlock(ctx, cand, 0)
 		if err != nil {
 			if k := AsError(err).Kind; k == KindNetwork || k == KindUnknown {
+				s.annotatePending(ctx, cand.Source, key, AsError(err).Message)
 				return Result{}, fmt.Errorf("%w: %s/%s 已拥有链接获取结果不确定（%s），已留 pending 待人工核查",
 					ErrUnlockPending, cand.Source, key, AsError(err).Message)
 			}
@@ -262,6 +301,7 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 			return Result{}, err
 		}
 		if res.Link == "" {
+			s.annotatePending(ctx, cand.Source, key, "已拥有但未返回链接")
 			return Result{}, fmt.Errorf("%w: %s/%s 已拥有但未返回链接，已留 pending 待人工核查",
 				ErrUnlockPending, cand.Source, key)
 		}
@@ -290,28 +330,92 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 		return Result{}, &GateError{Decision: dec}
 	}
 
-	var points PointsDecision
-	if opts.Direct {
-		cap := s.Gate.DirectMaxPoints(cand.Source)
-		points = CheckDirectPoints(cand.Points, cap, opts.Confirmed)
-		if points.NeedsConfirm {
-			return Result{}, &NeedsConfirmError{
-				Source: cand.Source, Title: cand.Title,
-				Points: cand.Points, Cap: cap, Balance: opts.Balance,
-			}
+	// Per-source direct cap on EVERY path (2026-12-18 audit
+	// P1-1): subscription unlocks used to check only
+	// MaxPointsPerItem, whose 0 means unlimited, so paid
+	// candidates auto-spent far above the direct cap 用户 set.
+	// Above cap without
+	// explicit confirmation defers as NeedsConfirm, no spend.
+	// 聚影 has no direct-cap setting: free-only (cap 0).
+	cap := s.Gate.DirectMaxPoints(cand.Source)
+	points := CheckDirectPoints(cand.Points, cap, opts.Confirmed)
+	if points.NeedsConfirm {
+		return Result{}, &NeedsConfirmError{
+			Source: cand.Source, Title: cand.Title,
+			Points: cand.Points, Cap: cap, Balance: opts.Balance,
 		}
-	} else {
-		points = CheckItemPoints(cand.Points, s.Gate.MaxPointsPerItem)
-		if !points.Allowed {
+	}
+	if !opts.Direct {
+		item := CheckItemPoints(cand.Points, s.Gate.MaxPointsPerItem)
+		if !item.Allowed {
 			return Result{}, &Error{
 				Kind: KindInvalid, Provider: cand.Source,
-				Code: "PRICE_EXCEEDS_LIMIT", Message: points.Reason,
+				Code: "PRICE_EXCEEDS_LIMIT", Message: item.Reason,
 			}
+		}
+		// Tighten the upstream max_points guard to the actual
+		// price (item.MaxPoints == price when allowed): the
+		// direct decision alone would pass max(price, cap).
+		if item.MaxPoints < points.MaxPoints {
+			points.MaxPoints = item.MaxPoints
 		}
 		if reserve := CheckBalanceReserve(opts.Balance, cand.Points, s.Gate.MinBalanceReserve); !reserve.Allowed {
 			return Result{}, &Error{
 				Kind: KindInvalid, Provider: cand.Source,
 				Code: "INSUFFICIENT_POINTS", Message: reserve.Reason,
+			}
+		}
+	}
+
+	// Pre-spend price re-check (2026-12-18 audit P2-3): a
+	// persisted candidate's price can be stale, so a price
+	// rise since search would silently overspend.
+	// Re-fetch the detail once (only for candidates that
+	// already passed the gate/caps above, so deferred paid
+	// candidates never generate upstream traffic): failure
+	// defers, a price rise (or newly-unknown price) needs
+	// fresh confirmation at the new price, a fall proceeds
+	// at the lower price with max_points tightened to it.
+	if cand.NeedsUnlock && !opts.SkipPriceRecheck {
+		if refresher, ok := client.(PriceRefresher); ok {
+			fresh, err := refresher.RefreshCandidate(ctx, cand)
+			if err != nil {
+				return Result{}, fmt.Errorf("%w: %s/%s 价格复查失败，未扣分（%s）",
+					ErrPriceRecheckFailed, cand.Source, key,
+					AsError(err).Message)
+			}
+			if fresh.ResourceKey() != key {
+				return Result{}, fmt.Errorf("%w: %s/%s 价格复查返回了不同资源，未扣分",
+					ErrPriceRecheckFailed, cand.Source, key)
+			}
+			if fresh.NeedsUnlock && fresh.PriceUnknown && !cand.PriceUnknown {
+				return Result{}, &NeedsConfirmError{
+					Source: cand.Source, Title: cand.Title,
+					Points: fresh.Points, Cap: cap, Balance: opts.Balance,
+					PriceUnknown: true,
+				}
+			}
+			if fresh.NeedsUnlock && !cand.PriceUnknown &&
+				fresh.Points > cand.Points {
+				return Result{}, &NeedsConfirmError{
+					Source: cand.Source, Title: cand.Title,
+					Points: fresh.Points, Cap: cap, Balance: opts.Balance,
+				}
+			}
+			cand.Points = fresh.Points
+			cand.PriceUnknown = fresh.PriceUnknown
+			cand.NeedsUnlock = fresh.NeedsUnlock
+			if fresh.Link != "" {
+				cand.Link = fresh.Link
+			}
+			if fresh.PanType != "" {
+				cand.PanType = fresh.PanType
+			}
+			if cand.NeedsUnlock && !cand.PriceUnknown {
+				points.MaxPoints = cand.Points
+				if gatePrice < cand.Points {
+					gatePrice = cand.Points
+				}
 			}
 		}
 	}
@@ -355,6 +459,7 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 		// Deterministic refusals (invalid/auth/manual/throttle/
 		// not-configured) prove no spend and may retry.
 		if k := AsError(err).Kind; k == KindNetwork || k == KindUnknown {
+			s.annotatePending(ctx, cand.Source, key, AsError(err).Message)
 			return Result{}, fmt.Errorf("%w: %s/%s 解锁结果不确定（%s），已留 pending 待人工核查，防双扣",
 				ErrUnlockPending, cand.Source, key, AsError(err).Message)
 		}
@@ -364,6 +469,7 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 	if res.Link == "" {
 		// Possibly spent but no link: same uncertainty, leave
 		// pending for manual recovery.
+		s.annotatePending(ctx, cand.Source, key, "解锁未返回链接（暂时无法确认）")
 		return Result{}, fmt.Errorf("%w: %s/%s 解锁未返回链接（暂时无法确认），已留 pending 待人工核查，防双扣",
 			ErrUnlockPending, cand.Source, key)
 	}
@@ -389,12 +495,28 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 // auto-reclaiming it: the earlier attempt may already have spent
 // points, so recovery is a human decision, never automatic.
 func pendingError(source, key string, e Entry) error {
-	if !e.UpdatedAt.IsZero() {
-		return fmt.Errorf("%w: %s/%s（%s 自 %s，需在解锁记录页人工核查回收，不自动重claim防双扣）",
-			ErrUnlockPending, source, key, e.Status,
-			e.UpdatedAt.Format("01-02 15:04"))
+	detail := ""
+	if e.Error != "" {
+		detail = "，上次结果：" + e.Error
 	}
-	return fmt.Errorf("%w: %s/%s", ErrUnlockPending, source, key)
+	if !e.UpdatedAt.IsZero() {
+		return fmt.Errorf("%w: %s/%s（%s 自 %s%s，需在解锁记录页人工核查回收，不自动重claim防双扣）",
+			ErrUnlockPending, source, key, e.Status,
+			e.UpdatedAt.Format("01-02 15:04"), detail)
+	}
+	return fmt.Errorf("%w: %s/%s%s", ErrUnlockPending, source, key, detail)
+}
+
+// annotatePending records why the row stays pending, best-effort
+// on a detached context (same rationale as complete/failLedger).
+func (s *Service) annotatePending(ctx context.Context, source, key, msg string) {
+	ann, ok := s.Ledger.(PendingAnnotator)
+	if !ok {
+		return
+	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = ann.AnnotatePending(bg, source, key, msg)
 }
 
 func budgetSince(opts Options) time.Time {

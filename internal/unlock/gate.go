@@ -7,18 +7,21 @@ import "fmt"
 // Semantics (do not "fix" the zeros):
 //   - AutoUnlock off, DailyMax == 0, or PerRunMax == 0 pauses ALL
 //     unlocking, manual included. 0 is paused, never unlimited.
-//   - HDHavenDirectMaxPoints / RE0DirectMaxPoints (default 0) cap a
-//     single direct unlock: price <= cap auto-unlocks, price > cap
-//     needs explicit confirmation. 0 therefore means free-only.
-//   - MaxPointsPerItem (subscription path) is the exception: 0 means
-//     no per-item cap.
+//   - HDHavenDirectMaxPoints (default 0) caps a single unlock on
+//     EVERY path (direct link and subscription alike; 聚影 has no
+//     setting and is free-only): price <= cap
+//     auto-unlocks, price > cap needs explicit confirmation.
+//     0 therefore means free-only. (2026-12-18 audit P1-1: the
+//     subscription path used to skip this cap, so a 20/30-point
+//     candidate auto-spent whenever MaxPointsPerItem was 0.)
+//   - MaxPointsPerItem (subscription path) is an additional cap on
+//     top of the per-source cap; there 0 means no per-item cap.
 type GateConfig struct {
 	AutoUnlock             bool
 	DailyMax               int // unlock_daily_max
 	PerRunMax              int // unlock_max_per_run
 	HDHavenDirectMaxPoints int // hdhaven_direct_max_points
-	RE0DirectMaxPoints     int // re0_direct_max_points
-	MaxPointsPerItem       int // unlock_max_points_per_item (0 = unlimited)
+	MaxPointsPerItem       int // unlock_max_points_per_item (0 = no extra cap)
 	MinBalanceReserve      int // unlock_min_balance_reserve
 }
 
@@ -56,7 +59,7 @@ func EvaluateGate(cfg GateConfig, usage Usage, manual bool) Decision {
 
 // EvaluateGateForPrice is EvaluateGate for a candidate of known
 // price: a zero-point unlock does not consume the daily budget
-// (2026-12-17 维护者: 0 分解锁不占每日名额), so an exhausted
+// (2026-12-17 用户: 0 分解锁不占每日名额), so an exhausted
 // daily budget does not block it. The paused configuration
 // (auto off / a max == 0) and the per-run budget still apply.
 func EvaluateGateForPrice(cfg GateConfig, usage Usage, manual bool, price int) Decision {
@@ -85,8 +88,6 @@ func (cfg GateConfig) DirectMaxPoints(source string) int {
 	switch source {
 	case SourceHDHaven:
 		return max0(cfg.HDHavenDirectMaxPoints)
-	case SourceRE0:
-		return max0(cfg.RE0DirectMaxPoints)
 	default:
 		return 0
 	}

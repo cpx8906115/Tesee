@@ -53,7 +53,7 @@ func (m *MemoryLedger) Complete(_ context.Context, source, resourceKey string, r
 	defer m.mu.Unlock()
 	k := ledgerKey(source, resourceKey)
 	e, ok := m.rows[k]
-	if !ok || e.Status != StatusPending {
+	if !ok || (e.Status != StatusPending && e.Status != StatusChargedNoLink) {
 		if ok && e.Status == StatusUnlocked && e.Link == res.Link {
 			return nil
 		}
@@ -90,6 +90,17 @@ func (m *MemoryLedger) Fail(_ context.Context, source, resourceKey, errMsg strin
 	e.Error = errMsg
 	e.UpdatedAt = m.now()
 	m.rows[k] = e
+	return nil
+}
+
+func (m *MemoryLedger) AnnotatePending(_ context.Context, source, resourceKey, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := ledgerKey(source, resourceKey)
+	if e, ok := m.rows[k]; ok && e.Status == StatusPending {
+		e.Error = errMsg
+		m.rows[k] = e
+	}
 	return nil
 }
 

@@ -139,8 +139,8 @@ func TestPointsCaps(t *testing.T) {
 		t.Errorf("unknown balance must not block: %+v", d)
 	}
 	// Source caps.
-	cfg := GateConfig{HDHavenDirectMaxPoints: 0, RE0DirectMaxPoints: 8}
-	if cfg.DirectMaxPoints(SourceHDHaven) != 0 || cfg.DirectMaxPoints(SourceRE0) != 8 {
+	cfg := GateConfig{HDHavenDirectMaxPoints: 8}
+	if cfg.DirectMaxPoints(SourceHDHaven) != 8 {
 		t.Errorf("source caps wrong")
 	}
 	if cfg.DirectMaxPoints(SourceJying) != 0 {
@@ -185,7 +185,7 @@ func (f *fakeClient) Unlock(ctx context.Context, cand Candidate, maxPoints int) 
 
 func openGate() GateConfig {
 	return GateConfig{AutoUnlock: true, DailyMax: 10, PerRunMax: 5,
-		HDHavenDirectMaxPoints: 0, RE0DirectMaxPoints: 8}
+		HDHavenDirectMaxPoints: 0}
 }
 
 func TestLedgerReuseNoDoubleSpend(t *testing.T) {
@@ -226,7 +226,7 @@ func TestLedgerConcurrentClaimOneWinner(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			claimed, _, err := ledger.Claim(ctx, Entry{
-				Source: SourceRE0, ResourceKey: "slug-1", Points: 3})
+				Source: SourceHDHaven, ResourceKey: "slug-1", Points: 3})
 			if err == nil && claimed {
 				wins.Add(1)
 			}
@@ -237,11 +237,11 @@ func TestLedgerConcurrentClaimOneWinner(t *testing.T) {
 		t.Fatalf("claim winners = %d, want 1", wins.Load())
 	}
 	// Pending row blocks a second service unlock without upstream call.
-	client := &fakeClient{source: SourceRE0, res: Result{Link: "x", Status: "ok"}}
+	client := &fakeClient{source: SourceHDHaven, res: Result{Link: "x", Status: "ok"}}
 	svc := &Service{Ledger: ledger, Gate: openGate()}
 	_, err := svc.Unlock(ctx, client,
-		Candidate{Source: SourceRE0, Slug: "slug-1", Points: 3, NeedsUnlock: true},
-		Options{Direct: true})
+		Candidate{Source: SourceHDHaven, Slug: "slug-1", Points: 3, NeedsUnlock: true},
+		Options{Direct: true, Confirmed: true})
 	if !errors.Is(err, ErrUnlockPending) {
 		t.Fatalf("pending must block: err=%v", err)
 	}
@@ -249,12 +249,12 @@ func TestLedgerConcurrentClaimOneWinner(t *testing.T) {
 		t.Fatalf("upstream called despite pending row")
 	}
 	// Failed row may be re-claimed.
-	if err := ledger.Fail(ctx, SourceRE0, "slug-1", "boom"); err != nil {
+	if err := ledger.Fail(ctx, SourceHDHaven, "slug-1", "boom"); err != nil {
 		t.Fatal(err)
 	}
 	res, err := svc.Unlock(ctx, client,
-		Candidate{Source: SourceRE0, Slug: "slug-1", Points: 3, NeedsUnlock: true},
-		Options{Direct: true})
+		Candidate{Source: SourceHDHaven, Slug: "slug-1", Points: 3, NeedsUnlock: true},
+		Options{Direct: true, Confirmed: true})
 	if err != nil || res.Link != "x" || client.calls.Load() != 1 {
 		t.Fatalf("re-claim after failure: %+v err=%v calls=%d", res, err, client.calls.Load())
 	}
@@ -444,111 +444,6 @@ func TestHDHavenUnlockFoldsCodeAndCaps(t *testing.T) {
 	}
 }
 
-// --- RE0: playlist 权威 / resources 500 降级 ----------------------------
-
-func TestRE0PlaylistAuthoritative(t *testing.T) {
-	resourcesHit := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case re0PlaylistPath:
-			fmt.Fprint(w, `{"data":{"items":[
-				{"slug":"r1","title":"片 1080p","unlock_points":0,"pan_type":"guangya","tmdb_id":"42","share_size":"1.5GB"},
-				{"slug":"r2","title":"别的片","unlock_points":0,"pan_type":"115","tmdb_id":"999"}
-			]}}`)
-		case re0Resources:
-			resourcesHit = true
-			w.WriteHeader(500)
-			fmt.Fprint(w, `{"code":"INTERNAL_ERROR","message":"boom"}`)
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
-	c := &RE0{BaseURL: srv.URL}
-	cands, err := c.Search(context.Background(),
-		SearchQuery{TMDBID: "42", MediaType: "movie", Title: "片"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resourcesHit {
-		t.Error("playlist had items; resources must not be consulted")
-	}
-	if len(cands) != 1 || cands[0].Slug != "r1" || cands[0].PanType != "guangya" {
-		t.Fatalf("candidates: %+v", cands)
-	}
-	if cands[0].SizeBytes != 1536<<20 {
-		t.Errorf("size parsed: %d", cands[0].SizeBytes)
-	}
-}
-
-func TestRE0Resources500Degrades(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case re0PlaylistPath:
-			fmt.Fprint(w, `{"data":{"items":[]}}`)
-		case re0Resources:
-			w.WriteHeader(500)
-			fmt.Fprint(w, `{"code":"INTERNAL_ERROR","message":"boom"}`)
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
-	c := &RE0{BaseURL: srv.URL}
-	// TMDB path: playlist empty + resources 500 => no candidates, no error.
-	cands, err := c.Search(context.Background(), SearchQuery{TMDBID: "42", Title: "片"})
-	if err != nil || len(cands) != 0 {
-		t.Fatalf("tmdb degrade: cands=%v err=%v", cands, err)
-	}
-	// Keyword path: resources 500 => no candidates, no error.
-	cands, err = c.Search(context.Background(), SearchQuery{Title: "片"})
-	if err != nil || len(cands) != 0 {
-		t.Fatalf("keyword degrade: cands=%v err=%v", cands, err)
-	}
-}
-
-func TestRE0AuthErrorPropagates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(401)
-		fmt.Fprint(w, `{"code":"unauthorized","message":"请先登录"}`)
-	}))
-	defer srv.Close()
-	c := &RE0{BaseURL: srv.URL}
-	_, err := c.Search(context.Background(), SearchQuery{TMDBID: "42"})
-	if AsError(err).Kind != KindAuth || !AsError(err).Terminal() {
-		t.Fatalf("auth must propagate terminally: %v", err)
-	}
-}
-
-func TestRE0UnlockAlreadyOwnedAndCap(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == re0CurrentPath:
-			fmt.Fprint(w, `{"data":{"user":{"id":"1","nickname":"n"},"points":50}}`)
-		case strings.HasSuffix(r.URL.Path, "/unlock"):
-			fmt.Fprint(w, `{"data":{"url":"https://www.guangyapan.com/s/xyz","access_code":"c1","already_owned":true,"pan_type":"guangya"}}`)
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
-	c := &RE0{BaseURL: srv.URL}
-	cand := Candidate{Source: SourceRE0, Slug: "r1", Points: 9, NeedsUnlock: true}
-	if _, err := c.Unlock(context.Background(), cand, 8); AsError(err).Code != "PRICE_EXCEEDS_LIMIT" {
-		t.Fatalf("over cap: %v", err)
-	}
-	res, err := c.Unlock(context.Background(), cand, 9)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Status != "already_owned" || res.PointsCost != 0 {
-		t.Errorf("already_owned free: %+v", res)
-	}
-	if res.Link != "https://www.guangyapan.com/s/xyz?code=c1" {
-		t.Errorf("guangya code folded: %q", res.Link)
-	}
-}
-
 // --- 聚影 ---------------------------------------------------------------
 
 func TestJyingSearchUnlockTokenRefresh(t *testing.T) {
@@ -619,9 +514,9 @@ func TestJyingUnknownErrorRetryable(t *testing.T) {
 
 func TestServiceFreeLinkNoUpstreamNoGate(t *testing.T) {
 	ctx := context.Background()
-	client := &fakeClient{source: SourceRE0, res: Result{Link: "should-not-be-used"}}
+	client := &fakeClient{source: SourceHDHaven, res: Result{Link: "should-not-be-used"}}
 	svc := &Service{Ledger: NewMemoryLedger(), Gate: DefaultGateConfig()} // paused
-	cand := Candidate{Source: SourceRE0, Slug: "free1", Points: 0,
+	cand := Candidate{Source: SourceHDHaven, Slug: "free1", Points: 0,
 		Link: "https://115.com/s/free", PanType: "115", NeedsUnlock: false}
 	res, err := svc.Unlock(ctx, client, cand, Options{Direct: true})
 	if err != nil || res.Link != cand.Link || res.PointsCost != 0 {
@@ -665,8 +560,8 @@ func TestGateZeroPointExemptFromDailyBudget(t *testing.T) {
 // counts against the daily budget as paid.
 func TestPriceUnknownNeedsConfirm(t *testing.T) {
 	ctx := context.Background()
-	client := &fakeClient{source: SourceRE0, res: Result{Link: "l", Status: "ok"}}
-	cand := Candidate{Source: SourceRE0, Slug: "u1", Title: "片",
+	client := &fakeClient{source: SourceHDHaven, res: Result{Link: "l", Status: "ok"}}
+	cand := Candidate{Source: SourceHDHaven, Slug: "u1", Title: "片",
 		Points: 0, NeedsUnlock: true, PriceUnknown: true}
 	svc := &Service{Ledger: NewMemoryLedger(), Gate: openGate()}
 	_, err := svc.Unlock(ctx, client, cand, Options{Direct: true})
@@ -689,5 +584,74 @@ func TestPriceUnknownNeedsConfirm(t *testing.T) {
 	res, err := svc.Unlock(ctx, client, cand, Options{Direct: true, Confirmed: true})
 	if err != nil || res.Link != "l" || client.calls.Load() != 1 {
 		t.Fatalf("confirmed unlock: %+v err=%v calls=%d", res, err, client.calls.Load())
+	}
+}
+
+func TestJyingPersonalAPIKeyScope(t *testing.T) {
+	var sawKey, sawTokenOnAccess bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/read/v1/movies/":
+			sawKey = r.Header.Get("X-API-Key") == "pk" &&
+				r.Header.Get("Authorization") == "" &&
+				r.Header.Get("X-App-User-Token") == ""
+			fmt.Fprint(w, `{"status":"success","results":[]}`)
+		case "/api/key/v1/checkin/do/":
+			if r.Header.Get("X-API-Key") != "pk" {
+				t.Errorf("checkin must carry personal key")
+			}
+			fmt.Fprint(w, `{"status":"success","message":"签到成功","points":1,"total":9}`)
+		case "/api/app/checkin/bonus-pool/":
+			fmt.Fprint(w, `{"status":"success","pool":{"can_draw":false}}`)
+		case "/api/app/resource/11/access/":
+			sawTokenOnAccess = r.Header.Get("X-App-User-Token") == "tok" &&
+				r.Header.Get("X-API-Key") == ""
+			fmt.Fprint(w, `{"status":"success","target":"https://115.com/s/abc"}`)
+		default:
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"status":"error","message":"nope"}`)
+		}
+	}))
+	defer srv.Close()
+	c := &Jying{BaseURL: srv.URL, Token: "tok", APIKey: "pk"}
+	if _, err := c.Search(context.Background(), SearchQuery{Title: "片"}); err != nil {
+		t.Fatal(err)
+	}
+	if !sawKey {
+		t.Error("search did not use personal API key headers")
+	}
+	if _, err := c.Checkin(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Unlock(context.Background(),
+		Candidate{ResourceID: "11", Points: 0}, 0)
+	if err != nil || res.Link == "" {
+		t.Fatalf("unlock: %+v %v", res, err)
+	}
+	if !sawTokenOnAccess {
+		t.Error("unlock must use login token only, never personal key")
+	}
+	// Key-only client: unlock refuses locally, no upstream spend.
+	keyOnly := &Jying{BaseURL: srv.URL, APIKey: "pk"}
+	if _, err := keyOnly.Unlock(context.Background(),
+		Candidate{ResourceID: "11", Points: 0}, 0); err == nil ||
+		AsError(err).Kind != KindAuth {
+		t.Fatalf("key-only unlock must auth-fail locally: %v", err)
+	}
+}
+
+func TestJyingPersonalAPIKeyFallbackToToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "" {
+			w.WriteHeader(401)
+			fmt.Fprint(w, `{"status":"error","message":"未登录"}`)
+			return
+		}
+		fmt.Fprint(w, `{"status":"success","results":[]}`)
+	}))
+	defer srv.Close()
+	c := &Jying{BaseURL: srv.URL, Token: "tok", APIKey: "bad"}
+	if _, err := c.Search(context.Background(), SearchQuery{Title: "片"}); err != nil {
+		t.Fatalf("fallback to login token: %v", err)
 	}
 }
