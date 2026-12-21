@@ -9,6 +9,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/cpx8906115/Tesee/internal/backup"
 	"github.com/cpx8906115/Tesee/internal/config"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
@@ -59,8 +60,9 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
-	dbCtx, dbCancel := context.WithTimeout(ctx, time.Minute)
-	st, err := store.Open(dbCtx, cfg.DatabaseURL, cfg.DBMaxConns)
+	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Minute)
+	st, err := store.OpenWithHook(dbCtx, cfg.DatabaseURL, cfg.DBMaxConns,
+		backup.PermanentBackupHook(cfg.DataDir, "", nil))
 	dbCancel()
 	if err != nil {
 		fmt.Fprintln(stderr, "import-tesee: store:", err)

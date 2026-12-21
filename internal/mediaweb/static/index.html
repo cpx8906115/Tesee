@@ -1,12 +1,13 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark" data-dark-style="deepblack" data-color-style="amber">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0a0806">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0c10">
 <title>Tesea</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ff6a3d'/%3E%3Cpath d='M12 9l11 7-11 7z' fill='%23221005'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2a93b'/%3E%3Cpath d='M12 9l11 7-11 7z' fill='%23241503'/%3E%3C/svg%3E">
+<script>/*__TESEA_THEME__*/try{var _th=window.__teseaTheme||{};var _lt=null;try{_lt=JSON.parse(localStorage.getItem("tesea-local-theme")||"null")}catch(e){}var _local=_lt&&(_lt.mode||_lt.brand||_lt.perf);var _m=(_local&&_lt.mode)||_th.mode||localStorage.getItem("tesea-theme")||"dark";var _apply=function(){var _e=_m==="system"?(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"):_m;if(_e!=="light"&&_e!=="dark")_e="dark";document.documentElement.dataset.theme=_e;document.documentElement.dataset.darkStyle=(_th.darkStyle||localStorage.getItem("tesea-dark-style"))==="deepblue"?"deepblue":"deepblack";var _brand=(_local&&_lt.brand)||_th.colorStyle||localStorage.getItem("tesea-color-style");document.documentElement.dataset.colorStyle=_brand==="vivid"?"vivid":_brand==="blue"?"blue":"amber";document.documentElement.dataset.perf=(_local&&_lt.perf)==="smooth"?"smooth":"rich";var _tc=document.querySelector('meta[name="theme-color"]');if(_tc)_tc.setAttribute("content",_e==="light"?"#f5f3ee":"#0a0c10");};_apply();if(_m==="system"&&matchMedia("(prefers-color-scheme: light)").addEventListener)matchMedia("(prefers-color-scheme: light)").addEventListener("change",_apply);if(!_local){localStorage.setItem("tesea-theme",_m);localStorage.setItem("tesea-dark-style",document.documentElement.dataset.darkStyle);localStorage.setItem("tesea-color-style",document.documentElement.dataset.colorStyle);}}catch(e){}</script>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -37,6 +38,10 @@
         <span>确认密码</span>
         <input id="auth-confirm" type="password" autocomplete="new-password" placeholder="再次输入密码">
       </label>
+      <label class="field" id="auth-totp-wrap" hidden>
+        <span>二次验证码</span>
+        <input id="auth-totp" name="totp_code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="验证器 App 的 6 位码">
+      </label>
       <label class="check" id="auth-remember-wrap">
         <input id="auth-remember" type="checkbox" checked>
         <span>记住我</span>
@@ -54,7 +59,7 @@
       <span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span>
       <span class="logo-text">Tesea</span>
     </a>
-    <nav class="side-nav">
+    <nav class="side-nav side-nav-main">
       <a class="side-link" data-nav="home" href="#/">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/></svg>
         <span>首页</span>
@@ -70,20 +75,46 @@
     </nav>
     <div class="side-section">我的媒体库</div>
     <nav id="side-libs" class="side-nav side-libs" aria-label="媒体库"></nav>
+    <div class="side-section side-extra-sec">探索</div>
+    <nav class="side-nav side-extra" aria-label="探索">
+      <a class="side-link" data-nav="rules" href="#/rules" title="规则库">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h13M21 18h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="19" cy="18" r="2"/></svg>
+        <span>规则库</span>
+      </a>
+      <a class="side-link" data-nav="history" href="#/history" title="观看历史">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3.5 2"/></svg>
+        <span>观看历史</span>
+      </a>
+      <a class="side-link" data-nav="missing" href="#/missing" title="缺集巡检">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8M11 8v3M11 14.5v.5"/></svg>
+        <span>缺集巡检</span>
+      </a>
+    </nav>
+    <div class="side-section side-extra-sec" id="side-admin-sec" hidden>管理</div>
+    <nav class="side-nav side-extra" id="side-admin-nav" aria-label="管理" hidden>
+      <a class="side-link" data-nav="admin-libraries" href="#/admin/libraries" title="媒体库管理">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+        <span>媒体库管理</span>
+      </a>
+      <a class="side-link" data-nav="admin-settings" href="#/admin/settings" title="通用设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5.4 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2Z"/></svg>
+        <span>通用设置</span>
+      </a>
+      <a class="side-link" data-nav="admin-users" href="#/admin/users" title="用户与密钥">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17.5" cy="15.5" r="3"/><path d="m19.8 17.8 2.2 2.2"/></svg>
+        <span>用户与密钥</span>
+      </a>
+    </nav>
     <div class="side-spacer"></div>
     <div id="sidebar-search"></div>
     <div class="side-bottom">
-      <button class="side-link side-btn" id="scan-all" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
-        <span>扫描媒体库</span>
-      </button>
-      <a class="side-link" id="tesea-link" href="#" title="打开 Tesea 管理（免登录）">
+      <a class="side-link" id="tesea-link" href="#" title="打开 Tesea 管理" aria-label="Tesea 管理">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
         <span>Tesea 管理</span>
       </a>
-      <a class="side-link" data-nav="settings" href="#/settings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.23.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
-        <span>设置</span>
+      <a class="side-link" data-nav="settings" href="#/settings" aria-label="账号" title="账号">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></svg>
+        <span>账号</span>
       </a>
       <div class="side-user">
         <span class="avatar" id="side-avatar">T</span>
@@ -98,16 +129,16 @@
 
   <div class="main-wrap">
     <header class="topbar">
-      <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="打开菜单">
+      <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="打开菜单" aria-expanded="false" aria-controls="sidebar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
       </button>
       <a class="top-logo" href="#/" aria-label="Tesea 首页"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></span></a>
       <div class="search-wrap" id="search-wrap">
         <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
         <input id="search-input" type="search" autocomplete="off" spellcheck="false"
-               placeholder="搜索影片、剧集、拼音首字母、演员…" aria-label="搜索">
-        <kbd class="search-kbd">&#8984;K</kbd>
-        <div id="search-drop" class="search-drop" hidden></div>
+               placeholder="搜索影片、剧集、专辑、有声书、演员、拼音首字母…" aria-label="搜索">
+        <kbd class="search-kbd" aria-hidden="true">&#8984;K</kbd>
+        <div id="search-drop" class="search-drop" role="listbox" aria-label="搜索结果" hidden></div>
       </div>
     </header>
     <main id="view" tabindex="-1"></main>
@@ -126,8 +157,8 @@
       <span>合集</span>
     </a>
     <a class="tab-link" data-nav="settings" href="#/settings">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.23.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
-      <span>设置</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></svg>
+      <span>账号</span>
     </a>
   </nav>
 </div>
@@ -143,26 +174,29 @@
       <div id="player-title"></div>
       <div id="player-sub"></div>
     </div>
+    <div class="player-tools">
+      <div class="player-menu-wrap">
+        <button class="btn player-tool" id="player-speed" type="button" aria-haspopup="true" aria-expanded="false" title="播放速度">1x</button>
+        <div class="player-menu" id="player-speed-menu" role="menu" hidden></div>
+      </div>
+      <div class="player-menu-wrap" id="player-audio-wrap" hidden>
+        <button class="btn player-tool" id="player-audio" type="button" aria-haspopup="true" aria-expanded="false">音轨</button>
+        <div class="player-menu" id="player-audio-menu" role="menu" hidden></div>
+      </div>
+      <div class="player-menu-wrap" id="player-subs-wrap" hidden>
+        <button class="btn player-tool" id="player-subs" type="button" aria-haspopup="true" aria-expanded="false">字幕</button>
+        <div class="player-menu" id="player-subs-menu" role="menu" hidden></div>
+      </div>
+    </div>
+    <button class="btn player-next" id="player-next" type="button" hidden>
+      <span>下一集</span>
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 5h2v14h-2zM4 5.5v13L14.5 12z"/></svg>
+    </button>
   </div>
+  <div id="player-seek-hint" hidden aria-hidden="true"></div>
   <div id="player-error" hidden>
     <p>无法播放此文件，浏览器可能不支持该编码格式。</p>
     <button class="btn btn-ghost" id="player-error-close" type="button">返回</button>
-  </div>
-</div>
-
-<!-- 确认 / 输入弹窗 -->
-<div id="modal-wrap" hidden>
-  <div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <h2 id="modal-title">确认</h2>
-    <p id="modal-body"></p>
-    <label class="field" id="modal-input-wrap" hidden>
-      <span id="modal-input-label"></span>
-      <input id="modal-input" type="text">
-    </label>
-    <div class="modal-actions">
-      <button class="btn" id="modal-cancel" type="button">取消</button>
-      <button class="btn btn-primary" id="modal-ok" type="button">确认</button>
-    </div>
   </div>
 </div>
 

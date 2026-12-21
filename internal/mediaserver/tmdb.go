@@ -19,10 +19,10 @@ import (
 // The TMDB client (search/details/candidates/confidence) lives in
 // the shared core/tmdb module; these aliases keep existing
 // call sites (scanner, archive recognizer, tests) unchanged. Only
-// the Service-coupled scrape/apply tail below is per-repo: Teseo's
-// applyMeta also writes the tmdb_collection_* columns (its schema
-// has them, Tesea's does not), so that part deliberately stays
-// forked. Type aliases preserve identity.
+// the Service-coupled scrape/apply tail below is per-repo;
+// applyMeta writes the tmdb_collection_* columns too (schema v21
+// added them), same as manual scraping. Type aliases preserve
+// identity.
 type (
 	TMDBClient       = tmdb.Client
 	TMDBMeta         = tmdb.Meta
@@ -31,10 +31,7 @@ type (
 	SettingsGetter   = tmdb.SettingsGetter
 )
 
-var (
-	TMDBFromSettings = tmdb.FromSettings
-	confidence       = tmdb.Confidence
-)
+var TMDBFromSettings = tmdb.FromSettings
 
 func (s *Service) tmdbFromSettings(ctx context.Context) *TMDBClient {
 	if s.tmdbOverride != nil {
@@ -101,7 +98,13 @@ SELECT id FROM items
 WHERE root_id=$1 AND type IN ('movie','series')
   AND missing_rounds=0
   AND ((tmdb_id=0 AND scrape_status IN ('','error'))
-    OR (scrape_status='' AND (poster_path='' OR name ~ '^Season [0-9]+$')))
+    OR (scrape_status='' AND (poster_path='' OR name ~ '^Season [0-9]+$'))
+    OR (type='series' AND tmdb_id>0 AND runtime_ticks=0
+      AND EXISTS (SELECT 1 FROM items e
+        WHERE e.series_id=items.id AND e.type='episode'
+          AND e.runtime_ticks=0 AND e.missing_rounds=0)
+      AND (scraped_at IS NULL
+        OR scraped_at < now() - interval '24 hours')))
 ORDER BY id LIMIT $2`, rootID, limit)
 	if err != nil {
 		s.log.Warn("scrape backlog query failed", "err", err)
@@ -134,6 +137,201 @@ func (s *Service) ScrapeItem(ctx context.Context, id int64) error {
 // errNeedsReview: search found no confident candidate; status
 // already persisted, nothing to apply, not a failure.
 var errNeedsReview = errors.New("tmdb match needs review")
+
+const (
+	// scrapeApplyThreshold is the minimum search confidence
+	// that auto-applies; below it the item waits in
+	// needs_review with its existing metadata untouched.
+	scrapeApplyThreshold = 0.5
+	// searchAmbiguityMargin: a runner-up (different TMDB id,
+	// itself above threshold) this close to the best score
+	// means the search did not actually decide — same-name
+	// remakes/sequels used to be settled by result order.
+	searchAmbiguityMargin = 0.10
+	// hintMismatchMaxSimilarity bounds the "obviously not the
+	// same title" side of the hint sanity check; it only ever
+	// acts together with a >1 year clash (see hintMetaMismatch).
+	hintMismatchMaxSimilarity = 0.20
+)
+
+// scrapeIdentity is what the item's path says it is, kept apart
+// from it.Name/it.Year: those may already carry a wrong scrape,
+// and searching by them re-finds (and re-applies) the same wrong
+// match forever. pathTitle/pathYear stay empty/0 when the path
+// yields nothing trustworthy, which disables the hint check
+// rather than guessing.
+type scrapeIdentity struct {
+	searchName string
+	searchYear int
+	pathTitle  string
+	pathYear   int
+	season     int // -1 unknown, 0 specials
+	seasonSet  bool
+}
+
+// cleanSearchTitle strips parenthetical qualifiers
+// ("凡人修仙传（真人" — they break TMDB search/confidence; the
+// bare title matches).
+func cleanSearchTitle(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "（("); i > 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	return s
+}
+
+// reTrailingSeason catches a season marker at the very end of a
+// dir name ("诛仙.2024.S02"): ParseName strips ".S02" as a file
+// extension, so its SeasonSet never fires for season-pack dirs.
+var reTrailingSeason = regexp.MustCompile(`(?i)[ ._-]S(\d{1,2})(?:E\d{1,4})?$`)
+
+func trailingSeasonNo(component string) (int, bool) {
+	m := reTrailingSeason.FindStringSubmatch(strings.TrimSpace(component))
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	return n, err == nil
+}
+
+func usablePathTitle(s string) bool {
+	if s == "" {
+		return false
+	}
+	_, generic := genericSeasonNo(s)
+	return !generic
+}
+
+// scrapeIdentityOf derives the search title/year from the path
+// first: the item's own file/dir name ("第一滴血3 (1988).mkv",
+// "诛仙.2024.S02"), or the parent dir when the item itself is a
+// bare season dir ("太空堡垒卡拉狄加 (2003) {tmdb-71365}/Season
+// 0"). The parent is only trusted with a year/hint of its own
+// or when the stored name is itself generic — otherwise a
+// category dir ("国漫/Season 5") would become the search title
+// and override a real stored name. it.Name/it.Year are the
+// fallback, not the source.
+func scrapeIdentityOf(it *Item) scrapeIdentity {
+	id := scrapeIdentity{season: -1}
+	if it == nil {
+		return id
+	}
+	base := ParseName(filepath.Base(it.Path))
+	parent := ParseName(filepath.Base(filepath.Dir(it.Path)))
+	switch {
+	case base.SeasonSet:
+		id.season, id.seasonSet = base.Season, true
+	case parent.SeasonSet:
+		id.season, id.seasonSet = parent.Season, true
+	default:
+		if n, ok := genericSeasonNo(filepath.Base(it.Path)); ok {
+			id.season, id.seasonSet = n, true
+		} else if n, ok := trailingSeasonNo(filepath.Base(it.Path)); ok {
+			id.season, id.seasonSet = n, true
+		} else if n, ok := trailingSeasonNo(filepath.Base(filepath.Dir(it.Path))); ok {
+			id.season, id.seasonSet = n, true
+		}
+	}
+	nameTitle := it.Name
+	if parsed := ParseName(it.Name); parsed.Title != "" {
+		nameTitle = parsed.Title
+	}
+	nameTitle = cleanSearchTitle(nameTitle)
+	baseTitle := cleanSearchTitle(base.Title)
+	parentTitle := cleanSearchTitle(parent.Title)
+	switch {
+	case usablePathTitle(baseTitle):
+		id.pathTitle, id.pathYear = baseTitle, base.Year
+		// "Movie (2020)/Movie.mkv": the year lives on the
+		// folder that repeats the title.
+		if id.pathYear == 0 && parentTitle == baseTitle && parent.Year > 0 {
+			id.pathYear = parent.Year
+		}
+	case usablePathTitle(parentTitle) &&
+		(parent.Year > 0 || parent.TmdbID > 0 || !usablePathTitle(nameTitle)):
+		id.pathTitle, id.pathYear = parentTitle, parent.Year
+	}
+	if id.pathTitle != "" {
+		id.searchName = id.pathTitle
+		// Path year only, even when 0: pairing the path title
+		// with it.Year mixes sources, and it.Year may be the
+		// wrong scrape's year — that pair would year-block
+		// the correct candidate. Unknown year plus the
+		// ambiguity check is the safer failure mode.
+		id.searchYear = id.pathYear
+	} else {
+		id.searchName = nameTitle
+		id.searchYear = it.Year
+	}
+	return id
+}
+
+// pickSearchMatch scores every result and reports the best and
+// the best different-id runner-up. ambiguous is the
+// needs_review trigger: both above threshold and within
+// searchAmbiguityMargin, so result order must not decide.
+func pickSearchMatch(mediaType string, id scrapeIdentity,
+	results []tmdbSearchResult) (best, runnerUp int, bestConf, runnerUpConf float64, ambiguous bool) {
+	best, runnerUp = -1, -1
+	type scored struct {
+		idx  int
+		conf float64
+	}
+	byID := map[int64]scored{}
+	var order []int64
+	for i, r := range results {
+		c := tmdb.ConfidenceFor(mediaType, id.season, id.searchName, id.searchYear, r)
+		if prev, ok := byID[r.ID]; !ok {
+			order = append(order, r.ID)
+			byID[r.ID] = scored{i, c}
+		} else if c > prev.conf {
+			byID[r.ID] = scored{i, c}
+		}
+	}
+	for _, tmdbID := range order {
+		s := byID[tmdbID]
+		switch {
+		case best < 0 || s.conf > bestConf:
+			runnerUp, runnerUpConf = best, bestConf
+			best, bestConf = s.idx, s.conf
+		case runnerUp < 0 || s.conf > runnerUpConf:
+			runnerUp, runnerUpConf = s.idx, s.conf
+		}
+	}
+	ambiguous = best >= 0 && runnerUp >= 0 &&
+		bestConf >= scrapeApplyThreshold &&
+		runnerUpConf >= scrapeApplyThreshold &&
+		bestConf-runnerUpConf <= searchAmbiguityMargin+1e-9
+	return best, runnerUp, bestConf, runnerUpConf, ambiguous
+}
+
+// hintMetaMismatch is the deliberately narrow sanity check on
+// a {tmdb-…} hint's metadata: it fires only when the path year
+// clashes with the meta year by >1 AND the path title is
+// near-unrelated to both the meta title and its original name.
+// Folder names often already are the scraped title, and
+// English/original or alias titles must not be false-killed —
+// an alias with the right year, or a matching original name
+// with any year, passes. TV paths carrying an explicit season
+// are exempt: their year is the season's, not first-air.
+func hintMetaMismatch(mediaType string, id scrapeIdentity, meta *TMDBMeta) bool {
+	if meta == nil || id.pathTitle == "" || id.pathYear == 0 || meta.Year == 0 {
+		return false
+	}
+	if mediaType == "tv" && id.seasonSet {
+		return false
+	}
+	diff := meta.Year - id.pathYear
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff <= 1 {
+		return false
+	}
+	sim := max(tmdb.TitleSimilarity(id.pathTitle, meta.Title),
+		tmdb.TitleSimilarity(id.pathTitle, meta.OriginalName))
+	return sim < hintMismatchMaxSimilarity
+}
 
 // scrapeWith first tries the season-pack inheritance: a bare
 // "Season N" shell whose path names a show already in the
@@ -282,8 +480,12 @@ WHERE series_id=$1 AND type='episode' AND poster_path=''`,
 }
 
 // scrapeWithInner applies TMDB metadata with Tesee's rules:
-//   - a {tmdb-…} hint wins outright (confidence 1.0);
-//   - search picks the best candidate; below 0.5 nothing is applied
+//   - a {tmdb-…} hint wins (confidence 1.0) unless its metadata
+//     obviously contradicts the path title+year (hintMetaMismatch);
+//   - search uses the path-parsed title/year, not the stored
+//     name/year (which may already be a wrong scrape), picks the
+//     best candidate, and applies nothing below 0.5 or when a
+//     different-id runner-up is within the ambiguity margin
 //     (status needs_review, existing metadata untouched);
 //   - a failed fetch never overwrites good existing metadata;
 //   - locked fields are never overwritten.
@@ -321,6 +523,14 @@ func (s *Service) scrapeWithInner(ctx context.Context, client *TMDBClient, id in
 	if it.TmdbHint == 0 && it.TmdbID == 0 {
 		if h := ParseName(filepath.Base(it.Path)).TmdbID; h > 0 {
 			it.TmdbHint = h
+		} else if h := ParseName(filepath.Base(filepath.Dir(it.Path))).TmdbID; h > 0 &&
+			!usablePathTitle(cleanSearchTitle(ParseName(filepath.Base(it.Path)).Title)) {
+			// Bare season dir under a hinted show dir
+			// ("太空堡垒卡拉狄加 (2003) {tmdb-71365}/Season 0").
+			// Only then: a titled item under a hinted folder
+			// (a movie special inside a show dir) must not
+			// inherit the folder's id into the wrong media type.
+			it.TmdbHint = h
 		} else if it.Type == ItemSeries {
 			var childTmdb int64
 			_ = s.pool.QueryRow(ctx, `
@@ -329,31 +539,30 @@ GROUP BY tmdb_id ORDER BY count(*) DESC LIMIT 1`, it.ID).Scan(&childTmdb)
 			it.TmdbHint = childTmdb
 		}
 	}
+	identity := scrapeIdentityOf(it)
 	var meta *TMDBMeta
 	conf := 0.0
+	hintUsed := false
 	search := func() error {
-		// Legacy season-pack series are named "Person of Interest
-		// S05"; searching that verbatim scores below the apply
-		// threshold, so search/confidence use the parsed title.
-		searchName := it.Name
-		if parsed := ParseName(it.Name); parsed.Title != "" {
-			searchName = parsed.Title
-		}
-		// "凡人修仙传（真人" — parenthetical qualifiers break
-		// TMDB search/confidence; the bare title matches.
-		if i := strings.IndexAny(searchName, "（("); i > 0 {
-			searchName = strings.TrimSpace(searchName[:i])
-		}
+		hintUsed = false
+		// Path-parsed title/year first (scrapeIdentityOf): the
+		// stored name may already be a wrong scrape, and
+		// searching by it just re-finds the wrong match.
 		var results []tmdbSearchResult
-		results, err = client.Search(ctx, mediaType, searchName, it.Year)
+		results, err = client.Search(ctx, mediaType, identity.searchName, identity.searchYear)
 		if err == nil {
-			best := -1
-			for i, r := range results {
-				if c := confidence(searchName, it.Year, r); c > conf {
-					conf, best = c, i
+			best, runnerUp, bestConf, runnerUpConf, ambiguous :=
+				pickSearchMatch(mediaType, identity, results)
+			conf = bestConf
+			if best < 0 || conf < scrapeApplyThreshold || ambiguous {
+				if ambiguous {
+					s.log.Warn("tmdb search ambiguous; needs review",
+						"item", it.ID, "search", identity.searchName,
+						"year", identity.searchYear,
+						"best_id", results[best].ID, "best_conf", bestConf,
+						"runner_up_id", results[runnerUp].ID,
+						"runner_up_conf", runnerUpConf)
 				}
-			}
-			if best < 0 || conf < 0.5 {
 				s.execLog(ctx, `
 UPDATE items SET scrape_status='needs_review',match_confidence=$2,
   scraped_at=now(),updated_at=now() WHERE id=$1`, it.ID, conf)
@@ -367,6 +576,7 @@ UPDATE items SET scrape_status='needs_review',match_confidence=$2,
 	case it.TmdbHint > 0:
 		meta, err = client.Details(ctx, mediaType, it.TmdbHint)
 		conf = 1.0
+		hintUsed = err == nil
 	case it.TmdbID > 0:
 		meta, err = client.Details(ctx, mediaType, it.TmdbID)
 		conf = 0.98
@@ -399,6 +609,22 @@ UPDATE items SET scrape_status='needs_review',match_confidence=$2,
 			`UPDATE items SET scrape_status=$2,scraped_at=now() WHERE id=$1`,
 			it.ID, status)
 		return err
+	}
+	if hintUsed && hintMetaMismatch(mediaType, identity, meta) {
+		// The hint locks in whatever id the archive wrote;
+		// when that id's metadata obviously contradicts the
+		// path (year clash + near-unrelated title/original),
+		// surface it for a human instead of re-applying the
+		// wrong scrape. Existing metadata stays untouched.
+		s.log.Warn("tmdb hint metadata contradicts path; needs review",
+			"item", it.ID, "hint", it.TmdbHint,
+			"path_title", identity.pathTitle, "path_year", identity.pathYear,
+			"meta_title", meta.Title, "meta_original", meta.OriginalName,
+			"meta_year", meta.Year)
+		s.execLog(ctx,
+			`UPDATE items SET scrape_status='needs_review',scraped_at=now(),updated_at=now() WHERE id=$1`,
+			it.ID)
+		return nil
 	}
 	if hasGood && it.TmdbHint == 0 && meta.TmdbID != it.TmdbID {
 		// A different candidate must not replace a confirmed match.
@@ -445,17 +671,42 @@ func (s *Service) applyMeta(ctx context.Context, it *Item, m *TMDBMeta, conf flo
 		genres = m.Genres
 	}
 	genresJSON, _ := json.Marshal(genres)
+	// Countries (schema v35): TMDB origin list wins when
+	// present; the fetched-at marker stamps either way so the
+	// backfill eligibility drains (a title TMDB lists no
+	// origin for is checked, not owed another fetch).
+	countries := it.Countries
+	if len(m.OriginCountry) > 0 {
+		countries = m.OriginCountry
+	}
+	if countries == nil {
+		countries = []string{}
+	}
+	countriesJSON, _ := json.Marshal(countries)
 	runtimeTicks := it.RuntimeTicks
-	if m.RuntimeMin > 0 && it.Type == ItemMovie {
-		runtimeTicks = int64(m.RuntimeMin) * 60 * 10_000_000
+	if m.RuntimeMin > 0 && runtimeTicks == 0 && !locked["runtime_ticks"] {
+		// Movies: feature runtime. Series: TMDB
+		// episode_run_time (Details folds it into
+		// RuntimeMin) — previously dropped for series, so
+		// every newly ingested episode stayed runtime=0 and
+		// could never cross the 90% played threshold
+		// (2026-12-18 audit P1-2). Fill-only: a known
+		// runtime (probed / client-measured / exact season
+		// data from 时长回填） is never overwritten by a
+		// rescrape's average.
+		runtimeTicks = int64(m.RuntimeMin) * runtimeTicksPerMinute
 	}
 	_, err := s.pool.Exec(ctx, `
 UPDATE items SET name=$2,sort_name=$2,overview=$3,year=$4,tmdb_id=$5,
   community_rating=$6,genres=$7,poster_path=$8,backdrop_path=$9,
   runtime_ticks=$10,match_confidence=$11,scrape_status='ok',
+  tmdb_collection_id=$12,tmdb_collection_name=$13,
+  tmdb_collection_checked_at=now(),
+  countries=$14,countries_fetched_at=now(),
   scraped_at=now(),updated_at=now()
 WHERE id=$1`, it.ID, name, overview, year, m.TmdbID, rating,
-		genresJSON, poster, backdrop, runtimeTicks, conf)
+		genresJSON, poster, backdrop, runtimeTicks, conf,
+		m.CollectionID, m.CollectionName, countriesJSON)
 	if err != nil {
 		return err
 	}
@@ -520,6 +771,21 @@ WHERE id=$1`, r.id, name, sp, backdrop, sn.Overview, m.TmdbID)
 			s.execLog(ctx, `
 UPDATE items SET poster_path=$2,backdrop_path=$3,updated_at=now()
 WHERE series_id=$1 AND type='episode' AND poster_path=''`, it.ID, poster, backdrop)
+		}
+		if runtimeTicks > 0 {
+			// Backfill runtime=0 episodes across the whole
+			// merge group (dual-root shells included); only
+			// zeros, so a probed/client-measured episode
+			// runtime is never overwritten by the series
+			// average. This is also the stock-repair path:
+			// any rescrape of the series fills its episodes.
+			s.execLog(ctx, `
+UPDATE items e SET runtime_ticks=$2
+WHERE e.type='episode' AND e.runtime_ticks=0
+  AND e.series_id IN (
+    SELECT g.id FROM items g WHERE g.type='series' AND (
+      (g.tmdb_id>0 AND g.library_id=$3 AND g.tmdb_id=$4)
+      OR g.id=$1))`, it.ID, runtimeTicks, it.LibraryID, m.TmdbID)
 		}
 	}
 	return nil

@@ -79,3 +79,59 @@ WHERE e.type='episode' AND e.episode_no=18`).Scan(&seasonNo, &seriesName)
 		t.Fatalf("second scan = %+v, want clean no-op", run)
 	}
 }
+
+// Unknown-episode files in a Season directory ("S11.第未知集")
+// are episodes (S11E00), not movies: as movies they scraped by
+// the series TMDB hint in the movie namespace and repeated in
+// Latest once per season （神秘博士 → 六楼的女人）. A stock row
+// already misclassified+scraped as a movie must flip and shed
+// the wrong-namespace metadata on re-ingest.
+func TestScanUnknownEpisodeInSeasonDir(t *testing.T) {
+	f := newMissingFixture(t)
+	rel := filepath.Join("神秘博士 (2005) {tmdb-57243}", "Season 11",
+		"神秘博士.2005.S11.第未知集.1080p.BluRay.SDR.H.265.25fps.AAC 5.1.strm")
+	path := f.write(t, rel)
+	ctx := context.Background()
+	// Stock misclassified row, scraped as the wrong movie.
+	if _, err := f.st.Pool().Exec(ctx, `
+INSERT INTO items(library_id,root_id,type,name,sort_name,year,tmdb_id,
+  overview,poster_path,community_rating,scrape_status,path)
+VALUES($1,$2,'movie','六楼的女人','六楼的女人',2011,57243,
+  'wrong movie','/wrong.jpg',6.7,'ok',$3)`,
+		f.libID, f.root.ID, path); err != nil {
+		t.Fatal(err)
+	}
+	// A second unknown-episode file with no stock row.
+	f.write(t, filepath.Join("神秘博士 (2005) {tmdb-57243}", "Season 12",
+		"神秘博士.2005.S12.第未知集.1080p.WEBRip.strm"))
+
+	run := f.scan(t)
+	if run.Error != "" {
+		t.Fatalf("scan error note = %q, want clean", run.Error)
+	}
+	var typ, name, poster string
+	var seasonNo, episodeNo, year int
+	var tmdbID int64
+	var seriesName string
+	err := f.st.Pool().QueryRow(ctx, `
+SELECT e.type,e.name,e.season_no,e.episode_no,e.year,e.tmdb_id,
+  e.poster_path,s.name
+FROM items e JOIN items s ON s.id=e.series_id WHERE e.path=$1`, path).
+		Scan(&typ, &name, &seasonNo, &episodeNo, &year, &tmdbID, &poster, &seriesName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ != "episode" || name != "S11E00" || seasonNo != 11 || episodeNo != 0 ||
+		tmdbID != 0 || poster != "" || seriesName != "神秘博士" {
+		t.Fatalf("flipped row = %s %q S%dE%d year=%d tmdb=%d poster=%q series=%q",
+			typ, name, seasonNo, episodeNo, year, tmdbID, poster, seriesName)
+	}
+	var movies, eps int
+	_ = f.st.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM items WHERE type='movie'`).Scan(&movies)
+	_ = f.st.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM items WHERE type='episode' AND episode_no=0`).Scan(&eps)
+	if movies != 0 || eps != 2 {
+		t.Fatalf("movies=%d ep0=%d, want 0/2", movies, eps)
+	}
+}

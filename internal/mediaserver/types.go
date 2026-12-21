@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/core/loginlimit"
 
 	"github.com/cpx8906115/Tesee/core/playback"
@@ -38,6 +40,8 @@ const (
 	LibraryTVShows    = "tvshows"
 	LibraryHomeVideos = "homevideos"
 	LibraryMixed      = "mixed"
+	LibraryMusic      = "music"
+	LibraryAudiobooks = "audiobooks"
 )
 
 // Item types.
@@ -48,6 +52,11 @@ const (
 	ItemEpisode = "episode"
 	ItemVideo   = "video"
 	ItemFolder  = "folder"
+	// Audio family: album/audiobook are directory-grouped
+	// parents, audio is the playable track/chapter leaf.
+	ItemAlbum     = "album"
+	ItemAudiobook = "audiobook"
+	ItemAudio     = "audio"
 )
 
 type Library struct {
@@ -57,7 +66,11 @@ type Library struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	ItemCount int       `json:"item_count"`
-	Roots     []Root    `json:"roots,omitempty"`
+	// HomeHidden/SortOrder (schema v35): 8320 home-shelf
+	// visibility and display order.
+	HomeHidden bool   `json:"home_hidden"`
+	SortOrder  int    `json:"sort_order"`
+	Roots      []Root `json:"roots,omitempty"`
 }
 
 type Root struct {
@@ -92,16 +105,29 @@ type Item struct {
 	RuntimeTicks    int64    `json:"runtime_ticks,omitempty"`
 	CommunityRating float64  `json:"community_rating,omitempty"`
 	Genres          []string `json:"genres,omitempty"`
-	PosterPath      string   `json:"poster_path,omitempty"`
-	BackdropPath    string   `json:"backdrop_path,omitempty"`
-	MatchConfidence *float64 `json:"match_confidence,omitempty"`
-	LockedFields    []string `json:"locked_fields,omitempty"`
-	ScrapeStatus    string   `json:"scrape_status,omitempty"`
-	MissingRounds   int      `json:"missing_rounds,omitempty"`
-	ChildCount      int      `json:"child_count,omitempty"`
+	// Countries is the TMDB origin-country ISO list (schema
+	// v35); empty until scrape/backfill fills it.
+	Countries []string `json:"countries,omitempty"`
+	// Directors/Writers/VersionInfo are detail-page extras
+	// filled by AttachDetailExtras (admin.go detail handler);
+	// list DTOs leave them empty.
+	Directors       []string     `json:"directors,omitempty"`
+	Writers         []string     `json:"writers,omitempty"`
+	VersionInfo     *VersionInfo `json:"version_info,omitempty"`
+	PosterPath      string       `json:"poster_path,omitempty"`
+	BackdropPath    string       `json:"backdrop_path,omitempty"`
+	MatchConfidence *float64     `json:"match_confidence,omitempty"`
+	LockedFields    []string     `json:"locked_fields,omitempty"`
+	ScrapeStatus    string       `json:"scrape_status,omitempty"`
+	MissingRounds   int          `json:"missing_rounds,omitempty"`
+	ChildCount      int          `json:"child_count,omitempty"`
 	// EpisodeCount/UnplayedCount drive the poster badge (series).
-	EpisodeCount  int       `json:"episode_count,omitempty"`
-	UnplayedCount int       `json:"unplayed_count,omitempty"`
+	EpisodeCount  int `json:"episode_count,omitempty"`
+	UnplayedCount int `json:"unplayed_count,omitempty"`
+	// QualityBadges: poster spec badges (4K/HDR/DD+…), filled
+	// by AttachQualityBadges (quality_badges.go); coexists
+	// with the episode-count badge above.
+	QualityBadges []string  `json:"quality_badges,omitempty"`
 	AddedAt       time.Time `json:"added_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 	// Play state for the requesting user (zero when none/anonymous).
@@ -124,6 +150,18 @@ type Item struct {
 	Subtitles  []ExternalSubtitle `json:"-"`
 }
 
+// VersionInfo is the detail page's 版本信息 block: resolution
+// tier / video codec / audio codec / real size / container,
+// derived from the probed media_streams row with filename-token
+// fallback (same口径 as quality badges).
+type VersionInfo struct {
+	Resolution string `json:"resolution,omitempty"` // 4K/1440p/1080p/720p/480p
+	Codec      string `json:"codec,omitempty"`      // video codec (hevc/h264/…)
+	Audio      string `json:"audio,omitempty"`      // audio codec badge (DD+/DTS/…)
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	Container  string `json:"container,omitempty"`
+}
+
 func FillImageURLs(items []Item) {
 	for i := range items {
 		if items[i].PosterPath != "" || items[i].SeriesID > 0 {
@@ -136,10 +174,20 @@ func FillImageURLs(items []Item) {
 }
 
 func (it *Item) Playable() bool {
-	return it.Type == ItemMovie || it.Type == ItemEpisode || it.Type == ItemVideo
+	return it.Type == ItemMovie || it.Type == ItemEpisode ||
+		it.Type == ItemVideo || it.Type == ItemAudio
 }
 func (it *Item) IsFolder() bool {
-	return it.Type == ItemSeries || it.Type == ItemSeason || it.Type == ItemFolder
+	return it.Type == ItemSeries || it.Type == ItemSeason ||
+		it.Type == ItemFolder || it.Type == ItemAlbum ||
+		it.Type == ItemAudiobook
+}
+
+// IsAudioFamily reports whether the item belongs to the
+// music/audiobook tree (parent or leaf).
+func (it *Item) IsAudioFamily() bool {
+	return it.Type == ItemAlbum || it.Type == ItemAudiobook ||
+		it.Type == ItemAudio
 }
 
 type ScanRun struct {
@@ -200,6 +248,12 @@ type Service struct {
 	log      *slog.Logger
 	// tmdbOverride lets tests inject a fake TMDB endpoint.
 	tmdbOverride *TMDBClient
+	// Chart refresh test seams (charts.go): douban endpoint /
+	// HTTP client overrides, and disabling the background
+	// auto-refresh the templates endpoint kicks.
+	doubanBaseURL           string
+	chartHTTP               *http.Client
+	disableChartAutoRefresh bool
 	// playback resolves stock cloud STRMs (/CloudNAS/...) to signed
 	// 115/光鸭 direct URLs for 302 playback. Settings-backed; login
 	// state is read from secrets at resolve time, read-only.
@@ -244,6 +298,18 @@ type Service struct {
 	// current item never suppresses its next-episode prefetch).
 	pbWarmMu     sync.Mutex
 	pbWarmClaims map[int64]time.Time
+	// subMu guards subExists: external-subtitle path existence
+	// cache for attachStreams (people.go). Detail/PlaybackInfo
+	// attach subtitles on every play; without the cache each
+	// attach stats every subtitle path, and most stored paths
+	// point at cloud mounts that are not present locally.
+	subMu     sync.Mutex
+	subExists map[string]subExistEntry
+}
+
+type subExistEntry struct {
+	exists  bool
+	expires time.Time
 }
 
 const libStatsCacheTTL = 45 * time.Second
@@ -320,13 +386,60 @@ var ErrNotFound = errors.New("not found")
 
 func validLibraryType(t string) bool {
 	switch t {
-	case LibraryMovies, LibraryTVShows, LibraryHomeVideos, LibraryMixed:
+	case LibraryMovies, LibraryTVShows, LibraryHomeVideos, LibraryMixed,
+		LibraryMusic, LibraryAudiobooks:
 		return true
 	}
 	return false
 }
 
+// ErrLibraryNameExists: a library with the same (trimmed)
+// name already exists. The admin API maps it to 409. There is
+// deliberately no UNIQUE index on libraries.name: stock
+// databases may already hold duplicate names (nothing ever
+// prevented them, and the legacy import upserts by id), so a
+// unique-index migration could fail and keep production from
+// starting. The application check below, serialized by a
+// per-name advisory lock, is the guard instead.
+var ErrLibraryNameExists = errors.New("媒体库名称已存在，请换一个名称")
+
+// rowQuerier is satisfied by both *pgxpool.Pool and pgx.Tx.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// lockLibraryName serializes create/rename for one library
+// name inside tx, so the duplicate check-then-write cannot
+// race a concurrent create of the same name (same pattern as
+// RecordPlayStart's per-(user,item) lock).
+func lockLibraryName(ctx context.Context, tx pgx.Tx, name string) error {
+	_, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"library-name:"+name)
+	return err
+}
+
+// libraryNameTaken reports whether another library already
+// carries name (compared trimmed, so legacy rows stored with
+// stray spaces still count). excludeID=0 checks all rows.
+func libraryNameTaken(ctx context.Context, q rowQuerier, name string, excludeID int64) (bool, error) {
+	var taken bool
+	err := q.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM libraries
+		 WHERE btrim(name)=$1 AND id<>$2)`, name, excludeID).Scan(&taken)
+	return taken, err
+}
+
 func (s *Service) CreateLibrary(ctx context.Context, name, typ string) (*Library, error) {
+	return s.CreateLibraryWithRoot(ctx, name, typ, "")
+}
+
+// CreateLibraryWithRoot creates a library and, when root is
+// non-empty, its first root in ONE transaction: a bad root or
+// a duplicate name leaves no half-created empty library
+// behind (the admin handler previously created the library,
+// then added the root, and kept the library on root failure).
+func (s *Service) CreateLibraryWithRoot(ctx context.Context, name, typ, root string) (*Library, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, fmt.Errorf("library name required")
@@ -337,15 +450,47 @@ func (s *Service) CreateLibrary(ctx context.Context, name, typ string) (*Library
 	if !validLibraryType(typ) {
 		return nil, fmt.Errorf("invalid library type %q", typ)
 	}
+	rootPath := ""
+	if root != "" {
+		var err error
+		if rootPath, err = cleanRootPath(root); err != nil {
+			return nil, err
+		}
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockLibraryName(ctx, tx, name); err != nil {
+		return nil, err
+	}
+	taken, err := libraryNameTaken(ctx, tx, name, 0)
+	if err != nil {
+		return nil, err
+	}
+	if taken {
+		return nil, ErrLibraryNameExists
+	}
 	var lib Library
-	err := s.pool.QueryRow(ctx,
+	if err := tx.QueryRow(ctx,
 		`INSERT INTO libraries(name,type) VALUES($1,$2)
 		 RETURNING id,name,type,created_at,updated_at`, name, typ).
-		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt)
-	if err == nil {
-		s.invalidateLibStats()
+		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt); err != nil {
+		return nil, err
 	}
-	return &lib, err
+	if rootPath != "" {
+		r, err := insertRoot(ctx, tx, lib.ID, rootPath)
+		if err != nil {
+			return nil, err
+		}
+		lib.Roots = []Root{*r}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	s.invalidateLibStats()
+	return &lib, nil
 }
 
 // ListLibraries serves the 45s singleflight cache (home page
@@ -379,11 +524,23 @@ func cloneLibraries(libs []Library) []Library {
 func (s *Service) listLibraries(ctx context.Context) ([]Library, error) {
 	rows, err := s.pool.Query(ctx, `
 SELECT l.id,l.name,l.type,l.created_at,l.updated_at,
+       l.home_hidden,l.sort_order,
        COALESCE(c.n,0)
 FROM libraries l
 LEFT JOIN (SELECT library_id, SUM(n) AS n FROM (
              SELECT library_id, COUNT(*) AS n FROM items
               WHERE type IN ('movie','video') AND missing_rounds=0 GROUP BY library_id
+             UNION ALL
+             SELECT p.library_id, COUNT(*) FROM items p
+              WHERE p.type IN ('album','audiobook') AND p.missing_rounds=0
+                AND EXISTS (SELECT 1 FROM items c
+                  WHERE c.parent_id=p.id AND c.type='audio'
+                    AND c.missing_rounds=0)
+              GROUP BY p.library_id
+             UNION ALL
+             SELECT library_id, COUNT(*) FROM items
+              WHERE type='audio' AND parent_id IS NULL
+                AND missing_rounds=0 GROUP BY library_id
              UNION ALL
              SELECT d.library_id, COUNT(*) FROM (
                SELECT DISTINCT library_id, tmdb_id FROM items
@@ -400,7 +557,7 @@ LEFT JOIN (SELECT library_id, SUM(n) AS n FROM (
                   WHERE e.series_id=s.id AND e.type='episode' AND e.missing_rounds=0)
               GROUP BY s.library_id
            ) x GROUP BY library_id) c ON c.library_id=l.id
-ORDER BY l.id`)
+ORDER BY l.sort_order, l.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +566,8 @@ ORDER BY l.id`)
 	for rows.Next() {
 		var lib Library
 		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type,
-			&lib.CreatedAt, &lib.UpdatedAt, &lib.ItemCount); err != nil {
+			&lib.CreatedAt, &lib.UpdatedAt, &lib.HomeHidden,
+			&lib.SortOrder, &lib.ItemCount); err != nil {
 			return nil, err
 		}
 		libs = append(libs, lib)
@@ -454,8 +612,9 @@ FROM library_roots ORDER BY library_id, id`)
 func (s *Service) GetLibrary(ctx context.Context, id int64) (*Library, error) {
 	var lib Library
 	err := s.pool.QueryRow(ctx,
-		`SELECT id,name,type,created_at,updated_at FROM libraries WHERE id=$1`, id).
-		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt)
+		`SELECT id,name,type,created_at,updated_at,home_hidden,sort_order FROM libraries WHERE id=$1`, id).
+		Scan(&lib.ID, &lib.Name, &lib.Type, &lib.CreatedAt, &lib.UpdatedAt,
+			&lib.HomeHidden, &lib.SortOrder)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -477,28 +636,47 @@ func (s *Service) DeleteLibrary(ctx context.Context, id int64) error {
 	return err
 }
 
-func (s *Service) AddRoot(ctx context.Context, libraryID int64, path string) (*Root, error) {
+// cleanRootPath canonicalises a root path (trailing slash,
+// //, ./) so root-prefix comparisons in the scanner cannot
+// miss, and rejects empty/relative-dot paths.
+func cleanRootPath(path string) (string, error) {
 	path = strings.TrimSpace(path)
 	if path != "" {
-		// Canonicalise (trailing slash, //, ./) so root-prefix
-		// comparisons in the scanner cannot miss.
 		path = filepath.Clean(path)
 	}
 	if path == "" || path == "." {
-		return nil, fmt.Errorf("root path required")
+		return "", fmt.Errorf("root path required")
 	}
+	return path, nil
+}
+
+// insertRoot inserts (or re-enables) one root row on q, which
+// may be the pool or the create-library transaction.
+func insertRoot(ctx context.Context, q rowQuerier, libraryID int64, path string) (*Root, error) {
 	var root Root
-	err := s.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`INSERT INTO library_roots(library_id,path) VALUES($1,$2)
 		 ON CONFLICT(library_id,path) DO UPDATE SET enabled=TRUE
 		 RETURNING id,library_id,path,enabled,snapshot,last_scan_at,created_at`,
 		libraryID, path).
 		Scan(&root.ID, &root.LibraryID, &root.Path, &root.Enabled,
 			&root.Snapshot, &root.LastScanAt, &root.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &root, nil
+}
+
+func (s *Service) AddRoot(ctx context.Context, libraryID int64, path string) (*Root, error) {
+	path, err := cleanRootPath(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := insertRoot(ctx, s.pool, libraryID, path)
 	if err == nil {
 		s.invalidateLibStats()
 	}
-	return &root, err
+	return root, err
 }
 
 func (s *Service) ListRoots(ctx context.Context, libraryID int64) ([]Root, error) {
@@ -535,7 +713,7 @@ var itemColsBase = `
 i.id,i.library_id,COALESCE(i.root_id,0),COALESCE(i.parent_id,0),
 COALESCE(i.series_id,0),i.type,i.name,i.sort_name,i.overview,i.year,
 i.tmdb_id,i.tmdb_hint,i.season_no,i.episode_no,i.path,i.source_path,
-i.is_strm,i.file_size,i.runtime_ticks,i.community_rating,i.genres,
+i.is_strm,i.file_size,i.runtime_ticks,i.community_rating,i.genres,i.countries,
 ` + artFallback("poster_path") + `,
 ` + artFallback("backdrop_path") + `,
 i.match_confidence,i.locked_fields,
@@ -561,12 +739,12 @@ LEFT JOIN items sr ON sr.id=i.series_id` + itemCountsLateral()
 
 func scanItem(rows pgx.Rows) (*Item, error) {
 	var it Item
-	var genres, locked []byte
+	var genres, countries, locked []byte
 	err := rows.Scan(&it.ID, &it.LibraryID, &it.RootID, &it.ParentID,
 		&it.SeriesID, &it.Type, &it.Name, &it.SortName, &it.Overview,
 		&it.Year, &it.TmdbID, &it.TmdbHint, &it.SeasonNo, &it.EpisodeNo,
 		&it.Path, &it.SourcePath, &it.IsStrm, &it.FileSize,
-		&it.RuntimeTicks, &it.CommunityRating, &genres, &it.PosterPath,
+		&it.RuntimeTicks, &it.CommunityRating, &genres, &countries, &it.PosterPath,
 		&it.BackdropPath, &it.MatchConfidence, &locked, &it.ScrapeStatus,
 		&it.MissingRounds, &it.AddedAt, &it.UpdatedAt, &it.ChildCount,
 		&it.EpisodeCount, &it.UnplayedCount,
@@ -576,6 +754,7 @@ func scanItem(rows pgx.Rows) (*Item, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal(genres, &it.Genres)
+	_ = json.Unmarshal(countries, &it.Countries)
 	_ = json.Unmarshal(locked, &it.LockedFields)
 	return &it, nil
 }
@@ -597,21 +776,57 @@ type ItemFilter struct {
 	SeasonSet bool
 	Types     []string
 	Search    string
-	UserID    int64
-	Sort      string // added_desc|added_asc|name|year_desc|rating_desc|played_desc|episode
-	Limit     int
-	Offset    int
+	// SearchTokenized （通用配置「启用分词搜索」): split Search
+	// on whitespace; every token must match name/sort_name.
+	// ListItems fills it from the search_tokenized setting.
+	SearchTokenized bool
+	UserID          int64
+	Sort            string // added_desc|added_asc|name|year_desc|rating_desc|played_desc|episode
+	Limit           int
+	Offset          int
 	// Cursor, when set, keyset-pages strictly after the cursor
 	// row (see cursor.go) and Offset is ignored. Total still
 	// counts the whole filtered set.
-	Cursor   string
-	Resume   bool // in progress, not played
-	Played   *bool
-	Favorite bool
-	Genre    string
+	Cursor string
+	Resume bool // in progress, not played
+	// ExcludeResume drops in-progress items (IsResumable=false).
+	ExcludeResume bool
+	Played        *bool
+	Favorite      bool
+	// FavoriteFilter, when non-nil, overrides Favorite so
+	// IsFavorite=false can ask for non-favorites (the bool
+	// alone can only ask for favorites).
+	FavoriteFilter *bool
+	Genre          string
+	// Genres matches any of the listed genres (Emby Genre/
+	// Genres); Genre is the single-genre web form.
+	Genres []string
+	// Years matches any listed production year (Emby Years).
+	Years []int
+	// YearMin/YearMax bound the production year (8320 library
+	// filter; year=0 unknown never passes a YearMax ceiling).
+	YearMin int
+	YearMax int
+	// CountriesAny matches items.countries (ISO codes).
+	CountriesAny []string
+	// UnplayedOnly keeps titles with no played mark for
+	// UserID (series-shell group aware, like Played=false but
+	// composable with the other filters).
+	UnplayedOnly bool
+	// PersonIDs matches items credited to any listed person,
+	// including credits held by a merge-group sibling shell or
+	// the series row of a season/episode (Emby PersonIds).
+	PersonIDs []int64
 	// SkipTotal skips the COUNT(*) (Latest/cover/search callers
 	// discard total); returned total is then len(items).
 	SkipTotal bool
+	// Rule, when set, ANDs a rule-library spec (rule_libraries.go)
+	// into the filter: rule types intersect with Types (both
+	// i.type=ANY predicates apply), plus year/rating/genre/
+	// path-keyword/library-id conditions. Rule conditions are
+	// not copy-invariant (path/rating/year/genres differ per
+	// merge copy), so a Rule disables the distinct-key count.
+	Rule *RuleSpec
 }
 
 // listOrder maps a sort name to its ORDER BY. Every order ends in
@@ -626,12 +841,28 @@ func listOrder(sort string) string {
 		return "i.added_at ASC, i.id ASC"
 	case "name":
 		return "lower(i.name) ASC, i.id ASC"
+	case "name_desc":
+		return "lower(i.name) DESC, i.id DESC"
 	case "year_desc":
 		return "i.year DESC, lower(i.name) ASC, i.id ASC"
+	case "year_asc":
+		return "i.year ASC, lower(i.name) ASC, i.id ASC"
 	case "rating_desc":
 		return "i.community_rating DESC, i.added_at DESC, i.id DESC"
+	case "rating_asc":
+		return "i.community_rating ASC, i.added_at ASC, i.id ASC"
 	case "played_desc":
 		return "ps.last_played_at DESC NULLS LAST, i.added_at DESC, i.id DESC"
+	case "played_asc":
+		return "ps.last_played_at ASC NULLS LAST, i.added_at ASC, i.id ASC"
+	case "playcount_desc":
+		return "COALESCE(ps.play_count,0) DESC, i.added_at DESC, i.id DESC"
+	case "playcount_asc":
+		return "COALESCE(ps.play_count,0) ASC, i.added_at ASC, i.id ASC"
+	case "runtime_desc":
+		return "i.runtime_ticks DESC, i.id DESC"
+	case "runtime_asc":
+		return "i.runtime_ticks ASC, i.id ASC"
 	case "episode":
 		return "i.season_no ASC, i.episode_no ASC, i.id ASC"
 	case "latest_desc":
@@ -639,9 +870,26 @@ func listOrder(sort string) string {
 		// just landed (scanner touches updated_at) outranks a
 		// series created later but untouched since.
 		return "GREATEST(i.added_at, i.updated_at) DESC, i.id DESC"
+	case "latest_asc":
+		return "GREATEST(i.added_at, i.updated_at) ASC, i.id ASC"
+	case "random":
+		// Emby SortBy=Random reshuffles per request; pages of
+		// one shuffle are not stable, matching Emby itself.
+		return "random(), i.id"
 	default: // added_desc
 		return "i.added_at DESC, i.id DESC"
 	}
+}
+
+// sortNeedsPlayState reports whether the ORDER BY references
+// the ps (play_states) join, so the inner page selection must
+// join it too.
+func sortNeedsPlayState(sort string) bool {
+	switch sort {
+	case "played_desc", "played_asc", "playcount_desc", "playcount_asc":
+		return true
+	}
+	return false
 }
 
 // buildListQueries renders the COUNT and page queries for f plus
@@ -671,7 +919,11 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		// them as stray 第 1 季 cards with a 0 badge.
 		// Orphan seasons WITH episodes still present via
 		// the ParentId union branch below.
-		"(i.type <> 'season' OR i.parent_id IS NOT NULL OR EXISTS (SELECT 1 FROM items e WHERE e.parent_id=i.id AND e.type='episode' AND e.missing_rounds=0))"}
+		"(i.type <> 'season' OR i.parent_id IS NOT NULL OR EXISTS (SELECT 1 FROM items e WHERE e.parent_id=i.id AND e.type='episode' AND e.missing_rounds=0))",
+		// Album/audiobook parents whose tracks all went
+		// missing never surface as empty cards (same rule
+		// as empty series shells above).
+		"(i.type NOT IN ('album','audiobook') OR EXISTS (SELECT 1 FROM items c WHERE c.parent_id=i.id AND c.type='audio' AND c.missing_rounds=0))"}
 	// countParts mirrors where minus the merge dedupe
 	// predicates: the no-ParentId count folds duplicate copies
 	// by presentation key (DISTINCT) instead of ranking them
@@ -684,17 +936,17 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		countParts = append(countParts, cond)
 	}
 	// Merge presentation (merge.go): only pay for the dedupe
-	// predicate of row types this query can return.
+	// predicate of row types this query can return. A rule
+	// narrows the returnable types just like Types does (the
+	// two intersect in SQL below).
 	mayType := func(t string) bool {
-		if len(f.Types) == 0 {
-			return true
+		if len(f.Types) > 0 && !containsString(f.Types, t) {
+			return false
 		}
-		for _, x := range f.Types {
-			if x == t {
-				return true
-			}
+		if f.Rule != nil && !containsString(f.Rule.effectiveTypes(), t) {
+			return false
 		}
-		return false
+		return true
 	}
 	if mayType(ItemSeries) {
 		where = append(where, canonicalSeriesPred("i"))
@@ -709,6 +961,17 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	add := func(cond string, v any) {
 		args = append(args, v)
 		both(fmt.Sprintf(cond, len(args)))
+	}
+	// Series-shell state filters are group-aware: a favorite /
+	// played mark on any shell applies to the canonical one.
+	groupState := func(col string) string {
+		return "(EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
+			" AND psf.user_id=$1 AND psf." + col + ")" +
+			" OR (i.type='series' AND i.tmdb_id>0 AND EXISTS (" +
+			"SELECT 1 FROM items g JOIN play_states psf ON psf.item_id=g.id" +
+			" AND psf.user_id=$1 AND psf." + col +
+			" WHERE g.type='series' AND g.library_id=i.library_id" +
+			" AND g.tmdb_id=i.tmdb_id)))"
 	}
 	if f.LibraryID > 0 {
 		add("i.library_id=$%d", f.LibraryID)
@@ -783,12 +1046,22 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	if f.Search != "" {
 		// Escape LIKE wildcards so %/_ in titles search literally;
-		// match sort_name too (pinyin/alias titles).
-		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Search)
-		args = append(args, esc)
-		both(fmt.Sprintf(
-			"(i.name ILIKE '%%' || $%d || '%%' ESCAPE '\\' OR i.sort_name ILIKE '%%' || $%d || '%%' ESCAPE '\\')",
-			len(args), len(args)))
+		// match sort_name too (pinyin/alias titles). Tokenized
+		// search （启用分词搜索） ANDs one such predicate per
+		// whitespace-separated token.
+		terms := []string{f.Search}
+		if f.SearchTokenized {
+			if toks := strings.Fields(f.Search); len(toks) > 1 {
+				terms = toks
+			}
+		}
+		escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+		for _, term := range terms {
+			args = append(args, escaper.Replace(term))
+			both(fmt.Sprintf(
+				"(i.name ILIKE '%%' || $%d || '%%' ESCAPE '\\' OR i.sort_name ILIKE '%%' || $%d || '%%' ESCAPE '\\')",
+				len(args), len(args)))
+		}
 		// Non-ASCII (CJK) terms: trigram index cannot help below 3
 		// chars; pre-filter by per-character GIN containment.
 		if chars, ok := cjkChars(f.Search); ok {
@@ -796,8 +1069,143 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 				strings.Join(chars, ","))
 		}
 	}
-	if f.Genre != "" {
-		add("i.genres @> to_jsonb($%d::text)", f.Genre)
+	genres := f.Genres
+	if len(genres) == 0 && f.Genre != "" {
+		genres = []string{f.Genre}
+	}
+	if len(genres) > 0 {
+		// jsonb ?| is exists-any: Emby Genre=a,b means either.
+		add("i.genres ?| $%d::text[]", genres)
+	}
+	if len(f.Years) > 0 {
+		add("i.year = ANY($%d)", f.Years)
+	}
+	if f.YearMin > 0 {
+		add("i.year >= $%d", f.YearMin)
+	}
+	if f.YearMax > 0 {
+		add("(i.year > 0 AND i.year <= $%d)", f.YearMax)
+	}
+	if len(f.CountriesAny) > 0 {
+		// "OTHER" is the library-page 地区「其他」 pseudo-code:
+		// a known country outside the listed chips. It is a
+		// filter-only value, never a stored rule code.
+		var codes []string
+		other := false
+		for _, c := range f.CountriesAny {
+			if c == "OTHER" {
+				other = true
+			} else {
+				codes = append(codes, c)
+			}
+		}
+		switch {
+		case other && len(codes) == 0:
+			both("(jsonb_array_length(i.countries) > 0 AND NOT (i.countries ?| ARRAY['CN','HK','TW','US','JP','KR']))")
+		case other:
+			add("(i.countries ?| $%d::text[] OR (jsonb_array_length(i.countries) > 0 AND NOT (i.countries ?| ARRAY['CN','HK','TW','US','JP','KR'])))", codes)
+		default:
+			add("i.countries ?| $%d::text[]", codes)
+		}
+	}
+	if f.UnplayedOnly {
+		both("NOT " + groupState("played"))
+	}
+	if f.Rule != nil {
+		// Rule-library spec (rule_libraries.go). The rule type
+		// predicate ANDs with f.Types above, which is exactly
+		// the intersection semantics Emby ParentId=rule-{id} +
+		// IncludeItemTypes needs (empty intersection -> no rows,
+		// never an unfiltered list). Empty rule Types means all
+		// eligible top-level types (effectiveTypes), so a
+		// year/rating-only rule cannot surface episodes/tracks.
+		r := f.Rule
+		add("i.type = ANY($%d)", r.effectiveTypes())
+		if r.YearMin > 0 {
+			add("i.year >= $%d", r.YearMin)
+		}
+		if r.YearMax > 0 {
+			// year=0 is "unknown", not year zero: it must not
+			// slip under a year_max ceiling.
+			add("(i.year > 0 AND i.year <= $%d)", r.YearMax)
+		}
+		if r.RatingMin > 0 {
+			add("i.community_rating >= $%d", r.RatingMin)
+		}
+		if len(r.GenresAny) > 0 {
+			add("i.genres ?| $%d::text[]", r.GenresAny)
+		}
+		if len(r.GenresExcludeAny) > 0 {
+			add("NOT (i.genres ?| $%d::text[])", r.GenresExcludeAny)
+		}
+		if len(r.LibraryIDs) > 0 {
+			add("i.library_id = ANY($%d)", r.LibraryIDs)
+		}
+		if len(r.CountriesAny) > 0 {
+			add("i.countries ?| $%d::text[]", r.CountriesAny)
+		}
+		if r.ResolutionMin > 0 {
+			both(resolutionCond(r.ResolutionMin))
+		}
+		if r.HDROnly {
+			both(hdrCond())
+		}
+		if r.UnplayedOnly {
+			both("NOT " + groupState("played"))
+		}
+		if r.Chart != "" {
+			add("EXISTS (SELECT 1 FROM chart_memberships cm "+
+				"WHERE cm.item_id=i.id AND cm.chart=$%d)", r.Chart)
+		}
+		// Path keywords: substring match on the library path
+		// or the cloud source path (items have no origin
+		// field; 「国产剧」-style rules key off folder names).
+		// LIKE wildcards in the keyword match literally.
+		escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+		pathCond := func(term string) string {
+			args = append(args, escaper.Replace(term))
+			n := len(args)
+			return fmt.Sprintf(
+				"(i.path ILIKE '%%' || $%d || '%%' ESCAPE '\\'"+
+					" OR i.source_path ILIKE '%%' || $%d || '%%' ESCAPE '\\')",
+				n, n)
+		}
+		if len(r.PathContainsAny) > 0 {
+			conds := make([]string, 0, len(r.PathContainsAny))
+			for _, term := range r.PathContainsAny {
+				conds = append(conds, pathCond(term))
+			}
+			both("(" + strings.Join(conds, " OR ") + ")")
+		}
+		for _, term := range r.PathContainsAll {
+			both(pathCond(term))
+		}
+		if len(r.PathExcludesAny) > 0 {
+			conds := make([]string, 0, len(r.PathExcludesAny))
+			for _, term := range r.PathExcludesAny {
+				conds = append(conds, pathCond(term))
+			}
+			both("NOT (" + strings.Join(conds, " OR ") + ")")
+		}
+	}
+	if len(f.PersonIDs) > 0 {
+		// Credit may sit on the item itself, its season/series
+		// row, or a merge-group sibling shell (canonical
+		// presentation must still match PersonIds).
+		args = append(args, f.PersonIDs)
+		n := len(args)
+		both(fmt.Sprintf(`EXISTS (SELECT 1 FROM item_people l
+			JOIN items o ON o.id=l.item_id
+			WHERE l.person_id = ANY($%d) AND (
+				o.id=i.id OR o.id=i.parent_id OR o.id=i.series_id
+				OR (o.type IN ('series','movie') AND o.tmdb_id>0
+					AND o.library_id=i.library_id AND (
+						(i.type=o.type AND i.tmdb_id=o.tmdb_id)
+						OR EXISTS (SELECT 1 FROM items sr
+							WHERE sr.id=i.series_id AND sr.type='series'
+							AND sr.tmdb_id>0 AND o.type='series'
+							AND sr.library_id=o.library_id
+							AND sr.tmdb_id=o.tmdb_id)))))`, n))
 	}
 	// Play-state filters as EXISTS so the partial indexes
 	// (favorite/played/resume) drive the plan; COALESCE(ps.x)
@@ -806,16 +1214,9 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		both("EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
 			" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
 	}
-	// Series-shell state filters are group-aware: a favorite /
-	// played mark on any shell applies to the canonical one.
-	groupState := func(col string) string {
-		return "(EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
-			" AND psf.user_id=$1 AND psf." + col + ")" +
-			" OR (i.type='series' AND i.tmdb_id>0 AND EXISTS (" +
-			"SELECT 1 FROM items g JOIN play_states psf ON psf.item_id=g.id" +
-			" AND psf.user_id=$1 AND psf." + col +
-			" WHERE g.type='series' AND g.library_id=i.library_id" +
-			" AND g.tmdb_id=i.tmdb_id)))"
+	if f.ExcludeResume {
+		both("NOT EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
+			" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
 	}
 	if f.Played != nil {
 		if *f.Played {
@@ -824,7 +1225,13 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			both("NOT " + groupState("played"))
 		}
 	}
-	if f.Favorite {
+	if f.FavoriteFilter != nil {
+		if *f.FavoriteFilter {
+			both(groupState("favorite"))
+		} else {
+			both("NOT " + groupState("favorite"))
+		}
+	} else if f.Favorite {
 		both(groupState("favorite"))
 	}
 	whereSQL := strings.Join(where, " AND ")
@@ -847,17 +1254,26 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	// is copy-invariant:
 	//   - ParentID set: children-of-shell unions keep the
 	//     predicate count (small, index-bounded sets);
-	//   - Search/Genre: a non-canonical copy can match while
-	//     the presented copy does not (names/genres differ
-	//     per shell), so any-copy counting would overcount;
+	//   - Search/Genre/Years/PersonIDs: a non-canonical copy
+	//     can match while the presented copy does not (names,
+	//     genres, years and credits differ per shell), so
+	//     any-copy counting would overcount;
 	//   - Resume/Played/Favorite: state lives on copies, and
 	//     dedupe rank (in-progress > played) means any-copy
 	//     state does not decide the presented row's state.
 	// Library/Series/Season/Type filters are copy-invariant
 	// (merge groups share library, season and episode
 	// numbers) and stay eligible.
+	//   - Rule: path keywords, rating, year and genres all
+	//     differ per copy, so a non-canonical copy can match
+	//     the rule while the presented copy does not; rule
+	//     lists keep the predicate count.
 	distinctCount := f.ParentID == nil && f.Search == "" &&
-		f.Genre == "" && !f.Resume && f.Played == nil && !f.Favorite
+		f.Genre == "" && len(f.Genres) == 0 && len(f.Years) == 0 &&
+		f.YearMin == 0 && f.YearMax == 0 && len(f.CountriesAny) == 0 &&
+		!f.UnplayedOnly &&
+		len(f.PersonIDs) == 0 && !f.Resume && !f.ExcludeResume && f.Played == nil &&
+		!f.Favorite && f.FavoriteFilter == nil && f.Rule == nil
 	if distinctCount {
 		// $1 (user id) is unreferenced without the dedupe /
 		// state predicates; PG cannot infer its type from the
@@ -872,7 +1288,9 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		// Count without any join: the play-state/series joins
 		// cannot change cardinality but cost a probe per row.
 		countWhere := whereSQL
-		if !f.Resume && f.Played == nil && !f.Favorite {
+		if !f.Resume && !f.ExcludeResume && f.Played == nil && !f.Favorite &&
+			f.FavoriteFilter == nil && !f.UnplayedOnly &&
+			(f.Rule == nil || !f.Rule.UnplayedOnly) {
 			countWhere += " AND $1::bigint >= 0"
 		}
 		countSQL = "SELECT COUNT(*) FROM items i WHERE " + countWhere
@@ -881,6 +1299,10 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	pageWhere := whereSQL
 	offset := f.Offset
 	if f.Cursor != "" {
+		if !cursorSortSupported(f.Sort) {
+			return "", "", nil, nil,
+				fmt.Errorf("cursor not supported for sort %q", f.Sort)
+		}
 		cur, cerr := decodeCursor(f.Cursor, f.Sort)
 		if cerr != nil {
 			return "", "", nil, nil, cerr
@@ -894,10 +1316,10 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 
 	// Inner page selection joins play_states only when the order
-	// needs it (played_desc); every other sort pages over items
-	// alone, index-only where a covering index matches.
+	// needs it (played/playcount sorts); every other sort pages
+	// over items alone, index-only where a covering index matches.
 	innerJoin := ""
-	if normalizeSort(f.Sort) == "played_desc" {
+	if sortNeedsPlayState(f.Sort) {
 		innerJoin = " LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$1"
 	}
 	args = append(args, f.Limit, offset)
@@ -915,6 +1337,11 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 }
 
 func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, error) {
+	if f.Search != "" && !f.SearchTokenized && s.settings != nil {
+		if v, err := s.settings.Get(ctx, "search_tokenized", "0"); err == nil {
+			f.SearchTokenized = boolx.Parse(v, false)
+		}
+	}
 	if f.Limit <= 0 {
 		f.Limit = 100
 	}
@@ -957,9 +1384,50 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 	return items, total, nil
 }
 
+// TopLevelSearchIDs returns every top-level name/sort_name match
+// id for q in list order (8320 search dedupes pinyin matches
+// against the FULL name set, not just the current page, so
+// totals and pages never double-count).
+func (s *Service) TopLevelSearchIDs(ctx context.Context, q string, userID int64) ([]int64, error) {
+	zero := int64(0)
+	f := ItemFilter{ParentID: &zero, Search: q, Sort: "added_desc",
+		Limit: 100000, UserID: userID,
+		Types: []string{ItemMovie, ItemSeries, ItemVideo,
+			ItemAlbum, ItemAudiobook, ItemAudio}}
+	_, pageSQL, _, pageArgs, err := buildListQueries(f)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, pageSQL, pageArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, it.ID)
+	}
+	return ids, rows.Err()
+}
+
 // GetItemsByIDs fetches many items in one query, preserving input
 // order and skipping missing ids (Emby Ids / NextUp batches).
+// Duplicate ids collapse to their first occurrence: Ids=5,5,5
+// used to return the same DTO three times.
 func (s *Service) GetItemsByIDs(ctx context.Context, ids []int64, userID int64) ([]Item, error) {
+	seen := make(map[int64]bool, len(ids))
+	uniq := ids[:0:0]
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			uniq = append(uniq, id)
+		}
+	}
+	ids = uniq
 	if len(ids) == 0 {
 		return []Item{}, nil
 	}
@@ -1078,7 +1546,7 @@ func (s *Service) stats(ctx context.Context) (map[string]int, error) {
 	// of scanning everything and filtering.
 	rows, err := s.pool.Query(ctx,
 		`SELECT type, COUNT(*) FROM items
-		 WHERE type IN ('movie','video','folder')
+		 WHERE type IN ('movie','video','folder','album','audiobook','audio')
 		   AND missing_rounds=0 GROUP BY type`)
 	if err != nil {
 		return nil, err
@@ -1130,7 +1598,10 @@ SELECT COUNT(*) FROM (SELECT DISTINCT `+presentationKeyExpr()+` AS k
 FROM items i
 LEFT JOIN items par ON par.id=i.parent_id
 LEFT JOIN items sr ON sr.id=i.series_id
-WHERE i.type='season' AND i.missing_rounds=0) d`).Scan(&n); err == nil {
+WHERE i.type='season' AND i.missing_rounds=0
+  AND (par.type='series' OR EXISTS (SELECT 1 FROM items e
+       WHERE e.parent_id=i.id AND e.type='episode'
+         AND e.missing_rounds=0))) d`).Scan(&n); err == nil {
 		out[ItemSeason] = n
 	}
 	if err := s.pool.QueryRow(ctx, `
@@ -1159,8 +1630,13 @@ func (s *Service) ServerID(ctx context.Context) string {
 	return id
 }
 
-func (s *Service) DeleteRoot(ctx context.Context, rootID int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM library_roots WHERE id=$1`, rootID)
+// DeleteRoot removes one root of the given library. The library
+// id is part of the predicate: a root id belonging to another
+// library must not be deletable through this library's path.
+func (s *Service) DeleteRoot(ctx context.Context, libraryID, rootID int64) error {
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM library_roots WHERE id=$1 AND library_id=$2`,
+		rootID, libraryID)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -1170,16 +1646,36 @@ func (s *Service) DeleteRoot(ctx context.Context, rootID int64) error {
 	return err
 }
 
+// LibraryUpdate is the PUT /api/libraries/{id} payload: nil
+// fields keep their current values.
+type LibraryUpdate struct {
+	Name       *string
+	Type       *string
+	HomeHidden *bool
+	SortOrder  *int
+}
+
 func (s *Service) UpdateLibrary(ctx context.Context, id int64, name, typ *string) (*Library, error) {
+	return s.UpdateLibraryFields(ctx, id, LibraryUpdate{Name: name, Type: typ})
+}
+
+func (s *Service) UpdateLibraryFields(ctx context.Context, id int64, upd LibraryUpdate) (*Library, error) {
+	name, typ := upd.Name, upd.Type
 	lib, err := s.GetLibrary(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	renamed := false
 	if name != nil {
 		trimmed := strings.TrimSpace(*name)
 		if trimmed == "" {
 			return nil, fmt.Errorf("library name required")
 		}
+		// Only an actual rename is duplicate-checked: a stock
+		// database may already hold two libraries with this
+		// name, and re-saving one of them (or changing only
+		// its type) must not start failing.
+		renamed = trimmed != lib.Name
 		lib.Name = trimmed
 	}
 	if typ != nil {
@@ -1188,9 +1684,41 @@ func (s *Service) UpdateLibrary(ctx context.Context, id int64, name, typ *string
 		}
 		lib.Type = *typ
 	}
-	if _, err := s.pool.Exec(ctx,
-		`UPDATE libraries SET name=$2, type=$3, updated_at=now() WHERE id=$1`,
-		id, lib.Name, lib.Type); err != nil {
+	if upd.HomeHidden != nil {
+		lib.HomeHidden = *upd.HomeHidden
+	}
+	if upd.SortOrder != nil {
+		if *upd.SortOrder < -10000 || *upd.SortOrder > 10000 {
+			return nil, fmt.Errorf("sort_order 需在 ±10000 之间")
+		}
+		lib.SortOrder = *upd.SortOrder
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if renamed {
+		// Same per-name lock as CreateLibraryWithRoot, so a
+		// rename cannot race a create of the target name.
+		if err := lockLibraryName(ctx, tx, lib.Name); err != nil {
+			return nil, err
+		}
+		taken, err := libraryNameTaken(ctx, tx, lib.Name, id)
+		if err != nil {
+			return nil, err
+		}
+		if taken {
+			return nil, ErrLibraryNameExists
+		}
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE libraries SET name=$2, type=$3, home_hidden=$4,
+		   sort_order=$5, updated_at=now() WHERE id=$1`,
+		id, lib.Name, lib.Type, lib.HomeHidden, lib.SortOrder); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	s.invalidateLibStats()

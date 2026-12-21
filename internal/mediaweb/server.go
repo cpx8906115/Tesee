@@ -1,6 +1,6 @@
-// Package server wires Tesea's two HTTP servers: web (web UI
-// + JSON API, cookie auth) and media (Emby-compatible API for
-// SenPlayer/Infuse-class clients). Standard library net/http only.
+// Package mediaweb wires the :8320 watch web (UI + JSON API,
+// cookie auth) and the :8340 Emby-compatible media handler.
+// Standard library net/http only.
 package mediaweb
 
 import (
@@ -18,6 +18,7 @@ import (
 
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/logx"
+	"github.com/cpx8906115/Tesee/internal/accountadmin"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pinyin"
@@ -56,14 +57,54 @@ func uid(r *http.Request) int64 {
 	return 0
 }
 
+// themeSettings reads the appearance choices saved on the
+// :8220 settings page (ui_theme / ui_dark_style /
+// ui_color_style) so the 8320 media web follows them —
+// localStorage is per-origin, so it cannot carry the choice
+// across ports. Values are enum-validated; anything else
+// falls back to the dark/amber defaults.
+func (d Deps) themeSettings(ctx context.Context) (mode, darkStyle, colorStyle string) {
+	mode, darkStyle, colorStyle = "dark", "deepblack", "amber"
+	if d.Settings == nil {
+		return
+	}
+	vals, err := d.Settings.GetMany(ctx, []string{"ui_theme", "ui_dark_style", "ui_color_style"})
+	if err != nil {
+		return
+	}
+	switch vals["ui_theme"] {
+	case "light", "dark", "system":
+		mode = vals["ui_theme"]
+	}
+	if vals["ui_dark_style"] == "deepblue" {
+		darkStyle = "deepblue"
+	}
+	if vals["ui_color_style"] == "vivid" {
+		colorStyle = "vivid"
+	}
+	return
+}
+
 // WebHandler builds the web UI + API mux (port 8320 default).
+// Since the FBZ A+B核心 round (2026-12-21) :8320 carries
+// management again — library admin, rule-library editor,
+// settings, users/API keys, logs — with the guest account
+// true read-only and cloud-drive binding still :8220-only
+// (cloudsvc is not mounted here; collection auto-generate
+// also stays :8220). Unmounted /api/ paths 404 via the
+// catch-alls below.
 func WebHandler(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	reg := func(pattern string, fn http.HandlerFunc) {
 		mux.Handle(pattern, d.Auth.RequireAuth(fn))
 	}
-	regAdmin := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, d.Auth.RequireAdmin(fn))
+	// regGuestRO is reg plus the guest read-only guard for the
+	// per-user write endpoints: the guest account may browse
+	// and play but never persists favorite/progress/played
+	// state (访客真只读）.
+	regGuestRO := func(pattern string, fn http.HandlerFunc) {
+		mux.Handle(pattern, d.Auth.RequireAuth(
+			auth.GuestReadOnly(d.Settings, fn)))
 	}
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -82,20 +123,52 @@ func WebHandler(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, 200, map[string]string{"name": "Tesea", "version": d.Version})
 	})
+	// Appearance theme (not sensitive): lets an open 8320 tab
+	// pick up a theme change made on :8220 when it regains focus.
+	mux.HandleFunc("GET /api/theme", func(w http.ResponseWriter, r *http.Request) {
+		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
+		httpx.WriteJSON(w, 200, map[string]string{
+			"mode": mode, "darkStyle": darkStyle, "colorStyle": colorStyle,
+		})
+	})
 	mux.HandleFunc("GET /api/auth/status", d.Auth.HandleStatus)
 	mux.HandleFunc("POST /api/auth/setup", d.Auth.HandleSetup)
 	mux.HandleFunc("POST /api/auth/login", d.Auth.HandleLogin)
 	mux.HandleFunc("POST /api/auth/logout", d.Auth.HandleLogout)
 	reg("GET /api/auth/me", d.Auth.HandleMe)
-	reg("POST /api/auth/credentials", d.Auth.HandleChangeCredentials)
+	// Shared guest guard (auth.ChangeCredentialsHandler): the
+	// guest account cannot rename itself / rotate its password
+	// on either port.
+	reg("POST /api/auth/credentials", auth.ChangeCredentialsHandler(d.Settings, d.Auth))
 
-	// Media core admin API: libraries/roots/scan/items/poster/backdrop.
-	d.Media.RegisterAdmin(mux, d.Auth.RequireAuth, d.Auth.RequireAdmin)
+	// Media core API: library read+admin, rule libraries
+	// (per-viewer permissions), item read+admin scrape,
+	// versions, runtime/people backfill admin.
+	d.Media.RegisterWeb(mux, d.Auth.RequireAuth, d.Auth.RequireAdmin)
+
+	// 通用设置 (admin; same handlers + guest-disabler
+	// reconciliation as :8220).
+	mux.Handle("GET /api/settings",
+		d.Auth.RequireAdmin(settingsapi.ListHandler(d.Settings)))
+	mux.Handle("PUT /api/settings/{key}", d.Auth.RequireAdmin(
+		settingsapi.PutHandler(d.Settings, auth.GuestDisabler(d.Auth))))
+	// 用户 / API 密钥 (admin).
+	if d.Store != nil {
+		accountadmin.Deps{Store: d.Store}.Register(mux, d.Auth.RequireAdmin)
+	}
+	// 只读日志合并 (admin).
+	mux.Handle("GET /api/logs", d.Auth.RequireAdmin(http.HandlerFunc(d.logs)))
 
 	reg("GET /api/home", d.home)
+	reg("GET /api/stats", d.stats)
+	reg("GET /api/prefs", d.getPrefs)
+	reg("PUT /api/prefs", d.putPrefs)
+	reg("GET /api/history", d.history)
+	reg("GET /api/missing", d.missing)
 	reg("GET /api/favorites", d.favorites)
 	reg("GET /api/search", d.search)
-	reg("POST /api/media/items/{id}/favorite", d.favorite)
+	reg("GET /api/search/hot", d.searchHot)
+	regGuestRO("POST /api/media/items/{id}/favorite", d.favorite)
 	reg("GET /api/media/items/{id}/stream", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		d.Media.StreamItem(w, r, id, uid(r))
@@ -104,26 +177,24 @@ func WebHandler(d Deps) http.Handler {
 		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		d.Media.StreamItem(w, r, id, 0)
 	})
-	reg("POST /api/media/items/{id}/progress", d.progress)
-	reg("POST /api/media/items/{id}/played", d.played)
-	// Collections: reads for every account; auto-generate is the
-	// only write (manual CRUD had no UI and was removed 2026-12-16
-	// B组; existing manual rows stay readable).
+	regGuestRO("POST /api/media/items/{id}/progress", d.progress)
+	regGuestRO("POST /api/media/items/{id}/played", d.played)
+	// Collections: reads only on :8320. Auto-generate stays on
+	// :8220 (internal/server, same path); manual CRUD had no UI
+	// and was removed 2026-12-16 B组， existing manual rows stay
+	// readable here.
 	reg("GET /api/collections", d.listCollections)
-	regAdmin("POST /api/collections/auto-generate", d.autoGenerateCollections)
 	reg("GET /api/collections/{id}", d.getCollection)
-	// Settings + user management: admin-only. Settings is the
-	// shared whitelist surface (internal/settingsapi), identical
-	// to :8220.
-	regAdmin("GET /api/settings", settingsapi.ListHandler(d.Settings))
-	regAdmin("PUT /api/settings/{key}", settingsapi.PutHandler(d.Settings))
-	regAdmin("GET /api/users", d.listUsers)
-	regAdmin("POST /api/users", d.createUser)
-	regAdmin("PUT /api/users/{id}", d.updateUser)
-	regAdmin("DELETE /api/users/{id}", d.deleteUser)
-	regAdmin("GET /api/api-keys", d.listAPIKeys)
-	regAdmin("POST /api/api-keys", d.createAPIKey)
-	regAdmin("DELETE /api/api-keys/{id}", d.deleteAPIKey)
+	// The per-method catch-alls keep every
+	// unmounted /api/ path a plain 404 (ServeMux would
+	// otherwise answer 405 where a read pattern shares the
+	// path, e.g. POST /api/libraries; a method-less "/api/"
+	// pattern would conflict with the SPA's "GET /").
+	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+		mux.HandleFunc(method+" /api/", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		})
+	}
 
 	// Static SPA: shared static layer (core/httpx, same as the
 	// admin UI) — content-hash fingerprint (not the version
@@ -141,7 +212,6 @@ func WebHandler(d Deps) http.Handler {
 		`"/static/app.css"`, `"/static/app.css?v=`+assetV+`"`,
 		`"/static/app.js"`, `"/static/app.js?v=`+assetV+`"`,
 	).Replace(string(indexHTML)))
-	indexETag := staticAssets.ETag("index")
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
@@ -151,8 +221,14 @@ func WebHandler(d Deps) http.Handler {
 			http.Error(w, "ui not built", 500)
 			return
 		}
-		httpx.ServeETagged(w, r, indexETag,
-			"text/html; charset=utf-8", "no-cache", indexHTML)
+		// Inject the saved appearance theme into the first
+		// frame (enum-validated values only, safe to inline).
+		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
+		page := strings.Replace(string(indexHTML), "/*__TESEA_THEME__*/",
+			`window.__teseaTheme={mode:"`+mode+`",darkStyle:"`+darkStyle+`",colorStyle:"`+colorStyle+`"};`, 1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write([]byte(page))
 	})
 	return httpx.Chain(d.Log, mux)
 }
@@ -176,11 +252,25 @@ type libraryCard struct {
 	Covers   []string `json:"covers,omitempty"`
 }
 
+// nonNilItems keeps empty home shelves as [] in JSON, never
+// null (a failed section query leaves the slice nil).
+func nonNilItems(items []mediaserver.Item) []mediaserver.Item {
+	if items == nil {
+		return []mediaserver.Item{}
+	}
+	return items
+}
+
 func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userID := uid(r)
 	zero := int64(0)
 	top := []string{mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo}
+	// Album/audiobook parents are the audio shelf unit (tracks
+	// live under them); without them music/audiobook libraries
+	// got cover-less cards and audio never reached a shelf.
+	audioTop := []string{mediaserver.ItemAlbum, mediaserver.ItemAudiobook}
+	withAudio := append(append([]string{}, top...), audioTop...)
 
 	libs, err := d.Media.ListLibraries(ctx)
 	if err != nil {
@@ -191,7 +281,7 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	// concurrently (pool is 8) instead of serially stacking their
 	// latencies on every home load.
 	cards := make([]libraryCard, len(libs))
-	var hero, resume, recent, favorites []mediaserver.Item
+	var hero, resume, recent, recentAudio []mediaserver.Item
 	var wg sync.WaitGroup
 	for i, lib := range libs {
 		wg.Add(1)
@@ -200,7 +290,7 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			card := libraryCard{Library: lib}
 			items, _, err := d.Media.ListItems(ctx, mediaserver.ItemFilter{
-				LibraryID: lib.ID, ParentID: &zero, Types: top,
+				LibraryID: lib.ID, ParentID: &zero, Types: withAudio,
 				Sort: "rating_desc", Limit: 4, UserID: userID, SkipTotal: true,
 			})
 			if err == nil {
@@ -225,14 +315,20 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	section(&hero, mediaserver.ItemFilter{
 		ParentID: &zero, Types: top, Sort: "rating_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
+	// Resume has no Types filter on purpose: every playable
+	// leaf (movie/episode/video/audio) with a saved position
+	// belongs in continue-watching.
 	section(&resume, mediaserver.ItemFilter{
 		Resume: true, Sort: "played_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
 	section(&recent, mediaserver.ItemFilter{
-		ParentID: &zero, Types: top, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
+		ParentID: &zero, Types: withAudio, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
-	section(&favorites, mediaserver.ItemFilter{
-		Favorite: true, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
+	// No favorites shelves on home (B组 frontend dropped the
+	// 收藏货架； GET /api/favorites remains the favorites page).
+	// recent_audio stays: the home 音乐与有声书 shelf renders it.
+	section(&recentAudio, mediaserver.ItemFilter{
+		ParentID: &zero, Types: audioTop, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
 	wg.Wait()
 	// Hero needs a backdrop + overview; keep the best few.
@@ -245,21 +341,43 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	for _, list := range [][]mediaserver.Item{heroOut, resume, recent, favorites} {
+	for _, list := range [][]mediaserver.Item{
+		heroOut, resume, recent, recentAudio,
+	} {
 		fillURLs(list)
+		// Poster quality badges (quality_badges), same as the
+		// :8220 list; SlimListItems does not clear the field.
+		d.Media.AttachQualityBadges(ctx, list)
+	}
+	// Hero backdrop at w1280 (FillImageURLs gives the w780
+	// shelf size): the hero is a near-fullscreen cover crop,
+	// w780 upscales ~3x on a retina phone and reads as blur.
+	// The frontend srcset upgrades further via w=1920.
+	for i := range heroOut {
+		if heroOut[i].BackdropURL != "" {
+			heroOut[i].BackdropURL = fmt.Sprintf(
+				"/api/media/items/%d/backdrop?w=1280", heroOut[i].ID)
+		}
 	}
 	mediaserver.SlimListItems(heroOut, true)
 	mediaserver.SlimListItems(resume, false)
 	mediaserver.SlimListItems(recent, false)
-	mediaserver.SlimListItems(favorites, false)
+	mediaserver.SlimListItems(recentAudio, false)
+	// FBZ home: one shelf per visible library + show_home
+	// rule library, plus the library stats block (same shape
+	// as GET /api/stats). Original fields above are retained.
+	shelves := d.homeShelves(ctx, libs, d.viewerOf(r))
 	httpx.WriteJSON(w, 200, map[string]any{
-		"libraries": cards, "hero": heroOut, "resume": resume,
-		"recent": recent, "favorites": favorites,
+		"libraries": cards, "hero": nonNilItems(heroOut),
+		"resume": nonNilItems(resume), "recent": nonNilItems(recent),
+		"recent_audio": nonNilItems(recentAudio),
+		"shelves":      shelves,
+		"stats":        statsFromLibraries(libs),
 	})
 }
 
-// favorites pages the user's favorites independently of the
-// home shelf (which caps at 24): limit/offset with real total.
+// favorites pages the user's favorites (the home favorites
+// shelf was dropped in B组）: limit/offset with real total.
 func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
 	limit, offset := 60, 0
 	if v := r.URL.Query().Get("limit"); v != "" {
@@ -285,6 +403,7 @@ func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
 		items = []mediaserver.Item{}
 	}
 	fillURLs(items)
+	d.Media.AttachQualityBadges(r.Context(), items)
 	mediaserver.SlimListItems(items, false)
 	nextCursor := ""
 	if len(items) > 0 && len(items) >= limit {
@@ -296,9 +415,21 @@ func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// search: name/sort_name substring (ListItems) + pinyin-initials
-// matching over top-level titles (in-memory index, 5min cache;
-// titles arrive via the 15min sync, and name search covers the gap).
+// search: name/sort_name substring (ListItems) over top-level
+// movie/series/video/album/audiobook (plus orphan audio leaves),
+// then works credited to a person whose name matches (演员名),
+// then pinyin-initials matching over top-level titles (in-memory
+// index, 5min cache; titles arrive via the 15min sync, and name
+// search covers the gap). The UI placeholder promises all three;
+// the backend used to only do the first for movie/series/video.
+//
+// searchTypes is the top-level type set search covers. It must
+// stay in lockstep with mediaserver.TopLevelSearchIDs (the
+// dedupe set) and the pinyin index query below.
+var searchTypes = []string{
+	mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo,
+	mediaserver.ItemAlbum, mediaserver.ItemAudiobook, mediaserver.ItemAudio,
+}
 var (
 	pinyinMu    sync.RWMutex
 	pinyinIndex []pinyinEntry
@@ -324,42 +455,134 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 200 {
 		limit = n
 	}
+	offset := 0
+	if n, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && n > 0 {
+		offset = n
+	}
 	zero := int64(0)
 	items, total, err := d.Media.ListItems(r.Context(), mediaserver.ItemFilter{
-		ParentID: &zero, Search: q, Sort: "added_desc", Limit: limit, UserID: uid(r),
-		Types: []string{mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo},
+		ParentID: &zero, Search: q, Sort: "added_desc", Limit: limit, Offset: offset, UserID: uid(r),
+		Types: searchTypes,
 	})
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
+	nameTotal := total
 	seen := map[int64]bool{}
 	for _, it := range items {
 		seen[it.ID] = true
 	}
-	// Pinyin initials: only for pure ASCII-letter queries.
-	if isASCIIletters(q) && len(items) < limit {
-		ids := d.pinyinSearch(r.Context(), strings.ToLower(q), limit)
-		var extra []int64
+	// Dedupe the actor/pinyin tails against ALL name matches,
+	// not this page only: a name match on page 2 previously
+	// reappeared as an extra (duplicate row + inflated total).
+	if allIDs, err := d.Media.TopLevelSearchIDs(r.Context(), q, uid(r)); err == nil {
+		for _, id := range allIDs {
+			seen[id] = true
+		}
+		nameTotal = len(allIDs)
+	} else {
+		slog.Default().Warn("search dedupe ids failed", "err", err)
+	}
+	// The combined result is name matches first (paged by the
+	// DB), then actor-only matches, then pinyin-only matches,
+	// so limit/offset pages the whole set and results past the
+	// first page stay reachable. Only the slice this page
+	// needs is materialised.
+	var extra []int64
+	appendExtra := func(ids []int64) {
 		for _, id := range ids {
 			if !seen[id] {
+				seen[id] = true
 				extra = append(extra, id)
 			}
 		}
-		if len(extra) > 0 {
-			more, err := d.Media.GetItemsByIDs(r.Context(), extra, uid(r))
+	}
+	appendExtra(d.actorSearchIDs(r.Context(), q, uid(r)))
+	if isASCIIletters(q) {
+		// Cap the pinyin tail well past any real library's
+		// initials collisions; the index scan itself is the
+		// same either way.
+		appendExtra(d.pinyinSearch(r.Context(), strings.ToLower(q), 10000))
+	}
+	total = nameTotal + len(extra)
+	if len(items) < limit && len(extra) > 0 {
+		start := 0
+		if offset >= nameTotal {
+			start = offset - nameTotal
+		}
+		if start < len(extra) {
+			end := min(start+limit-len(items), len(extra))
+			more, err := d.Media.GetItemsByIDs(r.Context(), extra[start:end], uid(r))
 			if err == nil {
 				items = append(items, more...)
-				total += len(more)
 			}
 		}
 	}
 	if len(items) > limit {
 		items = items[:limit]
 	}
+	if items == nil {
+		items = []mediaserver.Item{}
+	}
 	fillURLs(items)
+	d.Media.AttachQualityBadges(r.Context(), items)
 	mediaserver.SlimListItems(items, false)
-	httpx.WriteJSON(w, 200, map[string]any{"items": items, "total": total})
+	// 热搜/最近搜索 feed (async, never blocks the response).
+	d.recordSearchTerm(uid(r), q)
+	httpx.WriteJSON(w, 200, map[string]any{
+		"items": items, "total": total, "limit": limit, "offset": offset,
+	})
+}
+
+// actorSearchIDs returns top-level works credited to a person
+// whose name/sort_name contains q (演员名 search). Person
+// lookup is a direct people-table query (name trigram index);
+// the works query reuses ListItems' PersonIDs predicate, which
+// already handles credits held by a series/season row or a
+// merge-group sibling shell. Failures degrade to no actor tail
+// (name/pinyin results still serve) and log at Warn. The works
+// list caps at ListItems' 1000-row page limit — past any real
+// person's credited top-level works in this library.
+func (d Deps) actorSearchIDs(ctx context.Context, q string, userID int64) []int64 {
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+	rows, err := d.Store.Pool().Query(ctx, `
+SELECT id FROM people
+WHERE (name ILIKE '%' || $1 || '%' ESCAPE '\'
+    OR sort_name ILIKE '%' || $1 || '%' ESCAPE '\')
+  AND EXISTS (SELECT 1 FROM item_people ip WHERE ip.person_id = people.id)
+ORDER BY lower(name), id LIMIT 50`, esc)
+	if err != nil {
+		slog.Default().Warn("actor search people query failed", "err", err)
+		return nil
+	}
+	var personIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			slog.Default().Warn("actor search people scan failed", "err", err)
+			continue
+		}
+		personIDs = append(personIDs, id)
+	}
+	logRowsClose("actorSearchIDs people", rows)
+	if len(personIDs) == 0 {
+		return nil
+	}
+	zero := int64(0)
+	works, _, err := d.Media.ListItems(ctx, mediaserver.ItemFilter{
+		ParentID: &zero, PersonIDs: personIDs, Types: searchTypes,
+		Sort: "added_desc", Limit: 1000, UserID: userID, SkipTotal: true,
+	})
+	if err != nil {
+		slog.Default().Warn("actor search works query failed", "err", err)
+		return nil
+	}
+	ids := make([]int64, 0, len(works))
+	for _, it := range works {
+		ids = append(ids, it.ID)
+	}
+	return ids
 }
 
 func isASCIIletters(s string) bool {
@@ -387,7 +610,8 @@ func (d Deps) pinyinSearch(ctx context.Context, q string, limit int) []int64 {
 		pinyinMu.RUnlock()
 		if idx == nil || stale {
 			rows, err := d.Store.Pool().Query(ctx,
-				`SELECT id, name FROM items i WHERE i.parent_id IS NULL AND i.missing_rounds=0 AND i.type IN ('movie','series','video') AND `+
+				`SELECT id, name FROM items i WHERE i.parent_id IS NULL AND i.missing_rounds=0 AND i.type IN ('movie','series','video','album','audiobook','audio')
+AND (i.type<>'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0)) AND `+
 					mediaserver.CanonicalSeriesSQL("i"))
 			if err != nil {
 				slog.Default().Warn("pinyin index query failed", "err", err)
@@ -444,6 +668,10 @@ func (d Deps) favorite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := d.Media.SetFavorite(r.Context(), uid(r), id, body.Favorite); err != nil {
+		if errors.Is(err, mediaserver.ErrNotFound) {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+			return
+		}
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
@@ -454,6 +682,7 @@ func (d Deps) progress(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	var body struct {
 		PositionTicks int64  `json:"position_ticks"`
+		DurationTicks int64  `json:"duration_ticks"`
 		Event         string `json:"event"`
 	}
 	if !httpx.DecodeJSON(w, r, &body) {
@@ -464,11 +693,19 @@ func (d Deps) progress(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 		return
 	}
+	// Playable() is the item-type口径 (movie/episode/video/
+	// audio); a movie/episode-only check here rejected every
+	// audio/video progress report with 400, so they never
+	// reached continue-watching.
+	if !it.Playable() {
+		httpx.WriteJSON(w, 400, map[string]string{"error": "该类型不可播放"})
+		return
+	}
 	event := body.Event
 	if event == "" {
 		event = "progress"
 	}
-	if err := d.Media.UpdateProgress(r.Context(), uid(r), it, body.PositionTicks, event, r.UserAgent()); err != nil {
+	if err := d.Media.UpdateProgressWithDuration(r.Context(), uid(r), it, body.PositionTicks, body.DurationTicks, event, r.UserAgent()); err != nil {
 		if errors.Is(err, mediaserver.ErrInvalidProgress) {
 			httpx.WriteJSON(w, 400, map[string]string{"error": "播放进度无效"})
 			return
@@ -491,6 +728,10 @@ func (d Deps) played(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := d.Media.SetPlayed(r.Context(), uid(r), id, body.Played); err != nil {
+		if errors.Is(err, mediaserver.ErrNotFound) {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+			return
+		}
 		httpx.WriteJSON(w, 500, map[string]string{"error": "服务器内部错误"})
 		return
 	}
@@ -510,14 +751,49 @@ type collection struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
+// listCollections pages like favorites/search (limit/offset +
+// real total). It used to return every collection in one array:
+// with 509 auto-generated collections the 8320 collections page
+// rendered 509 poster cards at once and the home shelf fetched
+// the whole list just to slice 14 — on the phone webview that
+// page could fail to open at all (2026-12-20).
 func (d Deps) listCollections(w http.ResponseWriter, r *http.Request) {
+	// Legacy shape: a page loaded before the pagination change
+	// (still open across a deploy restart) calls without
+	// limit/offset and expects a plain array; answering the
+	// paged object made it render 「暂无合集」 over 509 real
+	// collections (2026-12-20). Serve those clients the old
+	// array shape, capped at the default page size so the
+	// stale page stays light; current clients always pass
+	// limit and get {items,total,limit,offset}.
+	legacy := r.URL.Query().Get("limit") == "" && r.URL.Query().Get("offset") == ""
+	limit, offset := 60, 0
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = min(n, 200)
+		}
+	}
+	if v := r.URL.Query().Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			offset = n
+		}
+	}
+	var total int
+	if err := d.Store.Pool().QueryRow(r.Context(),
+		`SELECT count(*) FROM collections`).Scan(&total); err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
 	rows, err := d.Store.Pool().Query(r.Context(), `
 SELECT c.id, c.name, c.overview, c.source, c.tmdb_collection_id, c.created_at,
-       count(ci.item_id),
+       count(i.id),
        COALESCE((SELECT ci2.item_id FROM collection_items ci2
+                 JOIN items i2 ON i2.id=ci2.item_id AND i2.missing_rounds=0
                  WHERE ci2.collection_id=c.id ORDER BY ci2.sort, ci2.added_at LIMIT 1), 0)
-FROM collections c LEFT JOIN collection_items ci ON ci.collection_id=c.id
-GROUP BY c.id ORDER BY c.name`)
+FROM collections c
+LEFT JOIN collection_items ci ON ci.collection_id=c.id
+LEFT JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
+GROUP BY c.id ORDER BY c.name, c.id LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
@@ -536,30 +812,30 @@ GROUP BY c.id ORDER BY c.name`)
 		}
 		out = append(out, c)
 	}
-	httpx.WriteJSON(w, 200, out)
+	if legacy {
+		httpx.WriteJSON(w, 200, out)
+		return
+	}
+	httpx.WriteJSON(w, 200, map[string]any{
+		"items": out, "total": total, "limit": limit, "offset": offset,
+	})
 }
 
-// autoGenerateCollections backfills TMDB collection info for up to
-// {limit} unchecked movies (default 200, max 1000) and syncs the
-// tmdb-sourced collections. Synchronous; the TMDB rate limiter
-// paces it (200 movies at the 250ms default ≈ 1 minute).
-func (d Deps) autoGenerateCollections(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Limit int `json:"limit"`
-	}
-	if !httpx.DecodeJSONOptional(w, r, &body) {
+// redactCollectionItems applies the item-detail redaction to
+// collection members: ordinary/guest accounts get the file
+// name only and never source_path (the full filesystem/cloud
+// path is management detail). This endpoint previously
+// returned both verbatim to every account.
+func redactCollectionItems(items []mediaserver.Item, u *store.User) {
+	if u != nil && u.IsAdmin {
 		return
 	}
-	res, err := d.Media.AutoGenerateCollections(r.Context(), body.Limit)
-	if err != nil {
-		if err == mediaserver.ErrTMDBNotConfigured {
-			httpx.WriteJSON(w, 400, map[string]string{"error": err.Error()})
-			return
+	for i := range items {
+		if j := strings.LastIndex(items[i].Path, "/"); j >= 0 {
+			items[i].Path = items[i].Path[j+1:]
 		}
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
+		items[i].SourcePath = ""
 	}
-	httpx.WriteJSON(w, 200, res)
 }
 
 func (d Deps) getCollection(w http.ResponseWriter, r *http.Request) {
@@ -593,6 +869,8 @@ func (d Deps) getCollection(w http.ResponseWriter, r *http.Request) {
 	if len(ids) > 0 {
 		items, _ = d.Media.GetItemsByIDs(r.Context(), ids, uid(r))
 		fillURLs(items)
+		d.Media.AttachQualityBadges(r.Context(), items)
+		redactCollectionItems(items, auth.UserFromContext(r.Context()))
 	}
 	c.ItemCount = len(items)
 	httpx.WriteJSON(w, 200, map[string]any{
