@@ -6,6 +6,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
+# Icons ship as .b64 in git (binary-safe snapshot); decode if PNGs absent.
+RUN for f in internal/web/static/icons/*.png.b64; do [ -f "${f%.b64}" ] || base64 -d "$f" > "${f%.b64}"; done
 # dev placeholder on purpose: bare `docker build` must not
 # report a stale release number. Release builds pass
 # --build-arg VERSION=x.y.z (Makefile / CI).
