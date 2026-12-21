@@ -25,6 +25,11 @@ import (
 )
 
 func newWebServer(t *testing.T) (*httptest.Server, *http.Client, *mediaserver.Service) {
+	srv, client, media, _ := newWebServerStore(t)
+	return srv, client, media
+}
+
+func newWebServerStore(t *testing.T) (*httptest.Server, *http.Client, *mediaserver.Service, *store.Store) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(context.Background(), testdb.DSN(t), 4)
@@ -57,7 +62,7 @@ func newWebServer(t *testing.T) (*httptest.Server, *http.Client, *mediaserver.Se
 	if resp.StatusCode != 200 {
 		t.Fatalf("setup: %d", resp.StatusCode)
 	}
-	return srv, client, media
+	return srv, client, media, st
 }
 
 func getJSON(t *testing.T, c *http.Client, url string, v any) int {
@@ -102,12 +107,32 @@ func TestNoDuplicateJSFunctionDefs(t *testing.T) {
 	}
 }
 
+// Channel pages: the scan action is 更新资源 (not 保存设置 — it
+// triggers a radar run, it saves nothing), and the read-only
+// 频道库 page carries no 导入/导出/更新 buttons (2026-12-20).
+func TestChannelPageButtons(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("static", "app-subs.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	if strings.Contains(src, "scanBtn('保存设置')") {
+		t.Errorf("app-subs.js still labels the radar scan 保存设置")
+	}
+	if !strings.Contains(src, "}else{\n    const row=el('div','btn-row');") {
+		t.Errorf("app-subs.js channel-library button row is not gated to non-library")
+	}
+	if !strings.Contains(src, "/api/radar/channels/import") {
+		t.Errorf("app-subs.js missing channel file import")
+	}
+}
+
 func TestPagesAndStatic(t *testing.T) {
 	srv, client, _ := newWebServer(t)
 	for _, p := range []string{"/", "/login", "/setup", "/media", "/item", "/play",
 		"/libraries", "/subs", "/pt", "/checkin", "/downloads", "/records",
 		"/discover", "/tasks", "/subtitles", "/recognize", "/cache", "/rapid",
-		"/logs", "/settings", "/static/app.css",
+		"/logs", "/settings", "/plugins", "/extensions", "/search", "/meta-weight", "/archive-settings", "/files", "/static/app.css",
 		"/static/app-core.js", "/static/app-dashboard.js",
 		"/static/app-media.js", "/static/app-subs.js",
 		"/static/app-records.js", "/static/app-settings.js",
@@ -132,8 +157,8 @@ func TestPagesAndStatic(t *testing.T) {
 	}
 	core, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
-	for _, want := range []string{"'media','媒体库','media:'",
-		"'libraries','媒体库管理','/libraries'", ":8320", "location.assign(base+'/')"} {
+	for _, want := range []string{"'plugins','插件','/plugins'",
+		"'libraries-sync','链接同步','/libraries?mode=sync'", ":8320", "location.assign(base+'/')"} {
 		if !strings.Contains(string(core), want) {
 			t.Errorf("app-core.js missing %q", want)
 		}
@@ -316,6 +341,55 @@ func TestWebAPIs(t *testing.T) {
 		t.Fatalf("clear bogus kind: %d", resp.StatusCode)
 	}
 
+	// Global-log one-click clear: dry-run counts finished
+	// job/scan runs (the scan above left scan_runs), clear
+	// removes exactly those, second dry-run is zero.
+	var logDry struct {
+		JobRuns  int64 `json:"job_runs"`
+		ScanRuns int64 `json:"scan_runs"`
+		Total    int64 `json:"total"`
+	}
+	resp, err = client.Post(srv.URL+"/api/logs/clear?dry_run=1",
+		"application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&logDry)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || logDry.ScanRuns < 1 ||
+		logDry.Total != logDry.JobRuns+logDry.ScanRuns {
+		t.Fatalf("logs clear dry-run: %d %+v", resp.StatusCode, logDry)
+	}
+	var logCleared struct {
+		Total int64 `json:"total"`
+	}
+	resp, err = client.Post(srv.URL+"/api/logs/clear",
+		"application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&logCleared)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || logCleared.Total != logDry.Total {
+		t.Fatalf("logs clear: %d total=%d want %d",
+			resp.StatusCode, logCleared.Total, logDry.Total)
+	}
+	logDry = struct {
+		JobRuns  int64 `json:"job_runs"`
+		ScanRuns int64 `json:"scan_runs"`
+		Total    int64 `json:"total"`
+	}{}
+	resp, err = client.Post(srv.URL+"/api/logs/clear?dry_run=1",
+		"application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&logDry)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || logDry.Total != 0 {
+		t.Fatalf("logs clear second dry-run: %d %+v", resp.StatusCode, logDry)
+	}
+
 	// Next episode chain.
 	var eps struct {
 		Items []mediaserver.Item `json:"items"`
@@ -360,18 +434,33 @@ func TestUIParityAssets(t *testing.T) {
 	}
 	js := jsBuilder.String()
 	shell := fetch("/")
+	// Per-page loading (2026-12-20 A组6): the dashboard shell
+	// carries core+dashboard+router only, fingerprinted, in
+	// load order; the SW precache still lists every file.
 	lastScript := -1
-	for _, name := range jsSplitFiles {
+	for _, name := range []string{"app-core.js", "app-dashboard.js", "app-router.js"} {
 		i := strings.Index(shell, "/static/"+name+"?v=")
 		if i < 0 || i < lastScript {
 			t.Errorf("shell script %s missing, unfingerprinted, or out of order", name)
 		}
 		lastScript = i
 	}
+	for _, name := range []string{"app-media.js", "app-subs.js",
+		"app-records.js", "app-settings.js", "app-tools.js"} {
+		if strings.Contains(shell, "/static/"+name) {
+			t.Errorf("dashboard shell must not load %s (per-page scripts)", name)
+		}
+	}
+	sw := fetch("/sw.js")
+	for _, name := range jsSplitFiles {
+		if !strings.Contains(sw, "/static/"+name+"?v=") {
+			t.Errorf("sw.js precache missing %s", name)
+		}
+	}
 	if strings.Contains(shell, "/static/app.js") {
 		t.Error("shell must not reference the retired single app.js")
 	}
-	groups := []string{"'概览'", "'追更'", "'归档'", "'播放'", "'工具'"}
+	groups := []string{"'总览'", "'订阅'", "'链接'", "'归档'", "'系统'"}
 	last := -1
 	for _, g := range groups {
 		i := strings.Index(js, g)
@@ -380,10 +469,12 @@ func TestUIParityAssets(t *testing.T) {
 		}
 		last = i
 	}
-	// Full Tesee nav entry set, in order.
-	entries := []string{"仪表盘", "媒体库", "发现订阅", "PT", "签到", "记录",
-		"归档任务", "历史", "下载", "字幕补全", "识别测试", "播放记录",
-		"直链缓存", "媒体库管理", "115 秒传", "助手", "全局日志"}
+	// Full nav entry set in Symedia group order （总览/订阅/链接/归档/系统）.
+	entries := []string{"仪表盘", "媒体库", "插件", "日志",
+		"发现", "搜索", "电影", "电视剧", "订阅日历",
+		"链接同步", "115网盘", "光鸭云盘", "添加同步",
+		"归档刮削", "权重洗版", "通用配置", "历史记录", "永久缓存", "文件管理",
+		"设置"}
 	navStart := strings.Index(js, "const NAV=")
 	navEnd := strings.Index(js[navStart:], "];") + navStart
 	nav := js[navStart:navEnd]
@@ -395,44 +486,153 @@ func TestUIParityAssets(t *testing.T) {
 		}
 		last = i
 	}
-	if strings.Contains(nav, "'备份'") {
-		t.Error("备份 must not be a nav entry (Tesee parity)")
+	if strings.Contains(nav, "'扩展'") {
+		t.Error("扩展 must not be a nav entry (merged into 设置)")
 	}
-	for _, want := range []string{"nav-standalone", "设置", "今日播放", "待处理",
+	// 通用配置补齐搜索设置页（分词/相似度/TMDB 持久化/阈值/
+	// 缓存/Cron 真接线），不再跳设置，阈值字段只出现一次。
+	// 手动同步 2026-12-20 按 用户 要求删除；115/光鸭登录
+	// 入口恢复到侧栏+插件，深链设置网盘账号扫码区。
+	for _, want := range []string{"'pan-p115','115网盘','/settings?pan=p115'",
+		"'pan-guangya','光鸭云盘','/settings?pan=guangya'",
+		"'archive-settings','通用配置','/archive-settings'"} {
+		if !strings.Contains(nav, want) {
+			t.Errorf("nav entry %s missing (Symedia sidebar screenshot)", want)
+		}
+	}
+	for _, want := range []string{"启用分词搜索", "启用相似度匹配",
+		"启用 TMDB 信息持久化", "相似度阈值", "缓存有效期",
+		"规则自动更新 Cron 表达式", "search_rules_cron",
+		"search_tmdb_persist", "archiveSettingsPage"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("通用配置搜索设置 missing %q", want)
+		}
+	}
+	if strings.Contains(js, "location.replace('/settings#settings-group-4')") {
+		t.Error("通用配置 must be a real page, not a settings redirect")
+	}
+	// 通用配置滑杆读+存各引用一次键名；设置页只剩 FIELD_LABELS
+	// 标签（未加引号的键），不再渲染该字段。
+	if n := strings.Count(js, "'archive_confidence_threshold'"); n != 2 {
+		t.Errorf("archive_confidence_threshold referenced %d times, want 2 （通用配置 read+save only)", n)
+	}
+	// 设置折叠进顶部导航：点导航只显示该组（showPanel），
+	// 不再整页堆叠靠锚点滚动；搜索跨组展开。
+	for _, want := range []string{"showPanel", "activePanel", "is-active"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("设置折叠导航 missing %q", want)
+		}
+	}
+	// 设置扩展状态卡去「定位」按钮：本页分组靠锚点栏到达。
+	if strings.Contains(js, "['定位'") {
+		t.Error("扩展状态卡定位按钮 must stay removed (用户 2026-12-20)")
+	}
+	if strings.Contains(js, "手动同步") || strings.Contains(js, "mode=manual") {
+		t.Error("手动同步 entry must stay deleted (用户 2026-12-20)")
+	}
+	for _, want := range []string{"'115网盘登录'", "'光鸭云盘登录'",
+		"/settings?pan=p115", "/settings?pan=guangya", "'pan-'+drive"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("网盘登录入口 missing %q", want)
+		}
+	}
+	// 插件与设置去重：其余配置类入口只在设置。
+	for _, dup := range []string{"'115助手'", "'123助手'", "'光鸭助手'",
+		"'自定义通知模板'", "'115扫码获取Cookies'"} {
+		if strings.Contains(js, dup) {
+			t.Errorf("plugin entry %s duplicates 设置 and must be merged away", dup)
+		}
+	}
+	// 123 网盘已整体移除：顶栏/设置/插件不得再出现其入口。
+	for _, gone := range []string{"123 云盘", "p123_token", "p123_target_dir"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("123 drive entry %q must stay removed", gone)
+		}
+	}
+	// 影巢/RE0/HDHive 已整体移除（2026-12-20 用户：不行移除
+	// 影巢）：设置卡/扩展状态/登录态/来源标签/权重洗版来源/
+	// 签到开关/OpenAPI 授权入口不得回来，键名也不得残留。
+	for _, gone := range []string{"影巢", "re0_", "hdhive", "/api/hdhive",
+		"present.re0", "re0:'", "'re0'", "hdhaven,re0"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("removed source entry %q must stay removed", gone)
+		}
+	}
+	if strings.Contains(shell, "影巢") {
+		t.Error("shell must not mention the removed source")
+	}
+	// 权重洗版来源只剩现存三源，存量优先级加载时清洗。
+	for _, want := range []string{"cleanWashPriority",
+		"'hdhaven','jying','radar'"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("wash source priority cleanup missing %q", want)
+		}
+	}
+	// PT 三页去重：总开关与关闭说明合一卡，不再有独立横幅卡。
+	if strings.Contains(js, "<h2>PT 已关闭</h2>") {
+		t.Error("PT 已关闭 banner card must stay merged into the PT 总开关 card")
+	}
+	for _, want := range []string{"data-drive-dot", "设置", "今日播放", "待处理",
+		"内置扩展", "settings-extensions", "extensionsStatusCard",
+		"location.replace('/settings#settings-extensions')",
+		"disc-source-tabs", "豆瓣榜单", "豆瓣片单", "加载片单", "更多筛选", "disc-detail", "disc-detail-stars", "/api/discover/detail",
+		"榜单", "热播", "今日趋势", "本周趋势", "高分榜", "正在上映", "热播中", "即将上映", "今日播出",
+		"/api/discover/douban", "/api/discover/douban/detail", "/api/discover/douban/resolve",
 		"global-search", "theme-toggle", "drawer-status", "poster-wall-grid",
-		"当前系统情况", "业务概览", "nav-icon", "data-group-dot",
+		"系统占用", "查看详情", "探索更多",
+		"实时日志", "全局日志", "订阅日志", "异常日志", "清空日志", "查看全部", "log-level-filter", "nav-icon", "data-group-dot",
 		"discoverPage", "tasksPage", "subtitlesPage", "recognizePage",
 		"cachePage", "rapidPage",
 		// secondary menus + content parity with Tesee
-		"SUBS_TABS", "发现订阅", "我的订阅", "renderDiscover", "/subs?tab=discover", "缺集扫描", "雷达", "追更设置", "PT_TABS", "站点设置",
+		"SUBS_TABS", "发现", "我的订阅", "renderDiscover", "/subs?tab=discover", "缺集扫描", "雷达", "追更设置", "PT_TABS", "站点设置",
 		"RECORDS_TABS", "解锁记录", "RAPID_TABS", "秒传任务", "115 账号",
 		"全库缺集扫描", "频道雷达", "订阅规则", "手动转存",
-		"添加下载", "任务列表", "服务状态", "播放活动",
+		"添加下载", "任务列表", "服务状态", "播放活动", "全部手动扫描",
+		// Discover infinite scroll: sentinel + observer, TMDB/Douban shared.
+		"maybeAutoLoad", "IntersectionObserver", "上滑加载更多", "disc-load-status",
 		"gotoMedia", "正在打开媒体库…",
-		"补全记录", "一、规则解析结果", "二、TMDB 匹配结果",
+		"补全记录", "一、规则解析结果", "识别候选", "库内匹配结果", "手机号登录",
 		// settings centre form parity
-		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘", "123 云盘",
+		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘",
 		"粘贴令牌", "测试连接", "已登录", "保存", "TMDB API Key",
-		"每日解锁上限（0 暂停）", "机器人管理员 ID", "qB 地址", "saveSettingsIn", "管理员用户名", "当前密码", "确认新密码", "保存账户设置", "/api/auth/credentials"} {
+		// 115 QR login (2026-12-18): settings pan block button +
+		// server-side session endpoints.
+		"扫码登录", "/qr/start", "/qr/status",
+		"每日解锁上限（0 暂停）", "机器人管理员 ID", "qB 地址", "saveSettingsIn", "管理员用户名", "当前密码", "确认新密码", "保存账号设置", "/api/auth/credentials",
+		// 环境体检入口（设置→系统，只读逐项红黄绿）。
+		"环境体检", "/api/system/env-check", "envCheckBlock"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("split JS missing %q", want)
 		}
 	}
-	for _, dead := range []string{"秒传码", "元数据回填", "扫码登录", "短信登录", "三、TMDB 匹配结果"} {
+	for _, dead := range []string{"秒传码", "元数据回填", "三、TMDB 匹配结果", "豆瓣数据源暂未接入",
+		// Carousel must scroll only its strip, never the page.
+		"active.scrollIntoView"} {
 		if strings.Contains(js, dead) {
 			t.Errorf("split JS still carries removed placeholder %q", dead)
 		}
 	}
 	css := fetch("/static/app.css")
-	for _, want := range []string{"single-layer stylesheet", ".topnav .nav a.active",
+	for _, want := range []string{"single-layer stylesheet",
 		".tabbar", "html[data-theme=\"light\"]",
-		".biz-num{", "font-size:44px", ".poster-wall-grid",
-		".toast-error", "body.drawer-open .sidebar"} {
+		".poster-wall-grid",
+		// Discover poster img must be positioned: the fallback
+		// layer is absolute+opaque, a static img paints under it
+		// and the wall shows placeholder glyphs (2026-12-18).
+		".disc-poster img{position:absolute;inset:0",
+		".toast-error", "body.drawer-open .sidebar",
+		// Scroll ghosting: bars opaque, no backdrop blur (2026-12-18).
+		".topbar,.tabbar{backdrop-filter:none",
+		// Carousel page-jump: hero height pinned, strip anchored,
+		// discover badges unblurred (2026-12-18).
+		".dash-hero{height:420px", ".disc-badge{backdrop-filter:none"} {
 		if !strings.Contains(css, want) {
 			t.Errorf("app.css missing %q", want)
 		}
 	}
-	for _, dead := range []string{".media-grid", ".media-lib-card", ".nav-ext"} {
+	for _, dead := range []string{".media-grid", ".media-lib-card", ".nav-ext",
+		// 2026-12-20 冗余清理: old topnav/biz/sys dashboard sets.
+		".topnav", ".biz-", ".sys-", ".plugin-manage-btn"} {
 		if strings.Contains(css, dead) {
 			t.Errorf("app.css still carries dead %s", dead)
 		}
@@ -444,4 +644,142 @@ func TestUIParityAssets(t *testing.T) {
 	}
 }
 
+// Regression (2026-12-20): SETTING_GROUPS named the section
+// 账号与安全 while the render branch compared sname to
+// 账户与安全， so guest/TOTP/admin-rename never rendered.
+// Assert the two name sets agree, not mere string presence:
+// every sname==='…' branch must name a real group section,
+// and every empty-keys section (rendered only by its branch)
+// must have a branch.
+func TestSettingsSectionBranchesMatchGroups(t *testing.T) {
+	raw, err := os.ReadFile("static/app-settings.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(raw)
+	groupsStart := strings.Index(js, "const SETTING_GROUPS=[")
+	groupsEnd := strings.Index(js[groupsStart:], "]]]];")
+	if groupsStart < 0 || groupsEnd < 0 {
+		t.Fatal("SETTING_GROUPS not found")
+	}
+	groups := js[groupsStart : groupsStart+groupsEnd]
+	sectionRe := regexp.MustCompile(`\['([^']+)',\[`)
+	sections := map[string]bool{}
+	for _, m := range sectionRe.FindAllStringSubmatch(groups, -1) {
+		sections[m[1]] = true
+	}
+	branchRe := regexp.MustCompile(`sname==='([^']+)'`)
+	branches := map[string]bool{}
+	for _, m := range branchRe.FindAllStringSubmatch(js, -1) {
+		branches[m[1]] = true
+		if !sections[m[1]] {
+			t.Errorf("sname branch %q has no SETTING_GROUPS section (dead branch)", m[1])
+		}
+	}
+	emptyRe := regexp.MustCompile(`\['([^']+)',\[\]\]`)
+	for _, m := range emptyRe.FindAllStringSubmatch(groups, -1) {
+		if !branches[m[1]] {
+			t.Errorf("empty-keys section %q has no sname branch (renders empty card)", m[1])
+		}
+	}
+	if !sections["账号与安全"] || !branches["账号与安全"] {
+		t.Error("账号与安全 must be both a group section and a render branch")
+	}
+}
+
+// 影巢/RE0/HDHive removed 2026-12-20 (用户: 不行移除影巢):
+// no settings card, extension row, login state, source label,
+// wash source, check-in toggle or OpenAPI auth entry may come
+// back in any static script or the shell. File-reading only, so
+// it runs without a database (unlike the served-assets parity
+// test above, which also asserts this).
+func TestRemovedSourceEntriesStayRemoved(t *testing.T) {
+	entries, err := os.ReadDir("static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all strings.Builder
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".js") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("static", e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		all.Write(b)
+	}
+	shell, err := os.ReadFile(filepath.Join("templates", "shell.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all.Write(shell)
+	js := all.String()
+	for _, gone := range []string{"影巢", "re0_", "hdhive", "/api/hdhive",
+		"present.re0", "re0:'", "'re0'", "hdhaven,re0"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("removed source entry %q must stay removed", gone)
+		}
+	}
+	if !strings.Contains(js, "cleanWashPriority") {
+		t.Error("wash source priority cleanup missing")
+	}
+}
+
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// Per-page script loading (2026-12-20 A组6): every shell loads
+// core first + router last + only its page file(s) — including
+// the audited cross-file deps (subs/pt/checkin and
+// plugins/meta-weight/archive-settings also carry app-settings
+// for settingRow/saveSettingsIn/parseBoolSetting). Login is
+// the minimum: core+router.
+func TestPageScriptSubsets(t *testing.T) {
+	srv, client, _ := newWebServer(t)
+	scriptRe := regexp.MustCompile(`/static/(app-[a-z-]+\.js)\?v=`)
+	want := map[string][]string{
+		"/":                 {"app-core.js", "app-dashboard.js", "app-router.js"},
+		"/login":            {"app-core.js", "app-router.js"},
+		"/setup":            {"app-core.js", "app-router.js"},
+		"/discover":         {"app-core.js", "app-tools.js", "app-router.js"},
+		"/media":            {"app-core.js", "app-media.js", "app-router.js"},
+		"/item":             {"app-core.js", "app-media.js", "app-router.js"},
+		"/play":             {"app-core.js", "app-media.js", "app-router.js"},
+		"/libraries":        {"app-core.js", "app-media.js", "app-router.js"},
+		"/subs":             {"app-core.js", "app-subs.js", "app-settings.js", "app-router.js"},
+		"/pt":               {"app-core.js", "app-subs.js", "app-settings.js", "app-router.js"},
+		"/checkin":          {"app-core.js", "app-subs.js", "app-settings.js", "app-router.js"},
+		"/tasks":            {"app-core.js", "app-tools.js", "app-router.js"},
+		"/downloads":        {"app-core.js", "app-records.js", "app-router.js"},
+		"/subtitles":        {"app-core.js", "app-tools.js", "app-router.js"},
+		"/recognize":        {"app-core.js", "app-tools.js", "app-router.js"},
+		"/cache":            {"app-core.js", "app-tools.js", "app-router.js"},
+		"/plugins":          {"app-core.js", "app-settings.js", "app-tools.js", "app-router.js"},
+		"/extensions":       {"app-core.js", "app-tools.js", "app-router.js"},
+		"/search":           {"app-core.js", "app-tools.js", "app-router.js"},
+		"/meta-weight":      {"app-core.js", "app-settings.js", "app-tools.js", "app-router.js"},
+		"/archive-settings": {"app-core.js", "app-settings.js", "app-tools.js", "app-router.js"},
+		"/files":            {"app-core.js", "app-tools.js", "app-router.js"},
+		"/rapid":            {"app-core.js", "app-tools.js", "app-router.js"},
+		"/records":          {"app-core.js", "app-records.js", "app-router.js"},
+		"/logs":             {"app-core.js", "app-records.js", "app-router.js"},
+		"/ai":               {"app-core.js", "app-tools.js", "app-router.js"},
+		"/backup":           {"app-core.js", "app-tools.js", "app-router.js"},
+		"/settings":         {"app-core.js", "app-settings.js", "app-router.js"},
+	}
+	for path, scripts := range want {
+		resp, err := client.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var got []string
+		for _, m := range scriptRe.FindAllStringSubmatch(string(body), -1) {
+			got = append(got, m[1])
+		}
+		if strings.Join(got, ",") != strings.Join(scripts, ",") {
+			t.Errorf("%s scripts = %v, want %v", path, got, scripts)
+		}
+	}
+}

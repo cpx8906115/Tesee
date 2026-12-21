@@ -57,31 +57,40 @@ type Deps struct {
 	status *statusCache
 	// disc caches TMDB trending results; set by Register.
 	disc *discoverCache
+	// douban is the shared Douban rexxar client (rate limit +
+	// caches); set by Register.
+	douban *doubanClient
 }
 
 var pages = map[string]string{
-	"/":          "仪表盘",
-	"/login":     "登录",
-	"/setup":     "首次设置",
-	"/discover":  "发现订阅",
-	"/media":     "媒体库",
-	"/item":      "详情",
-	"/play":      "播放",
-	"/libraries": "媒体库管理",
-	"/subs":      "发现订阅",
-	"/pt":        "PT",
-	"/checkin":   "签到",
-	"/tasks":     "归档任务",
-	"/downloads": "下载",
-	"/subtitles": "字幕补全",
-	"/recognize": "识别测试",
-	"/cache":     "直链缓存",
-	"/rapid":     "115 秒传",
-	"/records":   "记录",
-	"/logs":      "全局日志",
-	"/ai":        "AI 助手",
-	"/backup":    "备份",
-	"/settings":  "设置",
+	"/":                 "仪表盘",
+	"/login":            "登录",
+	"/setup":            "首次设置",
+	"/discover":         "发现",
+	"/media":            "媒体库",
+	"/item":             "详情",
+	"/play":             "播放",
+	"/libraries":        "媒体库管理",
+	"/subs":             "订阅",
+	"/pt":               "PT",
+	"/checkin":          "签到",
+	"/tasks":            "归档刮削",
+	"/downloads":        "下载",
+	"/subtitles":        "字幕补全",
+	"/recognize":        "识别测试",
+	"/cache":            "永久缓存",
+	"/plugins":          "插件",
+	"/extensions":       "设置",
+	"/search":           "搜索",
+	"/meta-weight":      "权重洗版",
+	"/archive-settings": "通用配置",
+	"/files":            "文件管理",
+	"/rapid":            "115 秒传",
+	"/records":          "记录",
+	"/logs":             "日志",
+	"/ai":               "AI 助手",
+	"/backup":           "备份",
+	"/settings":         "设置",
 }
 
 // jsAssets are the Web UI scripts in load order (split from the
@@ -93,6 +102,77 @@ var pages = map[string]string{
 var jsAssets = []string{
 	"app-core.js", "app-dashboard.js", "app-media.js", "app-subs.js",
 	"app-records.js", "app-settings.js", "app-tools.js", "app-router.js",
+}
+
+// pageScripts maps each page to the page files it needs between
+// core and router (per-page loading, 2026-12-20 A组6: every shell
+// used to load all 8 files, ~290K raw / ~98K gzip, even /login).
+// Cross-file dependencies were audited per page function:
+//   - app-subs pages (subs/pt/checkin) call settingRow /
+//     saveSettingsIn / parseBoolSetting from app-settings.js.
+//   - app-tools plugins/meta-weight/archive-settings call
+//     parseBoolSetting from app-settings.js; the other tools
+//     pages only need core.
+//   - settings/extensionsStatusCard and authPage live in
+//     app-settings.js / app-core.js respectively; discover and
+//     extensions are redirect-only pages in app-tools.js.
+//
+// When in doubt a page carries one file too many rather than
+// white-screening; unknown pages fall back to the full set.
+// The service worker still precaches every file (sw.js SHELL),
+// so page switches and offline use keep working; app.css stays
+// one file (immutable-cached, ~22K gzip once — splitting risks
+// cascade order for negligible gain).
+var pageScripts = map[string][]string{
+	"/":                 {"app-dashboard.js"},
+	"/login":            {},
+	"/setup":            {},
+	"/discover":         {"app-tools.js"},
+	"/media":            {"app-media.js"},
+	"/item":             {"app-media.js"},
+	"/play":             {"app-media.js"},
+	"/libraries":        {"app-media.js"},
+	"/subs":             {"app-subs.js", "app-settings.js"},
+	"/pt":               {"app-subs.js", "app-settings.js"},
+	"/checkin":          {"app-subs.js", "app-settings.js"},
+	"/tasks":            {"app-tools.js"},
+	"/downloads":        {"app-records.js"},
+	"/subtitles":        {"app-tools.js"},
+	"/recognize":        {"app-tools.js"},
+	"/cache":            {"app-tools.js"},
+	"/plugins":          {"app-settings.js", "app-tools.js"},
+	"/extensions":       {"app-tools.js"},
+	"/search":           {"app-tools.js"},
+	"/meta-weight":      {"app-settings.js", "app-tools.js"},
+	"/archive-settings": {"app-settings.js", "app-tools.js"},
+	"/files":            {"app-tools.js"},
+	"/rapid":            {"app-tools.js"},
+	"/records":          {"app-records.js"},
+	"/logs":             {"app-records.js"},
+	"/ai":               {"app-tools.js"},
+	"/backup":           {"app-tools.js"},
+	"/settings":         {"app-settings.js"},
+}
+
+// scriptsForPage returns the shell scripts for path in jsAssets
+// load order: core first, router last. Unknown pages get the
+// full set (never a subset that might miss the page function).
+func scriptsForPage(path string) []string {
+	extra, ok := pageScripts[path]
+	if !ok {
+		return append([]string{}, jsAssets...)
+	}
+	want := map[string]bool{"app-core.js": true, "app-router.js": true}
+	for _, name := range extra {
+		want[name] = true
+	}
+	out := make([]string, 0, len(extra)+2)
+	for _, name := range jsAssets {
+		if want[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // fingerprintAssets are hashed (in this order — the order is
@@ -136,7 +216,7 @@ func Register(mux *http.ServeMux, d Deps) {
 		var shell bytes.Buffer
 		_ = tmpl.Execute(&shell, map[string]any{
 			"Title": title, "Page": strings.TrimPrefix(p, "/"),
-			"Version": d.Version, "AssetV": assetV, "Scripts": jsAssets,
+			"Version": d.Version, "AssetV": assetV, "Scripts": scriptsForPage(p),
 		})
 		shellBytes := shell.Bytes()
 		shellETag := staticAssets.ETag("shell" + p)
@@ -177,6 +257,9 @@ func Register(mux *http.ServeMux, d Deps) {
 	}
 	if d.disc == nil {
 		d.disc = &discoverCache{}
+	}
+	if d.douban == nil {
+		d.douban = newDoubanClient()
 	}
 	d.registerAPI(mux)
 
