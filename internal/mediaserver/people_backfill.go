@@ -404,6 +404,25 @@ WHERE id = ANY($1) AND $2 <> ''
 		return err
 	}
 	res.Backdrops += int(tag.RowsAffected())
+	// TMDB has no poster/backdrop for this title: clear the
+	// dead-local path instead of leaving it — otherwise the
+	// eligibility predicate (poster/backdrop LIKE
+	// 'media-images/%') re-selects the title every tick
+	// forever even though each fetch succeeds.
+	if meta.PosterPath == "" {
+		if _, err := tx.Exec(ctx, `
+UPDATE items SET poster_path='', updated_at=now()
+WHERE id = ANY($1) AND poster_path LIKE 'media-images/%'`, ids); err != nil {
+			return err
+		}
+	}
+	if meta.BackdropPath == "" {
+		if _, err := tx.Exec(ctx, `
+UPDATE items SET backdrop_path='', updated_at=now()
+WHERE id = ANY($1) AND backdrop_path LIKE 'media-images/%'`, ids); err != nil {
+			return err
+		}
+	}
 	// Season posters from the detail payload, then clear any
 	// remaining dead-local season/episode art (episode stills
 	// included) so the series poster shows through.
