@@ -1,4 +1,4 @@
-// Package drives implements the 115 / Guangya / 123 cloud-drive
+// Package drives implements the 115 / Guangya cloud-drive
 // protocol clients for Tesea, ported from the running Tesee (Python)
 // implementation's protocol behaviour.
 //
@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"io"
 	"math"
 	"net/http"
@@ -62,7 +63,7 @@ const (
 // credential values.
 type Error struct {
 	Kind         Kind
-	Provider     string // "115" / "guangya" / "123"
+	Provider     string // "115" / "guangya"
 	Message      string
 	StatusCode   int    // HTTP status, 0 if none
 	ProviderCode string // provider business code (errno/code), "" if none
@@ -121,6 +122,7 @@ var (
 	}
 	authHints = []string{
 		"未登录", "请先登录", "登录已失效", "登录失效", "登录已过期",
+		"登录超时", "登陆超时", "登录已超时", "登陆已超时",
 		"令牌已失效", "token expired", "invalid token", "unauthorized",
 		"重新登录", "需要登录",
 	}
@@ -189,8 +191,6 @@ type Entry struct {
 	ParentID  string
 	Pickcode  string // 115
 	SHA1      string // 115, uppercase hex
-	Etag      string // 123
-	S3KeyFlag string // 123
 	Modified  int64  // unix seconds, 0 if unknown
 }
 
@@ -202,8 +202,6 @@ type FileRef struct {
 	Pickcode  string // 115
 	Name      string
 	Size      int64
-	Etag      string // 123
-	S3KeyFlag string // 123
 }
 
 // DirectURL is a resolved download URL. TTL is the suggested cache
@@ -268,7 +266,7 @@ type baseClient struct {
 	cfg      Config
 	provider string
 	gate     *serialGate  // nil when spacing-only
-	limiter  *rateLimiter // spacing-only clients (123)
+	limiter  *rateLimiter // spacing-only clients
 }
 
 func (c *baseClient) now() time.Time {
@@ -295,25 +293,17 @@ func (c *baseClient) sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// sharedTransport is the drives-dedicated transport:
-// DefaultTransport caps idle conns per host at 2, so Guangya
-// wave paging (concurrency 4) + direct-url fetches churned
-// TLS handshakes on every cold resolve. 16 idle/host keeps
-// the wave warm; HTTP/2 attempted for multiplexing.
-var sharedTransport = func() *http.Transport {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.MaxIdleConns = 64
-	tr.MaxIdleConnsPerHost = 16
-	tr.IdleConnTimeout = 90 * time.Second
-	tr.ForceAttemptHTTP2 = true
-	return tr
-}()
+// sharedTransport is the process-wide outbound transport
+// (core/httpx): environment proxy with NO_PROXY defaults for
+// loopback + the Docker gateway, 16 idle conns/host so
+// Guangya wave paging + direct-url fetches stay warm.
+var sharedTransport = httpx.Transport()
 
 func (c *baseClient) httpClient() *http.Client {
 	if c.cfg.HTTPClient != nil {
 		return c.cfg.HTTPClient
 	}
-	return &http.Client{Timeout: 30 * time.Second, Transport: sharedTransport}
+	return httpx.NewClient(30 * time.Second)
 }
 
 func (c *baseClient) backoffs() []time.Duration {
@@ -373,7 +363,7 @@ func (c *baseClient) doRawTimeout(ctx context.Context, method, url string, heade
 	}
 	client := c.httpClient()
 	if timeout > 0 && c.cfg.HTTPClient == nil {
-		client = &http.Client{Timeout: timeout, Transport: sharedTransport}
+		client = httpx.NewClient(timeout)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -782,7 +772,7 @@ func (g *serialGate) release() {
 }
 
 // rateLimiter enforces minimum spacing between request starts
-// without serializing execution (123).
+// without serializing execution.
 type rateLimiter struct {
 	interval time.Duration
 	mu       sync.Mutex

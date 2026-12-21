@@ -267,12 +267,3 @@ func TestInitUploadSigningVectors(t *testing.T) {
 	}
 }
 
-func TestSignQuery123Vector(t *testing.T) {
-	got := SignQuery123("/b/api/file/list/new", url.Values{"driveId": {"0"}}, 1700000000, 1234567)
-	if got.Get("883022862") != "1700000000-1234567-226109213" {
-		t.Fatalf("123 sign = %v", got)
-	}
-	if got.Get("driveId") != "0" {
-		t.Fatal("original params lost")
-	}
-}

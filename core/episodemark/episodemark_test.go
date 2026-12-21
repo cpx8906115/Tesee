@@ -47,12 +47,6 @@ func TestSubsEpisodeRange(t *testing.T) {
 }
 
 func TestRangeTextProfiles(t *testing.T) {
-	if got := RE0RangeText("某某 S01E01-E12 2160p"); got != "S01E01-E12" {
-		t.Errorf("RE0RangeText: %q", got)
-	}
-	if got := RE0RangeText("更新至第24集"); got != "第1-24集" {
-		t.Errorf("RE0RangeText up-to: %q", got)
-	}
 	if got := JyingRangeText("更新至24集"); got != "更新至24集" {
 		t.Errorf("JyingRangeText up-to: %q", got)
 	}
@@ -70,7 +64,6 @@ func FuzzParseNoPanic(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		_, _, _ = ParseCandidateRange(s)
 		_, _, _ = SubsEpisodeRange(s)
-		_ = RE0RangeText(s)
 		_ = JyingRangeText(s)
 	})
 }

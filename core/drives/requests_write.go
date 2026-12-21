@@ -62,28 +62,5 @@ type guangyaCreateTaskRequest struct {
 
 type guangyaEmptyRequest struct{}
 
-type p123UploadRequest struct {
-	DriveID      int    `json:"driveId"`
-	Etag         string `json:"etag"`
-	FileName     string `json:"fileName"`
-	ParentFileID int64  `json:"parentFileId"`
-	Size         int64  `json:"size"`
-	Type         int    `json:"type"`
-	Duplicate    int    `json:"duplicate"`
-}
 
-type p123CopyFile struct {
-	DriveID      int    `json:"drive_id"`
-	FileID       int64  `json:"file_id"`
-	FileName     string `json:"file_name"`
-	Etag         string `json:"etag"`
-	ParentFileID int64  `json:"parent_file_id"`
-}
 
-type p123CopyRequest struct {
-	ShareKey     string         `json:"share_key"`
-	CurrentLevel int            `json:"current_level"`
-	Event        string         `json:"event"`
-	FileList     []p123CopyFile `json:"file_list"`
-	SharePwd     string         `json:"share_pwd,omitempty"`
-}

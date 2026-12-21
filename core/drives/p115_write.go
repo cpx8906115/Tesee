@@ -21,10 +21,12 @@ import (
 	"time"
 )
 
-// DefaultP115TargetDir is the unified share-transfer / offline
-// landing directory (root-level sylink; the archive watcher lists
-// it). Legacy settings values MyHaven / MyHaven/离线 map here.
-const DefaultP115TargetDir = "sylink"
+// DefaultP115TargetDir is the share-transfer / offline landing
+// directory: 最近接收 (2026-12-20 flow). The staging watcher then
+// recognizes + renames into sylink, and the sylink archive task
+// archives into the library. Legacy values (MyHaven, sylink) map
+// here so an old setting cannot bypass the staging step.
+const DefaultP115TargetDir = "最近接收"
 
 // CheckLogin probes the login state. ok=false is not an error.
 func (c *P115) CheckLogin(ctx context.Context) (AccountStatus, error) {
@@ -46,9 +48,15 @@ func (c *P115) CheckLogin(ctx context.Context) (AccountStatus, error) {
 	if uid == "" {
 		uid = payload.str("userid", "user_id", "uid")
 	}
+	// An auth errno (99 / 990001 登录超时) or an auth-classified
+	// message means the login is gone even when a stale uid is
+	// still present in the payload: never report OK on uid alone.
+	msg := p115Msg(payload)
+	kind, classified := classifyMessage(msg)
+	authFailed := p115IsAuthErrno(errno) || (classified && kind == KindAuth)
 	// wechatmini-slot cookies return state=0 but carry user_id and
 	// work on webapi; do not judge by state alone.
-	ok := errno != 99 && (uid != "" || truthy(payload["state"]))
+	ok := !authFailed && (uid != "" || truthy(payload["state"]))
 	if ok && uid == "" {
 		if n, err := c.UserID(); err == nil {
 			uid = strconv.FormatInt(n, 10)
@@ -57,11 +65,11 @@ func (c *P115) CheckLogin(ctx context.Context) (AccountStatus, error) {
 	if ok {
 		return AccountStatus{OK: true, Configured: true, Message: "115 已登录", UID: uid}, nil
 	}
-	msg := p115Msg(payload)
 	if msg == "" {
 		msg = "115 登录已失效，请重新登录"
 	}
-	return AccountStatus{Configured: true, Message: msg, NeedsLogin: true, UID: uid}, nil
+	return AccountStatus{Configured: true, Message: msg, NeedsLogin: true,
+		NeedsManual: classified && kind == KindManual, UID: uid}, nil
 }
 
 // Mkdir creates a directory under pid, returning its cid.
@@ -218,40 +226,46 @@ func (c *P115) DeleteItems(ctx context.Context, fids []string) error {
 	return nil
 }
 
-// DownloadText downloads a small text file by pickcode (cloud .strm
-// source fetch), truncated to maxBytes.
-func (c *P115) DownloadText(ctx context.Context, pickcode string, maxBytes int) (string, error) {
+// RecycleBinCount lists the recycle bin (first page) and returns
+// how many items it holds (capped at the page size).
+func (c *P115) RecycleBinCount(ctx context.Context) (int, error) {
 	if err := c.requireCookie(); err != nil {
-		return "", err
+		return 0, err
 	}
-	if maxBytes <= 0 {
-		maxBytes = 65536
-	}
-	du, err := c.directURLWebAPI(ctx, FileRef{Pickcode: pickcode}, "", PriorityBatch)
+	q := url.Values{"aid": {"7"}, "cid": {"0"}, "format": {"json"},
+		"offset": {"0"}, "limit": {"1000"}}
+	payload, err := c.doJSON(ctx, PriorityBatch, http.MethodGet,
+		c.url("webapi", "/rb", q), c.headers("", nil), nil)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	release, err := c.acquire(ctx, PriorityBatch)
+	if !p115StateOK(payload) {
+		return 0, c.payloadError(payload, 200, "115 回收站列举失败")
+	}
+	if data, ok := payload["data"].([]any); ok {
+		return len(data), nil
+	}
+	return 0, nil
+}
+
+// CleanRecycleBin permanently empties the recycle bin (rb/clean).
+// password is the 6-digit security key; empty when none is set /
+// a recent verification is still valid.
+func (c *P115) CleanRecycleBin(ctx context.Context, password string) error {
+	if err := c.requireCookie(); err != nil {
+		return err
+	}
+	form := url.Values{"password": {password}}
+	payload, err := c.doJSON(ctx, PriorityBatch, http.MethodPost,
+		c.url("webapi", "/rb/clean", nil), c.headers("", formCT), formBody(form))
 	if err != nil {
-		return "", err
+		return err
 	}
-	resp, err := c.doRaw(ctx, http.MethodGet, du.URL, map[string]string{"User-Agent": browserUA}, nil)
-	release()
-	if err != nil {
-		e := newError("115", KindNetwork, "115 文本下载失败")
-		e.Err = err
-		return "", e
+	if !p115StateOK(payload) {
+		return c.payloadError(payload, 200, "115 清空回收站失败")
 	}
-	if resp.Status != 200 {
-		e := newError("115", KindNetwork, "115 文本下载失败：HTTP %d", resp.Status)
-		e.StatusCode = resp.Status
-		return "", e
-	}
-	body := resp.Body
-	if len(body) > maxBytes {
-		body = body[:maxBytes]
-	}
-	return string(body), nil
+	c.clearPathCache()
+	return nil
 }
 
 var (
@@ -329,6 +343,16 @@ func (c *P115) ShareSnap(ctx context.Context, shareCode, receiveCode, cid string
 				IsDir: !hasFID,
 				Size:  raw.integer("s", "size"),
 				SHA1:  strings.ToUpper(raw.str("sha", "sha1")),
+				// SPIKE (p115_share_direct.go): capture the
+				// pickcode if the snap payload carries one
+				// (own-drive listings use "pc"). Whether
+				// /share/snap actually returns it — and
+				// whether downurl accepts a share pickcode
+				// without receive — is unverified against
+				// the live service; TransferShare ignores
+				// this field, so parsing it changes no
+				// production behaviour.
+				Pickcode: raw.str("pc", "pickcode", "pick_code"),
 			})
 		}
 		total = int(data.integer("count"))
@@ -355,7 +379,7 @@ func (c *P115) snapError(payload jobj, receiveCode string) *Error {
 		shareinfo = data.obj("shareinfo")
 	}
 	switch {
-	case errno == 99:
+	case p115IsAuthErrno(errno):
 		return newError("115", KindAuth, "115 登录已失效，请重新登录")
 	case errno == 911:
 		return newError("115", KindManual, "115 需要安全验证，请在网页完成验证码后重试")
@@ -382,18 +406,17 @@ func (c *P115) snapError(payload jobj, receiveCode string) *Error {
 	}
 }
 
-// normalizeP115Target maps empty/legacy targets to the unified
-// sylink landing directory.
+// normalizeP115Target maps empty/legacy targets to 最近接收.
 func normalizeP115Target(targetDir string) string {
 	t := strings.TrimSpace(targetDir)
-	if t == "" || t == "MyHaven" || t == "MyHaven/离线" {
+	if t == "" || t == "MyHaven" || t == "MyHaven/离线" || t == "sylink" {
 		return DefaultP115TargetDir
 	}
 	return t
 }
 
 // TransferShare transfers a share into targetDir (default and
-// legacy values unify to root-level sylink): snap -> idempotency
+// legacy values unify to 最近接收): snap -> idempotency
 // check -> receive -> verify landed by listing.
 func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (TransferResult, error) {
 	if err := c.requireCookie(); err != nil {
@@ -602,7 +625,7 @@ type OfflineResult struct {
 }
 
 // OfflineAdd adds an offline task (magnet/ed2k/http) landing in
-// targetDir (default sylink).
+// targetDir (default 最近接收).
 func (c *P115) OfflineAdd(ctx context.Context, rawURL, targetDir string) (OfflineResult, error) {
 	if err := c.requireCookie(); err != nil {
 		return OfflineResult{}, err
@@ -633,7 +656,7 @@ func (c *P115) OfflineAdd(ctx context.Context, rawURL, targetDir string) (Offlin
 	errno, _ := p115Errno(payload)
 	msg := p115Msg(payload)
 	switch {
-	case errno == 99:
+	case p115IsAuthErrno(errno):
 		return OfflineResult{}, newError("115", KindAuth, "115 登录已失效，请重新登录")
 	case errno == 911 || strings.Contains(msg, "验证码") || strings.Contains(msg, "安全验证"):
 		return OfflineResult{}, newError("115", KindManual, "115 需要安全验证，请在网页完成验证码后重试")

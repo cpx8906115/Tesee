@@ -10,10 +10,12 @@
 // bound to the fetching UA) and 光鸭 Resolve+DirectURL (UA-free).
 // Login state is read from settings secrets on every resolve
 // (p115_cookie, guangya_access_token / guangya_refresh_token, with a
-// guangya_session JSON fallback) and used read-only: this package
-// never writes to a cloud drive and never persists rotated
-// tokens (a refresh rotation is kept in memory only; the
-// settings store remains the credential source of truth).
+// guangya_session JSON fallback). This package never writes to a
+// cloud drive, but a Guangya token rotation IS persisted back to
+// settings (drives.PersistGuangyaTokens, when the settings store
+// supports SetSecret): the old read-only stance let a playback
+// rotation silently invalidate the stored refresh token, killing
+// archive login later (2026-12-18 audit P1-2).
 //
 // Direct URLs are cached in memory with single-flight merging:
 // cache key = drive + cloud path + UA hash (光鸭 keys are UA-free,
@@ -61,7 +63,8 @@ const (
 	ActionFailed   = "failed"   // mapped cloud path but resolution failed
 )
 
-// Setting keys read by this package (secrets are read-only here).
+// Setting keys read by this package (Guangya rotations are
+// written back, see package doc).
 const (
 	KeyP115Cookie         = "p115_cookie"
 	KeyGuangyaAccessToken = "guangya_access_token"
@@ -376,6 +379,8 @@ type Resolver struct {
 	defExpire    time.Duration
 	// warmMu serializes scan-time cache warming runs.
 	warmMu sync.Mutex
+	// stats are the 省流 audit counters (stats.go).
+	stats resolverStats
 
 	mapMu    sync.Mutex
 	mapRaw   string
@@ -519,21 +524,11 @@ func (r *Resolver) mapSourceRaw(raw, source string) (MappedPath, bool) {
 	return MapSource(source, defaultMappings)
 }
 
-// Mapped reports whether source is a cloud STRM path this resolver
-// handles (http URLs and local paths are not).
-func (r *Resolver) Mapped(ctx context.Context, source string) bool {
-	if IsHTTPURL(source) {
-		return false
-	}
-	_, ok := r.mapSource(ctx, source)
-	return ok
-}
-
 // Resolve turns one STRM source into a Decision. It never returns
 // an error: failures ride in Decision.Err with Action=failed, and
 // unmapped sources return Action=proxy for local serving.
 func (r *Resolver) Resolve(ctx context.Context, source, clientUA string) Decision {
-	return r.resolve(ctx, source, clientUA, false)
+	return r.resolve(ctx, source, clientUA, originPlay)
 }
 
 // Prefetch warms the cache for source (next episode) in the
@@ -546,7 +541,7 @@ func (r *Resolver) Prefetch(ctx context.Context, source, clientUA string) {
 	go func() {
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*defaultFetchTimeout)
 		defer cancel()
-		d := r.resolve(bg, source, clientUA, true)
+		d := r.resolve(bg, source, clientUA, originPrefetchNext)
 		if d.Action == ActionFailed {
 			r.log.Debug("playback prefetch failed", "drive", d.Drive,
 				"path", d.CloudPath, "err", d.Err)
@@ -554,7 +549,8 @@ func (r *Resolver) Prefetch(ctx context.Context, source, clientUA string) {
 	}()
 }
 
-func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetch bool) Decision {
+func (r *Resolver) resolve(ctx context.Context, source, clientUA string, origin resolveOrigin) Decision {
+	prefetch := origin != originPlay
 	source = strings.TrimSpace(source)
 	if source == "" {
 		return Decision{Action: ActionProxy}
@@ -569,6 +565,17 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 	}
 	ua := effectiveUA(vals, clientUA)
 	key := cacheKey(mapped.Drive, mapped.CloudPath, ua)
+	// 省流 audit counters (stats.go): plays and warming are
+	// counted separately so the hit rate is the play path's.
+	switch origin {
+	case originPlay:
+		r.stats.resolveTotal.Add(1)
+	case originPrefetchNext:
+		r.stats.warmPrefetch.Add(1)
+	case originWarmPlaybackInfo:
+		// Counted by WarmPlaybackInfo itself (it also covers
+		// the 115 path-only warm, which never reaches here).
+	}
 
 	r.mu.Lock()
 	if e, hit := r.cache[key]; hit {
@@ -576,6 +583,10 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 		if now.Before(e.expiresAt) {
 			if e.err != nil {
 				r.mu.Unlock()
+				if !prefetch {
+					r.stats.urlCacheNegHit.Add(1)
+					r.stats.resolveFailed.Add(1)
+				}
 				return Decision{Action: ActionFailed, Drive: mapped.Drive,
 					CloudPath: mapped.CloudPath, CacheHit: true, Err: e.err}
 			}
@@ -595,10 +606,17 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 					call := &inflightCall{done: make(chan struct{}),
 						prefetch: prefetch, refresh: true}
 					r.inflight[key] = call
+					r.stats.swrRefresh.Add(1)
 					go r.fetch(key, mapped, ua, prefetch, call)
 				}
 			}
 			r.mu.Unlock()
+			if !prefetch {
+				r.stats.urlCacheHit.Add(1)
+				if prefetchHit {
+					r.stats.prefetchHit.Add(1)
+				}
+			}
 			return Decision{Action: ActionRedirect, URL: e.url, Drive: mapped.Drive,
 				CloudPath: mapped.CloudPath, CacheHit: true,
 				PrefetchHit: prefetchHit, Stale: stale}
@@ -608,6 +626,9 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 		// there is one, so its result (or failure) is shared
 		// instead of starting a second walk.
 		delete(r.cache, key)
+	}
+	if !prefetch {
+		r.stats.urlCacheMiss.Add(1)
 	}
 	call, flying := r.inflight[key]
 	if !flying {
@@ -632,12 +653,21 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 		if ctx.Err() == nil {
 			err = fmt.Errorf("直链解析超时（%s）", r.fetchTimeout)
 		}
+		if !prefetch {
+			r.stats.resolveFailed.Add(1)
+		}
 		return Decision{Action: ActionFailed, Drive: mapped.Drive,
 			CloudPath: mapped.CloudPath, Err: err}
 	}
 	if call.err != nil {
+		if !prefetch {
+			r.stats.resolveFailed.Add(1)
+		}
 		return Decision{Action: ActionFailed, Drive: mapped.Drive,
 			CloudPath: mapped.CloudPath, Err: call.err}
+	}
+	if !prefetch && flying && call.prefetch {
+		r.stats.prefetchHit.Add(1)
 	}
 	return Decision{Action: ActionRedirect, URL: call.url, Drive: mapped.Drive,
 		CloudPath:   mapped.CloudPath,
@@ -653,6 +683,7 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, prefetc
 // backoff on it, so a transient drive failure can never evict a
 // working link or turn into a refresh storm.
 func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool, call *inflightCall) {
+	r.stats.upstreamFetch.Add(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*defaultFetchTimeout)
 	defer cancel()
 	vals := r.settingsMany(ctx, KeyDriveMinInterval, KeyP115Cookie,
@@ -903,16 +934,20 @@ func (r *Resolver) driveWith(ctx context.Context, name string, vals map[string]s
 			if r.guangyaCfg != nil {
 				cfg = *r.guangyaCfg
 			}
-			// OnTokens deliberately nil: read-only use. A
-			// rotated refresh token lives in this client
-			// only; re-login state comes from settings on
-			// the next rebuild/restart.
 			if minInterval > 0 {
 				cfg.MinInterval = minInterval
 			}
 			cfg.AccessToken = access
 			cfg.RefreshToken = refresh
+			// Persist rotations (P1-2) when settings can
+			// store secrets; a Get-only fake (tests) keeps
+			// the old in-memory-only behaviour. The next
+			// resolve sees the new secret hash and rebuilds
+			// the client from the persisted tokens.
 			cfg.OnTokens = nil
+			if store, ok := r.settings.(drives.SecretStore); ok {
+				cfg.OnTokens = drives.PersistGuangyaTokens(store, refresh)
+			}
 			cfg.PathCache = r.pathCache
 			return guangyaAdapter{client: drives.NewGuangya(cfg)}
 		}

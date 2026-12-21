@@ -1,6 +1,6 @@
 // Package episodemark owns every season/episode marker regexp
 // that used to be re-declared per package (subs wiring, unlock
-// re0/jying, pt, radar, subtitles, subs scoring). Patterns whose
+// jying, pt, radar, subtitles, subs scoring). Patterns whose
 // semantics genuinely differ stay distinct named variants —
 // digit caps (1-3 vs PT's 1-4), tight vs spaced SxxExx, boundary
 // handling — so converging the definition site changes no parse
@@ -29,10 +29,6 @@ var (
 	CNRangePlain = regexp.MustCompile(`第\s*([0-9]{1,3})\s*[-~至]\s*([0-9]{1,3})\s*集`)
 	// CNSingle: 第5集.
 	CNSingle = regexp.MustCompile(`第\s*(\d{1,3})\s*集`)
-	// ERange: E01-E12.
-	ERange = regexp.MustCompile(`(?i)E(\d{1,3})\s*(?:-|~)\s*E(\d{1,3})`)
-	// UpTo: 更新至/更至/全 第12集 (re0).
-	UpTo = regexp.MustCompile(`(?:更新至|更至|全)\s*第?\s*(\d{1,3})\s*集`)
 	// UpdatedTo: 更新至12集 (jying, no 第/全 variants).
 	UpdatedTo = regexp.MustCompile(`更新至\s*(\d{1,3})\s*集`)
 	// All: 全/共30集 (subs scoring / radar).
@@ -141,34 +137,6 @@ func pad2(s string) string {
 }
 
 func trimZero(s string) string { return strconv.Itoa(atoi(s)) }
-
-// RE0RangeText formats the episode range found in RE0 resource
-// text ("S01E01-E12" / "第1-12集" / "第5集"), "" when none.
-// Precedence verbatim from unlock/re0.go.
-func RE0RangeText(text string) string {
-	if text == "" {
-		return ""
-	}
-	if m := SeasonEpisodeRange.FindStringSubmatch(text); m != nil {
-		return "S" + pad2(m[1]) + "E" + pad2(m[2]) + "-E" + pad2(m[3])
-	}
-	if m := SeasonEpisode.FindStringSubmatch(text); m != nil {
-		return "S" + pad2(m[1]) + "E" + pad2(m[2])
-	}
-	if m := CNRange.FindStringSubmatch(text); m != nil {
-		return "第" + trimZero(m[1]) + "-" + trimZero(m[2]) + "集"
-	}
-	if m := ERange.FindStringSubmatch(text); m != nil {
-		return "第" + trimZero(m[1]) + "-" + trimZero(m[2]) + "集"
-	}
-	if m := UpTo.FindStringSubmatch(text); m != nil {
-		return "第1-" + trimZero(m[1]) + "集"
-	}
-	if m := CNSingle.FindStringSubmatch(text); m != nil {
-		return "第" + trimZero(m[1]) + "集"
-	}
-	return ""
-}
 
 // JyingRangeText formats the episode range found in Jying resource
 // text; note its distinct 更新至N集 / 全集 spellings, preserved.

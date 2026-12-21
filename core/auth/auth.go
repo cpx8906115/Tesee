@@ -29,22 +29,43 @@ const (
 
 // User is one account. CreatedAt is populated where the app's
 // schema/query provides it (Teseo user management).
+//
+// TOTPSecret/TOTPEnabled carry the RFC 6238 second factor
+// (security.go). The secret is populated only by fresh
+// UserByName/UserByID lookups — session snapshots, ListUsers and
+// admin-edit results strip it exactly like PasswordHash, and it
+// must never be logged or serialised. TOTPEnabled is safe to
+// expose (HandleMe) and rides along in session snapshots.
 type User struct {
 	ID           int64
 	Username     string
 	PasswordHash string
 	IsAdmin      bool
 	CreatedAt    time.Time
+	TOTPSecret   string
+	TOTPEnabled  bool
+	// APIKeyScope is non-persistent: set only when the request
+	// authenticated with an API key ("read" or "full"; schema
+	// v33). Session-cookie users always carry "" and are never
+	// scope-limited. A "read" key may only use safe methods
+	// (GET/HEAD/OPTIONS) — enforced in RequireAuth and in the
+	// Emby auth entry, which resolves tokens itself.
+	APIKeyScope string
 }
 
 // ErrNotFound is returned by Store lookups with no row. App stores
 // alias it so errors.Is identity holds across the boundary.
 var ErrNotFound = errors.New("not found")
 
+// ErrSetupDone reports first-run setup after accounts exist
+// (including losing a concurrent-setup race).
+var ErrSetupDone = errors.New("setup already done")
+
 // Store is the persistence surface auth needs.
 type Store interface {
 	CountUsers(ctx context.Context) (int, error)
 	CreateUser(ctx context.Context, username, passwordHash string) (*User, error)
+	CreateFirstAdmin(ctx context.Context, username, passwordHash string) (*User, error)
 	CreateUserWithRole(ctx context.Context, username, passwordHash string, isAdmin bool) (*User, error)
 	UserByName(ctx context.Context, username string) (*User, error)
 	UserByID(ctx context.Context, id int64) (*User, error)
@@ -53,6 +74,16 @@ type Store interface {
 	SessionUser(ctx context.Context, token string) (*User, error)
 	DeleteSession(ctx context.Context, token string) error
 	DeleteOtherSessions(ctx context.Context, userID int64, keepToken string) error
+	DeleteUserSessions(ctx context.Context, userID int64) error
+	// DeleteGuestUser deletes the NON-admin account with this
+	// username (sessions/API keys cascade). An admin row with
+	// the same name is never touched; a missing row is not an
+	// error (disable is idempotent).
+	DeleteGuestUser(ctx context.Context, username string) error
+	// UpdateUserTOTP stores the TOTP secret/enabled pair:
+	// pending setup is (secret, false), verified is
+	// (secret, true), disabled/cancelled is ("", false).
+	UpdateUserTOTP(ctx context.Context, userID int64, secret string, enabled bool) error
 }
 
 type ctxKey struct{}
@@ -62,6 +93,11 @@ type Service struct {
 	store      Store
 	secure     bool
 	cookieName string
+	// guestChecker optionally reports whether a user is the
+	// managed guest account (the guest_enabled/guest_username
+	// settings live in the app layer, which core must not
+	// import). Nil = nobody is a guest (is_guest=false).
+	guestChecker func(ctx context.Context, u *User) bool
 
 	// limiter is shared with the Emby AuthenticateByName
 	// endpoint (main wires the same instance into the media
@@ -75,6 +111,17 @@ type Service struct {
 func New(s Store, secure bool, cookieName string) *Service {
 	return &Service{store: s, secure: secure, cookieName: cookieName,
 		limiter: loginlimit.New()}
+}
+
+// SetGuestChecker injects the app layer's guest-account test
+// for the is_guest field of HandleMe / login responses. Call
+// once at wiring time, before serving.
+func (a *Service) SetGuestChecker(fn func(ctx context.Context, u *User) bool) {
+	a.guestChecker = fn
+}
+
+func (a *Service) isGuest(ctx context.Context, u *User) bool {
+	return u != nil && a.guestChecker != nil && a.guestChecker(ctx, u)
 }
 
 // CookieName returns this app's session cookie name.
@@ -96,6 +143,27 @@ func UserFromContext(ctx context.Context) *User {
 	return u
 }
 
+// WithUser returns ctx carrying u as the authenticated user.
+// RequireAuth uses it; app-layer middleware/tests that resolve
+// the user themselves may too.
+func WithUser(ctx context.Context, u *User) context.Context {
+	return context.WithValue(ctx, ctxKey{}, u)
+}
+
+// ReadOnlyAPIKey reports whether u authenticated with a
+// read-only API key and the method is a write. Session users
+// (APIKeyScope="") and full keys are never restricted.
+func ReadOnlyAPIKey(u *User, method string) bool {
+	if u == nil || u.APIKeyScope != "read" {
+		return false
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	return true
+}
+
 // RequireAuth rejects unauthenticated requests with 401 JSON.
 func (a *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +172,15 @@ func (a *Service) RequireAuth(next http.Handler) http.Handler {
 			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "未登录或登录已失效"})
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)))
+		// Cookie sessions never carry a scope, so this only
+		// bites if a read-only API key ever reaches this
+		// surface; the Emby entry checks the same rule.
+		if ReadOnlyAPIKey(u, r.Method) {
+			httpx.WriteJSON(w, http.StatusForbidden,
+				map[string]string{"error": "只读 API 密钥不能执行写操作"})
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), u)))
 	})
 }
 
@@ -140,6 +216,9 @@ type credentials struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Remember bool   `json:"remember"`
+	// TOTPCode is the RFC 6238 second factor, required only
+	// when the account has it enabled (see HandleLogin).
+	TOTPCode string `json:"totp_code"`
 }
 
 // HandleSetup creates the first admin account. Only valid while no
@@ -168,7 +247,14 @@ func (a *Service) HandleSetup(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 		return
 	}
-	u, err := a.store.CreateUser(r.Context(), strings.TrimSpace(cred.Username), hash)
+	// Atomic first-admin creation: concurrent setups serialize
+	// on the store advisory lock; the loser gets 409, never a
+	// second admin.
+	u, err := a.store.CreateFirstAdmin(r.Context(), strings.TrimSpace(cred.Username), hash)
+	if errors.Is(err, ErrSetupDone) {
+		httpx.WriteJSON(w, http.StatusConflict, map[string]string{"error": "已完成初始化"})
+		return
+	}
 	if err != nil {
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 		return
@@ -205,8 +291,49 @@ func (a *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "用户名或密码错误"})
 		return
 	}
+	// Second factor (RFC 6238 TOTP, security.go). The password
+	// is already proven here, so a MISSING code is the normal
+	// first step of the two-step login form and is not counted
+	// as a failure; a WRONG code is a guess and goes through
+	// the same limiter budget as a wrong password.
+	if u.TOTPEnabled {
+		if strings.TrimSpace(cred.TOTPCode) == "" {
+			httpx.WriteJSON(w, http.StatusUnauthorized, totpRequiredResponse{
+				Error: "需要二次验证码", TOTPRequired: true})
+			return
+		}
+		if !verifyTOTP(u.TOTPSecret, cred.TOTPCode, time.Now()) {
+			a.limiter.RecordFailure(key)
+			httpx.WriteJSON(w, http.StatusUnauthorized, totpRequiredResponse{
+				Error: "二次验证码不正确", TOTPRequired: true})
+			return
+		}
+	}
 	a.limiter.Clear(key)
 	a.startSession(w, r, u, cred.Remember)
+}
+
+// totpRequiredResponse tells the login form to ask for the
+// second-factor code and resubmit username+password+totp_code.
+type totpRequiredResponse struct {
+	Error        string `json:"error"`
+	TOTPRequired bool   `json:"totp_required"`
+}
+
+// cookieSecure decides the Secure attribute per request: the
+// configured flag always wins, and an HTTPS request (direct TLS
+// or a proxy's X-Forwarded-Proto) gets Secure even when the
+// config left it off. Plain-HTTP LAN access keeps Secure=false
+// so login does not break there.
+func (a *Service) cookieSecure(r *http.Request) bool {
+	if a.secure || r.TLS != nil {
+		return true
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.IndexByte(proto, ','); i >= 0 {
+		proto = proto[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
 
 // HandleLogout revokes the current session.
@@ -216,7 +343,7 @@ func (a *Service) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: a.cookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: a.secure,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: a.cookieSecure(r),
 	})
 	httpx.WriteJSON(w, http.StatusOK, okResponse{OK: true})
 }
@@ -296,7 +423,8 @@ func (a *Service) HandleChangeCredentials(w http.ResponseWriter, r *http.Request
 func (a *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 	u := UserFromContext(r.Context())
 	httpx.WriteJSON(w, http.StatusOK, meResponse{
-		ID: u.ID, Username: u.Username, IsAdmin: u.IsAdmin,
+		ID: u.ID, Username: u.Username, IsAdmin: u.IsAdmin, TOTPEnabled: u.TOTPEnabled,
+		IsGuest: a.isGuest(r.Context(), u),
 	})
 }
 
@@ -319,7 +447,8 @@ func (a *Service) startSession(w http.ResponseWriter, r *http.Request, u *User, 
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, meResponse{
-		ID: u.ID, Username: u.Username, IsAdmin: u.IsAdmin,
+		ID: u.ID, Username: u.Username, IsAdmin: u.IsAdmin, TOTPEnabled: u.TOTPEnabled,
+		IsGuest: a.isGuest(r.Context(), u),
 	})
 }
 
@@ -337,7 +466,7 @@ func (a *Service) startSessionCookie(w http.ResponseWriter, r *http.Request, u *
 	http.SetCookie(w, &http.Cookie{
 		Name: a.cookieName, Value: token, Path: "/",
 		MaxAge: int(ttl.Seconds()), HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, Secure: a.secure,
+		SameSite: http.SameSiteLaxMode, Secure: a.cookieSecure(r),
 	})
 	return true
 }
@@ -349,9 +478,11 @@ type okResponse struct {
 }
 
 type meResponse struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	IsAdmin  bool   `json:"is_admin"`
+	ID          int64  `json:"id"`
+	Username    string `json:"username"`
+	IsAdmin     bool   `json:"is_admin"`
+	TOTPEnabled bool   `json:"totp_enabled"`
+	IsGuest     bool   `json:"is_guest"`
 }
 
 type statusResponse struct {

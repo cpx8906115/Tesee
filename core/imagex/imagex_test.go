@@ -176,7 +176,8 @@ func TestServeImageTMDBProxiedAndCached(t *testing.T) {
 		{"?w=300", "/t/p/w342/abc.jpg"}, // same tier: cache hit
 		{"?maxWidth=92", "/t/p/w92/abc.jpg"},
 		{"?w=780", "/t/p/w780/abc.jpg"},
-		{"?w=1280", "/t/p/original/abc.jpg"},
+		{"?w=1280", "/t/p/w1280/abc.jpg"},
+		{"?w=1920", "/t/p/original/abc.jpg"},
 	}
 	for _, c := range cases {
 		rec := serve(t, "/abc.jpg", c.query, nil)
@@ -189,13 +190,14 @@ func TestServeImageTMDBProxiedAndCached(t *testing.T) {
 				c.query, rec.Header().Get("Location"))
 		}
 	}
-	// 6 requests, 5 distinct tiers: the w300 repeat hit cache.
-	if hits != 5 {
-		t.Fatalf("upstream hits = %d, want 5 (paths %v)", hits, gotPaths)
+	// 7 requests, 6 distinct tiers: the w300 repeat hit cache.
+	if hits != 6 {
+		t.Fatalf("upstream hits = %d, want 6 (paths %v)", hits, gotPaths)
 	}
 	for i, want := range []string{"/t/p/w500/abc.jpg",
 		"/t/p/w342/abc.jpg", "/t/p/w92/abc.jpg",
-		"/t/p/w780/abc.jpg", "/t/p/original/abc.jpg"} {
+		"/t/p/w780/abc.jpg", "/t/p/w1280/abc.jpg",
+		"/t/p/original/abc.jpg"} {
 		if gotPaths[i] != want {
 			t.Errorf("upstream path %d = %q, want %q", i, gotPaths[i], want)
 		}

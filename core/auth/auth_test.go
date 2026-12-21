@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,19 @@ func (f *fakeStore) CountUsers(context.Context) (int, error) { return len(f.user
 
 func (f *fakeStore) CreateUser(ctx context.Context, u, h string) (*User, error) {
 	return f.CreateUserWithRole(ctx, u, h, true)
+}
+
+func (f *fakeStore) CreateFirstAdmin(_ context.Context, name, hash string) (*User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.users) > 0 {
+		return nil, ErrSetupDone
+	}
+	u := &User{ID: f.nextID, Username: name, PasswordHash: hash, IsAdmin: true}
+	f.nextID++
+	f.users[name] = u
+	f.byID[u.ID] = u
+	return u, nil
 }
 
 func (f *fakeStore) CreateUserWithRole(_ context.Context, name, hash string, admin bool) (*User, error) {
@@ -75,12 +89,48 @@ func (f *fakeStore) CreateSession(_ context.Context, userID int64, _ time.Durati
 
 func (f *fakeStore) SessionUser(_ context.Context, tok string) (*User, error) {
 	if u, ok := f.sessions[tok]; ok {
-		// Session snapshot carries no password hash.
+		// Session snapshot carries no password hash/TOTP secret.
 		cp := *u
 		cp.PasswordHash = ""
+		cp.TOTPSecret = ""
 		return &cp, nil
 	}
 	return nil, ErrNotFound
+}
+
+func (f *fakeStore) DeleteUserSessions(_ context.Context, userID int64) error {
+	for tok, u := range f.sessions {
+		if u.ID == userID {
+			delete(f.sessions, tok)
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) DeleteGuestUser(_ context.Context, username string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[username]
+	if !ok || u.IsAdmin {
+		return nil // idempotent; never delete an admin
+	}
+	delete(f.users, username)
+	delete(f.byID, u.ID)
+	for tok, su := range f.sessions {
+		if su.ID == u.ID {
+			delete(f.sessions, tok)
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) UpdateUserTOTP(_ context.Context, userID int64, secret string, enabled bool) error {
+	u, ok := f.byID[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.TOTPSecret, u.TOTPEnabled = secret, enabled
+	return nil
 }
 
 func (f *fakeStore) DeleteSession(_ context.Context, tok string) error {
@@ -204,5 +254,113 @@ func TestLoginLimiterSharedInstance(t *testing.T) {
 	a := New(nil, false, "x_session")
 	if a.LoginLimiter() == nil || a.LoginLimiter() != a.limiter {
 		t.Fatal("LoginLimiter must return the service's own limiter")
+	}
+}
+
+// Cookie Secure is adaptive (8320 B组): configured secure or an
+// HTTPS request (TLS / X-Forwarded-Proto) sets Secure; plain
+// HTTP LAN keeps it off so login does not break. Login and
+// logout agree.
+func TestCookieSecureAdaptive(t *testing.T) {
+	st := newFakeStore()
+	hash, _ := HashPassword("correct-password")
+	_, _ = st.CreateUserWithRole(context.Background(), "admin", hash, true)
+	cases := []struct {
+		name       string
+		configured bool
+		https      bool
+		xfp        string
+		wantSecure bool
+	}{
+		{"plain http lan", false, false, "", false},
+		{"xfp http", false, false, "http", false},
+		{"xfp https", false, false, "https", true},
+		{"xfp https chain", false, false, "https, http", true},
+		{"direct tls", false, true, "", true},
+		{"configured", true, false, "", true},
+	}
+	for _, c := range cases {
+		a := New(st, c.configured, "tesea_session")
+		mk := func(method, path string, body *strings.Reader) *http.Request {
+			var req *http.Request
+			if body != nil {
+				req = httptest.NewRequest(method, path, body)
+			} else {
+				req = httptest.NewRequest(method, path, nil)
+			}
+			req.RemoteAddr = "192.0.2.1:1234"
+			if c.https {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if c.xfp != "" {
+				req.Header.Set("X-Forwarded-Proto", c.xfp)
+			}
+			return req
+		}
+		rec := httptest.NewRecorder()
+		a.HandleLogin(rec, mk("POST", "/login",
+			strings.NewReader(`{"username":"admin","password":"correct-password"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s login: %d %s", c.name, rec.Code, rec.Body)
+		}
+		if got := strings.Contains(rec.Header().Get("Set-Cookie"), "; Secure"); got != c.wantSecure {
+			t.Errorf("%s login cookie Secure=%v want %v (%q)",
+				c.name, got, c.wantSecure, rec.Header().Get("Set-Cookie"))
+		}
+		rec = httptest.NewRecorder()
+		a.HandleLogout(rec, mk("POST", "/logout", nil))
+		if got := strings.Contains(rec.Header().Get("Set-Cookie"), "; Secure"); got != c.wantSecure {
+			t.Errorf("%s logout cookie Secure=%v want %v (%q)",
+				c.name, got, c.wantSecure, rec.Header().Get("Set-Cookie"))
+		}
+	}
+}
+
+// /api/auth/me carries is_guest via the injected checker;
+// without one it is false.
+func TestHandleMeIsGuest(t *testing.T) {
+	st := newFakeStore()
+	a := New(st, false, "tesea_session")
+	me := func(u *User) string {
+		req := httptest.NewRequest("GET", "/api/auth/me", nil)
+		req = req.WithContext(WithUser(req.Context(), u))
+		rec := httptest.NewRecorder()
+		a.HandleMe(rec, req)
+		return rec.Body.String()
+	}
+	guest := &User{ID: 2, Username: "guest"}
+	admin := &User{ID: 1, Username: "admin", IsAdmin: true}
+	if body := me(guest); !strings.Contains(body, `"is_guest":false`) {
+		t.Fatalf("no checker: %s", body)
+	}
+	a.SetGuestChecker(func(_ context.Context, u *User) bool {
+		return u.Username == "guest" && !u.IsAdmin
+	})
+	if body := me(guest); !strings.Contains(body, `"is_guest":true`) {
+		t.Fatalf("guest: %s", body)
+	}
+	if body := me(admin); !strings.Contains(body, `"is_guest":false`) {
+		t.Fatalf("admin: %s", body)
+	}
+}
+
+// Read-only API keys may only use safe methods; session users
+// (no scope) and full keys are unrestricted.
+func TestReadOnlyAPIKey(t *testing.T) {
+	read := &User{APIKeyScope: "read"}
+	for _, m := range []string{"GET", "HEAD", "OPTIONS"} {
+		if ReadOnlyAPIKey(read, m) {
+			t.Errorf("read key %s must pass", m)
+		}
+	}
+	for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		if !ReadOnlyAPIKey(read, m) {
+			t.Errorf("read key %s must be blocked", m)
+		}
+	}
+	for _, u := range []*User{nil, {}, {APIKeyScope: "full"}} {
+		if ReadOnlyAPIKey(u, "POST") {
+			t.Errorf("user %+v must not be restricted", u)
+		}
 	}
 }

@@ -12,7 +12,7 @@ import (
 func TestRegisterArchiveJobsGates(t *testing.T) {
 	ctx := context.Background()
 	write, qbOn, pollCfg, qbCfg := false, false, false, false
-	pollRuns, qbRuns := 0, 0
+	pollRuns, qbRuns, recycleRuns := 0, 0, 0
 	sched := scheduler.New(scheduler.Options{})
 	err := registerArchiveJobs(sched, archiveJobDeps{
 		writeEnabled:   func(context.Context) bool { return write },
@@ -21,19 +21,23 @@ func TestRegisterArchiveJobsGates(t *testing.T) {
 		qbConfigured:   func(context.Context) bool { return qbCfg },
 		pollRun:        func(context.Context) error { pollRuns++; return nil },
 		qbRun:          func(context.Context) error { qbRuns++; return nil },
+		recycleRun:     func(context.Context) error { recycleRuns++; return nil },
 		qbInterval:     time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	names := sched.Names()
-	if len(names) != 2 || names[0] != jobArchivePoll || names[1] != jobQBArchive {
+	if len(names) != 3 || names[0] != jobArchivePoll || names[1] != jobQBArchive || names[2] != jobRecycleClean {
 		t.Fatalf("jobs = %v", names)
 	}
 	for _, st := range sched.Status() {
 		want := archivePollInterval
 		if st.Name == jobQBArchive {
 			want = time.Minute
+		}
+		if st.Name == jobRecycleClean {
+			want = 12 * time.Hour
 		}
 		if st.Interval != want {
 			t.Fatalf("%s interval = %s, want %s", st.Name, st.Interval, want)
@@ -54,8 +58,8 @@ func TestRegisterArchiveJobsGates(t *testing.T) {
 			t.Fatalf("unconfigured trigger %s err = %v", name, err)
 		}
 	}
-	if pollRuns != 0 || qbRuns != 0 {
-		t.Fatalf("runs poll=%d qb=%d, want 0", pollRuns, qbRuns)
+	if pollRuns != 0 || qbRuns != 0 || recycleRuns != 0 {
+		t.Fatalf("runs poll=%d qb=%d recycle=%d, want 0", pollRuns, qbRuns, recycleRuns)
 	}
 	// Executor configured: both run. qB additionally needs qbOn.
 	pollCfg, qbCfg = true, true
@@ -69,5 +73,8 @@ func TestRegisterArchiveJobsGates(t *testing.T) {
 	qbOn = true
 	if err := sched.Trigger(ctx, jobQBArchive); err != nil || qbRuns != 1 {
 		t.Fatalf("qb trigger err=%v runs=%d", err, qbRuns)
+	}
+	if err := sched.Trigger(ctx, jobRecycleClean); err != nil || recycleRuns != 1 {
+		t.Fatalf("recycle trigger err=%v runs=%d", err, recycleRuns)
 	}
 }

@@ -39,6 +39,7 @@ var p115DefaultBases = map[string]string{
 	"webapi":   "https://webapi.115.com",
 	"proapi":   "https://proapi.115.com",
 	"passport": "https://passportapi.115.com",
+	"qrcode":   "https://qrcodeapi.115.com",
 	"my":       "https://my.115.com",
 	"uplb":     "https://uplb.115.com",
 	"lixian":   "https://lixian.115.com",
@@ -289,15 +290,23 @@ func p115Msg(payload jobj) string {
 	return payload.str("msg", "message", "error")
 }
 
-// payloadError classifies a failed 115 payload. errno 99 = auth,
-// 911 = manual verification, 10008 = invalid; other errnos stay
-// unknown (retryable) unless the message explicitly says otherwise.
+// p115IsAuthErrno reports whether errno means the login state is
+// gone: 99 (login invalid) and 990001 (LifeEvent 登录超时).
+// Both are terminal auth failures, never retryable unknowns.
+func p115IsAuthErrno(errno int64) bool {
+	return errno == 99 || errno == 990001
+}
+
+// payloadError classifies a failed 115 payload. errno 99/990001 =
+// auth, 911 = manual verification, 10008 = invalid; other errnos
+// stay unknown (retryable) unless the message explicitly says
+// otherwise.
 func (c *P115) payloadError(payload jobj, status int, fallback string) *Error {
 	errno, hasErrno := p115Errno(payload)
 	msg := p115Msg(payload)
 	kind := KindUnknown
 	switch {
-	case errno == 99:
+	case p115IsAuthErrno(errno):
 		kind = KindAuth
 		if msg == "" {
 			msg = "115 登录已失效，请重新登录"
@@ -329,7 +338,7 @@ func (c *P115) payloadError(payload jobj, status int, fallback string) *Error {
 
 func p115StateOK(payload jobj) bool {
 	errno, _ := p115Errno(payload)
-	return truthy(payload["state"]) && errno != 99
+	return truthy(payload["state"]) && !p115IsAuthErrno(errno)
 }
 
 func formBody(vals url.Values) []byte { return []byte(vals.Encode()) }

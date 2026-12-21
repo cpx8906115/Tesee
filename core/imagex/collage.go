@@ -86,7 +86,7 @@ func ServeCollage(w http.ResponseWriter, r *http.Request,
 		return false
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.Header().Set("ETag", etag)
 	_ = jpeg.Encode(w, img, &jpeg.Options{Quality: 85})
 	return true
@@ -214,7 +214,7 @@ func loadStoredImage(ctx context.Context, storedPath string) (image.Image, error
 			lock.Lock()
 			if _, err := os.Stat(path); err != nil {
 				err = fetchTMDB(ctx,
-					tmdbImageBase+segment+storedPath, path)
+					tmdbImagePrefix()+segment+storedPath, path)
 			}
 			lock.Unlock()
 			if err != nil {

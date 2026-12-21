@@ -17,21 +17,26 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/imagex"
 	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/auth"
+	"github.com/cpx8906115/Tesee/internal/backup"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/cloudsvc"
 	"github.com/cpx8906115/Tesee/internal/config"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/mediaweb"
 	"github.com/cpx8906115/Tesee/internal/migrate"
+	"github.com/cpx8906115/Tesee/internal/notifyx"
 	"github.com/cpx8906115/Tesee/internal/pt"
 	"github.com/cpx8906115/Tesee/internal/radar"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
@@ -52,6 +57,10 @@ func main() {
 			os.Exit(healthcheck())
 		case "import-tesee":
 			os.Exit(migrate.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+		case "scrape-fix":
+			os.Exit(scrapeFix(os.Args[2:]))
+		case "notify-test":
+			os.Exit(notifyTest(os.Args[2:]))
 		}
 	}
 	if err := run(); err != nil {
@@ -92,10 +101,15 @@ func run() error {
 	// there are scrubbed too.
 	slog.SetDefault(log)
 
-	// PostgreSQL may still be initializing beside us (compose first
-	// boot); give it up to a minute before giving up.
-	dbCtx, dbCancel := context.WithTimeout(context.Background(), time.Minute)
-	st, err := store.Open(dbCtx, cfg.DatabaseURL, cfg.DBMaxConns)
+	// PostgreSQL may still be initializing beside us (compose
+	// first boot; the wait itself is capped at a minute in
+	// storebase). The overall budget is longer because a
+	// schema upgrade first takes a verified permanent backup
+	// (data/backups/permanent/); if that fails, startup aborts
+	// with the schema untouched.
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	st, err := store.OpenWithHook(dbCtx, cfg.DatabaseURL, cfg.DBMaxConns,
+		backup.PermanentBackupHook(cfg.DataDir, server.Version, log))
 	dbCancel()
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -114,12 +128,32 @@ func run() error {
 	} else if n > 0 {
 		log.Info("legacy settings keys unified", "removed", n)
 	}
+	// 常规设置 (Symedia parity): web-settings HTTP proxy wins
+	// over the environment (hot-updated on settings PUT via
+	// httpx.SetProxyOverride) and the TMDB image host. Invalid
+	// values fall back inside the setters with a warning.
+	if v, _ := settings.Get(context.Background(), "http_proxy_url", ""); v != "" {
+		if err := httpx.SetProxyOverride(v); err == nil {
+			log.Info("http proxy from settings", "proxy", httpx.ProxyOverrideDisplay())
+		}
+	}
+	if v, _ := settings.Get(context.Background(), "tmdb_image_base_url", ""); v != "" {
+		if err := imagex.SetTMDBImageBaseURL(v); err == nil {
+			log.Info("tmdb image base from settings", "base", v)
+		}
+	}
 
 	mediaSvc := mediaserver.New(st, settings, log)
 	mediaSvc.Version = server.Version
 	mediaSvc.CleanupStaleScanRuns(context.Background())
 	cloudSvc := cloudsvc.New(st, settings)
 	bot := tgbot.New(st, settings)
+	// Drain the 5s notify batch queue on shutdown.
+	defer func() {
+		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = bot.FlushNotifications(fctx)
+	}()
 	// Post-archive follow-up: debounced local scan of the owning
 	// library + rich TG notice (poster photo, text fallback),
 	// merged per title/season. Enqueue is non-blocking; the
@@ -138,12 +172,29 @@ func run() error {
 	archiveexec.SetPostArchiveHook(postArchive.Enqueue)
 	defer postArchive.Close()
 	brief := func(ctx context.Context, text string) error {
+		// 微信/OnePush mirror (settings 通知页): subs-event
+		// notices (简报/雷达/签到/掉登录) also go there;
+		// failure never blocks the TG send.
+		if err := notifyx.New(settings).Send(ctx, notifyx.EventSubs, "Tesea 通知", text); err != nil {
+			log.Warn("notifyx subs send", "err", err)
+		}
 		cfgTG, err := bot.Config(ctx)
 		if err != nil || len(cfgTG.AdminIDs) == 0 {
 			return fmt.Errorf("tg not configured")
 		}
 		return bot.SendMessage(ctx, cfgTG.AdminIDs[0], text)
 	}
+	// Login-expiry TG alert (A-group): 115/光鸭掉登录立刻通知,
+	// 6h dedupe inside archiveexec. Both switches default on.
+	archiveexec.SetLoginAlertNotifier(func(ctx context.Context, text string) error {
+		if v, _ := settings.Get(ctx, "login_alert_enabled", "1"); !boolx.Parse(v, true) {
+			return archiveexec.ErrLoginAlertDisabled
+		}
+		if v, _ := settings.Get(ctx, "tg_notify_enabled", "1"); !boolx.Parse(v, true) {
+			return archiveexec.ErrLoginAlertDisabled
+		}
+		return brief(ctx, text)
+	})
 	libraryEpisodes := func(ctx context.Context, tmdbID int64, season int) ([]int, error) {
 		// Parent-series JOIN, same口径 as gaps: episode rows
 		// carry stale/zero tmdb_id (唐朝诡事录之长安 100 eps on
@@ -301,21 +352,28 @@ func run() error {
 	// can show per-job last-success/next-run; jobs register below.
 	sched := scheduler.New(scheduler.Options{Pool: st.Pool(), Settings: settings, Logger: log})
 	authSvc := auth.New(st, cfg.CookieSecure)
+	// is_guest on /api/auth/me (guest settings live app-side).
+	authSvc.SetGuestChecker(auth.GuestChecker(settings))
 	// One failed-login budget across web + Emby login surfaces.
 	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
 	deps := server.Deps{
-		Store:     st,
-		Settings:  settings,
-		Auth:      authSvc,
-		Media:     mediaSvc,
-		Cloud:     cloudSvc,
-		Subs:      subsEngine,
-		Radar:     radarSvc,
-		PT:        ptSvc,
-		Checkin:   checkinEngine,
-		Scheduler: sched,
-		Links:     bot.LinkService(),
-		Log:       log,
+		Store:      st,
+		Settings:   settings,
+		Auth:       authSvc,
+		Media:      mediaSvc,
+		Cloud:      cloudSvc,
+		Subs:       subsEngine,
+		Radar:      radarSvc,
+		PT:         ptSvc,
+		Checkin:    checkinEngine,
+		Scheduler:  sched,
+		Links:      bot.LinkService(),
+		Log:        log,
+		DataDir:    cfg.DataDir,
+		AdminAddr:  cfg.AdminAddr,
+		MediaAddr:  cfg.MediaAddr,
+		WebAddr:    cfg.WebAddr,
+		Media2Addr: cfg.Media2Addr,
 	}
 	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
 	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
@@ -341,14 +399,37 @@ func run() error {
 		media: mediaSvc, cloud: cloudSvc, subs: subsEngine,
 		radar: radarSvc, pt: ptSvc, checkin: checkinEngine}
 	a.registerJobs()
-	if err := sched.Start(ctx); err != nil {
-		log.Warn("scheduler start", "err", err)
-	}
 	defer sched.Stop()
-	// Supervised: starting with tg_poll_enabled=0 (or a lock
-	// conflict) must not kill polling until restart.
-	logx.Go(log, "tg-poll", func() { bot.PollSupervised(ctx) })
-	logx.Go(log, "collection-backfill", func() { collectionBackfill(ctx, settings, mediaSvc, log) })
+	// 延时启动 (startup_delay_sec, Symedia parity): HTTP is
+	// already serving (healthz up); scheduler jobs, TG polling
+	// and the backfills wait out the delay. Default 0 = start
+	// now, unchanged. bgCtx cancels on shutdown so a SIGTERM
+	// during the delay exits without starting anything.
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+	startBackground := func() {
+		if err := sched.Start(bgCtx); err != nil {
+			log.Warn("scheduler start", "err", err)
+		}
+		// Supervised: starting with tg_poll_enabled=0 (or a lock
+		// conflict) must not kill polling until restart.
+		logx.Go(log, "tg-poll", func() { bot.PollSupervised(bgCtx) })
+		logx.Go(log, "collection-backfill", func() { collectionBackfill(bgCtx, settings, mediaSvc, log) })
+		logx.Go(log, "runtime-backfill", func() { runtimeBackfill(bgCtx, mediaSvc, log) })
+		logx.Go(log, "people-backfill", func() { peopleBackfill(bgCtx, mediaSvc, log) })
+	}
+	delayRaw, _ := settings.Get(ctx, "startup_delay_sec", "0")
+	if delay := parseStartupDelay(delayRaw); delay > 0 {
+		log.Info("background tasks delayed", "startup_delay_sec", int(delay/time.Second))
+		logx.Go(log, "startup-delay", func() {
+			if waitStartupDelay(bgCtx, delay) {
+				log.Info("background tasks starting after delay")
+				startBackground()
+			}
+		})
+	} else {
+		startBackground()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -368,13 +449,42 @@ func run() error {
 	return nil
 }
 
+// parseStartupDelay reads startup_delay_sec: integer seconds
+// clamped to [0, 600]; anything unparseable means no delay.
+func parseStartupDelay(raw string) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if n > 600 {
+		n = 600
+	}
+	return time.Duration(n) * time.Second
+}
+
+// waitStartupDelay blocks for d or until ctx is cancelled
+// (SIGTERM during the delay); reports whether to proceed.
+func waitStartupDelay(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func healthcheck() int {
 	addr := os.Getenv("TESEA_ADMIN_ADDR")
 	if addr == "" {
 		addr = config.Default().AdminAddr
 	}
 	port := addr[strings.LastIndex(addr, ":")+1:]
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := httpx.NewClient(3 * time.Second)
 	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
 	if err != nil {
 		return 1
@@ -410,6 +520,81 @@ func collectionBackfill(ctx context.Context, settings *store.Settings, mediaSvc 
 		}
 		if ran && res != nil {
 			log.Info("collection backfill", "checked", res.Checked, "created", res.Created, "collections", res.Collections, "remaining", res.Remaining)
+		}
+	}
+}
+
+// runtimeBackfill advances 时长回填 (runtime=0 stock repair from
+// TMDB season-episode/detail runtimes): 25 titles / 10m, paced
+// by the TMDB rate limiter inside the batch;
+// media_runtime_backfill_enabled=0 disables. The batch is
+// single-flight with the post-scan batch and the manual
+// POST /api/media/runtime-backfill trigger, and skips cheaply
+// once the stock is drained (unfillable titles rotate to a
+// weekly recheck instead of being refetched every tick).
+func runtimeBackfill(ctx context.Context, mediaSvc *mediaserver.Service, log *slog.Logger) {
+	timer := time.NewTimer(90 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(10 * time.Minute)
+		runCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+		res, ran, err := mediaSvc.TryBackfillRuntimes(runCtx, 25)
+		cancel()
+		if err != nil {
+			if !errors.Is(err, mediaserver.ErrTMDBNotConfigured) {
+				log.Warn("runtime backfill", "err", err)
+			}
+			continue
+		}
+		if ran && res != nil {
+			log.Info("runtime backfill", "checked", res.Checked,
+				"filled_episodes", res.FilledEpisodes,
+				"filled_series", res.FilledSeries,
+				"filled_movies", res.FilledMovies,
+				"filled_local", res.FilledLocal,
+				"failed", res.Failed, "remaining", res.Remaining)
+		}
+	}
+}
+
+// peopleBackfill advances 演员表回填 (credits + artwork stock
+// repair from TMDB details+credits): 200 titles a minute, paced
+// by the TMDB rate limiter inside the batch (200 titles at the
+// 250ms default ≈ 50s), so the ~14.5k-title stock left by the
+// deleted media-images tree drains in about an hour and new
+// titles get their cast without waiting for a scan.
+// media_people_backfill_enabled=0 disables. Single-flight with
+// the manual POST /api/media/people-backfill trigger, and skips
+// cheaply once the stock is drained.
+func peopleBackfill(ctx context.Context, mediaSvc *mediaserver.Service, log *slog.Logger) {
+	timer := time.NewTimer(60 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(time.Minute)
+		runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		res, ran, err := mediaSvc.TryBackfillPeople(runCtx, 200)
+		cancel()
+		if err != nil {
+			if !errors.Is(err, mediaserver.ErrTMDBNotConfigured) {
+				log.Warn("people backfill", "err", err)
+			}
+			continue
+		}
+		if ran && res != nil {
+			log.Info("people backfill", "checked", res.Checked,
+				"posters", res.Posters, "backdrops", res.Backdrops,
+				"people", res.People, "links", res.Links,
+				"failed", res.Failed, "remaining", res.Remaining)
 		}
 	}
 }

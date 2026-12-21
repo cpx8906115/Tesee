@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Shared Resolve path cache for the 115 / 123 clients (Guangya
+// Shared Resolve path cache for the 115 client (Guangya
 // has its own older, wave-parallel variant). Two layers, same
 // 口径 as Guangya: in-process 24h, persistent (PathCacheStore,
 // when configured) 7d. A full-path hit costs zero listing
@@ -15,7 +15,7 @@ import (
 // remaining levels; walk siblings warm both layers so the next
 // episode / next title under the same root is a hit.
 //
-// Correctness: file_id/pickcode/etag survive move+rename, so a
+// Correctness: file_id/pickcode survive move+rename, so a
 // cached entry stays valid across reorganization; delete/replace
 // is healed by InvalidatePath on direct-URL failure (playback
 // adapter) plus TTL expiry. Writes through the same client clear
@@ -87,7 +87,7 @@ func (m *memPathCache) clear() {
 }
 
 // resolveWalk is the per-Resolve cache bookkeeping shared by the
-// 115/123 walkers.
+// 115 walkers.
 type resolveWalk struct {
 	drive      string
 	segments   []string

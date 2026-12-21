@@ -3,7 +3,6 @@ package drives
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -183,29 +182,20 @@ func (c *Guangya) DeleteFile(ctx context.Context, fileID string) error {
 	return c.waitTaskIfAny(ctx, payload, "删除")
 }
 
-// DownloadText downloads a small text file via its direct URL.
-func (c *Guangya) DownloadText(ctx context.Context, fileID string, maxBytes int) (string, error) {
-	if maxBytes <= 0 {
-		maxBytes = 65536
+// ClearRecycleBin permanently empties the recycle bin
+// (userres/v1/file/clear_recycle_bin; asynchronous upstream,
+// takes ~1 minute to take effect).
+func (c *Guangya) ClearRecycleBin(ctx context.Context) error {
+	if _, err := c.EnsureToken(ctx, PriorityBatch); err != nil {
+		return err
 	}
-	du, err := c.DirectURL(ctx, fileID, PriorityBatch)
+	payload, err := c.apiPost(ctx, "/userres/v1/file/clear_recycle_bin",
+		guangyaEmptyRequest{},
+		guangyaAPIOptions{auth: true, retryAuth: true, priority: PriorityBatch})
 	if err != nil {
-		return "", err
+		return err
 	}
-	resp, err := c.rawRequest(ctx, PriorityBatch, http.MethodGet, du.URL, nil, nil)
-	if err != nil {
-		return "", err
-	}
-	if resp.Status >= 400 {
-		e := newError("guangya", KindNetwork, "光鸭文件下载失败（HTTP %d）", resp.Status)
-		e.StatusCode = resp.Status
-		return "", e
-	}
-	body := resp.Body
-	if len(body) > maxBytes {
-		body = body[:maxBytes]
-	}
-	return strings.TrimSpace(string(body)), nil
+	return c.waitTaskIfAny(ctx, payload, "清空回收站")
 }
 
 var (

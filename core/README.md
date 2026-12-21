@@ -23,7 +23,7 @@ GitHub 仓改名为 Tesea 时才同步改模块名（机械替换 + CI 验证）
 | `auth` | bcrypt/会话/登录限流 + User/Store 接口（cookie 名参数化） |
 | `boolx` | 布尔设置解析 |
 | `config` | env 配置（`TESEA_` 前缀、四端口/DSN 默认值参数化） |
-| `drives` | 115 / 光鸭 / 123 客户端：只读基（list/resolve/直链/token 刷新）在 `drives/*.go`，写路径（转存/秒传/云添加/移动/删除/分享）在 `drives/*_write.go`；单应用全 API，无 build tag |
+| `drives` | 115 / 光鸭客户端：只读基（list/resolve/直链/token 刷新）在 `drives/*.go`，写路径（转存/秒传/云添加/移动/删除/分享）在 `drives/*_write.go`；单应用全 API，无 build tag |
 | `episodemark` | 集数/季标记正则单一定位 |
 | `httpx` | JSON helper + gzip/Recover/SecurityHeaders/AccessLog 中间件 |
 | `imagex` | 图片服务（尺寸参数/TMDB 重定向/缩略图缓存/prune）+ `ResolvePath`；env 用 `TESEA_` 前缀 |

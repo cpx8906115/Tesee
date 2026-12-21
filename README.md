@@ -13,7 +13,7 @@ Web UI 内嵌（无构建步骤），支持 PWA 安装。
   （选版本、音轨、字幕偏移、章节、自动连播）。
 - **Emby 兼容 API**：登录/库/条目/季集/图片/播放信息子集，
   SenPlayer、Infuse 等客户端直连；媒体字节走 302 直连，不转码、不代理。
-- **云盘与归档**：115 / 光鸭 / 123 客户端、秒传、分享转存、归档流水线、
+- **云盘与归档**：115 / 光鸭客户端、秒传、分享转存、归档流水线、
   资源站直达解锁（积分门控：每日/单次上限、0 表示暂停）、
   qBittorrent 下载完成先上云再归档。写路径默认关闭
   （`cloud_write_enabled=0`），确认无误后在设置里开启。
@@ -26,7 +26,11 @@ Web UI 内嵌（无构建步骤），支持 PWA 安装。
   管理员在界面确认后才执行。
 - **备份恢复**：`pg_dump` 逻辑备份（无 pg_dump 时内置导出同格式）、
   保留份数、恢复前差异预览（新增/覆盖/相同/仅当前清单），
-  确认后按合并或覆盖模式恢复；覆盖恢复前自动先备份一份。
+  确认后按合并或覆盖模式恢复；覆盖恢复前自动先备份一份；
+  schema 升级前自动生成带 SHA-256 校验的永久备份，失败中止升级。
+- **环境体检**：设置→系统→环境体检，只读逐项检查数据库、库根/STRM
+  路径、115/光鸭登录（缓存状态，不打上游）、系统时间、磁盘余量、
+  四端口、代理环境与媒体信息覆盖率，红黄绿 + 修复提示。
 - **PWA**：manifest + service worker + 图标，可安装到主屏幕；
   API 与媒体流永不缓存。
 
@@ -56,7 +60,18 @@ services:
     volumes:
       - ./data:/data
       - ./media:/media:ro
+    environment:
+      TZ: Asia/Shanghai
+      # 出站代理（可选）：HTTP_PROXY / HTTPS_PROXY
+      # HTTP_PROXY: http://host.docker.internal:7890
+      # HTTPS_PROXY: http://host.docker.internal:7890
+      NO_PROXY: localhost,127.0.0.1,::1,172.17.0.1
 ```
+
+媒体卷只读（`:ro`）足够扫描与播放；归档需要往媒体目录写 STRM 时，
+把媒体卷改 `:rw`，或把归档任务的 `strm_root` 放到 `/data` 下
+（如 `/data/strm`）保持媒体卷只读。`NO_PROXY` 固定行保证本机与
+Docker 网关（qB 等宿主机服务）不走代理，其他内网地址请追加。
 
 首次访问管理端创建管理员账号，然后在「库管理」建库、加根目录、扫描。
 可选：在设置里填 `tmdb_api_key` 开启刮削。
@@ -91,6 +106,8 @@ TESEA_DATA_DIR=./data ./bin/tesea
 | `TESEA_SECRET_KEY` | 空 | 设置加密密钥（base64 32 字节）；空则自动生成 `data/secret.key` |
 | `TESEA_COOKIE_SECURE` | `false` | HTTPS 后开启 |
 | `TESEA_PG_DUMP` | 空 | 指定 pg_dump 路径；空则自动查找，找不到用内置导出 |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | 空 | 出站代理；空 = 直连 |
+| `NO_PROXY` | `localhost,127.0.0.1,::1,172.17.0.1`（程序默认补齐） | 不走代理的地址，逗号分隔，支持域名后缀与 CIDR |
 
 业务设置存在数据库的设置存储里，在 Web UI「设置」页维护；
 secret 类（云盘登录态、TMDB key、TG token、AI key 等）
@@ -134,6 +151,12 @@ tesea import-tesee --source /path/to/mymedia.db --execute --confirm
 合并 = 按主键 upsert、保留仅当前行；覆盖 = 清空备份涉及的表后导入
 （会清空登录会话、需重新登录），执行前自动生成一份恢复前备份。
 整库灾难恢复也可以把 `.sql` 直接喂给 `psql`。
+
+schema 升级前会自动在 `$TESEA_DATA_DIR/backups/permanent/` 生成
+永久备份（`tesea-pre-migration-v<旧>-to-v<新>.sql` + `.sha256`
+校验文件 + 清单），不参与保留份数清理；备份失败或校验不一致时
+中止升级、schema 不动并在日志明示。同一升级的备份已存在且校验
+通过时不重复创建。
 
 ## 开发
 

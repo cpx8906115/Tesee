@@ -156,7 +156,7 @@ func TestGuangyaAdapterSelfHeal(t *testing.T) {
 // Drive isolation + direct-link fields + legacy table migration:
 // a pre-drive guangya_path_cache (path PK, no pickcode columns)
 // upgrades in place, old rows read back as guangya, and the same
-// path under 115/123 coexists with its pickcode/etag intact.
+// path under 115 coexists with its pickcode intact.
 func TestPGPathCacheDriveIsolationAndLegacyMigration(t *testing.T) {
 	dsn := testdb.DSN(t)
 	ctx := context.Background()
@@ -182,8 +182,6 @@ VALUES ('电影/a.mkv','gy-1','a.mkv',10,FALSE,now()+interval '1 day')`); err !=
 	err = cache.PutPaths(ctx, []drives.CachedPath{
 		{Drive: "115", Path: "电影/a.mkv", ExpiresAt: now.Add(time.Hour),
 			Entry: drives.Entry{ID: "115-1", Name: "a.mkv", Size: 10, Pickcode: "pick-1"}},
-		{Drive: "123", Path: "电影/a.mkv", ExpiresAt: now.Add(time.Hour),
-			Entry: drives.Entry{ID: "123-1", Name: "a.mkv", Size: 10, Etag: "etag-1", S3KeyFlag: "flag-1"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -195,10 +193,6 @@ VALUES ('电影/a.mkv','gy-1','a.mkv',10,FALSE,now()+interval '1 day')`); err !=
 	p115, _ := cache.GetPaths(ctx, "115", []string{"电影/a.mkv"})
 	if p115["电影/a.mkv"].Entry.Pickcode != "pick-1" || p115["电影/a.mkv"].Entry.ID != "115-1" {
 		t.Fatalf("115 row = %+v", p115)
-	}
-	p123, _ := cache.GetPaths(ctx, "123", []string{"电影/a.mkv"})
-	if p123["电影/a.mkv"].Entry.Etag != "etag-1" || p123["电影/a.mkv"].Entry.S3KeyFlag != "flag-1" {
-		t.Fatalf("123 row = %+v", p123)
 	}
 	// Delete is drive-scoped.
 	if err := cache.DeletePaths(ctx, "115", []string{"电影/a.mkv"}); err != nil {

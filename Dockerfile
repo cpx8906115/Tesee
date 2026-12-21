@@ -6,7 +6,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
-ARG VERSION=0.8.24-dev
+# dev placeholder on purpose: bare `docker build` must not
+# report a stale release number. Release builds pass
+# --build-arg VERSION=x.y.z (Makefile / CI).
+ARG VERSION=dev
 ARG TARGETOS TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \

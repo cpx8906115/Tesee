@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pt"
@@ -71,7 +73,7 @@ func (a *app) registerJobs() {
 	addJob(a.sched, a.log, scheduler.Job{Name: "radar",
 		Interval: time.Duration(radarInterval) * time.Second, Timeout: 10 * time.Minute,
 		Run: func(ctx context.Context) error { _, err := a.radar.RunOnce(ctx, false); return err }})
-	// 热播榜单为手动订阅（2026-12-17 维护者 定）：无每日自动建单任务。
+	// 热播榜单为手动订阅（2026-12-17 用户 定）：无每日自动建单任务。
 	addJob(a.sched, a.log, scheduler.Job{Name: "subs-brief", DailyAt: "09:00",
 		DailyAtFunc: dailyAt("daily_briefing_time", "09:00"), Timeout: 2 * time.Minute,
 		Enabled: settingOn("tg_notify_daily_briefing"),
@@ -168,6 +170,33 @@ func (a *app) registerJobs() {
 		productionArchiveJobs(a.st, a.settings, a.cloud.WriteEnabled, a.log)); err != nil {
 		a.log.Warn("archive jobs register", "err", err)
 	}
+	// Fast archive trigger: a staging move （最近接收/来自：分享
+	// -> sylink) schedules an archive-poll 30-60s later
+	// (archiveexec passes 45s), debounced across a burst. If a
+	// poll is already running, retry briefly instead of
+	// dropping the trigger.
+	var trigMu sync.Mutex
+	var trigTimer *time.Timer
+	archiveexec.SetArchiveTrigger(func(delay time.Duration) {
+		trigMu.Lock()
+		defer trigMu.Unlock()
+		if trigTimer != nil {
+			trigTimer.Stop()
+		}
+		trigTimer = time.AfterFunc(delay, func() {
+			for attempt := 0; attempt < 12; attempt++ {
+				err := a.sched.Trigger(context.Background(), jobArchivePoll)
+				if err == nil {
+					return
+				}
+				if !errors.Is(err, scheduler.ErrAlreadyRunning) {
+					a.log.Debug("fast archive trigger", "err", err)
+					return
+				}
+				time.Sleep(10 * time.Second)
+			}
+		})
+	})
 	// Daily TMDB totals refresh + subscription total sync:
 	// without it 连载 totals froze at subscribe time and done
 	// subs never reopened when a show grew. Batches of 200
@@ -200,6 +229,27 @@ func (a *app) registerJobs() {
 		}})
 	addJob(a.sched, a.log, scheduler.Job{Name: "housekeeping", DailyAt: "04:30", Timeout: 10 * time.Minute,
 		Run: a.housekeeping})
+	// 通用配置「规则自动更新 Cron」(search_rules_cron, default
+	// 30 2 * * *): purge expired persistent TMDB search-cache
+	// rows so stale recognition candidates never linger past
+	// 缓存有效期. Local DB only, no cloud writes.
+	addJob(a.sched, a.log, scheduler.Job{Name: "search-rules-refresh",
+		Cron: "30 2 * * *",
+		CronFunc: func(ctx context.Context) string {
+			v, _ := a.settings.Get(ctx, "search_rules_cron", "30 2 * * *")
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+			return "30 2 * * *"
+		},
+		Timeout: 5 * time.Minute,
+		Run: func(ctx context.Context) error {
+			n, err := archiveexec.PurgeExpiredSearchCache(ctx, a.st.Pool())
+			if err == nil && n > 0 {
+				a.log.Info("search-rules-refresh purged expired TMDB search cache", "rows", n)
+			}
+			return err
+		}})
 }
 
 // housekeeping is the daily retention/zombie sweep (04:30).

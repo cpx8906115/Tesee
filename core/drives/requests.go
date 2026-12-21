@@ -1,6 +1,6 @@
 package drives
 
-// Typed request bodies for Guangya/123 (stage-3 B). Field names
+// Typed request bodies for Guangya (stage-3 B). Field names
 // and presence match the previous map[string]any literals exactly
 // (no omitempty where the map always sent the key; omitempty only
 // where the map added the key conditionally). Responses stay
@@ -26,12 +26,3 @@ type guangyaFileIDRequest struct {
 	FileID string `json:"fileId"`
 }
 
-type p123DownloadInfoRequest struct {
-	DriveID   int    `json:"driveId"`
-	Etag      string `json:"etag"`
-	FileID    int64  `json:"fileId"`
-	S3KeyFlag string `json:"s3keyFlag"`
-	Type      int    `json:"type"`
-	FileName  string `json:"fileName"`
-	Size      int64  `json:"size"`
-}

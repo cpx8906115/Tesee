@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -229,4 +230,55 @@ func TestP115ThrottleAndUnknownClassification(t *testing.T) {
 func initUploadResponse(plainJSON string) []byte {
 	cipher := p115AESEncrypt(lz4LiteralFrame([]byte(plainJSON)))
 	return append(cipher, make([]byte, 12)...)
+}
+
+// errno 990001 (LifeEvent 登录超时) is a terminal auth failure,
+// not a retryable unknown; the message alone classifies too.
+func TestP115LoginTimeoutClassification(t *testing.T) {
+	for _, msg := range []string{"登录超时", "登陆超时", "登录已超时"} {
+		if kind, ok := classifyMessage(msg); !ok || kind != KindAuth {
+			t.Fatalf("classifyMessage(%q) = %s,%v want auth,true", msg, kind, ok)
+		}
+	}
+	for _, tc := range []struct {
+		body    string
+		wantMsg string
+	}{
+		{`{"state":false,"errno":990001,"msg":"登录超时"}`, "登录超时"},
+		{`{"state":false,"errno":990001}`, "115 登录已失效，请重新登录"},
+		{`{"state":false,"errno":990001,"msg":""}`, "115 登录已失效，请重新登录"},
+	} {
+		m := newMock(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			writeJSON(w, 200, tc.body)
+		})
+		_, err := newTestP115(m.URL).ListDir(context.Background(), "0", PriorityBatch)
+		if KindOf(err) != KindAuth || IsRetryable(err) {
+			t.Fatalf("body %s kind=%s retryable=%v, want auth/non-retryable",
+				tc.body, KindOf(err), IsRetryable(err))
+		}
+		if err.Error() != tc.wantMsg {
+			t.Fatalf("body %s msg=%q want %q", tc.body, err.Error(), tc.wantMsg)
+		}
+		var de *Error
+		if !errors.As(err, &de) || de.ProviderCode != "990001" {
+			t.Fatalf("body %s provider code = %+v", tc.body, de)
+		}
+	}
+	// state=true does not rescue an auth errno.
+	for _, body := range []string{
+		`{"state":true,"errno":990001,"msg":"登录超时"}`,
+		`{"state":true,"errno":99}`,
+	} {
+		payload, err := decodeJSON([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p115StateOK(payload) {
+			t.Fatalf("p115StateOK(%s) = true, want false", body)
+		}
+	}
+	payload, _ := decodeJSON([]byte(`{"state":true,"errno":0}`))
+	if !p115StateOK(payload) {
+		t.Fatal("p115StateOK(state=true, errno=0) = false, want true")
+	}
 }

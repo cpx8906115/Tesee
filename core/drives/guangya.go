@@ -60,11 +60,11 @@ type GuangyaConfig struct {
 
 // CachedPath is one persisted path -> entry mapping. Drive
 // namespaces the path: the same cloud path exists independently
-// in 115 / Guangya / 123, and Entry carries the drive-specific
-// direct-link fields (115 Pickcode, 123 Etag/S3KeyFlag) so a
+// in 115 / Guangya, and Entry carries the drive-specific
+// direct-link fields (115 Pickcode) so a
 // cached hit needs no listing at all.
 type CachedPath struct {
-	Drive     string // "115" | "guangya" | "123"
+	Drive     string // "115" | "guangya"
 	Path      string
 	Entry     Entry
 	ExpiresAt time.Time
@@ -496,9 +496,19 @@ func (c *Guangya) refreshIfStale(ctx context.Context, p Priority, seenToken stri
 }
 
 func (c *Guangya) accountPost(ctx context.Context, path string, body any, sdkVersion string, p Priority) (int, jobj, error) {
+	return c.accountPostExtra(ctx, path, body, sdkVersion, p, nil)
+}
+
+func (c *Guangya) accountPostExtra(ctx context.Context, path string, body any, sdkVersion string, p Priority, extra map[string]string) (int, jobj, error) {
 	raw, _ := json.Marshal(body)
+	headers := c.accountHeaders(sdkVersion)
+	for k, v := range extra {
+		if v != "" {
+			headers[k] = v
+		}
+	}
 	resp, err := c.rawRequest(ctx, p, http.MethodPost, c.base("account")+path,
-		c.accountHeaders(sdkVersion), raw)
+		headers, raw)
 	if err != nil {
 		return 0, nil, err
 	}

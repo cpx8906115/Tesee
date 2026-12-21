@@ -24,8 +24,9 @@ package imagex
 //   - No size parameter: the original file, as before (detail
 //     views), now with an ETag for revalidation.
 //   - TMDB-relative paths are fetched server-side from the
-//     fixed image.tmdb.org host at the matching size segment
-//     (w92…w780, original above that), disk-cached, and served
+//     configured TMDB image host (tmdb_image_base_url, default
+//     image.tmdb.org) at the matching size segment
+//     (w92…w1280, original above that), disk-cached, and served
 //     same-origin: clients on networks that cannot reach the
 //     TMDB CDN (2026-12-16: phone webview poster wall all
 //     broken images while the NAS reached TMDB in ~0.1s) still
@@ -57,7 +58,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/httpx"
 	"image"
 	"image/color"
 	"image/draw"
@@ -67,6 +70,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -162,7 +166,7 @@ func tmdbSizeSegment(req SizeReq) string {
 	if want == 0 {
 		want = req.H
 	}
-	for _, tier := range []int{92, 154, 185, 342, 500, 780} {
+	for _, tier := range []int{92, 154, 185, 342, 500, 780, 1280} {
 		if want <= tier {
 			return fmt.Sprintf("w%d", tier)
 		}
@@ -182,7 +186,7 @@ func RedirectURLFor(path string, req SizeReq) string {
 		// TMDB relative path ("/abc.jpg") vs local absolute path:
 		// TMDB paths have no directory depth beyond the file.
 		if !strings.Contains(strings.TrimPrefix(path, "/"), "/") {
-			return "https://image.tmdb.org/t/p/" + tmdbSizeSegment(req) + path
+			return tmdbImagePrefix() + tmdbSizeSegment(req) + path
 		}
 	}
 	return ""
@@ -194,9 +198,69 @@ func RedirectURL(path string) string {
 	return RedirectURLFor(path, SizeReq{})
 }
 
-// tmdbImageBase is the fixed TMDB image CDN prefix; a var so
-// tests can point it at a local server.
-var tmdbImageBase = "https://image.tmdb.org/t/p/"
+// DefaultTMDBImageBaseURL is the stock TMDB image CDN origin
+// (settings tmdb_image_base_url overrides it, Symedia parity).
+const DefaultTMDBImageBaseURL = "https://image.tmdb.org"
+
+// tmdbImageBase is the effective TMDB image CDN prefix
+// ("<base>/t/p/"); a var so tests can point it at a local
+// server. Guarded by tmdbImageBaseMu for the settings setter;
+// tests assign it directly while no request is in flight.
+var (
+	tmdbImageBaseMu sync.RWMutex
+	tmdbImageBase   = DefaultTMDBImageBaseURL + "/t/p/"
+)
+
+// SetTMDBImageBaseURL installs the tmdb_image_base_url setting
+// (e.g. a mirror "https://tmdb-img.example.com"; a trailing
+// "/t/p" is tolerated). Empty restores the default. An invalid
+// value restores the default, logs a warning and returns the
+// error so the caller can surface it.
+func SetTMDBImageBaseURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		tmdbImageBaseMu.Lock()
+		tmdbImageBase = DefaultTMDBImageBaseURL + "/t/p/"
+		tmdbImageBaseMu.Unlock()
+		return nil
+	}
+	base := strings.TrimSuffix(strings.TrimRight(raw, "/"), "/t/p")
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") {
+		tmdbImageBaseMu.Lock()
+		tmdbImageBase = DefaultTMDBImageBaseURL + "/t/p/"
+		tmdbImageBaseMu.Unlock()
+		slog.Warn("imagex: TMDB 图片域名设置无效，回退默认", "value", raw)
+		return fmt.Errorf("invalid tmdb image base url %q", raw)
+	}
+	tmdbImageBaseMu.Lock()
+	tmdbImageBase = base + "/t/p/"
+	tmdbImageBaseMu.Unlock()
+	return nil
+}
+
+// tmdbImagePrefix returns the effective "<base>/t/p/" prefix.
+func tmdbImagePrefix() string {
+	tmdbImageBaseMu.RLock()
+	defer tmdbImageBaseMu.RUnlock()
+	return tmdbImageBase
+}
+
+// TMDBImageURL builds a poster/backdrop URL for a TMDB-relative
+// path ("/abc.jpg") at a size segment ("w185"/"w500"/...),
+// honouring tmdb_image_base_url. Absolute http(s) paths pass
+// through; anything else returns "".
+func TMDBImageURL(size, path string) string {
+	if strings.HasPrefix(path, "http://") ||
+		strings.HasPrefix(path, "https://") {
+		return path
+	}
+	if !strings.HasPrefix(path, "/") || size == "" {
+		return ""
+	}
+	return tmdbImagePrefix() + size + path
+}
 
 // isTMDBPath reports whether a stored path is a TMDB-relative
 // image path ("/abc.jpg"): a bare filename, image extension,
@@ -215,14 +279,18 @@ func isTMDBPath(path string) bool {
 	return imageExts[strings.ToLower(filepath.Ext(path))]
 }
 
-var tmdbClient = &http.Client{Timeout: 15 * time.Second}
+var tmdbClient = httpx.NewClient(15 * time.Second)
 
 // tmdbNegCacheTTL bounds how long a failed TMDB fetch suppresses
 // retries (the redirect fallback still serves the client).
+// Transient failures (network/5xx) retry soon; only a real
+// 404 earns the long negative cache. Marker content records
+// which: "404" vs "transient".
 const tmdbNegCacheTTL = time.Hour
+const tmdbNegCacheTransientTTL = 2 * time.Minute
 
 // serveTMDB serves a TMDB-relative image same-origin from the
-// disk cache, fetching it from image.tmdb.org on first use.
+// disk cache, fetching it from the configured TMDB image host on first use.
 // Fetch failure falls back to the redirect (no worse than
 // before); a cached copy is served even if TMDB is down.
 func serveTMDB(w http.ResponseWriter, r *http.Request,
@@ -242,9 +310,13 @@ func serveTMDB(w http.ResponseWriter, r *http.Request,
 		// re-fetched on every poster-wall render (up to the 15s
 		// timeout each) before redirecting to the same dead URL.
 		negPath := cachePath + ".neg"
+		negTTL := tmdbNegCacheTransientTTL
+		if b, err := os.ReadFile(negPath); err == nil && string(b) == "404" {
+			negTTL = tmdbNegCacheTTL
+		}
 		if fi, err := os.Stat(negPath); err == nil &&
-			time.Since(fi.ModTime()) < tmdbNegCacheTTL {
-			http.Redirect(w, r, tmdbImageBase+segment+storedPath,
+			time.Since(fi.ModTime()) < negTTL {
+			http.Redirect(w, r, tmdbImagePrefix()+segment+storedPath,
 				http.StatusFound)
 			return
 		}
@@ -253,10 +325,13 @@ func serveTMDB(w http.ResponseWriter, r *http.Request,
 		_, statErr := os.Stat(cachePath)
 		if statErr != nil {
 			statErr = fetchTMDB(r.Context(),
-				tmdbImageBase+segment+storedPath, cachePath)
+				tmdbImagePrefix()+segment+storedPath, cachePath)
 			if statErr != nil {
-				// Marker only; pruneThumbCache ages it out.
-				_ = os.WriteFile(negPath, nil, 0o644)
+				kind := "transient"
+				if errors.Is(statErr, errTMDBNotFound) {
+					kind = "404"
+				}
+				_ = os.WriteFile(negPath, []byte(kind), 0o644)
 			} else {
 				_ = os.Remove(negPath)
 			}
@@ -272,9 +347,11 @@ func serveTMDB(w http.ResponseWriter, r *http.Request,
 				"path", storedPath, "err", statErr)
 		}
 	}
-	http.Redirect(w, r, tmdbImageBase+segment+storedPath,
+	http.Redirect(w, r, tmdbImagePrefix()+segment+storedPath,
 		http.StatusFound)
 }
+
+var errTMDBNotFound = errors.New("tmdb image: 404")
 
 // fetchTMDB downloads one TMDB image to dst atomically,
 // refusing non-200, oversized or non-image responses.
@@ -292,6 +369,9 @@ func fetchTMDB(ctx context.Context, url, dst string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return errTMDBNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("tmdb image: %s", resp.Status)
 	}
@@ -336,7 +416,7 @@ func serveCachedImage(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	w.Header().Set("Cache-Control",
-		fmt.Sprintf("public, max-age=%d", int(thumbCacheMaxAge/time.Second)))
+		fmt.Sprintf("private, max-age=%d", int(thumbCacheMaxAge/time.Second)))
 	w.Header().Set("ETag", etag)
 	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
 }
@@ -404,7 +484,7 @@ func ServeFile(w http.ResponseWriter, r *http.Request, storedPath string, log *s
 		}
 		// Undecodable / already small enough: original below.
 	}
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
 	w.Header().Set("ETag", imageETag(path, fi))
 	http.ServeContent(w, r, filepath.Base(path), fi.ModTime(), f)
 }
@@ -432,7 +512,7 @@ func serveThumb(w http.ResponseWriter, r *http.Request, thumbPath, etag, format 
 		name = "poster.png"
 	}
 	w.Header().Set("Cache-Control",
-		fmt.Sprintf("public, max-age=%d", int(thumbCacheMaxAge/time.Second)))
+		fmt.Sprintf("private, max-age=%d", int(thumbCacheMaxAge/time.Second)))
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Vary", "Accept")
 	http.ServeContent(w, r, name, fi.ModTime(), f)

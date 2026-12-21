@@ -11,6 +11,8 @@
 package people
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -51,6 +53,71 @@ type ExternalSubtitle struct {
 	IndexNo  int
 }
 
+// NormalizeLanguageISO maps a stored subtitle/stream language
+// to the ISO 639-2 code Emby clients expect (chi/eng/jpn…).
+// Stored rows carry a mix of ISO 639-1 (zh/en), BCP-47 (zh-CN),
+// Emby suffixes (chs/cht) and free text (简体/english) from the
+// importer and sidecar filenames; clients matching on Language
+// silently missed tracks whose code was not the expected form.
+// Unknown values pass through lower-cased (never fabricated);
+// "" stays "".
+func NormalizeLanguageISO(raw string) string {
+	text := strings.ToLower(strings.TrimSpace(raw))
+	text = strings.ReplaceAll(text, "_", "-")
+	switch text {
+	case "":
+		return ""
+	case "zh", "zh-cn", "zh-hans", "chi", "zho", "chs", "sc", "cn",
+		"simplified", "简体", "简中", "中文":
+		return "chi"
+	case "zh-tw", "zh-hk", "zh-hant", "cht", "tc", "traditional",
+		"繁体", "繁中":
+		// cht is the Emby/Jellyfin convention for Traditional
+		// Chinese (no distinct ISO 639-2 code exists).
+		return "cht"
+	case "en", "eng", "english":
+		return "eng"
+	case "ja", "jpn", "japanese", "日语", "日文":
+		return "jpn"
+	case "ko", "kor", "korean", "韩语", "韩文":
+		return "kor"
+	case "fr", "fra", "fre", "french":
+		return "fra"
+	case "de", "deu", "ger", "german":
+		return "deu"
+	case "es", "spa", "spanish":
+		return "spa"
+	case "ru", "rus", "russian":
+		return "rus"
+	case "it", "ita", "italian":
+		return "ita"
+	case "pt", "por", "portuguese":
+		return "por"
+	case "ar", "ara", "arabic":
+		return "ara"
+	case "hi", "hin", "hindi":
+		return "hin"
+	case "th", "tha", "thai":
+		return "tha"
+	case "vi", "vie", "vietnamese":
+		return "vie"
+	case "id", "ind", "indonesian":
+		return "ind"
+	case "ms", "msa", "may", "malay":
+		return "msa"
+	case "und", "unknown", "unk":
+		return ""
+	}
+	// BCP-47 with region (en-us, pt-br): reduce to the base
+	// language and retry once.
+	if base, _, ok := strings.Cut(text, "-"); ok && base != text {
+		if v := NormalizeLanguageISO(base); v != "" {
+			return v
+		}
+	}
+	return text
+}
+
 // ViewID is the Emby DTO id for a person ("person-{id}").
 func ViewID(id int64) string { return fmt.Sprintf("person-%d", id) }
 
@@ -85,8 +152,11 @@ func DTO(credits []PersonCredit) []any {
 
 // CombinedStreams assembles the Emby MediaStreams array: probed
 // streams when present (normalised like Tesee: type filter, codec
-// lower-cased, unique indexes, default flags), otherwise the
-// h264 placeholder; external subtitles merge in — reusing the
+// lower-cased, unique indexes, default flags), otherwise no
+// invented stream at all — the old h264 placeholder labelled
+// every unprobed HEVC/AV1 file as h264 and players made
+// direct-play decisions on it (2026-12-18 audit P1-4).
+// External subtitles merge in — reusing the
 // probed external-subtitle stream of the same path when there is
 // one — each with a DeliveryUrl the subtitle endpoint serves.
 // The returned map resolves a stream Index back to its subtitle
@@ -95,12 +165,6 @@ func CombinedStreams(itemID int64, info *MediaStreamInfo, subs []ExternalSubtitl
 	var streams []map[string]any
 	if info != nil {
 		streams = NormalizeStreams(info.Streams)
-	}
-	if len(streams) == 0 {
-		streams = []map[string]any{{
-			"Index": 0, "Type": "Video", "Codec": "h264",
-			"IsDefault": true, "IsForced": false, "IsExternal": false,
-		}}
 	}
 	byPath := map[string]map[string]any{}
 	nextIndex := -1
@@ -135,7 +199,7 @@ func CombinedStreams(itemID int64, info *MediaStreamInfo, subs []ExternalSubtitl
 			existing["DeliveryMethod"] = "External"
 			existing["DeliveryUrl"] = delivery(idx)
 			if lang, _ := existing["Language"].(string); lang == "" && sub.Language != "" {
-				existing["Language"] = sub.Language
+				existing["Language"] = NormalizeLanguageISO(sub.Language)
 			}
 			mapping[idx] = sub
 			continue
@@ -144,7 +208,7 @@ func CombinedStreams(itemID int64, info *MediaStreamInfo, subs []ExternalSubtitl
 		nextIndex++
 		streams = append(streams, map[string]any{
 			"Type": "Subtitle", "Codec": ext, "Index": idx,
-			"Language": sub.Language, "IsDefault": false,
+			"Language": NormalizeLanguageISO(sub.Language), "IsDefault": false,
 			"IsForced": false, "IsExternal": true,
 			"DeliveryMethod": "External", "DeliveryUrl": delivery(idx),
 			"Path": sub.Path,
@@ -217,6 +281,9 @@ func NormalizeStreams(raw []map[string]any) []map[string]any {
 		}
 		codec, _ := st["Codec"].(string)
 		st["Codec"] = strings.ToLower(codec)
+		if lang, _ := st["Language"].(string); lang != "" {
+			st["Language"] = NormalizeLanguageISO(lang)
+		}
 		idx := len(out)
 		switch v := st["Index"].(type) {
 		case float64:
@@ -286,6 +353,10 @@ func aspectRatio(v any) (float64, bool) {
 // (mtime-based, so a replaced poster invalidates client caches).
 // Was mediaserver.imageTag in both repos, byte-identical.
 func Tag(path string, updated time.Time) string {
+	// Hash the full path: same-length replacement posters
+	// (different TMDB file, same updated_at) previously kept
+	// the old tag and clients never refreshed.
+	sum := sha256.Sum256([]byte(path))
 	return fmt.Sprintf("%x", updated.UnixNano()) + "-" +
-		strconv.Itoa(len(path))
+		hex.EncodeToString(sum[:8])
 }

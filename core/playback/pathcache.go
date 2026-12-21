@@ -14,9 +14,9 @@ import (
 )
 
 // pgPathCache persists drive path -> entry mappings in
-// PostgreSQL, scoped by drive (115 / guangya / 123 share the
+// PostgreSQL, scoped by drive (115 / guangya share the
 // table; the same cloud path exists independently per drive).
-// Entry's direct-link fields (115 pickcode, 123 etag/s3keyFlag)
+// Entry's direct-link fields (115 pickcode)
 // are stored so a cached hit needs no listing at all. TTL is
 // enforced by the drives client via ExpiresAt (7d); expired
 // rows are filtered on read and pruned hourly on write.
@@ -77,8 +77,6 @@ CREATE TABLE IF NOT EXISTS guangya_path_cache (
     size       BIGINT NOT NULL DEFAULT 0,
     is_dir     BOOLEAN NOT NULL DEFAULT FALSE,
     pickcode   TEXT NOT NULL DEFAULT '',
-    etag       TEXT NOT NULL DEFAULT '',
-    s3_key_flag TEXT NOT NULL DEFAULT '',
     parent_id  TEXT NOT NULL DEFAULT '',
     expires_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -87,9 +85,11 @@ CREATE TABLE IF NOT EXISTS guangya_path_cache (
 ALTER TABLE guangya_path_cache
     ADD COLUMN IF NOT EXISTS drive TEXT NOT NULL DEFAULT 'guangya',
     ADD COLUMN IF NOT EXISTS pickcode TEXT NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS etag TEXT NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS s3_key_flag TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS parent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE guangya_path_cache
+    DROP COLUMN IF EXISTS etag,
+    DROP COLUMN IF EXISTS s3_key_flag;
+DELETE FROM guangya_path_cache WHERE drive = '123';
 DO $$
 DECLARE pk TEXT;
 BEGIN
@@ -120,8 +120,8 @@ func (s *pgPathCache) GetPaths(ctx context.Context, drive string, paths []string
 		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `
-SELECT path, file_id, name, size, is_dir, pickcode, etag,
-       s3_key_flag, parent_id, expires_at
+SELECT path, file_id, name, size, is_dir, pickcode,
+       parent_id, expires_at
 FROM guangya_path_cache
 WHERE drive = $1 AND path = ANY($2) AND expires_at > now()`, drive, paths)
 	if err != nil {
@@ -133,7 +133,7 @@ WHERE drive = $1 AND path = ANY($2) AND expires_at > now()`, drive, paths)
 		cp := drives.CachedPath{Drive: drive}
 		if err := rows.Scan(&cp.Path, &cp.Entry.ID, &cp.Entry.Name,
 			&cp.Entry.Size, &cp.Entry.IsDir, &cp.Entry.Pickcode,
-			&cp.Entry.Etag, &cp.Entry.S3KeyFlag, &cp.Entry.ParentID,
+			&cp.Entry.ParentID,
 			&cp.ExpiresAt); err != nil {
 			return nil, err
 		}
@@ -151,7 +151,7 @@ func (s *pgPathCache) PutPaths(ctx context.Context, entries []drives.CachedPath)
 	}
 	// Chunked multi-row upsert: a root walk can warm ~10k
 	// sibling directories; 200 rows/statement keeps parameter
-	// count (11/row) far below the protocol limit.
+	// count (9/row) far below the protocol limit.
 	const chunk = 200
 	for start := 0; start < len(entries); start += chunk {
 		end := start + chunk
@@ -161,9 +161,9 @@ func (s *pgPathCache) PutPaths(ctx context.Context, entries []drives.CachedPath)
 		var sb strings.Builder
 		sb.WriteString(`
 INSERT INTO guangya_path_cache(drive, path, file_id, name, size, is_dir,
-    pickcode, etag, s3_key_flag, parent_id, expires_at, updated_at)
+    pickcode, parent_id, expires_at, updated_at)
 VALUES `)
-		args := make([]any, 0, (end-start)*11)
+		args := make([]any, 0, (end-start)*9)
 		for i, e := range entries[start:end] {
 			if i > 0 {
 				sb.WriteString(",")
@@ -172,20 +172,19 @@ VALUES `)
 			if drive == "" {
 				drive = DriveGuangya
 			}
-			base := i * 11
-			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,now())",
+			base := i * 9
+			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,now())",
 				base+1, base+2, base+3, base+4, base+5, base+6,
-				base+7, base+8, base+9, base+10, base+11)
+				base+7, base+8, base+9)
 			args = append(args, drive, e.Path, e.Entry.ID, e.Entry.Name,
 				e.Entry.Size, e.Entry.IsDir, e.Entry.Pickcode,
-				e.Entry.Etag, e.Entry.S3KeyFlag, e.Entry.ParentID,
+				e.Entry.ParentID,
 				e.ExpiresAt)
 		}
 		sb.WriteString(`
 ON CONFLICT(drive, path) DO UPDATE SET
     file_id=EXCLUDED.file_id, name=EXCLUDED.name, size=EXCLUDED.size,
     is_dir=EXCLUDED.is_dir, pickcode=EXCLUDED.pickcode,
-    etag=EXCLUDED.etag, s3_key_flag=EXCLUDED.s3_key_flag,
     parent_id=EXCLUDED.parent_id, expires_at=EXCLUDED.expires_at,
     updated_at=now()`)
 		if _, err := s.pool.Exec(ctx, sb.String(), args...); err != nil {

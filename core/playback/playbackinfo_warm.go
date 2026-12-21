@@ -81,6 +81,11 @@ func (r *Resolver) WarmPlaybackInfo(ctx context.Context, source, clientUA string
 	if !ok {
 		return "", ""
 	}
+	// 省流 audit (stats.go): one PlaybackInfo warm attempt,
+	// counted here so the 115 path-only warm (which never
+	// reaches resolve) and the 光鸭 direct prefetch both land
+	// in warm_playbackinfo exactly once.
+	r.stats.warmPlayback.Add(1)
 	switch mapped.Drive {
 	case Drive115:
 		if !r.p115Configured(ctx) {
@@ -115,7 +120,7 @@ func (r *Resolver) WarmPlaybackInfo(ctx context.Context, source, clientUA string
 		// UA-free signed URL: full prefetch, marked prefetched
 		// so the stream hit counts as a prefetch hit, and a
 		// failure is not negative-cached against the real play.
-		d := r.resolve(ctx, source, clientUA, true)
+		d := r.resolve(ctx, source, clientUA, originWarmPlaybackInfo)
 		if d.Action == ActionFailed {
 			r.log.Debug("playbackinfo warm failed", "drive", DriveGuangya,
 				"path", mapped.CloudPath, "err", d.Err)

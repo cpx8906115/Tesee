@@ -32,7 +32,12 @@ type ItemRef struct {
 // (nil where an item has none), with season/episode inheritance
 // from the series (Tesee's effective-people rule): candidate
 // owners per item, nearest first — itself, parent, series — and
-// the nearest owner with credits wins.
+// the nearest owner with credits wins. Merge-group siblings are
+// candidates too: duplicate series shells (same library+tmdb
+// across roots) present as one show, but credits scraped onto
+// the non-canonical shell left the presented series with empty
+// People (11/30 groups, 2026-12-18 audit P2-5); the same holds
+// for duplicate movie copies.
 func CreditsForItems(ctx context.Context, pool *pgxpool.Pool, refs []ItemRef) [][]PersonCredit {
 	out := make([][]PersonCredit, len(refs))
 	candidates := make([][]int64, len(refs))
@@ -54,6 +59,57 @@ func CreditsForItems(ctx context.Context, pool *pgxpool.Pool, refs []ItemRef) []
 	}
 	if len(ownerSet) == 0 {
 		return out
+	}
+	// Expand series/movie candidates to their merge group
+	// (same library+tmdb): sibling shells rank after the
+	// candidate itself, so nearer owners still win.
+	{
+		seed := make([]int64, 0, len(ownerSet))
+		for id := range ownerSet {
+			seed = append(seed, id)
+		}
+		if rows, err := pool.Query(ctx, `
+SELECT s.id, g.id FROM items s
+JOIN items g ON g.type=s.type AND g.library_id=s.library_id
+  AND g.tmdb_id=s.tmdb_id AND g.id<>s.id
+WHERE s.id = ANY($1) AND s.type IN ('series','movie')
+  AND s.tmdb_id>0
+ORDER BY s.id, g.id`, seed); err == nil {
+			siblings := map[int64][]int64{}
+			for rows.Next() {
+				var from, sib int64
+				if err := rows.Scan(&from, &sib); err == nil {
+					siblings[from] = append(siblings[from], sib)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				slog.Default().Warn("credits group expansion incomplete", "err", err)
+			}
+			for i := range candidates {
+				if len(candidates[i]) == 0 {
+					continue
+				}
+				seen := map[int64]bool{}
+				for _, id := range candidates[i] {
+					seen[id] = true
+				}
+				expanded := make([]int64, 0, len(candidates[i]))
+				for _, id := range candidates[i] {
+					expanded = append(expanded, id)
+					for _, sib := range siblings[id] {
+						if !seen[sib] {
+							seen[sib] = true
+							expanded = append(expanded, sib)
+							ownerSet[sib] = true
+						}
+					}
+				}
+				candidates[i] = expanded
+			}
+		} else {
+			slog.Default().Warn("credits group expansion failed", "err", err)
+		}
 	}
 	owners := make([]int64, 0, len(ownerSet))
 	for id := range ownerSet {
@@ -88,7 +144,12 @@ ORDER BY l.item_id, l.sort_order, l.kind, p.name`, owners)
 	}
 	for _, credits := range byOwner {
 		for i := range credits {
-			credits[i].PosterURL = fmt.Sprintf("/api/people/%d/poster?w=185", credits[i].PersonID)
+			// No URL for a poster-less person: the poster
+			// endpoint 404s and the UI shows a broken image
+			// instead of its placeholder.
+			if credits[i].PosterPath != "" {
+				credits[i].PosterURL = fmt.Sprintf("/api/people/%d/poster?w=185", credits[i].PersonID)
+			}
 		}
 	}
 	for i := range refs {

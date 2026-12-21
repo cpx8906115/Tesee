@@ -38,7 +38,7 @@ func TestP115CheckLogin(t *testing.T) {
 	}
 }
 
-func TestP115TransferShareSylink(t *testing.T) {
+func TestP115TransferShareRecent(t *testing.T) {
 	received := false
 	mock := newMock(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		switch r.URL.Path {
@@ -49,7 +49,7 @@ func TestP115TransferShareSylink(t *testing.T) {
 		case "/files":
 			cid := r.URL.Query().Get("cid")
 			if cid == "0" {
-				writeJSON(w, 200, `{"state":true,"count":1,"data":[{"cid":"sylinkcid","n":"sylink","fc":0}]}`)
+				writeJSON(w, 200, `{"state":true,"count":1,"data":[{"cid":"recentcid","n":"最近接收","fc":0}]}`)
 			} else if received {
 				writeJSON(w, 200, `{"state":true,"count":2,"data":[
 					{"fid":"x1","n":"a.mkv","fc":1,"s":10,"sha1":"AAA"},
@@ -65,21 +65,21 @@ func TestP115TransferShareSylink(t *testing.T) {
 		}
 	})
 	c := newTestP115(mock.URL)
-	// Empty target and legacy MyHaven both unify to sylink.
-	for _, target := range []string{"", "MyHaven"} {
+	// Empty target and legacy MyHaven/sylink all unify to 最近接收.
+	for _, target := range []string{"", "MyHaven", "sylink"} {
 		received = false
 		res, err := c.TransferShare(context.Background(),
 			"https://115.com/s/swfake123?password=abcd", target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.OK || res.Status != "ok" || res.TargetDir != "sylink" || len(res.LandedNames) != 2 {
+		if !res.OK || res.Status != "ok" || res.TargetDir != "最近接收" || len(res.LandedNames) != 2 {
 			t.Fatalf("transfer = %+v", res)
 		}
 		req := mock.lastPath("/share/receive")
 		form, _ := url.ParseQuery(string(req.Body))
 		if form.Get("share_code") != "swfake123" || form.Get("receive_code") != "abcd" ||
-			form.Get("file_id") != "f1,f2" || form.Get("cid") != "sylinkcid" {
+			form.Get("file_id") != "f1,f2" || form.Get("cid") != "recentcid" {
 			t.Fatalf("receive form = %s", req.Body)
 		}
 	}
@@ -314,7 +314,7 @@ func TestP115OfflineAddAndResolve(t *testing.T) {
 			switch cid {
 			case "0":
 				writeJSON(w, 200, `{"state":true,"count":2,"data":[
-					{"cid":"sylinkcid","n":"sylink","fc":0},
+					{"cid":"recentcid","n":"最近接收","fc":0},
 					{"cid":"mediacid","n":"媒体","fc":0}]}`)
 			case "mediacid":
 				writeJSON(w, 200, `{"state":true,"count":1,"data":[
@@ -324,7 +324,7 @@ func TestP115OfflineAddAndResolve(t *testing.T) {
 			writeJSON(w, 200, `{"state":true,"sign":"fakesign","time":"1700000000"}`)
 		case "/web/lixian/":
 			form, _ := url.ParseQuery(string(body))
-			if form.Get("wp_path_id") != "sylinkcid" || form.Get("sign") != "fakesign" ||
+			if form.Get("wp_path_id") != "recentcid" || form.Get("sign") != "fakesign" ||
 				form.Get("uid") != "12345678" {
 				t.Errorf("offline form = %s", body)
 			}
@@ -335,7 +335,7 @@ func TestP115OfflineAddAndResolve(t *testing.T) {
 	})
 	c := newTestP115(mock.URL)
 	res, err := c.OfflineAdd(context.Background(), "magnet:?xt=urn:btih:fake", "")
-	if err != nil || !res.OK || res.TargetDir != "sylink" || res.InfoHash != "abc123" {
+	if err != nil || !res.OK || res.TargetDir != "最近接收" || res.InfoHash != "abc123" {
 		t.Fatalf("offline = %+v err=%v", res, err)
 	}
 	ref, err := c.Resolve(context.Background(), "媒体/movie.mkv", PriorityPlayback)

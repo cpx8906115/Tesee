@@ -22,6 +22,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -30,14 +31,16 @@ import (
 	"github.com/cpx8906115/Tesee/core/boolx"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
+	"github.com/cpx8906115/Tesee/internal/notifyx"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // Job names (job_runs / sched_next_* settings keys).
 const (
-	jobArchivePoll = "archive-poll"
-	jobQBArchive   = "qb-archive"
+	jobArchivePoll  = "archive-poll"
+	jobQBArchive    = "qb-archive"
+	jobRecycleClean = "recycle-clean"
 )
 
 // archivePollInterval is the polling fallback cadence (Tesee task
@@ -54,6 +57,7 @@ type archiveJobDeps struct {
 	qbConfigured   func(ctx context.Context) bool
 	pollRun        func(ctx context.Context) error
 	qbRun          func(ctx context.Context) error
+	recycleRun     func(ctx context.Context) error
 	// qbInterval is read once at startup from qb_poll_interval_sec
 	// (Tesee default 60s, floor 30s); changing it needs a restart,
 	// unlike the gates which are re-read every run.
@@ -77,7 +81,7 @@ func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error 
 	if interval < 30*time.Second {
 		interval = time.Minute
 	}
-	return sched.Add(scheduler.Job{
+	if err := sched.Add(scheduler.Job{
 		Name: jobQBArchive, Interval: interval,
 		QuietSuccess: true,
 		// Cloud-first upload of a large file can take a while; the
@@ -89,6 +93,20 @@ func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error 
 			return deps.writeEnabled(ctx) && deps.qbEnabled(ctx) && deps.qbConfigured(ctx)
 		},
 		Run: deps.qbRun,
+	}); err != nil {
+		return err
+	}
+	// 清空回收站 every 12h (115 + 光鸭）, write-gated like the
+	// other cloud jobs. Not RunImmediately: first empty is 12h
+	// after registration (persisted next-run survives restarts).
+	return sched.Add(scheduler.Job{
+		Name: jobRecycleClean, Interval: 12 * time.Hour,
+		Timeout:         10 * time.Minute,
+		FailureInterval: time.Hour,
+		Enabled: func(ctx context.Context) bool {
+			return deps.writeEnabled(ctx) && deps.pollConfigured(ctx) && deps.recycleRun != nil
+		},
+		Run: deps.recycleRun,
 	})
 }
 
@@ -132,11 +150,22 @@ func productionArchiveJobs(
 				States:  pg,
 			}
 			mon.Enabled = writeEnabled
+			if archive.SubtitleOnlyEnabled(ctx, settings) {
+				mon.Accept = archive.IsSubtitle
+			}
 			mon.Locker = pg
 			mon.MaxPerRun = getInt(ctx, "max_files_per_run", archive.DefaultMaxPerRun)
 			mon.Logger = log
 			mon.Record = pg.RecordArchive
-			_, err := mon.Run(ctx)
+			sum, err := mon.Run(ctx)
+			if err == nil && sum.Archived > 0 {
+				// 同步任务完成通知 (notify_event_sync,
+				// default off): one summary per poll round
+				// that archived something.
+				_ = notifyx.New(settings).Send(ctx, notifyx.EventSync,
+					"同步任务完成",
+					fmt.Sprintf("本轮归档 %d 个文件，失败 %d 个", sum.Archived, sum.Failed))
+			}
 			return err
 		},
 		qbRun: func(ctx context.Context) error {
@@ -168,6 +197,9 @@ func productionArchiveJobs(
 			mon.Record = pg.RecordArchive
 			_, err := mon.Run(ctx)
 			return err
+		},
+		recycleRun: func(ctx context.Context) error {
+			return archiveexec.CleanRecycleBins(ctx, st, settings)
 		},
 		qbInterval: qbInterval,
 	}

@@ -39,7 +39,10 @@ func TestDTOAndTag(t *testing.T) {
 	if second["Type"] != "Director" || second["PrimaryImageTag"] != nil {
 		t.Fatalf("DTO[1] = %v", second)
 	}
-	if Tag("/a.jpg", time.Unix(0, 255)) != "ff-6" {
+	if Tag("/a.jpg", time.Unix(0, 255)) == Tag("/b.jpg", time.Unix(0, 255)) {
+		t.Fatal("same-length different paths must differ")
+	}
+	if Tag("/a.jpg", time.Unix(0, 255)) != Tag("/a.jpg", time.Unix(0, 255)) {
 		t.Fatalf("Tag = %q", Tag("/a.jpg", time.Unix(0, 255)))
 	}
 }
@@ -76,11 +79,12 @@ func TestCombinedStreamsMergesSubtitles(t *testing.T) {
 	if mapping[2].ID != 1 || mapping[3].ID != 2 {
 		t.Fatalf("mapping = %v", mapping)
 	}
-	// No probed streams: h264 placeholder + subtitles still merge.
+	// No probed streams: no invented h264 placeholder;
+	// subtitles still merge on their own.
 	streams, _ = CombinedStreams(5, nil, subs[:1], "")
-	if len(streams) != 2 ||
-		streams[0].(map[string]any)["Codec"] != "h264" {
-		t.Fatalf("placeholder streams = %v", streams)
+	if len(streams) != 1 ||
+		streams[0].(map[string]any)["Type"] != "Subtitle" {
+		t.Fatalf("unprobed streams = %v, want subtitle only", streams)
 	}
 }
 
@@ -146,5 +150,30 @@ func TestNormalizeStreamsFixesSwappedDimensions(t *testing.T) {
 			t.Fatalf("out[%d] = %vx%v, want %vx%v",
 				i, out[i]["Width"], out[i]["Height"], w[0], w[1])
 		}
+	}
+}
+
+func TestNormalizeLanguageISO(t *testing.T) {
+	cases := map[string]string{
+		"zh": "chi", "zh-CN": "chi", "zh_CN": "chi", "chs": "chi",
+		"简体": "chi", "zho": "chi", "chi": "chi",
+		"zh-TW": "cht", "cht": "cht", "繁体": "cht",
+		"en": "eng", "en-US": "eng", "eng": "eng", "english": "eng",
+		"ja": "jpn", "ko": "kor", "fr": "fra", "de": "deu",
+		"": "", "und": "", "unknown": "",
+		"xx": "xx", // unknown passes through, never fabricated
+	}
+	for in, want := range cases {
+		if got := NormalizeLanguageISO(in); got != want {
+			t.Errorf("NormalizeLanguageISO(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// Probed stream languages normalise too.
+	out := NormalizeStreams([]map[string]any{
+		{"Type": "Audio", "Codec": "aac", "Index": float64(1), "Language": "zh-CN"},
+		{"Type": "Subtitle", "Codec": "srt", "Index": float64(2), "Language": "en"},
+	})
+	if out[0]["Language"] != "chi" || out[1]["Language"] != "eng" {
+		t.Fatalf("stream languages = %v / %v", out[0]["Language"], out[1]["Language"])
 	}
 }
