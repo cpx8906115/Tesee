@@ -1,5 +1,7 @@
 # Tesea
 
+当前版本：0.10.1-dev。
+
 Go 媒体自动化服务：Emby 兼容媒体服务端 + 云盘直连播放 + 订阅追更 +
 PT 站点 + 签到 + Telegram 机器人 + AI 助手。单静态二进制
 （CGO_ENABLED=0），PostgreSQL 17 存储（pgx 纯 Go 驱动），
