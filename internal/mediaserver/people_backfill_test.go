@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/cpx8906115/Tesee/core/tmdb"
 )
 
 // 演员表回填 regression tests: dead-local media-images paths
@@ -226,5 +228,28 @@ SELECT count(*) FROM item_people WHERE item_id IN ($1,$2)`,
 	_ = f.settings.Set(ctx, peopleBackfillSetting, "1")
 	if _, ran, err := f.svc.TryBackfillPeople(ctx, 10); err != nil || !ran {
 		t.Fatalf("auto run with switch on: ran=%v err=%v", ran, err)
+	}
+}
+
+// Duplicate person+kind+role credits (created_by repeating a
+// crew Creator, aggregate_credits repeats) must collapse to one
+// link row or Postgres rejects the ON CONFLICT DO UPDATE batch
+// ("cannot affect row a second time") and the title retries
+// forever. Distinct roles for one person survive.
+func TestDedupeLinkCredits(t *testing.T) {
+	in := []tmdb.Credit{
+		{TmdbID: 701, Name: "主创甲", Kind: "Creator", Order: 0},
+		{TmdbID: 701, Name: "主创甲", Kind: "Creator", Order: 1},
+		{TmdbID: 501, Name: "演员甲", Kind: "Actor", Role: "主角", Order: 2},
+		{TmdbID: 501, Name: "演员甲", Kind: "Actor", Role: "客串", Order: 3},
+		{TmdbID: 501, Name: "演员甲", Kind: "Actor", Role: "主角", Order: 4},
+		{TmdbID: 501, Name: "演员甲", Kind: "Director", Order: 5},
+	}
+	out := dedupeLinkCredits(in)
+	if len(out) != 4 {
+		t.Fatalf("deduped = %+v, want 4 rows", out)
+	}
+	if out[0].Order != 0 || out[1].Role != "主角" || out[2].Role != "客串" || out[3].Kind != "Director" {
+		t.Fatalf("deduped order/content = %+v", out)
 	}
 }

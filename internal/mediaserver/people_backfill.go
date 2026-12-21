@@ -523,7 +523,30 @@ RETURNING id, tmdb_id,
 	return ids, healed, rows.Err()
 }
 
+// dedupeLinkCredits drops credits that would collide on the
+// item_people unique key (item_id,person_id,kind,role) within
+// one INSERT — Postgres rejects ON CONFLICT DO UPDATE touching
+// the same row twice in a single statement. Duplicates arise
+// when TMDB lists a person twice under the same kind+role
+// (e.g. created_by re-adding a Creator already in crew, or
+// aggregate_credits repeating an entry); the first (highest
+// billed) entry wins. Distinct roles for one person are kept.
+func dedupeLinkCredits(credits []tmdb.Credit) []tmdb.Credit {
+	seen := map[string]bool{}
+	out := credits[:0:0]
+	for _, cr := range credits {
+		key := fmt.Sprintf("%d\x00%s\x00%s", cr.TmdbID, cr.Kind, cr.Role)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, cr)
+	}
+	return out
+}
+
 func insertPeopleLinks(ctx context.Context, tx pgx.Tx, itemIDs []int64, credits []tmdb.Credit, personIDs map[int64]int64) (int, error) {
+	credits = dedupeLinkCredits(credits)
 	var sb strings.Builder
 	sb.WriteString(`INSERT INTO item_people(item_id,person_id,role,kind,sort_order) VALUES `)
 	var args []any

@@ -290,6 +290,13 @@ type Service struct {
 	statsMu      sync.Mutex
 	statsCache   map[string]int
 	statsCacheAt time.Time
+	// tplMu guards tplCache and doubles as the singleflight
+	// gate for RuleTemplates (60s per-user hit-count cache;
+	// the personal 高分未看 template makes counts per-user).
+	// The loader holds the mutex across the parallel counts,
+	// like libsMu/statsMu above.
+	tplMu    sync.Mutex
+	tplCache map[int64]tplCacheEntry
 	// prefetchMu guards prefetchClaims (next-episode dedupe).
 	prefetchMu     sync.Mutex
 	prefetchClaims map[int64]time.Time
@@ -1382,6 +1389,26 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 	}
 	s.canonicalizePresentation(ctx, items)
 	return items, total, nil
+}
+
+// CountItems runs only the COUNT half of ListItems. Callers
+// that need just the total (rule-library / template hit
+// counts) must not pay for the discarded Limit-1 page query:
+// its added_at-ordered index scan tests the full predicate
+// per candidate until the first match, which for a sparse
+// rule (国内最新热映： 1 hit in the whole library) walks
+// nearly every item, and for quality rules re-runs the
+// stream/regex probes the count already paid for.
+func (s *Service) CountItems(ctx context.Context, f ItemFilter) (int, error) {
+	countSQL, _, countArgs, _, err := buildListQueries(f)
+	if err != nil {
+		return 0, err
+	}
+	var total int
+	if err := s.pool.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // TopLevelSearchIDs returns every top-level name/sort_name match

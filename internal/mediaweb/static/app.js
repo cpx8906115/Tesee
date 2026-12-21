@@ -2768,19 +2768,23 @@ function ruleIsMine(rule) {
 async function pageRules(alive) {
   document.title = '规则库 · Tesea';
   view.innerHTML = `<div class="page-head"><h1>规则库</h1></div>${loadingHTML()}`;
-  let rules, templates = [], templatesError = '';
+  /* Templates (hit counts) load async and fill in after the
+     rule list renders: the counts endpoint is the slow one
+     (4K HDR quality scan), and Promise.all used to hold the
+     whole page hostage to it — 2026-12-21 it timed out at
+     30s and the page showed only the failure line. */
+  const templatesPromise = apiGet('/api/media/rule-templates')
+    .then((d) => ({ templates: Array.isArray(d) ? d : (d && d.items) || [], error: '' }))
+    .catch((ex) => ({ templates: [], error: ex.message }));
+  let rules;
   try {
-    [rules, templates] = await Promise.all([
-      apiGet('/api/media/rule-libraries'),
-      apiGet('/api/media/rule-templates').catch((ex) => { templatesError = ex.message; return []; }),
-    ]);
+    rules = await apiGet('/api/media/rule-libraries');
   } catch (ex) {
     if (alive()) view.innerHTML = errorHTML(ex.message);
     return;
   }
   if (!alive()) return;
   rules = Array.isArray(rules) ? rules : (rules && rules.items) || [];
-  templates = Array.isArray(templates) ? templates : (templates && templates.items) || [];
   const guest = isGuest();
   const sorted = rules.slice().sort((a, b) =>
     (Number(a.sort_order) || 0) - (Number(b.sort_order) || 0));
@@ -2817,20 +2821,10 @@ async function pageRules(alive) {
       <span class="sub">共 ${rules.length} 个</span><span class="spacer"></span>
       ${guest ? '' : '<a class="btn btn-primary btn-sm" href="#/rule-edit/new">新建规则库</a>'}
     </div>
-    ${templates.length || templatesError ? `<section class="section">
+    <section class="section" id="rule-templates-section">
       <div class="section-head"><h2>模板</h2><span class="section-line"></span></div>
-      ${templatesError ? `<p class="set-note err">模板加载失败：${esc(templatesError)}</p>` : ''}
-      <div class="template-grid">${templates.map((t) => `
-        <article class="template-card">
-          <div class="template-name">${esc(t.name)}</div>
-          ${t.description ? `<p class="template-desc">${esc(t.description)}</p>` : ''}
-          <div class="rule-meta"><span>${esc(libTypeLabel(t.type))}</span>
-            ${t.count != null ? `<span>命中 ${esc(t.count)} 项</span>` : ''}
-            ${t.personal ? '<span>个人</span>' : ''}</div>
-          ${guest ? '' : `<button type="button" class="btn btn-sm btn-primary"
-            data-template="${esc(t.key)}">一键创建</button>`}
-        </article>`).join('')}</div>
-    </section>` : ''}
+      <div id="rule-templates-body"><p class="set-note">模板加载中…</p></div>
+    </section>
     ${mine.length ? sectionHTML('我的规则库',
       `<div class="rule-list">${mine.map((r) => ruleCard(r, mine)).join('')}</div>`) : ''}
     ${pub.length ? sectionHTML('公共规则库',
@@ -2839,22 +2833,46 @@ async function pageRules(alive) {
       guest ? '管理员创建规则库后会出现在这里。' : '用上面的模板一键创建，或新建一个自定义规则库。') : ''}`;
   const byId = new Map(rules.map((r) => [String(r.id), r]));
   const refresh = () => { if (alive()) pageRules(alive); };
-  $$('[data-template]', view).forEach((btn) => btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    try {
-      const created = await apiPost('/api/media/rule-libraries/from-template',
-        { key: btn.dataset.template });
-      if (created && created.existed) {
-        toast('该模板的规则库已存在');
-        if (created.id != null) location.hash = `#/rule/${created.id}`;
-        else refresh();
-      } else {
-        toast('规则库已创建，可继续调整条件');
-        if (created && created.id != null) location.hash = `#/rule-edit/${created.id}`;
-        else refresh();
-      }
-    } catch (ex) { toast(`创建失败：${ex.message}`, true); btn.disabled = false; }
-  }));
+  templatesPromise.then(({ templates, error }) => {
+    if (!alive()) return;
+    const body = $('#rule-templates-body', view);
+    if (!body) return;
+    if (error) {
+      body.innerHTML = `<p class="set-note err">模板加载失败：${esc(error)}</p>`;
+      return;
+    }
+    if (!templates.length) {
+      const section = $('#rule-templates-section', view);
+      if (section) section.remove();
+      return;
+    }
+    body.innerHTML = `<div class="template-grid">${templates.map((t) => `
+        <article class="template-card">
+          <div class="template-name">${esc(t.name)}</div>
+          ${t.description ? `<p class="template-desc">${esc(t.description)}</p>` : ''}
+          <div class="rule-meta"><span>${esc(libTypeLabel(t.type))}</span>
+            ${t.count != null ? `<span>命中 ${esc(t.count)} 项</span>` : ''}
+            ${t.personal ? '<span>个人</span>' : ''}</div>
+          ${guest ? '' : `<button type="button" class="btn btn-sm btn-primary"
+            data-template="${esc(t.key)}">一键创建</button>`}
+        </article>`).join('')}</div>`;
+    $$('[data-template]', body).forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const created = await apiPost('/api/media/rule-libraries/from-template',
+          { key: btn.dataset.template });
+        if (created && created.existed) {
+          toast('该模板的规则库已存在');
+          if (created.id != null) location.hash = `#/rule/${created.id}`;
+          else refresh();
+        } else {
+          toast('规则库已创建，可继续调整条件');
+          if (created && created.id != null) location.hash = `#/rule-edit/${created.id}`;
+          else refresh();
+        }
+      } catch (ex) { toast(`创建失败：${ex.message}`, true); btn.disabled = false; }
+    }));
+  });
   const swapOrder = async (id, dir) => {
     const rule = byId.get(String(id));
     const siblings = (ruleIsMine(rule) ? mine : pub);

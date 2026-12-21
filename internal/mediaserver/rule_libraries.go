@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -391,18 +392,17 @@ func scanRuleLibrary(row interface{ Scan(...any) error }) (*RuleLibrary, error) 
 	return &rl, nil
 }
 
-// ruleItemCount evaluates the rule through ListItems (limit 1,
-// real total) so the advertised count is exactly the listable
-// set. One count query per rule library; at production scale
-// (~55k items, a handful of rules) that is acceptable for
-// Views/admin list, and it keeps counts honest vs. a raw
-// COUNT that would include merge-duplicate shells.
+// ruleItemCount evaluates the rule through CountItems (the
+// COUNT half of ListItems, same predicates) so the advertised
+// count is exactly the listable set, without paying for a
+// discarded Limit-1 page scan. One count query per rule
+// library; at production scale (~55k items, a handful of
+// rules) that is acceptable for Views/admin list, and it
+// keeps counts honest vs. a raw COUNT that would include
+// merge-duplicate shells.
 func (s *Service) ruleItemCount(ctx context.Context, rl *RuleLibrary, userID int64) (int, error) {
 	spec := rl.Rules
-	_, total, err := s.ListItems(ctx, ItemFilter{
-		Rule: &spec, UserID: userID, Limit: 1,
-	})
-	return total, err
+	return s.CountItems(ctx, ItemFilter{Rule: &spec, UserID: userID})
 }
 
 func (s *Service) fillRuleCounts(ctx context.Context, libs []RuleLibrary, userID int64) error {
@@ -1045,19 +1045,60 @@ func ruleTemplates() []RuleTemplate {
 	}
 }
 
+type tplCacheEntry struct {
+	templates []RuleTemplate
+	at        time.Time
+}
+
+// ruleTemplateCacheTTL bounds how stale a template hit count
+// may be. Counts move only when the library/backfill/charts
+// move; a minute of lag on a picker card is invisible, and
+// the cache keeps repeat rule-page opens off PG entirely.
+const ruleTemplateCacheTTL = 60 * time.Second
+
 // RuleTemplates returns the templates with live counts for
-// userID.
+// userID. Counts are CountItems (no discarded page scan),
+// computed in parallel (bounded, the pool is 10 and the
+// container 1.2 cores) and cached per user for
+// ruleTemplateCacheTTL behind a singleflight mutex — the
+// serial ListItems form timed the rule page out at 30s on
+// FNAS (2026-12-21; root cause was the quality-condition OR
+// in qualityCandidateRows, fixed there, this is the belt).
 func (s *Service) RuleTemplates(ctx context.Context, userID int64) ([]RuleTemplate, error) {
+	s.tplMu.Lock()
+	defer s.tplMu.Unlock()
+	if e, ok := s.tplCache[userID]; ok &&
+		time.Since(e.at) < ruleTemplateCacheTTL {
+		return append([]RuleTemplate{}, e.templates...), nil
+	}
 	templates := ruleTemplates()
+	errs := make([]error, len(templates))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 	for i := range templates {
-		spec := templates[i].Rules
-		_, total, err := s.ListItems(ctx, ItemFilter{
-			Rule: &spec, UserID: userID, Limit: 1,
-		})
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			spec := templates[i].Rules
+			templates[i].Count, errs[i] = s.CountItems(ctx, ItemFilter{
+				Rule: &spec, UserID: userID,
+			})
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		templates[i].Count = total
+	}
+	if s.tplCache == nil {
+		s.tplCache = map[int64]tplCacheEntry{}
+	}
+	s.tplCache[userID] = tplCacheEntry{
+		templates: append([]RuleTemplate{}, templates...),
+		at:        time.Now(),
 	}
 	return templates, nil
 }

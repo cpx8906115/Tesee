@@ -336,18 +336,41 @@ func qualityBadgesFromName(name string) []string {
 // qualityCandidateRows is the EXISTS skeleton both conditions
 // share; inner is the per-candidate-row predicate over q
 // (candidate item) and ms (its media_streams row, may be NULL).
+//
+// Two separate EXISTS branches, NOT one EXISTS with an OR:
+// the OR form (q.id=i.id OR q is an episode of i's group)
+// defeats every index on q, so the planner seq-scanned all
+// ~55k items (regex + JSON stream probe per row) for every
+// one of the ~14.6k movie/series titles — the 4K HDR template
+// count alone ran >90s on FNAS (2026-12-21, rule-templates
+// 31s/500 after the client's 30s abort) while the other six
+// templates counted in 2-40ms. Split, the self branch is a PK
+// probe and the episode branch rides idx_items_series.
 func qualityCandidateRows(inner string) string {
-	return `EXISTS (SELECT 1 FROM items q
+	// Self branch restricts q to rule-eligible top-level
+	// types (ruleItemTypes; i itself is one of them): the
+	// planner hashes this EXISTS into a once-computed id set,
+	// and without the type bound it probed all ~55k items
+	// (seasons/episodes included) with temp spill.
+	// Episode branch group lookup is a UNION, not an OR:
+	// the OR form bitmap-scanned every series in the library
+	// (~842 rows) per series title. UNION SELECT i.id covers
+	// the tmdb_id=0 shell; with tmdb_id>0 i is already in
+	// its own group, so the set is identical.
+	return `(EXISTS (SELECT 1 FROM items q
 		LEFT JOIN media_streams ms ON ms.item_id = q.id
-		WHERE (q.id = i.id
-		  OR (i.type = 'series' AND q.type = 'episode'
-		      AND q.missing_rounds = 0
-		      AND q.series_id IN (
-		        SELECT g.id FROM items g WHERE g.type = 'series' AND (
-		          (i.tmdb_id > 0 AND g.library_id = i.library_id
-		           AND g.tmdb_id = i.tmdb_id)
-		          OR (i.tmdb_id = 0 AND g.id = i.id)))))
-		AND (` + inner + `))`
+		WHERE q.id = i.id AND q.missing_rounds = 0
+		  AND q.type IN ('movie','series','video','album','audiobook')
+		  AND (` + inner + `))
+	OR (i.type = 'series' AND EXISTS (SELECT 1 FROM items q
+		LEFT JOIN media_streams ms ON ms.item_id = q.id
+		WHERE q.type = 'episode' AND q.missing_rounds = 0
+		  AND q.series_id IN (
+		    SELECT g.id FROM items g WHERE g.type = 'series'
+		      AND i.tmdb_id > 0 AND g.library_id = i.library_id
+		      AND g.tmdb_id = i.tmdb_id
+		    UNION SELECT i.id)
+		AND (` + inner + `))))`
 }
 
 // streamNumExpr reads a numeric stream field that importers
@@ -400,21 +423,27 @@ func resolutionTierWidth(min int) int {
 
 func resolutionCond(min int) string {
 	tok := `(^|[^a-z0-9])` + resolutionTierTokens(min) + `([^a-z0-9]|$)`
-	inner := `EXISTS (SELECT 1 FROM jsonb_array_elements(
+	// Path tokens first: cheaper than the JSON stream probe
+	// and they settle a third of the library (FNAS 2026-12-21
+	// probe: path regex ~0.30s vs stream probe ~0.45s over
+	// 52k candidates); the OR short-circuits per row.
+	inner := `q.path ~* '` + tok + `'
+		OR q.source_path ~* '` + tok + `'
+		OR EXISTS (SELECT 1 FROM jsonb_array_elements(
 			CASE WHEN jsonb_typeof(ms.streams) = 'array'
 			     THEN ms.streams ELSE '[]'::jsonb END) st
 		WHERE lower(COALESCE(st->>'Type','')) = 'video'
 		  AND (` + streamNumExpr("Height") + ` >= ` + strconv.Itoa(min) + `
 		    OR ` + streamNumExpr("Width") + ` >= ` +
-		strconv.Itoa(resolutionTierWidth(min)) + `))
-		OR q.path ~* '` + tok + `'
-		OR q.source_path ~* '` + tok + `'`
+		strconv.Itoa(resolutionTierWidth(min)) + `))`
 	return qualityCandidateRows(inner)
 }
 
 func hdrCond() string {
 	tok := `(dolby[ ._-]?vision|(^|[^a-z0-9])(dovi|hdr10\+?|hdr|hlg)([^a-z0-9]|$))`
-	inner := `EXISTS (SELECT 1 FROM jsonb_array_elements(
+	inner := `q.path ~* '` + tok + `'
+		OR q.source_path ~* '` + tok + `'
+		OR EXISTS (SELECT 1 FROM jsonb_array_elements(
 			CASE WHEN jsonb_typeof(ms.streams) = 'array'
 			     THEN ms.streams ELSE '[]'::jsonb END) st
 		WHERE lower(COALESCE(st->>'Type','')) = 'video'
@@ -422,9 +451,7 @@ func hdrCond() string {
 		            COALESCE(st->>'VideoRangeType','') || ' ' ||
 		            COALESCE(st->>'DisplayTitle','') || ' ' ||
 		            COALESCE(st->>'Profile',''))
-		      ~ '(dolby|dovi|hdr|hlg)')
-		OR q.path ~* '` + tok + `'
-		OR q.source_path ~* '` + tok + `'`
+		      ~ '(dolby|dovi|hdr|hlg)')`
 	return qualityCandidateRows(inner)
 }
 

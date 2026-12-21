@@ -605,3 +605,29 @@ func TestRuleLibrariesSeedCRUDAndEmby(t *testing.T) {
 			itemRows, libRows)
 	}
 }
+
+// TestQualityCondIndexFriendlyShape pins the 2026-12-21
+// rule-templates timeout fix: quality conditions must stay
+// two EXISTS branches (PK self probe + series-index episode
+// probe with a UNION group lookup), never the single-EXISTS
+// OR form that seq-scanned all items per title (>90s for the
+// 4K HDR template count on FNAS).
+func TestQualityCondIndexFriendlyShape(t *testing.T) {
+	for name, cond := range map[string]string{
+		"resolution": resolutionCond(2160),
+		"hdr":        hdrCond(),
+	} {
+		for _, want := range []string{
+			"q.id = i.id",
+			"UNION SELECT i.id",
+			"q.type IN ('movie','series','video','album','audiobook')",
+		} {
+			if !strings.Contains(cond, want) {
+				t.Errorf("%s cond missing %q:\n%s", name, want, cond)
+			}
+		}
+		if strings.Contains(cond, "OR (i.tmdb_id = 0 AND g.id = i.id)") {
+			t.Errorf("%s cond regressed to OR group lookup:\n%s", name, cond)
+		}
+	}
+}

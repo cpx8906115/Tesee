@@ -558,8 +558,19 @@ func (c *Client) details(ctx context.Context, mediaType string, id int64, withCr
 			credits = raw.AggregateCredits
 		}
 		m.Credits = normalizeCredits(credits)
+		// created_by can repeat a Creator already present in
+		// crew (or list one person twice); appending blindly
+		// produced duplicate person+kind+role credits that
+		// broke the item_people upsert downstream.
+		seenCreator := map[int64]bool{}
+		for _, cr := range m.Credits {
+			if cr.Kind == "Creator" {
+				seenCreator[cr.TmdbID] = true
+			}
+		}
 		for _, cb := range raw.CreatedBy {
-			if cb.ID > 0 && cb.Name != "" {
+			if cb.ID > 0 && cb.Name != "" && !seenCreator[cb.ID] {
+				seenCreator[cb.ID] = true
 				m.Credits = append(m.Credits, Credit{
 					TmdbID: cb.ID, Name: cb.Name, Kind: "Creator",
 					ProfilePath: cb.ProfilePath, Order: len(m.Credits),
