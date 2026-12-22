@@ -143,6 +143,9 @@ type Item struct {
 	BackdropURL        string `json:"backdrop_url,omitempty"`
 	TmdbCollectionID   int64  `json:"tmdb_collection_id,omitempty"`
 	TmdbCollectionName string `json:"tmdb_collection_name,omitempty"`
+	// Compilation marks a 合辑 album (music web; filled by the
+	// music handler, not persisted).
+	Compilation bool `json:"compilation,omitempty"`
 	// People/StreamInfo/Subtitles are batch-loaded for Emby DTOs
 	// (schema v9) only when requested; never persisted on Item.
 	People     []PersonCredit     `json:"people,omitempty"`
@@ -834,6 +837,9 @@ type ItemFilter struct {
 	// not copy-invariant (path/rating/year/genres differ per
 	// merge copy), so a Rule disables the distinct-key count.
 	Rule *RuleSpec
+	// Compilation, when non-nil, filters music albums to
+	// 合辑 (true) or non-合辑 (false); see CompilationSQL.
+	Compilation *bool
 }
 
 // listOrder maps a sort name to its ORDER BY. Every order ends in
@@ -1117,6 +1123,13 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	if f.UnplayedOnly {
 		both("NOT " + groupState("played"))
+	}
+	if f.Compilation != nil {
+		if *f.Compilation {
+			both(CompilationSQL())
+		} else {
+			both("NOT " + CompilationSQL())
+		}
 	}
 	if f.Rule != nil {
 		// Rule-library spec (rule_libraries.go). The rule type

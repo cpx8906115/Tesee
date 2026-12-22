@@ -1,5 +1,6 @@
 // Package mediaweb wires the :8320 watch web (UI + JSON API,
-// cookie auth) and the :8340 Emby-compatible media handler.
+// cookie auth), the :8360 music web and the Emby-compatible
+// media handler (served on :8240 via internal/server).
 // Standard library net/http only.
 package mediaweb
 
@@ -36,6 +37,9 @@ type Deps struct {
 	Auth     *auth.Service
 	Media    *mediaserver.Service
 	Log      *slog.Logger
+	// subKVOverride is a test seam for Subsonic playlist/queue
+	// storage; nil in production (Settings is used).
+	subKVOverride subKV
 }
 
 // logRowsClose closes rows and logs a mid-iteration error.
@@ -233,7 +237,7 @@ func WebHandler(d Deps) http.Handler {
 	return httpx.Chain(d.Log, mux)
 }
 
-// MediaHandler builds the Emby-compatible mux (port 8340 default).
+// MediaHandler builds the Emby-compatible mux.
 func MediaHandler(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

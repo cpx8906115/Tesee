@@ -1360,7 +1360,11 @@ VALUES($1,$2,
     ELSE $4 END,
   $5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15,$16)
 ON CONFLICT(root_id,path) DO UPDATE SET
-  library_id=EXCLUDED.library_id,
+  -- 自动归类 (v36): an 'auto'-classified row keeps its
+  -- metadata-assigned library; the root library only
+  -- applies to root-assigned rows.
+  library_id=CASE WHEN items.library_source='auto'
+      THEN items.library_id ELSE EXCLUDED.library_id END,
   type=CASE WHEN items.type IN ('series','season','album','audiobook')
       AND EXCLUDED.type IN ('series','season','album','audiobook')
       AND items.type<>EXCLUDED.type
@@ -1503,7 +1507,11 @@ FROM unnest($1::bigint[],$2::bigint[],$3::bigint[],$4::bigint[],$5::text[],
   AS t(library_id,root_id,parent_id,series_id,type,name,year,tmdb_hint,
        season_no,episode_no,path,source_path,is_strm,file_size,run_id,poster_path)
 ON CONFLICT(root_id,path) DO UPDATE SET
-  library_id=EXCLUDED.library_id,
+  -- 自动归类 (v36): an 'auto'-classified row keeps its
+  -- metadata-assigned library; the root library only
+  -- applies to root-assigned rows.
+  library_id=CASE WHEN items.library_source='auto'
+      THEN items.library_id ELSE EXCLUDED.library_id END,
   type=CASE WHEN items.type IN ('series','season','album','audiobook')
       AND EXCLUDED.type IN ('series','season','album','audiobook')
       AND items.type<>EXCLUDED.type
