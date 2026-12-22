@@ -287,11 +287,12 @@ func TestAuditProgressAudioVideoAndHomeShelves(t *testing.T) {
 			t.Fatalf("home still carries %q shelf: %s", key, body)
 		}
 	}
-	if ids := homeShelfIDs(t, body, "recent_audio"); !containsID(ids, f.albumID) || !containsID(ids, f.bookID) {
-		t.Fatalf("recent_audio = %v, want album+audiobook", ids)
+	// 8320 home is film/TV only: no audio on any shelf.
+	if ids := homeShelfIDs(t, body, "recent_audio"); len(ids) != 0 {
+		t.Fatalf("recent_audio = %v, want empty", ids)
 	}
-	if ids := homeShelfIDs(t, body, "recent"); !containsID(ids, f.albumID) {
-		t.Fatalf("recent = %v, want album on shelf", ids)
+	if ids := homeShelfIDs(t, body, "recent"); containsID(ids, f.albumID) || containsID(ids, f.bookID) {
+		t.Fatalf("recent = %v, want no audio", ids)
 	}
 
 	// Audio + video progress reports are accepted (were 400);
@@ -323,8 +324,8 @@ func TestAuditProgressAudioVideoAndHomeShelves(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("home = %d (%s)", code, body)
 	}
-	if ids := homeShelfIDs(t, body, "resume"); !containsID(ids, f.trackID) || !containsID(ids, f.videoID) {
-		t.Fatalf("resume = %v, want audio track + video", ids)
+	if ids := homeShelfIDs(t, body, "resume"); containsID(ids, f.trackID) || !containsID(ids, f.videoID) {
+		t.Fatalf("resume = %v, want video only, no audio", ids)
 	}
 	code, body = f.do(t, "GET", "/api/favorites", f.userTok, "")
 	if code != 200 {

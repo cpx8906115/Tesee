@@ -1,6 +1,6 @@
 package mediaweb
 
-// MusicHandler builds the :8360 music web (2026-12-21 Davide:
+// MusicHandler builds the :8360 music web (2026-12-21 用户:
 // 单独音乐端口). Same container, same account/cookie (host-scoped,
 // port-independent), audio streams 302 via Media.StreamItem.
 import (
@@ -277,13 +277,21 @@ func MusicHandler(d Deps) http.Handler {
 		d.Media.ServeItemPoster(w, r, id)
 	})
 	reg("GET /api/music/tracks/{id}/lyrics", d.musicLyrics)
+	reg("GET /api/music/settings", d.adminOnly(d.handleMusicSettingsGet))
+	reg("POST /api/music/settings", d.adminOnly(d.handleMusicSettingsPost))
+	reg("POST /api/music/settings/retry-covers", d.adminOnly(d.handleMusicRetryCovers))
+	reg("POST /api/music/settings/retry-lyrics", d.adminOnly(d.handleMusicRetryLyrics))
+	reg("GET /api/music/settings/scrape-status", d.adminOnly(d.handleMusicScrapeStatus))
+	reg("POST /api/music/settings/scrape-now", d.adminOnly(d.handleMusicScrapeNow))
+	reg("POST /api/music/settings/scrape-stop", d.adminOnly(d.handleMusicScrapeStop))
+	reg("POST /api/music/settings/cache-clear", d.adminOnly(d.handleMusicCacheClear))
 	// Subsonic/Navidrome 兼容 (DS One): /rest/<endpoint>[.view]
-	mux.HandleFunc("GET /rest/{ep}", d.subsonic)
-	mux.HandleFunc("POST /rest/{ep}", d.subsonic)
+	mux.HandleFunc("GET /rest/{ep}", d.navidromeGate(d.subsonic))
+	mux.HandleFunc("POST /rest/{ep}", d.navidromeGate(d.subsonic))
 	// Navidrome native API (DS One login: POST /auth/login)
-	mux.HandleFunc("POST /auth/login", d.navidromeLogin)
-	mux.HandleFunc("GET /api/keepalive", d.navidromeAPIKeepalive)
-	mux.HandleFunc("GET /api/{res}", d.navidromeAPI)
+	mux.HandleFunc("POST /auth/login", d.navidromeGate(d.navidromeLogin))
+	mux.HandleFunc("GET /api/keepalive", d.navidromeGate(d.navidromeAPIKeepalive))
+	mux.HandleFunc("GET /api/{res}", d.navidromeGate(d.navidromeAPI))
 	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		mux.HandleFunc(m+" /api/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	}
@@ -331,7 +339,7 @@ func (d Deps) musicLyrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	artist, title, _ := mediaserver.ParseTrackArtistTitle(name)
-	if fetchedSynced, fetchedPlain, ferr := mediaserver.FetchLyrics(r.Context(), artist, title); ferr == nil {
+	if fetchedSynced, fetchedPlain, ferr := mediaserver.FetchLyricsMode(r.Context(), artist, title, d.Media.MusicSettings(r.Context())); ferr == nil {
 		synced, plain, source = fetchedSynced, fetchedPlain, "lrclib"
 		if synced == "" && plain == "" {
 			source = "lrclib-miss"

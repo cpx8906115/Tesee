@@ -270,11 +270,9 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	userID := uid(r)
 	zero := int64(0)
 	top := []string{mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo}
-	// Album/audiobook parents are the audio shelf unit (tracks
-	// live under them); without them music/audiobook libraries
-	// got cover-less cards and audio never reached a shelf.
-	audioTop := []string{mediaserver.ItemAlbum, mediaserver.ItemAudiobook}
-	withAudio := append(append([]string{}, top...), audioTop...)
+	// 8320 home is film/TV only (用户 2026-12-22): music and
+	// audiobooks live on the 8360 music end, so no audio types
+	// in any home shelf (resume/recent/covers).
 
 	libs, err := d.Media.ListLibraries(ctx)
 	if err != nil {
@@ -294,7 +292,7 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			card := libraryCard{Library: lib}
 			items, _, err := d.Media.ListItems(ctx, mediaserver.ItemFilter{
-				LibraryID: lib.ID, ParentID: &zero, Types: withAudio,
+				LibraryID: lib.ID, ParentID: &zero, Types: top,
 				Sort: "rating_desc", Limit: 4, UserID: userID, SkipTotal: true,
 			})
 			if err == nil {
@@ -319,21 +317,16 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	section(&hero, mediaserver.ItemFilter{
 		ParentID: &zero, Types: top, Sort: "rating_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
-	// Resume has no Types filter on purpose: every playable
-	// leaf (movie/episode/video/audio) with a saved position
-	// belongs in continue-watching.
+	// Resume is film/TV only: audio positions belong to 8360.
 	section(&resume, mediaserver.ItemFilter{
-		Resume: true, Sort: "played_desc", Limit: 24, UserID: userID, SkipTotal: true,
+		Resume: true, Types: []string{mediaserver.ItemMovie, mediaserver.ItemEpisode, mediaserver.ItemVideo},
+		Sort: "played_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
 	section(&recent, mediaserver.ItemFilter{
-		ParentID: &zero, Types: withAudio, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
+		ParentID: &zero, Types: top, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
-	// No favorites shelves on home (B组 frontend dropped the
-	// 收藏货架； GET /api/favorites remains the favorites page).
-	// recent_audio stays: the home 音乐与有声书 shelf renders it.
-	section(&recentAudio, mediaserver.ItemFilter{
-		ParentID: &zero, Types: audioTop, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
-	})
+	// No favorites/audio shelves on home; recent_audio stays in
+	// the payload as [] for older cached frontends.
 	wg.Wait()
 	// Hero needs a backdrop + overview; keep the best few.
 	heroOut := hero[:0]

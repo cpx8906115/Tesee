@@ -1003,16 +1003,12 @@ async function pageHome(alive) {
     shelves += sectionHTML('最近添加',
       `<div class="row-scroll">${recent.map((it) => cardHTML(it)).join('')}</div>`);
   }
-  if (recentAudio.length) {
-    shelves += sectionHTML('音乐与有声书',
-      `<div class="row-scroll">${recentAudio.map((it) => cardHTML(it)).join('')}</div>`);
-  }
   if (cols.length) {
     shelves += sectionHTML('系列合集',
       `<div class="row-scroll">${cols.map((c) => collectionCardHTML(c)).join('')}</div>`, '#/collections');
   }
   const unplayed = remember((unplayedData && unplayedData.items) || [])
-    .filter((it) => it && !it.played);
+    .filter((it) => it && !it.played && ['movie','series','episode','video'].includes(it.type));
   if (unplayed.length) {
     shelves += sectionHTML('未看精选',
       `<div class="row-scroll">${unplayed.map((it) => cardHTML(it)).join('')}</div>`, '#/history');

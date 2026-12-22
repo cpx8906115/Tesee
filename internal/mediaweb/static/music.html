@@ -3,7 +3,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Tesea 音乐</title>
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b0e14;color:#e8ecf3;padding-bottom:150px}
+*{box-sizing:border-box}html,body{overflow-x:hidden}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b0e14;color:#e8ecf3;padding-bottom:150px}
 header{position:sticky;top:0;background:#0b0e14;padding:14px 16px 10px;z-index:20;border-bottom:1px solid #1c2330;box-shadow:0 6px 16px rgba(0,0,0,.45)}
 .logo{font-size:20px;font-weight:700}.logo b{color:#3b82f6}.sub{color:#8b96a8;font-size:12px;margin-top:2px}
 .tabs{display:flex;gap:8px;margin-top:12px;overflow-x:auto}.tabs button{flex:0 0 auto;border:1px solid #263041;background:#141a26;color:#c6cfdd;border-radius:999px;padding:7px 14px;font-size:14px}
@@ -46,16 +46,34 @@ h2{font-size:16px;margin:20px 0 10px}
 .back{color:#3b82f6;cursor:pointer;font-size:14px}
 .scrape{background:#141a26;border:1px solid #1c2330;border-radius:12px;padding:12px;margin-top:10px}
 .scrape h3{font-size:13px;margin:0 0 10px;color:#c6cfdd}
-.sbar{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:#8b96a8}
+.sbar{display:grid;grid-template-columns:52px minmax(32px,1fr) auto;align-items:center;gap:8px;margin-top:8px;font-size:11px;color:#8b96a8}
 .sbar:first-of-type{margin-top:0}
-.sbar .lb{flex:0 0 56px;color:#c6cfdd;font-size:12px}
-.sbar .track{flex:1;min-width:0;height:8px;border-radius:999px;background:#1c2536;overflow:hidden}
+.sbar .lb{color:#c6cfdd;font-size:12px;white-space:nowrap}
+.sbar .track{min-width:0;height:8px;border-radius:999px;background:#1c2536;overflow:hidden}
 .sbar .fill{height:100%;border-radius:999px;background:#2563eb;transition:width .4s}
-.sbar .num{flex:0 0 auto;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sbar .num{text-align:right;font-size:11px;line-height:1.3;font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere;max-width:46vw}
 .sbar .pct{color:#e8ecf3;font-weight:600}
 .chips{display:flex;gap:8px;margin-bottom:12px}.chips button{border:1px solid #263041;background:#141a26;color:#c6cfdd;border-radius:999px;padding:6px 14px;font-size:13px}
 .chips button.on{background:#2563eb;border-color:#2563eb;color:#fff}
 .avatar{width:44px;height:44px;border-radius:50%;object-fit:cover;flex:0 0 auto;background:#1c2536}
+.setcard{background:#141a26;border:1px solid #1c2330;border-radius:12px;padding:6px 14px;margin-bottom:12px}
+.setrow{display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid #1c2330}
+.setrow:last-child{border-bottom:0}
+.setrow .info{flex:1;min-width:0}.setrow .name{font-size:14px}.setrow .meta{color:#8b96a8;font-size:12px;margin-top:2px}
+.switch{position:relative;width:50px;height:30px;flex:0 0 auto}
+.switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer;z-index:1}
+.switch i{position:absolute;inset:0;background:#263041;border-radius:999px;transition:.2s}
+.switch i:after{content:'';position:absolute;left:3px;top:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:.2s}
+.switch input:checked+i{background:#2563eb}.switch input:checked+i:after{left:23px}
+input.num{width:84px;font-size:16px;padding:8px;border-radius:10px;border:1px solid #263041;background:#0b0e14;color:#e8ecf3;text-align:center}
+.save{width:100%;padding:13px;border:0;border-radius:12px;background:#2563eb;color:#fff;font-size:15px}
+.sel{font-size:14px;padding:8px;border-radius:10px;border:1px solid #263041;background:#0b0e14;color:#e8ecf3;max-width:46%}
+.btnrow{display:flex;gap:8px;flex-wrap:wrap}.btnrow button{flex:1 1 30%;padding:11px 6px;border-radius:10px;border:1px solid #263041;background:#1c2536;color:#e8ecf3;font-size:14px;cursor:pointer}
+.btnrow button.primary{background:#2563eb;border-color:#2563eb;color:#fff}.btnrow button:disabled{opacity:.45}
+.statgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.statgrid .stat{padding:10px 4px}.statgrid .stat b{font-size:16px}
+.logrow{display:flex;gap:8px;padding:8px 0;border-bottom:1px solid #1c2330;font-size:12px;color:#8b96a8}
+.logrow:last-child{border-bottom:0}.logrow .grow{flex:1;min-width:0;color:#c6cfdd}
 .badge{display:inline-block;background:#7c3aed;color:#fff;border-radius:6px;padding:0 6px;font-size:11px;margin-left:6px;vertical-align:2px}
 </style></head><body>
 <div id="app"></div>
@@ -83,7 +101,7 @@ function renderLogin(){$('#player').style.display='none';$('#app').innerHTML=`<d
 <button id="loginBtn">登录</button><div class="empty" id="loginErr"></div></div>`;
  $('#loginBtn').onclick=async()=>{try{await api('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#u').value,password:$('#p').value})});boot()}catch(e){$('#loginErr').textContent='登录失败'}}}
 function shell(body){$('#app').innerHTML=`<header><div class="logo">Te<b>sea</b> 音乐</div><div class="sub" id="subline"></div>
-<div class="tabs">${[['home','首页'],['albums','专辑'],['artists','歌手'],['tracks','单曲'],['fav','收藏']].map(([k,l])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${l}</button>`).join('')}</div>
+<div class="tabs">${[['home','首页'],['albums','专辑'],['artists','歌手'],['tracks','单曲'],['fav','收藏'],['settings','设置']].map(([k,l])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${l}</button>`).join('')}</div>
 <div class="search"><input id="q" placeholder="搜索专辑 / 歌手 / 单曲" value="${esc(query)}"></div></header><main id="main">${body||''}</main>`;
  document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;artistFilter='';offset=0;load()});
  let t;$('#q').oninput=e=>{clearTimeout(t);t=setTimeout(()=>{query=e.target.value.trim();offset=0;if(tab==='home')tab='tracks';load(true)},350)}}
@@ -145,6 +163,108 @@ async function load(keepSearch){loadingMore=false;hasMore=false;
   hasMore=d.items.length===100;
   $('#main').innerHTML=`<div id="listBox">${d.items.map(artistRow).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
   bindArtists();setupSentinel();return}
+ if(tab==='settings'){shell('<div class="empty">加载中…</div>');
+  let d;try{d=await api('/api/music/settings')}catch(e){$('#main').innerHTML='<div class="empty">仅管理员可看音乐设置</div>';return}
+  const st=d.settings,sc=d.scrape||{},ls=d.stats||{};
+  const row=(k,name,meta)=>`<div class="setrow"><div class="info"><div class="name">${name}</div><div class="meta">${meta}</div></div><label class="switch"><input type="checkbox" data-set="${k}" ${st[k]?'checked':''}><i></i></label></div>`;
+  const bar=(lb,n,t)=>{const pct=t?Math.min(100,Math.round(n*100/t)):0;return `<div class="sbar"><span class="lb">${lb}</span><span class="track"><span class="fill" style="display:block;width:${pct}%"></span></span><span class="num"><span class="pct">${pct}%</span> ${n}/${t}</span></div>`};
+  const stat=(v,lb)=>`<div class="stat"><b>${v}</b><span>${lb}</span></div>`;
+  $('#main').innerHTML=`<div class="scrape"><h3>刮削进度</h3><div id="scrapeBars">
+  ${bar('专辑封面',sc.album_cover||0,sc.album_total||0)}
+  ${bar('单曲时长',sc.track_duration||0,sc.track_total||0)}
+  ${bar('歌词命中',sc.lyrics_hit||0,sc.lyrics_cached||0)}
+  ${bar('歌手头像',sc.artist_avatar||0,sc.artist_total||0)}</div>
+  <div class="meta" style="color:#8b96a8;font-size:12px;margin-top:8px" id="coverQueue">封面待刮 ${ls.cover_pending||0} · 一轮未中 ${ls.cover_miss||0} · 已跳过 ${ls.cover_miss2||0}</div></div>
+  <h2>手动刮削</h2><div class="setcard"><div style="padding:12px 0">
+  <div class="setrow" style="padding-top:0"><div class="info"><div class="name">立即刮削</div><div class="meta">不等每分钟自动轮次，源开关仍生效</div></div>
+  <select class="sel" id="rounds"><option value="1">1 轮</option><option value="5">5 轮</option><option value="10">10 轮</option><option value="20">20 轮</option></select></div>
+  <div class="btnrow" style="margin-top:10px">
+  <button class="primary" data-scrape="all">全部刮削</button><button data-scrape="covers">封面 / 时长</button>
+  <button data-scrape="lyrics">歌词</button><button data-scrape="avatars">歌手头像</button>
+  <button id="scrapeStop" style="display:none">停止</button></div>
+  <div class="loading" id="runMsg" style="text-align:left;padding:10px 0 0"></div>
+  </div></div>
+  <h2>刮削</h2><div class="setcard">
+  ${row('scrape_enabled','自动刮削','封面 / 时长 / 歌词 / 头像后台补齐')}
+  <div class="setrow"><div class="info"><div class="name">源优先级</div><div class="meta">封面 / 时长先查哪边</div></div>
+  <select class="sel" id="srcPriority"><option value="domestic_first" ${st.source_priority!=='foreign_first'?'selected':''}>国内源优先</option><option value="foreign_first" ${st.source_priority==='foreign_first'?'selected':''}>国外源优先</option></select></div>
+  <div class="setrow"><div class="info"><div class="name">歌词源</div><div class="meta">预刮与点播歌词查询顺序</div></div>
+  <select class="sel" id="lyricsSource">
+  <option value="domestic_first" ${st.lyrics_source==='domestic_first'?'selected':''}>国内优先</option>
+  <option value="lrclib_first" ${st.lyrics_source==='lrclib_first'?'selected':''}>LRCLIB 优先</option>
+  <option value="domestic_only" ${st.lyrics_source==='domestic_only'?'selected':''}>仅国内</option>
+  <option value="lrclib_only" ${st.lyrics_source==='lrclib_only'?'selected':''}>仅 LRCLIB</option></select></div>
+  ${row('compilation_scrape_enabled','合辑刮削','关掉后合辑不查网络封面，走拼图兜底')}
+  ${row('lyrics_prefetch_enabled','歌词预刮','后台预取歌词，点播按需刮不受影响')}
+  ${row('avatar_enabled','歌手头像刮削','国内源优先，Deezer / Wikipedia 兜底')}
+  <div class="setrow"><div class="info"><div class="name">每分钟批次</div><div class="meta">每类每轮处理数，10–200，默认 90</div></div><input class="num" id="batch" type="number" min="10" max="200" value="${st.batch_per_minute}"></div>
+  </div>
+  <h2>刮削源</h2><div class="setcard">
+  ${row('domestic_enabled','国内源总开关','网易云 · QQ 音乐 · 酷狗竞速')}
+  ${row('netease_enabled','网易云','封面 / 时长 / 歌词 / 头像')}
+  ${row('qq_enabled','QQ 音乐','封面 / 时长 / 歌词 / 头像')}
+  ${row('kugou_enabled','酷狗','封面 / 时长 / 歌词 / 头像')}
+  ${row('foreign_enabled','国外源总开关','iTunes · Deezer · MusicBrainz 兜底')}
+  ${row('itunes_enabled','iTunes','封面 / 时长')}
+  ${row('deezer_enabled','Deezer','封面 / 时长 / 头像')}
+  ${row('musicbrainz_enabled','MusicBrainz','封面兜底，限速 1 次/秒')}
+  </div>
+  <h2>接口</h2><div class="setcard">
+  ${row('navidrome_enabled','Navidrome / Subsonic 接口','DS One 等播放器接入，地址为本页 8360')}
+  ${row('emby_hide_music_library','Emby 隐藏音乐库','音乐只走 8360 / DS One')}
+  </div>
+  <button class="save" id="saveSet">保存设置</button>
+  <h2>库统计</h2><div class="statgrid" id="libStats">
+  ${stat(ls.albums||0,'专辑')}${stat(ls.tracks||0,'单曲')}${stat(ls.artists||0,'歌手')}
+  ${stat(ls.compilations||0,'合辑')}${stat(ls.favorites||0,'收藏')}${stat(Math.round(ls.duration_hours||0)+'h','总时长')}
+  ${stat(ls.year_covered||0,'有年份专辑')}${stat(ls.track_covered||0,'单曲有封面')}${stat((ls.missing_albums||0)+(ls.missing_tracks||0),'缺失条目')}
+  </div>
+  <h2>重试与缓存</h2><div class="setcard">
+  <div class="setrow"><div class="info"><div class="name">封面 / 时长查不到的重试</div><div class="meta">已跳过 ${ls.cover_miss2||0} 张重新排队多源再刮</div></div><button class="more" style="width:auto;margin:0" id="retryCovers">重试</button></div>
+  <div class="setrow"><div class="info"><div class="name">歌词查不到的重试</div><div class="meta">清掉 ${ls.lyrics_miss||0} 条查不到的缓存重新查询</div></div><button class="more" style="width:auto;margin:0" id="retryLyrics">重试</button></div>
+  <div class="setrow"><div class="info"><div class="name">清搜索缓存</div><div class="meta">内存中 ${ls.search_cache||0} 条源搜索结果</div></div><button class="more" style="width:auto;margin:0" data-clear="search">清理</button></div>
+  <div class="setrow"><div class="info"><div class="name">清头像未命中</div><div class="meta">${ls.avatar_miss||0} 位歌手查不到头像，清理后重新查询</div></div><button class="more" style="width:auto;margin:0" data-clear="avatar_miss">清理</button></div>
+  <div class="setrow"><div class="info"><div class="name">清全部歌词缓存</div><div class="meta">含已命中的 ${ls.lyrics_hit||0} 首，之后重新刮取</div></div><button class="more" style="width:auto;margin:0" data-clear="lyrics_all">清理</button></div>
+  <div class="setrow"><div class="info"><div class="name">清全部头像缓存</div><div class="meta">含已命中的 ${ls.avatar_hit||0} 位，之后重新刮取</div></div><button class="more" style="width:auto;margin:0" data-clear="avatar_all">清理</button></div>
+  </div>
+  <h2>最近刮削日志</h2><div class="setcard" id="scrapeLog"></div>
+  <div class="loading" id="setMsg"></div>`;
+  const secName={all:'全部',covers:'封面/时长',lyrics:'歌词',avatars:'头像'};
+  const renderLog=log=>{const el=$('#scrapeLog');if(!el)return;
+   el.innerHTML=(log&&log.length)?log.map(e=>`<div class="logrow"><span>${fmtDate(e.at*1000)}</span><span class="grow">${e.trigger==='manual'?'手动':'自动'} · ${secName[e.section]||e.section} · 批次 ${e.batch}</span><span>封面+${e.album_hits} 共+${e.total_hits} · ${Math.round(e.duration_ms/100)/10}s${e.error?' · '+esc(e.error):''}</span></div>`).join(''):'<div class="logrow"><span class="grow">暂无记录</span></div>'};
+  const renderRun=run=>{const msg=$('#runMsg'),stop=$('#scrapeStop');if(!msg)return;
+   document.querySelectorAll('[data-scrape]').forEach(b=>b.disabled=!!(run&&run.running));
+   if(stop)stop.style.display=run&&run.running?'':'none';
+   if(!run||(!run.running&&!run.finished_at)){msg.textContent='';return}
+   const base=`${secName[run.section]||run.section} 第 ${run.round||0}/${run.rounds_total||0} 轮 · 封面命中 ${run.album_hits||0} · 总命中 ${run.total_hits||0}`;
+   msg.textContent=run.running?('刮削中：'+base):('已完成：'+base+(run.error?'（'+run.error+'）':''))};
+  const renderBars=(sc2,ls2)=>{const el=$('#scrapeBars');if(!el)return;
+   el.innerHTML=bar('专辑封面',sc2.album_cover||0,sc2.album_total||0)+bar('单曲时长',sc2.track_duration||0,sc2.track_total||0)+bar('歌词命中',sc2.lyrics_hit||0,sc2.lyrics_cached||0)+bar('歌手头像',sc2.artist_avatar||0,sc2.artist_total||0);
+   const q=$('#coverQueue');if(q&&ls2)q.textContent=`封面待刮 ${ls2.cover_pending||0} · 一轮未中 ${ls2.cover_miss||0} · 已跳过 ${ls2.cover_miss2||0}`};
+  let pollTimer=null;
+  const poll=async()=>{if(tab!=='settings'||!$('#runMsg')){clearInterval(pollTimer);return}
+   try{const r=await api('/api/music/settings/scrape-status');renderRun(r.run);renderLog(r.log);renderBars(r.scrape||{},r.stats);
+    if(!r.run||!r.run.running)clearInterval(pollTimer)}catch(e){clearInterval(pollTimer)}};
+  renderLog(d.log);renderRun(d.run);
+  if(d.run&&d.run.running)pollTimer=setInterval(poll,2000);
+  document.querySelectorAll('[data-scrape]').forEach(b=>b.onclick=async()=>{
+   try{const r=await api('/api/music/settings/scrape-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({section:b.dataset.scrape,rounds:+$('#rounds').value})});
+    renderRun(r.run);if(!r.started)$('#runMsg').textContent='已有刮削在进行中';
+    clearInterval(pollTimer);pollTimer=setInterval(poll,2000);poll()}catch(e){$('#runMsg').textContent='启动失败'}});
+  $('#scrapeStop').onclick=async()=>{try{await api('/api/music/settings/scrape-stop',{method:'POST'});poll()}catch(e){}};
+  $('#saveSet').onclick=async()=>{const out={batch_per_minute:+$('#batch').value,source_priority:$('#srcPriority').value,lyrics_source:$('#lyricsSource').value};
+   document.querySelectorAll('[data-set]').forEach(c=>out[c.dataset.set]=c.checked);
+   try{await api('/api/music/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
+    $('#setMsg').textContent='已保存，下一轮刮削生效'}catch(e){$('#setMsg').textContent='保存失败：每分钟批次需在 10–200 之间'}};
+  $('#retryCovers').onclick=async()=>{const r=await api('/api/music/settings/retry-covers',{method:'POST'});
+   $('#setMsg').textContent=`已重新排队 ${r.requeued} 项，点上方手动刮削立即重试，或等自动轮次`};
+  $('#retryLyrics').onclick=async()=>{const r=await api('/api/music/settings/retry-lyrics',{method:'POST'});
+   $('#setMsg').textContent=`已清掉 ${r.cleared} 条查不到的歌词缓存`};
+  document.querySelectorAll('[data-clear]').forEach(b=>b.onclick=async()=>{
+   if((b.dataset.clear==='lyrics_all'||b.dataset.clear==='avatar_all')&&!confirm('确定清理全部缓存？之后需要重新刮取。'))return;
+   const r=await api('/api/music/settings/cache-clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:b.dataset.clear})});
+   $('#setMsg').textContent=`已清理 ${r.cleared} 条`});
+  return}
  // tracks / fav
  shell('<div class="empty">加载中…</div>');
  const d=await api(`/api/music/tracks?q=${encodeURIComponent(query)}&artist=${encodeURIComponent(artistFilter)}&fav=${tab==='fav'?1:0}&limit=100&offset=${offset}`);

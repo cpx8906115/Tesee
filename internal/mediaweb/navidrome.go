@@ -1,6 +1,6 @@
 package mediaweb
 
-// Navidrome native API compatibility (2026-12-22 Davide DS One
+// Navidrome native API compatibility (2026-12-22 用户 DS One
 // returned HTTP 405: DS One logs in via POST /auth/login, the
 // Navidrome native API, not Subsonic /rest). Login returns a JWT
 // plus subsonicToken/subsonicSalt for subsequent /rest calls.

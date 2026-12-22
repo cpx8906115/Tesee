@@ -204,7 +204,7 @@ func (d Deps) subLyricsText(ctx context.Context, id int64) (artist, title, text 
 			if text == "" {
 				text = plain
 			}
-		} else if fs, fp, ferr := mediaserver.FetchLyrics(ctx, artist, title); ferr == nil {
+		} else if fs, fp, ferr := mediaserver.FetchLyricsMode(ctx, artist, title, d.Media.MusicSettings(ctx)); ferr == nil {
 			text = fs
 			if text == "" {
 				text = fp

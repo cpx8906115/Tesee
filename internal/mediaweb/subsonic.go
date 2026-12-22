@@ -1,7 +1,7 @@
 package mediaweb
 
 // Subsonic/Navidrome-compatible REST API on :8360 /rest/*
-// (2026-12-22 Davide: DS One 音乐页只认 AudioStation/Navidrome,
+// (2026-12-22 用户: DS One 音乐页只认 AudioStation/Navidrome,
 // Emby 音乐进不去). Core endpoints for DS One-class clients.
 // Auth: Tesea account via u/p (plain or enc:<hex>) or t/s
 // token+salt. bcrypt cannot verify md5(password+salt), so a

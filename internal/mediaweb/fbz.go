@@ -108,14 +108,14 @@ type homeShelf struct {
 // carries its newest 14 items.
 func (d Deps) homeShelves(ctx context.Context, libs []mediaserver.Library, v mediaserver.RuleViewer) []homeShelf {
 	zero := int64(0)
-	withAudio := []string{
+	// Film/TV only: music/audiobook libraries get no home shelf.
+	top := []string{
 		mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo,
-		mediaserver.ItemAlbum, mediaserver.ItemAudiobook,
 	}
 	var shelves []homeShelf
 	var filters []mediaserver.ItemFilter
 	for _, lib := range libs {
-		if lib.HomeHidden {
+		if lib.HomeHidden || lib.Type == mediaserver.LibraryMusic || lib.Type == mediaserver.LibraryAudiobooks {
 			continue
 		}
 		shelves = append(shelves, homeShelf{
@@ -124,7 +124,7 @@ func (d Deps) homeShelves(ctx context.Context, libs []mediaserver.Library, v med
 			Items: []mediaserver.Item{},
 		})
 		filters = append(filters, mediaserver.ItemFilter{
-			LibraryID: lib.ID, ParentID: &zero, Types: withAudio,
+			LibraryID: lib.ID, ParentID: &zero, Types: top,
 			Sort: "added_desc", Limit: 14, UserID: v.UserID, SkipTotal: true,
 		})
 	}
