@@ -53,6 +53,10 @@ function adminURL() {
     ? `${location.protocol}//${location.hostname}:8220/` : '/';
 }
 function goAdmin() { location.assign(adminURL()); }
+function goMusic() {
+  location.assign(location.port === '8320'
+    ? `${location.protocol}//${location.hostname}:8360/` : '/');
+}
 
 /* ---------------- icons (inline SVG, no emoji) ---------------- */
 const ICONS = {
@@ -811,6 +815,7 @@ view.addEventListener('click', (e) => {
   const back = e.target.closest('[data-back]');
   if (back) { goBack(back.dataset.back); return; }
   if (e.target.closest('[data-admin-link]')) { goAdmin(); return; }
+  if (e.target.closest('[data-music-link]')) { goMusic(); return; }
   if (e.target.closest('button,a')) return;
   const card = e.target.closest('[data-item]');
   if (card) openCard(card);
@@ -2061,6 +2066,7 @@ async function pageAccount(alive) {
           <a class="entry-row" href="#/rules"><span>规则库</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/history"><span>观看历史</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/missing"><span>缺集巡检</span><span class="entry-arrow">›</span></a>
+          <a class="entry-row" href="#" data-music-link><span>音乐（8360）</span><span class="entry-arrow">›</span></a>
         </div>
       </section>
       ${isAdmin() ? `<section class="set-card">
