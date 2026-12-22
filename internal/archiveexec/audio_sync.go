@@ -20,7 +20,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
-// Incremental audio STRM sync (2026-12-22 Davide: 不要全数
+// Incremental audio STRM sync (2026-12-22 用户: 不要全数
 // 重扫，增量扫描就行）. The old shape re-listed the whole
 // watch tree every run: a 12k-dir music tree took 1h14m at
 // generated=0 and, on a 5-minute interval, ran almost
