@@ -40,7 +40,7 @@ func TestStagingThenArchive(t *testing.T) {
 	if res.StrmPath != "" {
 		t.Fatalf("staging wrote STRM path %q", res.StrmPath)
 	}
-	wantStaged := "sylink/电视剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv"
+	wantStaged := "sylink/国产剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv"
 	if got := mock.pathOf(fileID); got != wantStaged {
 		t.Fatalf("staged path = %q, want %q", got, wantStaged)
 	}

@@ -301,7 +301,19 @@ func (s *Service) registerItemRead(reg routeReg) {
 			CountriesAny: parseCountryParam(qget(r, "country", "countries")),
 			UnplayedOnly: qbool(r, "unplayed"),
 		}
-		if t := qget(r, "type"); t != "" {
+		if ts := qget(r, "types"); ts != "" {
+			// Comma list (dashboard: types=movie,series keeps
+			// music/audiobook albums out of hero + poster wall).
+			for _, t := range strings.Split(ts, ",") {
+				if t = strings.TrimSpace(t); t != "" {
+					f.Types = append(f.Types, t)
+				}
+			}
+			if qget(r, "parent_id") == "" {
+				zero := int64(0)
+				f.ParentID = &zero
+			}
+		} else if t := qget(r, "type"); t != "" {
 			f.Types = []string{t}
 		} else if qget(r, "parent_id") == "" {
 			zero := int64(0)

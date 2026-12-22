@@ -13,7 +13,7 @@ var defaults = core.Defaults{
 	AdminAddr:   ":8220",
 	MediaAddr:   ":8240",
 	WebAddr:     ":8320",
-	Media2Addr:  ":8340",
+	MusicAddr:   ":8360",
 }
 
 // Default returns this app's defaults (single app, four

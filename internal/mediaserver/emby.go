@@ -383,6 +383,13 @@ func parseLibraryViewID(v string) (int64, bool) {
 	return 0, false
 }
 
+// embyHideMusic: 音乐库默认不在 Emby 视图出现（音乐走
+// 8360/Navidrome）；设置 emby_hide_music_library=0 可恢复。
+func (s *Service) embyHideMusic(ctx context.Context) bool {
+	v, _ := s.settings.Get(ctx, "emby_hide_music_library", "1")
+	return v != "0"
+}
+
 func (s *Service) embyViews(w http.ResponseWriter, r *http.Request, u *store.User) {
 	libs, err := s.ListLibraries(r.Context())
 	if err != nil {
@@ -390,8 +397,12 @@ func (s *Service) embyViews(w http.ResponseWriter, r *http.Request, u *store.Use
 		return
 	}
 	sid := s.ServerID(r.Context())
+	hideMusic := s.embyHideMusic(r.Context())
 	items := []any{}
 	for _, lib := range libs {
+		if hideMusic && lib.Type == "music" {
+			continue
+		}
 		view := map[string]any{
 			"Name": lib.Name, "ServerId": sid, "Id": libraryViewID(lib.ID),
 			"Type": "CollectionFolder", "IsFolder": true,
@@ -431,8 +442,12 @@ func (s *Service) embyViews(w http.ResponseWriter, r *http.Request, u *store.Use
 
 func (s *Service) embyVirtualFolders(w http.ResponseWriter, r *http.Request, u *store.User) {
 	libs, _ := s.ListLibraries(r.Context())
+	hideMusic := s.embyHideMusic(r.Context())
 	out := []any{}
 	for _, lib := range libs {
+		if hideMusic && lib.Type == "music" {
+			continue
+		}
 		locations := []string{}
 		if u != nil && u.IsAdmin {
 			// Real filesystem paths are admin-only; other

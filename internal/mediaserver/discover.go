@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -267,4 +269,64 @@ func (s *Service) similarItemsByIDs(ctx context.Context, ids []int64, userID int
 		items = []Item{}
 	}
 	return items, nil
+}
+
+// ServeItemPoster serves an item's primary image (music web
+// album covers; same light row as the poster-wall route).
+func (s *Service) ServeItemPoster(w http.ResponseWriter, r *http.Request, id int64) {
+	it, err := s.imageItem(r.Context(), id)
+	if err != nil {
+		http.Error(w, "no image", http.StatusNotFound)
+		return
+	}
+	if it.PosterPath == "" && s.serveCompilationMosaic(w, r, id) {
+		return
+	}
+	s.serveImage(w, r, it, "Primary")
+}
+
+// serveCompilationMosaic renders a 2x2 SVG collage from track
+// covers for a 合辑 album that has no cover of its own yet
+// (Davide 2026-12-21 合辑海报拼图）. Returns false when the
+// album is not a compilation or <2 track covers exist.
+func (s *Service) serveCompilationMosaic(w http.ResponseWriter, r *http.Request, id int64) bool {
+	var name, typ string
+	if err := s.pool.QueryRow(r.Context(),
+		`SELECT name,type FROM items WHERE id=$1`, id).Scan(&name, &typ); err != nil || typ != "album" {
+		return false
+	}
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT DISTINCT ON (poster_path) poster_path FROM items
+		WHERE parent_id=$1 AND type='audio' AND poster_path LIKE 'http%'
+		ORDER BY poster_path, id LIMIT 4`, id)
+	if err != nil {
+		return false
+	}
+	var covers []string
+	for rows.Next() {
+		var c string
+		if rows.Scan(&c) == nil && c != "" {
+			covers = append(covers, c)
+		}
+	}
+	rows.Close()
+	var distinct int
+	_ = s.pool.QueryRow(r.Context(), `SELECT count(DISTINCT split_part(name,' - ',1))
+		FROM items WHERE parent_id=$1 AND type='audio' AND name LIKE '% - %'`, id).Scan(&distinct)
+	if !IsCompilationAlbum(name, distinct) || len(covers) < 2 {
+		return false
+	}
+	var b strings.Builder
+	b.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">`)
+	b.WriteString(`<rect width="600" height="600" fill="#1c2536"/>`)
+	pos := [][2]int{{0, 0}, {300, 0}, {0, 300}, {300, 300}}
+	for i, c := range covers {
+		fmt.Fprintf(&b, `<image href="%s" x="%d" y="%d" width="300" height="300" preserveAspectRatio="xMidYMid slice"/>`,
+			html.EscapeString(c), pos[i][0], pos[i][1])
+	}
+	b.WriteString(`</svg>`)
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write([]byte(b.String()))
+	return true
 }
