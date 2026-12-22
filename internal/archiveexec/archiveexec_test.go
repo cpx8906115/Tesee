@@ -368,7 +368,7 @@ func TestPollCloud115ArchiveAndSTRM(t *testing.T) {
 	if err != nil || res.Status != archive.StatusSuccess {
 		t.Fatalf("archive = %+v err=%v", res, err)
 	}
-	wantCloud := "媒体/电视剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv"
+	wantCloud := "媒体/国产剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv"
 	if got := mock.pathOf(fileID); got != wantCloud {
 		t.Fatalf("cloud path = %q, want %q", got, wantCloud)
 	}
@@ -411,7 +411,7 @@ func TestPollCloudDryRunConflictUnmatched(t *testing.T) {
 	// Conflict: existing target (different file) never overwritten.
 	mock2 := newMockDrive()
 	srcID := mock2.addPath("sylink/示例剧 S01E01.mkv", false, 1000)
-	mock2.addPath("媒体/电视剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv", false, 2000)
+	mock2.addPath("媒体/国产剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv", false, 2000)
 	cfg2 := testConfig(map[string]cloudDrive{DriveP115: mock2}, showTMDB())
 	task.DryRun = false
 	src2 := buildSources(cfg2, []Task{task})[0]

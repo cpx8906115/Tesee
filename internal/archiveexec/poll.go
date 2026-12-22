@@ -45,6 +45,12 @@ func PollSources(ctx context.Context, st *store.Store, settings *store.Settings)
 func buildSources(cfg *config, tasks []Task) []archive.WatchSource {
 	sources := make([]archive.WatchSource, 0, len(tasks))
 	for _, task := range tasks {
+		// Audio mirrors run as 链接同步 (RunLinkSync), never
+		// through archive recognition; skip here to avoid
+		// double-running the same tree.
+		if isAudioTask(task) {
+			continue
+		}
 		if strings.TrimSpace(task.WatchDir) == "" ||
 			strings.TrimSpace(task.TargetRoot) == "" {
 			cfg.log().Warn("archive task skipped: watch_dir/target_root empty",
@@ -54,11 +60,18 @@ func buildSources(cfg *config, tasks []Task) []archive.WatchSource {
 		kind, prefix := cfg.mode(task)
 		src := &taskSource{cfg: cfg, task: task, kind: kind, prefix: prefix,
 			entries: map[string]drives.Entry{}, dirIndex: map[string]string{}}
-		sources = append(sources, archive.WatchSource{
+		ws := archive.WatchSource{
 			Name:    src.name(),
 			List:    src.list,
 			Archive: src.archiveOne,
-		})
+		}
+		if isAudioTask(task) {
+			ws.Accept = archive.IsAudio
+			ws.MaxPerRun = 200000
+			ws.SkipStability = true
+			ws.NoRecord = true
+		}
+		sources = append(sources, ws)
 	}
 	return sources
 }
@@ -149,11 +162,17 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 			return nil, nil
 		}
 	}
-	if !taskDue(s.task, time.Now()) {
+	// An unfinished audio sync (checkpoint present) resumes
+	// on the next poll regardless of the daily interval.
+	if !(isAudioTask(s.task) && s.loadAudioCheckpoint(ctx) != nil) &&
+		!taskDue(s.task, time.Now()) {
 		return nil, nil
 	}
 	if s.kind == DriveLocal {
 		discover := archive.DiscoverLocal
+		if isAudioTask(s.task) {
+			discover = archive.DiscoverLocalAudio
+		}
 		if s.subtitleOnly(ctx) {
 			discover = archive.DiscoverLocalSubtitles
 		}
@@ -193,6 +212,10 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 const (
 	maxWatchEntries = 50000
 	maxWatchDirs    = 10000
+	// Audio libraries run to tens of thousands of tracks;
+	// scanned (not retained) entries get a far higher cap.
+	maxAudioScanned = 600000
+	maxAudioDirs    = 100000
 )
 
 // listCloud recursively lists the watch directory (115 sylink /
@@ -202,6 +225,9 @@ const (
 // missing watch dir is an empty list (no transfer has landed
 // yet), matching Tesee.
 func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
+	if isAudioTask(s.task) {
+		return s.syncAudio(ctx)
+	}
 	drv, err := s.cfg.driveFor(s.kind)
 	if err != nil {
 		return nil, err
@@ -223,12 +249,18 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 	queue := []queueItem{{rootID, watchLogical}}
 	var obs []archive.FileObs
 	dirs := 0
+	scanned := 0
+	audioTask := isAudioTask(s.task)
 	for len(queue) > 0 {
 		item := queue[0]
 		queue = queue[1:]
 		dirs++
-		if dirs > maxWatchDirs || len(entries) > maxWatchEntries {
-			return nil, fmt.Errorf("watch 目录过大（>%d 条目），中止本轮", maxWatchEntries)
+		dirCap, entryCap := maxWatchDirs, maxWatchEntries
+		if audioTask {
+			dirCap, entryCap = maxAudioDirs, maxAudioScanned
+		}
+		if dirs > dirCap || scanned > entryCap {
+			return nil, fmt.Errorf("watch 目录过大（>%d 条目），中止本轮", entryCap)
 		}
 		listed, err := drv.ListDir(ctx, item.id)
 		if err != nil {
@@ -243,6 +275,10 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 			if e.IsDir {
 				dirIndex[logical] = e.ID
 				queue = append(queue, queueItem{e.ID, logical})
+				continue
+			}
+			scanned++
+			if audioTask && !archive.IsAudio(e.Name) {
 				continue
 			}
 			entries[logical] = e
@@ -293,7 +329,7 @@ func (s *taskSource) archiveOne(ctx context.Context, obs archive.FileObs) (archi
 			s.cfg.observeLoginError(ctx, s.kind, errors.New(res.Error))
 		}
 	}
-	if res.Status == archive.StatusSuccess {
+	if res.Status == archive.StatusSuccess && !archive.IsAudio(obs.Path) {
 		// Non-blocking follow-up: debounced library scan + TG
 		// rich notice (see postarchive.go). AlreadyInCloud
 		// successes scan but do not re-notify.
@@ -301,6 +337,52 @@ func (s *taskSource) archiveOne(ctx context.Context, obs archive.FileObs) (archi
 			obs.Size, time.Since(start)))
 	}
 	return res, nil
+}
+
+// isAudioTask reports whether a task archives music/audiobooks:
+// its STRM root is a music/audiobooks directory, or the watch /
+// target path names one （音乐/music/有声书/audiobook). Audio
+// files archive straight to STRM preserving the watch-relative
+// directory structure — no TMDB recognition.
+func isAudioTask(task Task) bool {
+	for _, p := range []string{task.StrmRoot, task.WatchDir, task.TargetRoot} {
+		lower := strings.ToLower(p)
+		base := path.Base(strings.TrimRight(lower, "/"))
+		if base == "music" || base == "audiobooks" || base == "audiobook" ||
+			strings.Contains(p, "音乐") || strings.Contains(p, "有声书") {
+			return true
+		}
+	}
+	return false
+}
+
+// audioPlan builds the direct-to-STRM plan for one audio file:
+// target keeps the watch-relative path under TargetRoot, STRM
+// mirrors it under StrmRoot.
+func (s *taskSource) audioPlan(obsPath string) archive.Plan {
+	plan := archive.Plan{Status: archive.StatusFailed}
+	watch := "/" + strings.Trim(s.task.WatchDir, "/")
+	rel := strings.TrimPrefix(obsPath, watch+"/")
+	if rel == obsPath || rel == "" || strings.Contains(rel, "..") {
+		plan.Error = "音频文件不在监控目录内：" + obsPath
+		return plan
+	}
+	targetRoot := strings.TrimRight(s.task.TargetRoot, "/")
+	if targetRoot == "" {
+		plan.Error = "任务未配置 target_root"
+		return plan
+	}
+	plan.Relpath = rel
+	// STRM-only sync: the cloud file stays where it is, the
+	// STRM points at its current logical path. TargetRoot is
+	// not used for audio (no bulk cloud move / 风控）.
+	_ = targetRoot
+	plan.TargetPath = obsPath
+	if strmRoot := strings.TrimRight(s.task.StrmRoot, "/"); strmRoot != "" {
+		plan.StrmPath = strmRoot + "/" + archive.StrmRelpath(rel)
+	}
+	plan.Status = archive.StatusPlanned
+	return plan
 }
 
 // recognize routes fixed-mapping tasks (schema v29) to the
@@ -357,6 +439,17 @@ func displayTitle(out Outcome) string {
 }
 
 func (s *taskSource) archiveLocal(ctx context.Context, obs archive.FileObs) (archive.Result, Outcome) {
+	if archive.IsAudio(obs.Path) && isAudioTask(s.task) && !s.subtitleOnly(ctx) {
+		plan := s.audioPlan(obs.Path)
+		if plan.Status == archive.StatusPlanned && !s.task.DryRun && !s.cfg.planCoveredByRoot(plan) {
+			return archive.Result{Status: archive.StatusFailed, SourcePath: obs.Path, Plan: plan,
+				TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
+				Error: "归档落点不在任何媒体库根目录内（检查 category_rules 与库根对齐），未移动源文件：" + plan.StrmPath}, Outcome{}
+		}
+		engine := archive.Engine{Enabled: true, Planner: s.task.planner(),
+			Orphans: s.cfg.orphanSink(), Drive: DriveLocal, TaskID: s.task.ID}
+		return engine.ArchiveLocalPlan(ctx, s.task.archiveTask(), obs.Path, plan), Outcome{}
+	}
 	out := s.recognize(ctx, obs.Path)
 	if s.subtitleOnly(ctx) {
 		engine := archive.Engine{Enabled: true, Planner: s.task.planner(),
@@ -397,14 +490,23 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 		return res, Outcome{}
 	}
 	staging := isStagingTask(s.task)
-	out := s.recognize(ctx, obs.Path)
-	plan := s.task.planner().PlanTarget(s.task.archiveTask(),
-		path.Base(obs.Path), out.Recognition)
+	var out Outcome
+	var plan archive.Plan
+	if archive.IsAudio(obs.Path) && isAudioTask(s.task) {
+		plan = s.audioPlan(obs.Path)
+	} else {
+		out = s.recognize(ctx, obs.Path)
+		plan = s.task.planner().PlanTarget(s.task.archiveTask(),
+			path.Base(obs.Path), out.Recognition)
+	}
 	if staging {
 		plan.StrmPath = "" // STRM is written by the sylink stage
 	}
 	res.Plan, res.TargetPath, res.StrmPath = plan, plan.TargetPath, plan.StrmPath
 	res.DisplayTitle = displayTitle(out)
+	if res.DisplayTitle == "" && archive.IsAudio(obs.Path) {
+		res.DisplayTitle = path.Base(obs.Path)
+	}
 	if plan.Status != archive.StatusPlanned {
 		res.Status, res.Error = plan.Status, plan.Error
 		return res, out
@@ -420,6 +522,20 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 	}
 	if s.task.DryRun {
 		res.Status = archive.StatusDryRun
+		return res, out
+	}
+	if archive.IsAudio(obs.Path) && isAudioTask(s.task) {
+		// STRM-only: write the pointer, never move the cloud file.
+		if plan.StrmPath != "" {
+			if existing, err := os.ReadFile(plan.StrmPath); err == nil &&
+				string(existing) == archive.StrmContent(plan.TargetPath) {
+				res.AlreadyInCloud = true
+			} else if err := writeStrmIfConfigured(plan); err != nil {
+				res.Error = "写 STRM 失败：" + err.Error()
+				return res, out
+			}
+		}
+		res.Status = archive.StatusSuccess
 		return res, out
 	}
 	drv, err := s.cfg.driveFor(s.kind)

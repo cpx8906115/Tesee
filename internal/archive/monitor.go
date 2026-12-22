@@ -119,6 +119,13 @@ func (b *monitorBase) maxPerRun() int {
 	return DefaultMaxPerRun
 }
 
+func (b *monitorBase) acceptSrc(src WatchSource, path string) bool {
+	if src.Accept != nil {
+		return src.Accept(path)
+	}
+	return b.accept(path)
+}
+
 func (b *monitorBase) accept(path string) bool {
 	if b.Accept != nil {
 		return b.Accept(path)
@@ -188,6 +195,18 @@ type WatchSource struct {
 	Name    string
 	List    func(ctx context.Context) ([]FileObs, error)
 	Archive func(ctx context.Context, obs FileObs) (Result, error)
+	// Accept filters this source's candidates; nil = monitor
+	// default (IsVideo, or the monitor-wide Accept override).
+	// Music/audiobook tasks set IsAudio.
+	Accept func(path string) bool
+	// MaxPerRun overrides the monitor cap for this source
+	// (bulk audio STRM sync); 0 = monitor default.
+	MaxPerRun int
+	// SkipStability archives on first sight (settled music
+	// library, no two-pass wait) and NoRecord suppresses the
+	// per-file history record (bulk sync would flood it).
+	SkipStability bool
+	NoRecord      bool
 }
 
 // PollSummary counts one poll run.
@@ -227,6 +246,12 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 	var firstErr error
 	archived := 0
 	for _, src := range m.Sources {
+		srcArchived := 0
+		srcCap := m.maxPerRun()
+		if src.MaxPerRun > 0 {
+			srcCap = src.MaxPerRun
+		}
+		_ = archived
 		if err := ctx.Err(); err != nil {
 			return sum, err
 		}
@@ -250,7 +275,7 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 		if bs, ok := m.States.(BatchStateStore); ok {
 			paths := make([]string, 0, len(obs))
 			for _, o := range obs {
-				if m.accept(o.Path) {
+				if m.acceptSrc(src, o.Path) {
 					paths = append(paths, o.Path)
 				}
 			}
@@ -262,7 +287,7 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 			}
 		}
 		for _, o := range obs {
-			if !m.accept(o.Path) {
+			if !m.acceptSrc(src, o.Path) {
 				continue
 			}
 			sum.Checked++
@@ -276,7 +301,7 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 					prev = &st
 				}
 			}
-			outcome, err := m.pollFile(ctx, src, o, archived >= m.maxPerRun(), prev, preloaded)
+			outcome, err := m.pollFile(ctx, src, o, srcArchived >= srcCap, prev, preloaded)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -347,6 +372,14 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		}
 	}
 	next, candidate := DecideStability(prevPtr, o)
+	if src.SkipStability && !candidate {
+		if prevPtr != nil && prevPtr.Processed &&
+			prevPtr.Size == o.Size && prevPtr.Mtime.Equal(o.Mtime) {
+			return pollNotCandidate, nil
+		}
+		next.StableCount = 2
+		candidate = true
+	}
 	if !candidate {
 		// Unchanged processed/conflict file: state already
 		// records exactly this; skip the write (18 conflict
@@ -392,7 +425,9 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		if err := m.States.PutState(ctx, next); err != nil {
 			return pollNotCandidate, err
 		}
-		m.record(ctx, ev)
+		if !src.NoRecord {
+			m.record(ctx, ev)
+		}
 		return pollArchived, nil
 	case StatusSkippedConflict:
 		// Different-size conflict is not terminal: the target
@@ -411,7 +446,9 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		if err := m.States.PutState(ctx, next); err != nil {
 			return pollNotCandidate, err
 		}
-		m.record(ctx, ev)
+		if !src.NoRecord {
+			m.record(ctx, ev)
+		}
 		return pollSkipped, nil
 	case StatusSkippedExisting:
 		// Already in library: terminal until the file
@@ -423,7 +460,9 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		if err := m.States.PutState(ctx, next); err != nil {
 			return pollNotCandidate, err
 		}
-		m.record(ctx, ev)
+		if !src.NoRecord {
+			m.record(ctx, ev)
+		}
 		return pollSkipped, nil
 	case StatusDryRun, StatusThrottled:
 		// Rehearsal / cloud-side throttle: not processed, but do not
@@ -447,7 +486,9 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 		if err := m.States.PutState(ctx, next); err != nil {
 			return pollNotCandidate, err
 		}
-		m.record(ctx, ev)
+		if !src.NoRecord {
+			m.record(ctx, ev)
+		}
 		return pollFailed, nil
 	}
 }

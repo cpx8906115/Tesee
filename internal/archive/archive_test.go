@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func intp(v int) *int { return &v }
@@ -203,5 +204,45 @@ func TestEngineDryRunZeroWriteAndLocalArchive(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(res.TargetPath); string(b) != "video" {
 		t.Errorf("target overwritten: %q", b)
+	}
+}
+
+func TestStrmRelpathTruncatesLongComponents(t *testing.T) {
+	longDir := strings.Repeat("環球演唱會", 30)      // 450 bytes
+	longFile := strings.Repeat("ウィンド・メドレー", 20) // >255 bytes
+	rel := StrmRelpath(longDir + "/" + longFile + ".flac")
+	parts := strings.Split(rel, "/")
+	if len(parts) != 2 {
+		t.Fatalf("parts=%v", parts)
+	}
+	for _, p := range parts {
+		if len(p) > 240 {
+			t.Errorf("component %d bytes > 240: %s", len(p), p)
+		}
+		if !utf8.ValidString(p) {
+			t.Errorf("invalid utf8: %q", p)
+		}
+	}
+	if !strings.HasSuffix(parts[1], ".strm") {
+		t.Errorf("ext lost: %s", parts[1])
+	}
+	// Distinct long names sharing a prefix must not collide.
+	other := StrmRelpath(longDir + "/" + longFile + "別版.flac")
+	if other == rel {
+		t.Errorf("collision: %s", rel)
+	}
+	// Deterministic: same input, same output (checkpoint resume /
+	// existing-file check relies on it).
+	if StrmRelpath(longDir+"/"+longFile+".flac") != rel {
+		t.Error("not deterministic")
+	}
+	// Short names untouched.
+	if got := StrmRelpath("周杰伦/叶惠美/01 以父之名.flac"); got != "周杰伦/叶惠美/01 以父之名.strm" {
+		t.Errorf("short name changed: %s", got)
+	}
+	// Truncated STRM is actually writable.
+	dir := t.TempDir()
+	if err := WriteStrmAtomic(filepath.Join(dir, filepath.FromSlash(rel)), "/cloud/x.flac"); err != nil {
+		t.Fatalf("write truncated: %v", err)
 	}
 }

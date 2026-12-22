@@ -36,12 +36,15 @@
 package archive
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // DefaultWatchSubdir is the root-level watch folder cloud transfers
@@ -88,6 +91,20 @@ var VideoExts = map[string]bool{
 // IsVideo reports whether name has a video extension.
 func IsVideo(name string) bool {
 	return VideoExts[strings.ToLower(path.Ext(filepath.ToSlash(name)))]
+}
+
+// AudioExts are the extensions considered archivable audio files
+// (music / audiobook tasks archive these straight to STRM without
+// TMDB recognition).
+var AudioExts = map[string]bool{
+	".mp3": true, ".flac": true, ".m4a": true, ".m4b": true,
+	".aac": true, ".ogg": true, ".opus": true, ".wav": true,
+	".ape": true, ".wma": true,
+}
+
+// IsAudio reports whether name has an audio extension.
+func IsAudio(name string) bool {
+	return AudioExts[strings.ToLower(path.Ext(filepath.ToSlash(name)))]
 }
 
 // Match is the recognition result the archiver needs (a TMDB match).
@@ -176,10 +193,17 @@ type CategoryRule struct {
 	Subdir    string
 }
 
-// DefaultCategoryRules mirrors the Python defaults (16 = animation).
+// DefaultCategoryRules is the 自动归类 fallback (16 =
+// animation, 99 = documentary): documentary first, then
+// animation, then CN/HK/TW drama to 国产剧， other-origin
+// drama to 欧美剧. A TV match with no origin country falls
+// through to 电视剧 (undecided) rather than guessing.
 func DefaultCategoryRules() []CategoryRule {
 	return []CategoryRule{
+		{GenreID: 99, Subdir: "纪录片"},
 		{MediaType: "tv", GenreID: 16, Subdir: "动漫"},
+		{MediaType: "tv", Origin: []string{"CN", "HK", "TW"}, Subdir: "国产剧"},
+		{MediaType: "tv", OriginNot: []string{"CN", "HK", "TW"}, Subdir: "欧美剧"},
 		{MediaType: "tv", Subdir: "电视剧"},
 		{MediaType: "movie", Subdir: "电影"},
 	}
@@ -212,7 +236,10 @@ func (c RuleCategorizer) Category(m Match) string {
 		if len(r.Origin) > 0 && !originIntersects(r.Origin, m.OriginCountry) {
 			continue
 		}
-		if len(r.OriginNot) > 0 && originIntersects(r.OriginNot, m.OriginCountry) {
+		if len(r.OriginNot) > 0 && (len(m.OriginCountry) == 0 ||
+			originIntersects(r.OriginNot, m.OriginCountry)) {
+			// OriginNot needs a known origin: with none, the
+			// match is undecided, not "foreign".
 			continue
 		}
 		return r.Subdir
@@ -311,13 +338,61 @@ func (DefaultNamer) Relpath(m Match, season, episode *int, ext, subdir string) s
 	return strings.Join(parts, "/")
 }
 
+// maxStrmComponentBytes caps one path component below the common
+// 255-byte filesystem limit, leaving room for temp-file suffixes.
+const maxStrmComponentBytes = 240
+
+// truncateComponent shortens one path component to the byte cap,
+// UTF-8 safely, preserving ext (e.g. ".strm") and appending a short
+// hash of the original name so distinct long names that share a
+// prefix do not collide onto the same STRM.
+func truncateComponent(name, ext string) string {
+	if len(name) <= maxStrmComponentBytes {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	suffix := "~" + hex.EncodeToString(sum[:4]) + ext
+	stem := strings.TrimSuffix(name, ext)
+	budget := maxStrmComponentBytes - len(suffix)
+	if budget < 0 {
+		budget = 0
+	}
+	for len(stem) > budget {
+		_, size := utf8.DecodeLastRuneInString(stem)
+		if size == 0 {
+			size = 1
+		}
+		stem = stem[:len(stem)-size]
+	}
+	stem = strings.TrimRight(stem, " .")
+	if stem == "" {
+		stem = "track"
+	}
+	return stem + suffix
+}
+
 // StrmRelpath maps a media relpath to its .strm sibling relpath.
+// Every component (directories and the file name) is truncated to
+// the filesystem-safe byte cap: cloud music trees contain album /
+// track names over 255 bytes, which otherwise fail the STRM write
+// with "file name too long" on every retry.
 func StrmRelpath(relpath string) string {
 	base := relpath[strings.LastIndex(relpath, "/")+1:]
+	var out string
 	if i := strings.LastIndex(base, "."); i >= 0 {
-		return relpath[:len(relpath)-len(base)+i] + ".strm"
+		out = relpath[:len(relpath)-len(base)+i] + ".strm"
+	} else {
+		out = relpath + ".strm"
 	}
-	return relpath + ".strm"
+	parts := strings.Split(out, "/")
+	for i, p := range parts {
+		if i == len(parts)-1 {
+			parts[i] = truncateComponent(p, ".strm")
+		} else {
+			parts[i] = truncateComponent(p, "")
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // Planner computes archive plans. Nil fields use the defaults.

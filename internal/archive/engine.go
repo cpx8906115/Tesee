@@ -39,7 +39,13 @@ func (e Engine) strmWriter() StrmWriter {
 // Existing targets are never overwritten (StatusSkippedConflict).
 // It does not write history; the caller records the Result.
 func (e Engine) ArchiveLocal(ctx context.Context, task Task, source string, rec Recognition) Result {
-	plan := e.Planner.PlanTarget(task, filepath.Base(source), rec)
+	return e.ArchiveLocalPlan(ctx, task, source,
+		e.Planner.PlanTarget(task, filepath.Base(source), rec))
+}
+
+// ArchiveLocalPlan is ArchiveLocal with a caller-computed plan
+// (audio tasks preserve the watch-relative path, no TMDB match).
+func (e Engine) ArchiveLocalPlan(ctx context.Context, task Task, source string, plan Plan) Result {
 	res := Result{Status: plan.Status, SourcePath: source, Plan: plan,
 		TargetPath: plan.TargetPath, StrmPath: plan.StrmPath, Error: plan.Error}
 	if plan.Status != StatusPlanned {

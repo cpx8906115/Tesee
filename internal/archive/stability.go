@@ -133,6 +133,16 @@ func MarkProcessed(ctx context.Context, store StateStore, path string) error {
 // staged copies never re-enter the pipeline. A missing root yields
 // no candidates and no error (watch dir not mounted yet).
 func DiscoverLocal(root string) ([]FileObs, error) {
+	return discoverLocal(root, IsVideo)
+}
+
+// DiscoverLocalAudio is DiscoverLocal for audio files
+// (music/audiobook tasks).
+func DiscoverLocalAudio(root string) ([]FileObs, error) {
+	return discoverLocal(root, IsAudio)
+}
+
+func discoverLocal(root string, accept func(string) bool) ([]FileObs, error) {
 	info, err := os.Stat(root)
 	if err != nil || !info.IsDir() {
 		return nil, nil
@@ -149,7 +159,7 @@ func DiscoverLocal(root string) ([]FileObs, error) {
 			}
 			return nil
 		}
-		if !IsVideo(d.Name()) {
+		if !accept(d.Name()) {
 			return nil
 		}
 		fi, err := d.Info()

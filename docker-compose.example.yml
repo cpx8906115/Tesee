@@ -1,5 +1,5 @@
 # Tesea 单容器单库（内嵌 PostgreSQL 17，5432 仅容器内）：
-#   管理 8220 / Emby 8240 / 媒体网页 8320 / Emby 8340
+#   管理 8220 / Emby 8240 / 媒体网页 8320 / 音乐 8360
 # 用法：docker compose -f docker-compose.example.yml up -d --build
 services:
   tesea:
@@ -27,7 +27,7 @@ services:
       - "8220:8220"
       - "8240:8240"
       - "8320:8320"
-      - "8340:8340"
+      - "8360:8360"
     volumes:
       - ./data:/data
       # 媒体卷 ro/rw：只扫描/播放用 :ro 即可；归档要往媒体

@@ -224,8 +224,8 @@ func TestFullFlow115TwoStageArchiveScanNotify(t *testing.T) {
 	if sum.Archived != 2 {
 		t.Fatalf("round2 = %+v, want archived(staged)=2", sum)
 	}
-	staged1 := "sylink/电视剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv"
-	staged2 := "sylink/电视剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E02.mkv"
+	staged1 := "sylink/国产剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E01.mkv"
+	staged2 := "sylink/国产剧/示例剧 (2024) {tmdb-101}/Season 1/示例剧.S01E02.mkv"
 	if env.mock.pathOf(ep1) != staged1 || env.mock.pathOf(ep2) != staged2 {
 		t.Fatalf("staged paths = %q / %q", env.mock.pathOf(ep1), env.mock.pathOf(ep2))
 	}
