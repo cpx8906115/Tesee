@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 36 {
-		t.Fatalf("schema version = %d, %v; want 36", v, err)
+	if err != nil || v != 39 {
+		t.Fatalf("schema version = %d, %v; want 39", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
