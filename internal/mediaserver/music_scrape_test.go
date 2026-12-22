@@ -53,3 +53,43 @@ func TestParseTrackArtistTitle(t *testing.T) {
 		t.Error("no artist should not parse")
 	}
 }
+
+func TestMusicSettingsSourceGates(t *testing.T) {
+	cfg := DefaultMusicSettings()
+	if !cfg.domesticOn() || !cfg.foreignOn() {
+		t.Fatal("defaults should enable both sides")
+	}
+	cfg.NeteaseEnabled, cfg.QQEnabled, cfg.KugouEnabled = false, false, false
+	if cfg.domesticOn() {
+		t.Error("all domestic sources off should close domestic side")
+	}
+	cfg = DefaultMusicSettings()
+	cfg.ItunesEnabled, cfg.DeezerEnabled, cfg.MusicBrainzOn = false, false, false
+	if cfg.foreignOn() {
+		t.Error("all foreign sources off should close foreign side")
+	}
+	// All sources off: cover chain stays retryable, no network.
+	cfg.DomesticEnabled = false
+	if hit, transient := scrapeAlbumCover(t.Context(), "x", nil, cfg); hit != nil || !transient {
+		t.Errorf("sources off = %v,%v want nil,true", hit, transient)
+	}
+}
+
+func TestMusicScrapeLogRing(t *testing.T) {
+	musicRunMu.Lock()
+	saved := musicLogRing
+	musicLogRing = nil
+	musicRunMu.Unlock()
+	defer func() {
+		musicRunMu.Lock()
+		musicLogRing = saved
+		musicRunMu.Unlock()
+	}()
+	for i := 0; i < 35; i++ {
+		recordMusicScrapeLog(MusicScrapeLogEntry{At: int64(i), Trigger: "manual"})
+	}
+	_, log := MusicScrapeStatus()
+	if len(log) != 30 || log[0].At != 34 || log[29].At != 5 {
+		t.Errorf("ring len=%d first=%d last=%d", len(log), log[0].At, log[len(log)-1].At)
+	}
+}

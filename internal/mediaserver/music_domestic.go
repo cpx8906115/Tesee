@@ -1,6 +1,6 @@
 package mediaserver
 
-// Domestic music sources (2026-12-22 Davide: 国内源为主，
+// Domestic music sources (2026-12-22 用户: 国内源为主，
 // 网易云/QQ音乐/酷狗都接，国外源兜底）: NetEase cloudsearch,
 // QQ Music search and Kugou mobile search run in parallel and
 // the first validated hit wins; iTunes/Deezer/MusicBrainz
@@ -499,43 +499,73 @@ func qqLyrics(ctx context.Context, artist, title string) (string, error) {
 	return body.Lyric, nil
 }
 
-// domesticAlbumRace / domesticSongRace: 网易云+酷狗+QQ 并行竞速.
-func domesticAlbumRace(ctx context.Context, term string) (*musicHit, int, int) {
-	return raceMusicHit(ctx,
-		func(c context.Context) (*musicHit, error) { return neteaseAlbum(c, term) },
-		func(c context.Context) (*musicHit, error) { return kugouAlbum(c, term) },
-		func(c context.Context) (*musicHit, error) { return qqAlbum(c, term) },
-	)
+// domesticAlbumRace / domesticSongRace: 网易云+酷狗+QQ 并行竞速,
+// honouring the per-source switches in 音乐设置.
+func domesticAlbumRace(ctx context.Context, term string, cfg MusicSettings) (*musicHit, int, int) {
+	var fns []musicSourceFn
+	if cfg.NeteaseEnabled {
+		fns = append(fns, func(c context.Context) (*musicHit, error) { return neteaseAlbum(c, term) })
+	}
+	if cfg.KugouEnabled {
+		fns = append(fns, func(c context.Context) (*musicHit, error) { return kugouAlbum(c, term) })
+	}
+	if cfg.QQEnabled {
+		fns = append(fns, func(c context.Context) (*musicHit, error) { return qqAlbum(c, term) })
+	}
+	if len(fns) == 0 {
+		return nil, 0, 0
+	}
+	return raceMusicHit(ctx, fns...)
 }
 
-func domesticSongRace(ctx context.Context, term string) (*musicHit, int, int) {
-	return raceMusicHit(ctx,
-		func(c context.Context) (*musicHit, error) { return neteaseSongHit(c, term) },
-		func(c context.Context) (*musicHit, error) { return kugouSongHit(c, term) },
-		func(c context.Context) (*musicHit, error) { return qqSongHit(c, term) },
-	)
+func domesticSongRace(ctx context.Context, term string, cfg MusicSettings) (*musicHit, int, int) {
+	var fns []musicSourceFn
+	if cfg.NeteaseEnabled {
+		fns = append(fns, func(c context.Context) (*musicHit, error) { return neteaseSongHit(c, term) })
+	}
+	if cfg.KugouEnabled {
+		fns = append(fns, func(c context.Context) (*musicHit, error) { return kugouSongHit(c, term) })
+	}
+	if cfg.QQEnabled {
+		fns = append(fns, func(c context.Context) (*musicHit, error) { return qqSongHit(c, term) })
+	}
+	if len(fns) == 0 {
+		return nil, 0, 0
+	}
+	return raceMusicHit(ctx, fns...)
 }
 
 // domesticLyrics races the three lyric sources; first synced
 // text wins. ("", nil) = clean miss everywhere.
-func domesticLyrics(ctx context.Context, artist, title string) (string, error) {
+func domesticLyrics(ctx context.Context, artist, title string, cfg MusicSettings) (string, error) {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type res struct {
 		text string
 		err  error
 	}
-	ch := make(chan res, 3)
-	for _, fn := range []func(context.Context, string, string) (string, error){
-		neteaseLyrics, kugouLyrics, qqLyrics,
-	} {
+	var fns []func(context.Context, string, string) (string, error)
+	if cfg.NeteaseEnabled {
+		fns = append(fns, neteaseLyrics)
+	}
+	if cfg.KugouEnabled {
+		fns = append(fns, kugouLyrics)
+	}
+	if cfg.QQEnabled {
+		fns = append(fns, qqLyrics)
+	}
+	if len(fns) == 0 {
+		return "", nil
+	}
+	ch := make(chan res, len(fns))
+	for _, fn := range fns {
 		go func(fn func(context.Context, string, string) (string, error)) {
 			t, err := fn(rctx, artist, title)
 			ch <- res{t, err}
 		}(fn)
 	}
 	var lastErr error
-	for i := 0; i < 3; i++ {
+	for i := 0; i < len(fns); i++ {
 		r := <-ch
 		if r.text != "" {
 			return r.text, nil
@@ -551,20 +581,31 @@ func domesticLyrics(ctx context.Context, artist, title string) (string, error) {
 }
 
 // domesticAvatar races artist avatar sources.
-func domesticAvatar(ctx context.Context, artist string) (string, string) {
+func domesticAvatar(ctx context.Context, artist string, cfg MusicSettings) (string, string) {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type res struct{ url, src string }
-	ch := make(chan res, 3)
-	for _, fn := range []func(context.Context, string) (string, string){
-		neteaseArtistAvatar, kugouArtistAvatar, qqArtistAvatar,
-	} {
+	var fns []func(context.Context, string) (string, string)
+	if cfg.NeteaseEnabled {
+		fns = append(fns, neteaseArtistAvatar)
+	}
+	if cfg.KugouEnabled {
+		fns = append(fns, kugouArtistAvatar)
+	}
+	if cfg.QQEnabled {
+		fns = append(fns, qqArtistAvatar)
+	}
+	if len(fns) == 0 {
+		return "", ""
+	}
+	ch := make(chan res, len(fns))
+	for _, fn := range fns {
 		go func(fn func(context.Context, string) (string, string)) {
 			u, s := fn(rctx, artist)
 			ch <- res{u, s}
 		}(fn)
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < len(fns); i++ {
 		if r := <-ch; r.url != "" {
 			return r.url, r.src
 		}

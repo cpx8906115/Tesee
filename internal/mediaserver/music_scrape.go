@@ -1,6 +1,6 @@
 package mediaserver
 
-// Music scrape backfill (2026-12-21 Davide: 音乐加上刮削 /
+// Music scrape backfill (2026-12-21 用户: 音乐加上刮削 /
 // 海报歌词 / 合辑）: albums/tracks in the music library get
 // cover/year/duration from public sources, paced well under
 // their rate limits, cached in items columns (poster_path
@@ -340,52 +340,114 @@ func releaseYear(s string) int {
 // scrapeAlbumCover runs the source chain for one album.
 // transient=true means a source errored (rate limit/busy) and
 // the album must stay retryable instead of being marked miss.
-func scrapeAlbumCover(ctx context.Context, term string, firstTracks []string) (*musicHit, bool) {
+// Order and per-source switches come from 音乐设置
+// (source_priority + individual source toggles).
+func scrapeAlbumCover(ctx context.Context, term string, firstTracks []string, cfg MusicSettings) (*musicHit, bool) {
+	if !cfg.domesticOn() && !cfg.foreignOn() {
+		return nil, true // sources off: stay retryable, never mark miss
+	}
 	cleanMiss, errs := 0, 0
-	// Domestic first （网易云/酷狗/QQ 竞速）, foreign fallback.
-	if h, clean, e := domesticAlbumRace(ctx, term); h != nil && h.Artwork != "" {
-		return h, false
-	} else {
+	domestic := func() *musicHit {
+		if !cfg.domesticOn() {
+			return nil
+		}
+		h, clean, e := domesticAlbumRace(ctx, term, cfg)
 		cleanMiss += clean
 		errs += e
+		if h != nil && h.Artwork != "" {
+			return h
+		}
+		return nil
 	}
-	// Foreign race: iTunes vs Deezer in parallel, MusicBrainz
-	// (1 req/s pacing) only when both clean-miss.
-	if h, clean, e := raceMusicHit(ctx,
-		func(c context.Context) (*musicHit, error) { return itunesSearch(c, term, "album") },
-		func(c context.Context) (*musicHit, error) { return deezerSearch(c, term, true) },
-	); h != nil && h.Artwork != "" {
-		return h, false
-	} else {
-		cleanMiss += clean
-		errs += e
+	foreign := func() *musicHit {
+		if !cfg.ForeignEnabled {
+			return nil
+		}
+		var fns []musicSourceFn
+		if cfg.ItunesEnabled {
+			fns = append(fns, func(c context.Context) (*musicHit, error) { return itunesSearch(c, term, "album") })
+		}
+		if cfg.DeezerEnabled {
+			fns = append(fns, func(c context.Context) (*musicHit, error) { return deezerSearch(c, term, true) })
+		}
+		if len(fns) > 0 {
+			h, clean, e := raceMusicHit(ctx, fns...)
+			cleanMiss += clean
+			errs += e
+			if h != nil && h.Artwork != "" {
+				return h
+			}
+		}
+		// MusicBrainz (1 req/s pacing) only when the race missed.
+		if cfg.MusicBrainzOn {
+			if h, err := musicBrainzCover(ctx, term); err != nil {
+				errs++
+			} else if h != nil && h.Artwork != "" {
+				return h
+			} else {
+				cleanMiss++
+			}
+		}
+		return nil
 	}
-	if h, err := musicBrainzCover(ctx, term); err != nil {
-		errs++
-	} else if h != nil && h.Artwork != "" {
+	first, second := domestic, foreign
+	if cfg.SourcePriority == "foreign_first" {
+		first, second = foreign, domestic
+	}
+	if h := first(); h != nil {
 		return h, false
-	} else {
-		cleanMiss++
+	}
+	if h := second(); h != nil {
+		return h, false
 	}
 	// Fall back to a track's artwork (compilation packs and
 	// obscure albums rarely match as albums anywhere).
 	for _, tr := range firstTracks {
-		if h, clean, e := domesticSongRace(ctx, tr); h != nil && h.Artwork != "" {
-			h.Source += "-track"
-			return h, false
-		} else {
+		trackDomestic := func() *musicHit {
+			if !cfg.domesticOn() {
+				return nil
+			}
+			h, clean, e := domesticSongRace(ctx, tr, cfg)
 			cleanMiss += clean
 			errs += e
+			if h != nil && h.Artwork != "" {
+				h.Source += "-track"
+				return h
+			}
+			return nil
 		}
-		if h, clean, e := raceMusicHit(ctx,
-			func(c context.Context) (*musicHit, error) { return itunesSearch(c, tr, "song") },
-			func(c context.Context) (*musicHit, error) { return deezerSearch(c, tr, false) },
-		); h != nil && h.Artwork != "" {
-			h.Source += "-track"
-			return h, false
-		} else {
+		trackForeign := func() *musicHit {
+			if !cfg.ForeignEnabled {
+				return nil
+			}
+			var fns []musicSourceFn
+			if cfg.ItunesEnabled {
+				fns = append(fns, func(c context.Context) (*musicHit, error) { return itunesSearch(c, tr, "song") })
+			}
+			if cfg.DeezerEnabled {
+				fns = append(fns, func(c context.Context) (*musicHit, error) { return deezerSearch(c, tr, false) })
+			}
+			if len(fns) == 0 {
+				return nil
+			}
+			h, clean, e := raceMusicHit(ctx, fns...)
 			cleanMiss += clean
 			errs += e
+			if h != nil && h.Artwork != "" {
+				h.Source += "-track"
+				return h
+			}
+			return nil
+		}
+		tf, ts := trackDomestic, trackForeign
+		if cfg.SourcePriority == "foreign_first" {
+			tf, ts = trackForeign, trackDomestic
+		}
+		if h := tf(); h != nil {
+			return h, false
+		}
+		if h := ts(); h != nil {
+			return h, false
 		}
 		break // one track is enough signal; keep pacing cheap
 	}
@@ -459,18 +521,52 @@ type musicRow struct {
 // to show only the total, hiding that album covers were stuck
 // while lyrics/avatars kept hitting.
 func (s *Service) MusicScrapeBatch(ctx context.Context, limit int) (int, int, error) {
-	// Sections run concurrently: each is network-paced
-	// (350-400ms sleeps), so serial execution starved lyrics
-	// behind the multi-source album chain. Per-source pacing
-	// is unchanged; CPU stays negligible.
+	// Skip (not queue) when a manual run holds the semaphore:
+	// the next minute tick catches up.
+	select {
+	case musicScrapeSem <- struct{}{}:
+		defer func() { <-musicScrapeSem }()
+	default:
+		return 0, 0, nil
+	}
+	cfg := s.MusicSettings(ctx)
+	start := time.Now()
+	albumHits, totalHits, err := s.musicScrapeBatchLocked(ctx, limit, cfg)
+	entry := MusicScrapeLogEntry{
+		At: time.Now().Unix(), Trigger: "auto", Section: "all",
+		Batch: limit, AlbumHits: albumHits, TotalHits: totalHits,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	if err != nil && ctx.Err() == nil {
+		entry.Error = err.Error()
+	}
+	recordMusicScrapeLog(entry)
+	return albumHits, totalHits, err
+}
+
+// musicScrapeBatchLocked is one full batch; caller holds
+// musicScrapeSem. Sections run concurrently: each is
+// network-paced, so serial execution starved lyrics behind
+// the multi-source album chain.
+func (s *Service) musicScrapeBatchLocked(ctx context.Context, limit int, cfg MusicSettings) (int, int, error) {
 	var wg sync.WaitGroup
 	hits := make([]int, 4)
 	errs := make([]error, 4)
 	wg.Add(4)
-	go func() { defer wg.Done(); hits[0], errs[0] = s.scrapeAlbums(ctx, limit) }()
-	go func() { defer wg.Done(); hits[1], errs[1] = s.scrapeTracks(ctx, limit) }()
-	go func() { defer wg.Done(); hits[2] = s.prefetchLyrics(ctx, limit) }()
-	go func() { defer wg.Done(); hits[3] = s.scrapeArtistAvatars(ctx, limit) }()
+	go func() { defer wg.Done(); hits[0], errs[0] = s.scrapeAlbums(ctx, limit, cfg) }()
+	go func() { defer wg.Done(); hits[1], errs[1] = s.scrapeTracks(ctx, limit, cfg) }()
+	go func() {
+		defer wg.Done()
+		if cfg.LyricsPrefetch {
+			hits[2] = s.prefetchLyrics(ctx, limit, cfg)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if cfg.AvatarEnabled {
+			hits[3] = s.scrapeArtistAvatars(ctx, limit, cfg)
+		}
+	}()
 	wg.Wait()
 	hit := hits[0] + hits[1] + hits[2] + hits[3]
 	for _, err := range errs {
@@ -481,14 +577,19 @@ func (s *Service) MusicScrapeBatch(ctx context.Context, limit int) (int, int, er
 	return hits[0], hit, nil
 }
 
-func (s *Service) scrapeAlbums(ctx context.Context, limit int) (int, error) {
+func (s *Service) scrapeAlbums(ctx context.Context, limit int, cfg MusicSettings) (int, error) {
 	// Unscraped first, then first-pass misses get the
 	// multi-source retry; music_miss2 is terminal.
+	compFilter := ""
+	if !cfg.CompilationScrape {
+		// 合辑刮削关：合辑跳过网络刮削，封面走拼图兜底。
+		compFilter = " AND NOT " + CompilationSQL()
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT i.id,i.name,i.scrape_status,i.path FROM items i
 		JOIN libraries l ON l.id=i.library_id
 		WHERE l.type='music' AND i.type='album' AND i.missing_rounds=0
-		  AND i.poster_path='' AND i.scrape_status NOT IN ('music_done','music_miss2')
+		  AND i.poster_path='' AND i.scrape_status NOT IN ('music_done','music_miss2')`+compFilter+`
 		ORDER BY (i.scrape_status='music_miss'), i.updated_at, i.id LIMIT $1`, limit)
 	if err != nil {
 		return 0, err
@@ -529,7 +630,7 @@ func (s *Service) scrapeAlbums(ctx context.Context, limit int) (int, error) {
 			trows.Close()
 		}
 		term := cleanAlbumTerm(a.name)
-		res, transient := scrapeAlbumCover(ctx, term, firstTracks)
+		res, transient := scrapeAlbumCover(ctx, term, firstTracks, cfg)
 		if res == nil {
 			if transient && a.status != "music_miss" {
 				// Stay retryable, but rotate to the back of
@@ -567,7 +668,7 @@ func (s *Service) scrapeAlbums(ctx context.Context, limit int) (int, error) {
 	return hit, nil
 }
 
-func (s *Service) scrapeTracks(ctx context.Context, limit int) (int, error) {
+func (s *Service) scrapeTracks(ctx context.Context, limit int, cfg MusicSettings) (int, error) {
 	trows, err := s.pool.Query(ctx, `
 		SELECT i.id,i.name,i.scrape_status FROM items i
 		JOIN libraries l ON l.id=i.library_id
@@ -588,7 +689,7 @@ func (s *Service) scrapeTracks(ctx context.Context, limit int) (int, error) {
 	trows.Close()
 	hit := runMusicWorkers(ctx, tracks, 6, func(t musicRow) bool {
 		term := strings.Replace(t.name, " - ", " ", 1)
-		if h, _, _ := domesticSongRace(ctx, term); h != nil && h.Millis > 0 {
+		save := func(h *musicHit) bool {
 			s.execLog(ctx, `UPDATE items SET runtime_ticks=$2,
 				poster_path=CASE WHEN poster_path='' THEN $3 ELSE poster_path END,
 				year=CASE WHEN year=0 THEN $4 ELSE year END,
@@ -596,34 +697,61 @@ func (s *Service) scrapeTracks(ctx context.Context, limit int) (int, error) {
 				t.id, h.Millis*10000, h.Artwork, h.Year)
 			return true
 		}
-		res, err := itunesSearch(ctx, term, "song")
-		transient := err != nil
-		if res == nil || res.Millis == 0 {
-			dres, derr := deezerSearch(ctx, term, false)
-			if derr == nil && dres != nil && dres.Millis > 0 {
-				res = dres
-			}
-			// Clean Deezer miss overrides an iTunes error.
-			transient = err != nil && derr != nil
-		}
-		if res == nil || res.Millis == 0 {
-			if transient && t.status != "music_miss" {
-				s.execLog(ctx, `UPDATE items SET updated_at=now() WHERE id=$1`, t.id)
+		transient := false
+		domestic := func() bool {
+			if !cfg.domesticOn() {
 				return false
 			}
-			next := "music_miss"
-			if t.status == "music_miss" {
-				next = "music_miss2"
+			if h, _, _ := domesticSongRace(ctx, term, cfg); h != nil && h.Millis > 0 {
+				return save(h)
 			}
-			s.execLog(ctx, `UPDATE items SET scrape_status=$2,updated_at=now() WHERE id=$1`, t.id, next)
 			return false
 		}
-		s.execLog(ctx, `UPDATE items SET runtime_ticks=$2,
-			poster_path=CASE WHEN poster_path='' THEN $3 ELSE poster_path END,
-			year=CASE WHEN year=0 THEN $4 ELSE year END,
-			scrape_status='music_done',updated_at=now() WHERE id=$1`,
-			t.id, res.Millis*10000, res.Artwork, res.Year)
-		return true
+		foreign := func() bool {
+			if !cfg.ForeignEnabled || (!cfg.ItunesEnabled && !cfg.DeezerEnabled) {
+				return false
+			}
+			var res *musicHit
+			var ierr, derr error
+			if cfg.ItunesEnabled {
+				res, ierr = itunesSearch(ctx, term, "song")
+			}
+			if (res == nil || res.Millis == 0) && cfg.DeezerEnabled {
+				var dres *musicHit
+				dres, derr = deezerSearch(ctx, term, false)
+				if derr == nil && dres != nil && dres.Millis > 0 {
+					res = dres
+				}
+			}
+			// Transient only when every enabled foreign source errored.
+			transient = (cfg.ItunesEnabled && ierr != nil || !cfg.ItunesEnabled) &&
+				(cfg.DeezerEnabled && derr != nil || !cfg.DeezerEnabled) &&
+				(ierr != nil || derr != nil)
+			if res != nil && res.Millis > 0 {
+				return save(res)
+			}
+			return false
+		}
+		first, second := domestic, foreign
+		if cfg.SourcePriority == "foreign_first" {
+			first, second = foreign, domestic
+		}
+		if first() || second() {
+			return true
+		}
+		if !cfg.domesticOn() && !cfg.foreignOn() {
+			return false // sources off: stay retryable, never mark miss
+		}
+		if transient && t.status != "music_miss" {
+			s.execLog(ctx, `UPDATE items SET updated_at=now() WHERE id=$1`, t.id)
+			return false
+		}
+		next := "music_miss"
+		if t.status == "music_miss" {
+			next = "music_miss2"
+		}
+		s.execLog(ctx, `UPDATE items SET scrape_status=$2,updated_at=now() WHERE id=$1`, t.id, next)
+		return false
 	})
 	return hit, nil
 }
@@ -642,14 +770,34 @@ func ParseTrackArtistTitle(name string) (artist, title string, ok bool) {
 	return artist, title, artist != "" && title != ""
 }
 
-// FetchLyrics queries LRCLIB; returns synced/plain (both ""
-// on a clean miss). Exported for the on-demand lyrics route.
+// FetchLyrics queries lyric sources with default settings;
+// returns synced/plain (both "" on a clean miss).
 func FetchLyrics(ctx context.Context, artist, title string) (synced, plain string, err error) {
-	// Domestic lyric sources first （网易云/酷狗/QQ 竞速）.
-	if text, derr := domesticLyrics(ctx, artist, title); text != "" {
-		return text, "", nil
-	} else if derr != nil {
-		_ = derr // fall through to LRCLIB; miss stays cacheable
+	return FetchLyricsMode(ctx, artist, title, DefaultMusicSettings())
+}
+
+// FetchLyricsMode honours 音乐设置 lyrics_source + per-source
+// switches: domestic （网易云/酷狗/QQ 竞速） vs LRCLIB order,
+// or either side only.
+func FetchLyricsMode(ctx context.Context, artist, title string, cfg MusicSettings) (synced, plain string, err error) {
+	domestic := func() (string, string, bool) {
+		if !cfg.domesticOn() {
+			return "", "", false
+		}
+		if text, derr := domesticLyrics(ctx, artist, title, cfg); text != "" {
+			return text, "", true
+		} else if derr != nil {
+			_ = derr // fall through; miss stays cacheable
+		}
+		return "", "", false
+	}
+	if cfg.LyricsSource == "domestic_first" || cfg.LyricsSource == "domestic_only" {
+		if sy, pl, ok := domestic(); ok {
+			return sy, pl, nil
+		}
+		if cfg.LyricsSource == "domestic_only" {
+			return "", "", nil
+		}
 	}
 	u := "https://lrclib.net/api/get?artist_name=" + url.QueryEscape(artist) +
 		"&track_name=" + url.QueryEscape(title)
@@ -658,10 +806,21 @@ func FetchLyrics(ctx context.Context, artist, title string) (synced, plain strin
 		PlainLyrics  string `json:"plainLyrics"`
 	}
 	code, err := musicGetJSON(ctx, u, &body)
-	if err == nil {
+	if err == nil && (body.SyncedLyrics != "" || body.PlainLyrics != "") {
 		return body.SyncedLyrics, body.PlainLyrics, nil
 	}
-	if code != 404 {
+	if err == nil && cfg.LyricsSource == "lrclib_first" {
+		if sy, pl, ok := domestic(); ok {
+			return sy, pl, nil
+		}
+		return "", "", nil
+	}
+	if err != nil && code != 404 {
+		if cfg.LyricsSource == "lrclib_first" {
+			if sy, pl, ok := domestic(); ok {
+				return sy, pl, nil
+			}
+		}
 		return "", "", err
 	}
 	// Exact get missed: fuzzy search fallback, first result
@@ -680,6 +839,11 @@ func FetchLyrics(ctx context.Context, artist, title string) (synced, plain strin
 			return r.SyncedLyrics, r.PlainLyrics, nil
 		}
 	}
+	if cfg.LyricsSource == "lrclib_first" {
+		if sy, pl, ok := domestic(); ok {
+			return sy, pl, nil
+		}
+	}
 	return "", "", nil
 }
 
@@ -687,7 +851,7 @@ func FetchLyrics(ctx context.Context, artist, title string) (synced, plain strin
 // favorites and played tracks first, then recently added.
 // Negative results are cached too (empty row), so each track
 // costs at most one LRCLIB request ever.
-func (s *Service) prefetchLyrics(ctx context.Context, limit int) int {
+func (s *Service) prefetchLyrics(ctx context.Context, limit int, cfg MusicSettings) int {
 	rows, err := s.pool.Query(ctx, `
 		WITH artist_counts AS (
 			SELECT split_part(name,' - ',1) AS artist, count(*) AS c
@@ -735,7 +899,7 @@ func (s *Service) prefetchLyrics(ctx context.Context, limit int) int {
 		if !ok {
 			return false
 		}
-		synced, plain, err := FetchLyrics(ctx, artist, title)
+		synced, plain, err := FetchLyricsMode(ctx, artist, title, cfg)
 		if err != nil {
 			return false // transient: no negative cache, retry later
 		}
@@ -754,7 +918,7 @@ func (s *Service) prefetchLyrics(ctx context.Context, limit int) int {
 // scrapeArtistAvatars fills music_artists for the most-owned
 // artists first: Deezer artist picture, then Wikipedia
 // pageimage (zh, then en). Negative rows prevent re-querying.
-func (s *Service) scrapeArtistAvatars(ctx context.Context, limit int) int {
+func (s *Service) scrapeArtistAvatars(ctx context.Context, limit int, cfg MusicSettings) int {
 	rows, err := s.pool.Query(ctx, `
 		SELECT split_part(i.name,' - ',1) AS artist, count(*) AS c
 		FROM items i JOIN libraries l ON l.id=i.library_id
@@ -776,11 +940,14 @@ func (s *Service) scrapeArtistAvatars(ctx context.Context, limit int) int {
 	}
 	rows.Close()
 	hit := runMusicWorkers(ctx, artists, 4, func(a string) bool {
-		avatar, source := domesticAvatar(ctx, a)
-		if avatar == "" {
+		var avatar, source string
+		if cfg.DomesticEnabled {
+			avatar, source = domesticAvatar(ctx, a, cfg)
+		}
+		if avatar == "" && cfg.ForeignEnabled && cfg.DeezerEnabled {
 			avatar, source = deezerArtistAvatar(ctx, a)
 		}
-		if avatar == "" {
+		if avatar == "" && cfg.ForeignEnabled {
 			avatar, source = wikipediaAvatar(ctx, a)
 		}
 		s.execLog(ctx, `INSERT INTO music_artists (name,avatar_url,source)
