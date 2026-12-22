@@ -72,7 +72,7 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 36 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 39 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
