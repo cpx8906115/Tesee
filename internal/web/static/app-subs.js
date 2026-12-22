@@ -458,7 +458,19 @@ async function subsPage(){
    豆瓣=热门电影/近期热门剧集，豆瓣榜单=电影 Top250/华语口碑
    剧集榜，豆瓣片单=粘贴豆列链接或 ID 加载。豆瓣订阅先按标题+
    年份匹配 TMDB，匹配不到不订并明示。 */
-function discoverPosterCard(it,typeLabel,onOpen){
+/* 海报收藏/订阅按钮自动隐藏：滑动/触摸时显示，静止1.8秒淡出；
+   已收藏/已订阅按钮淡出后保留半透明状态色（CSS .is-on）。 */
+let discActsTimer=0;
+function revealDiscActs(){
+ document.body.classList.add('disc-acts-show');
+ clearTimeout(discActsTimer);
+ discActsTimer=setTimeout(()=>document.body.classList.remove('disc-acts-show'),1800);
+}
+if(!window.__discActsBound){window.__discActsBound=true;
+ addEventListener('scroll',revealDiscActs,{passive:true});
+ addEventListener('touchstart',revealDiscActs,{passive:true});
+}
+function discoverPosterCard(it,typeLabel,onOpen,actions){
  const c=el('div','disc-card');c.setAttribute('role','button');c.tabIndex=0;
  c.setAttribute('aria-label',(it.title||'')+' 详情');
  const state=it.subscribed?'已订阅':it.in_library?'已入库':'';
@@ -467,11 +479,22 @@ function discoverPosterCard(it,typeLabel,onOpen){
    ${it.poster?`<img loading="lazy" decoding="async" src="${esc(it.poster)}" alt="${esc(it.title)} 海报" onerror="this.classList.add('is-broken')">`:''}
    <span class="disc-badge disc-badge-type">${typeLabel}</span>
    ${it.rating?`<span class="disc-badge disc-badge-rating">${Number(it.rating).toFixed(1)}</span>`:''}
-   ${state?`<span class="disc-badge disc-badge-state">${state}</span>`:''}</span>
+   ${state?`<span class="disc-badge disc-badge-state">${state}</span>`:''}
+   <span class="disc-card-actions">
+    <button type="button" class="disc-act disc-act-fav${it.favorite?' is-on':''}" aria-pressed="${!!it.favorite}" aria-label="${it.favorite?'取消收藏':'收藏'} ${esc(it.title)}">${it.favorite?'♥ 已收藏':'♡ 收藏'}</button>
+    ${it.in_library?'':`<button type="button" class="disc-act disc-act-sub${it.subscribed?' is-on':''}" ${it.subscribed?'disabled':''} aria-label="${it.subscribed?'已订阅':'订阅'} ${esc(it.title)}">${it.subscribed?'✓ 已订阅':'＋ 订阅'}</button>`}
+   </span></span>
   <span class="disc-title">${esc(it.title)}</span>
   <span class="disc-year">${it.year||''}${it.rank?' · 第 '+it.rank+' 名':''}${it.episodes_info?' · '+esc(it.episodes_info):''}</span>`;
  c.onclick=onOpen;
+ if(actions){
+  const fav=c.querySelector('.disc-act-fav'),sub=c.querySelector('.disc-act-sub');
+  fav.onclick=e=>{e.stopPropagation();actions.fav(it,fav)};
+  /* 已入库不渲染订阅位按钮（左上已有已入库角标），sub 可为 null。 */
+  if(sub)sub.onclick=e=>{e.stopPropagation();actions.sub(it,sub)};
+ }
  c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();onOpen()}};
+ revealDiscActs();
  return c;
 }
 function renderDiscover(body){
@@ -515,6 +538,38 @@ function renderDiscover(body){
     (onChange||renderList)()};
    chips.append(b)});
   row.append(chips);return row};
+ async function cardFav(it,btn){
+  if(btn.disabled)return;btn.disabled=true;
+  try{const r=await api('/api/discover/favorite',{method:'POST',body:JSON.stringify(
+    {tmdb_id:it.tmdb_id||0,douban_id:it.douban_id||'',title:it.title,year:it.year||0,
+     media_type:it.media_type||filt.type,poster:it.poster||''})});
+   it.favorite=!!r.favorite;btn.classList.toggle('is-on',it.favorite);
+   btn.setAttribute('aria-pressed',String(it.favorite));
+   btn.textContent=it.favorite?'♥ 已收藏':'♡ 收藏';
+   toast(it.favorite?'已收藏《'+it.title+'》':'已取消收藏');
+  }catch(e){toastError(e.message)}finally{btn.disabled=false}
+ }
+ async function cardSub(it,btn){
+  if(btn.disabled||it.subscribed||it.in_library)return;btn.disabled=true;
+  const mediaType=it.media_type||filt.type;
+  try{
+   if(it.douban_id){
+    const q=new URLSearchParams({type:mediaType,title:it.title,
+     year:String(it.year||''),original_title:it.original_title||''});
+    const m=await api('/api/discover/douban/resolve?'+q);
+    if(!m.configured){toastError('未配置 TMDB，无法订阅');btn.disabled=false;return}
+    if(!m.matched){toastError('未在 TMDB 匹配到《'+it.title+'》，未订阅');btn.disabled=false;return}
+    await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
+     {id:m.tmdb_id,title:m.title,year:m.year,media_type:m.media_type,
+      season:m.season||it.season||0,total_episodes:it.episodes_count||0})});
+   }else{
+    await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
+     {id:it.tmdb_id,title:it.title,year:it.year,media_type:mediaType})});
+   }
+   it.subscribed=true;btn.classList.add('is-on');btn.textContent='✓ 已订阅';
+   toast('已订阅《'+it.title+'》，可在「订阅」查看');
+  }catch(e){toastError(e.message);btn.disabled=false}
+ }
  function renderList(){
   const list=root.querySelector('.disc-grid');if(!list)return;
   const count=root.querySelector('#dcount');
@@ -544,7 +599,8 @@ function renderDiscover(body){
   list.style.minHeight=list.offsetHeight?list.offsetHeight+'px':'';
   list.innerHTML='';
   shown.forEach(it=>list.append(discoverPosterCard(it,
-   (it.media_type||filt.type)==='tv'?'电视剧':'电影',()=>openDetail(it))));
+   (it.media_type||filt.type)==='tv'?'电视剧':'电影',()=>openDetail(it),
+   {fav:cardFav,sub:cardSub})));
   if(!shown.length)list.innerHTML=emptyState(items.length?'当前筛选下暂无内容'
    :filt.source==='tmdb'?'暂无榜单数据（检查 TMDB 配置）':'豆瓣暂无数据，请稍后刷新重试',true);
   requestAnimationFrame(()=>{list.style.minHeight=''});
@@ -721,8 +777,7 @@ function renderDiscover(body){
     <div class="disc-detail-poster">${d.poster
       ?`<img src="${esc(d.poster)}" alt="${esc(d.title||it.title)} 海报">`
       :`<span class="media-poster-fallback" aria-hidden="true">${esc((d.title||it.title||'?').slice(0,1))}</span>`}</div>
-    <h2 class="disc-detail-title">${esc(d.title||it.title)}</h2>
-    ${d.year?`<div class="disc-detail-year">(${d.year})</div>`:''}
+    <h2 class="disc-detail-title">${esc(d.title||it.title)}${d.year?` <span class="disc-detail-year">(${d.year})</span>`:''}</h2>
     ${rating?`<div class="disc-detail-stars"><span class="disc-stars">${stars}</span> <strong>${rating.toFixed(1)}</strong>${douban?' 豆瓣评分':''}${d.rating_count?' · '+Number(d.rating_count).toLocaleString()+' 人评价':''}</div>`:''}
     ${meta?`<div class="disc-detail-meta">${esc(meta)}</div>`:''}
     ${people?`<div class="disc-detail-meta">${esc(people)}</div>`:''}

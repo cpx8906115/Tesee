@@ -840,6 +840,17 @@ input,select,textarea{border-radius:10px;min-height:42px}
 .disc-badge-type{top:10px;left:10px}
 .disc-badge-rating{top:10px;right:10px;color:#f5b942;font-weight:800}
 .disc-badge-state{top:46px;left:10px;background:rgba(22,101,52,.75)}
+.disc-card-actions{position:absolute;left:0;right:0;bottom:0;z-index:2;display:flex;gap:7px;padding:26px 8px 8px}
+.disc-card-actions::before{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent,rgba(5,8,14,.42) 55%);opacity:0;transition:opacity .35s ease;pointer-events:none}
+body.disc-acts-show .disc-card-actions::before,.disc-card:hover .disc-card-actions::before{opacity:1}
+.disc-act{position:relative;flex:1 1 0;min-height:40px;border-radius:999px;border:1px solid rgba(255,255,255,.3);background:rgba(10,14,22,.32);color:#fff;font-size:13px;font-weight:750;cursor:pointer;padding:7px 3px;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.18);text-shadow:0 1px 3px rgba(0,0,0,.65);opacity:0;pointer-events:none;transition:opacity .35s ease,transform .15s ease}
+body.disc-acts-show .disc-act,.disc-card:hover .disc-act,.disc-card:focus-within .disc-act{opacity:1;pointer-events:auto}
+.disc-act.is-on{opacity:.55;pointer-events:auto}
+body.disc-acts-show .disc-act.is-on{opacity:1}
+.disc-act:active{transform:scale(.97)}
+.disc-act-fav.is-on{background:rgba(190,24,24,.55);border-color:rgba(255,255,255,.42);color:#fff}
+.disc-act-sub.is-on{background:rgba(22,101,52,.58);border-color:rgba(255,255,255,.42);color:#fff}
+.disc-act:disabled{cursor:default}
 .disc-title{margin-top:12px;font-size:16px;font-weight:750;text-align:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .disc-year{margin-top:4px;color:var(--muted);font-size:14px;text-align:center}
 .disc-detail{position:relative;border-radius:18px;overflow:hidden;background:#0b0f16;color:#f3f6fb;margin:-6px -2px 0}
@@ -870,6 +881,17 @@ input,select,textarea{border-radius:10px;min-height:42px}
 .disc-load-status{color:var(--muted);font-size:13px;min-height:18px}
 .disc-load-more .btn{min-height:44px;padding:9px 34px;border-radius:999px}
 .disc-detail-douban{color:#aeb9c9;font-size:14px;text-decoration:underline;text-underline-offset:3px}
+@media(max-width:860px){
+ .disc-detail-body{padding:52px 18px calc(28px + env(safe-area-inset-bottom));gap:7px}
+ .disc-detail-poster{width:min(34vw,150px)}
+ .disc-detail-title{font-size:25px;margin-top:4px;line-height:1.25}
+ .disc-detail-year{font-size:19px;white-space:nowrap}
+ .disc-detail-stars{font-size:16px}
+ .disc-detail-meta{font-size:14px;line-height:1.5}
+ .disc-detail-tagline{font-size:14px}
+ .disc-detail-overview{font-size:14.5px;line-height:1.65;margin-top:2px}
+ .disc-detail-actions{margin-top:6px}
+}
 
 /* 权重洗版（Sy 截图版式 2026-12-18） */
 .mw-card{padding:26px 22px}

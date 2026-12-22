@@ -42,7 +42,7 @@ const FIELD_LABELS={
  guangya_refresh_token:'光鸭刷新令牌',hdhaven_access_token:'HDHaven 访问令牌',
  hdhaven_app_key:'HDHaven 应用密钥',
  jying_token:'聚影令牌（解锁用）',jying_api_key:'聚影个人 API Key（查询/签到）',
- archive_confidence_threshold:'归档匹配置信度阈值（0-1）',collection_auto_backfill:'合集自动补全成员',media_runtime_backfill_enabled:'时长回填（自动补齐未知时长）',media_people_backfill_enabled:'演员表回填（自动补齐演员表与海报）',
+ archive_confidence_threshold:'归档匹配置信度阈值（0-1）',collection_auto_backfill:'合集自动补全成员',media_runtime_backfill_enabled:'时长回填（自动补齐未知时长）',media_people_backfill_enabled:'演员表回填（自动补齐演员表与海报）',emby_hide_music_library:'Emby 隐藏音乐库（音乐走 8360）',
  mappings_json:'目录映射（JSON 数组）',media_guangya_api_bases:'光鸭 API 基址（逗号分隔）',
  media_guangya_mount_prefix:'光鸭挂载路径前缀',media_p115_api_bases:'115 API 基址（逗号分隔）',
  media_p115_mount_prefix:'115 挂载路径前缀',opensubtitles_password:'OpenSubtitles 密码',
@@ -76,11 +76,11 @@ const BOOL_KEYS=new Set(['cloud_write_enabled','auto_unlock','tg_poll_enabled',
  'scan_warm_guangya_cache','scan_warm_115_cache','qb_archive_enabled','checkin_enabled',
  'p115_checkin_enabled','pt_enabled','pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya',
- 'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only']);
+ 'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only']);
 /* Bool settings whose backend default is ON: unset shows 开. */
 const BOOL_DEFAULT_ON=new Set(['notify_event_archive','notify_event_subs','scan_warm_guangya_cache','scan_warm_115_cache','checkin_enabled','tg_notify_enabled','tg_notify_daily_briefing',
  'p115_checkin_enabled','pt_enabled','pt_free_first',
- 'prefetch_next_episode','archive_api_115','archive_api_guangya','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','media_missing_integrity_gate','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','search_similarity_enabled']);
+ 'prefetch_next_episode','archive_api_115','archive_api_guangya','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_missing_integrity_gate','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','search_similarity_enabled']);
 /* Mirror backend boolx.Parse: 1/true/yes/y/on/t vs 0/false/no/n/off/f,
    anything else falls back to the setting's default. */
 function parseBoolSetting(key,value){
@@ -98,7 +98,7 @@ const SECRET_KEYS=new Set(['tmdb_api_key','tg_bot_token','ai_api_key','p115_cook
 const SETTING_GROUPS=[
  ['常规设置',[['常用设置',['startup_delay_sec','file_manager_root','http_proxy_url','public_url','tmdb_base_url','tmdb_image_base_url','open_api_key']],
   ['网盘账号',['p115_recycle_password','guangya_access_token','guangya_refresh_token']],
-  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','mappings_json']]]],
+  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','mappings_json']]]],
  ['通知',[['Telegram设置',['tg_notify_enabled','tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id']],
   ['微信设置',['wechat_notify_enabled','wechat_webhook_url']],
   ['OnePush设置',['onepush_notify_enabled','onepush_provider','onepush_url','onepush_token']],

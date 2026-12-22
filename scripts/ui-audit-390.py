@@ -95,6 +95,14 @@ ITEMS = [{"id": i + 1, "name": n, "year": 2026 - (i % 3), "type": t, "episode_co
           "played": i == 0, "play_count": 1 if i == 0 else 0,
           "runtime_min": 128, "tmdb_id": 1000 + i}
          for i, (n, t, ec) in enumerate(LIB_TITLES)]
+# 专辑种子置顶：仪表盘 types=movie,series 应把它排除（hero/海报墙
+# 只显示影视），媒体墙等未过滤页面仍可见，验证过滤真生效。
+ITEMS.insert(0, {"id": 900, "name": "第3季 051-100", "year": 2026,
+                 "type": "album", "child_count": 50, "episode_count": 0,
+                 "community_rating": 0, "poster_url": "", "backdrop_url": "",
+                 "overview": "", "genres": [], "added_at": days(0),
+                 "path": "/media/music/第3季 051-100", "played": False,
+                 "play_count": 0, "runtime_min": 0, "tmdb_id": 0})
 SEASONS = [{"id": 101, "name": "Season 1", "type": "season", "season_no": 1,
             "episode_count": 23, "poster_url": poster("大夏", 220), "year": 2026}]
 EPISODES = [{"id": 201 + i, "name": f"第 {i+1} 集", "type": "episode",
@@ -131,7 +139,7 @@ def disc_items(kind):
     return [{"tmdb_id": 1000 + i, "douban_id": str(36000000 + i), "title": n,
              "media_type": kind, "year": 2026 - (i % 4),
              "rating": round(8.9 - i * 0.2, 1), "poster": poster(n, 200 + i * 15),
-             "overview": "种子榜单简介。", "subscribed": i == 0, "in_library": i == 1}
+             "overview": "种子榜单简介。", "subscribed": i == 0, "in_library": i == 1, "favorite": i == 2}
             for i, n in enumerate(names)]
 
 LOGS = [
@@ -514,6 +522,10 @@ class AuditServer:
                 items = SEASONS
             else:
                 items = ITEMS
+                types = q.get("types", [""])[0] or q.get("type", [""])[0]
+                if types:
+                    want = {t.strip() for t in types.split(",") if t.strip()}
+                    items = [x for x in items if x["type"] in want]
             return send(200, {"items": items, "total": len(items),
                               "next_cursor": ""})
         m = re.fullmatch(r"/api/media/items/(\d+)(/.*)?", p)
@@ -561,6 +573,8 @@ class AuditServer:
                               "genres": ["剧情"], "runtime_min": 128,
                               "backdrop": backdrop(it["title"], 230),
                               "overview": "种子豆瓣详情简介。" * 8})
+        if p == "/api/discover/favorite":
+            return send(200, {"favorite": True, "count": 1})
         if p == "/api/discover/douban/resolve":
             return send(200, {"tmdb_id": 1001, "media_type": "movie"})
         if p == "/api/records":
