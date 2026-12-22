@@ -644,7 +644,8 @@ func musicScrape(ctx context.Context, settings *store.Settings, media *mediaserv
 	rounds, albumHits := 0, 0
 	for {
 		if v, _ := settings.Get(ctx, "media_music_scrape_enabled", "1"); v != "0" {
-			if albumHit, n, err := media.MusicScrapeBatch(ctx, 90); err != nil && ctx.Err() == nil {
+			batch := media.MusicSettings(ctx).BatchPerMinute
+			if albumHit, n, err := media.MusicScrapeBatch(ctx, batch); err != nil && ctx.Err() == nil {
 				log.Warn("music scrape batch", "err", err)
 			} else {
 				// One summary per 10 rounds instead of a line

@@ -104,7 +104,7 @@ func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error 
 			// Incremental slices (manifest + rotation, bounded
 			// directory budget per run): 15 minutes keeps new
 			// top-level packs fresh without re-listing the
-			// whole tree (2026-12-22 Davide: 不要全数重扫）.
+			// whole tree (2026-12-22 用户: 不要全数重扫）.
 			Name: jobLinkSync, Interval: 15 * time.Minute,
 			QuietSuccess:    true,
 			Timeout:         30 * time.Minute,
