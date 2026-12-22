@@ -165,6 +165,7 @@ var whitelist = map[string]spec{
 	"collection_auto_backfill":           {validate: bool01},
 	"media_runtime_backfill_enabled":     {validate: bool01}, // 时长回填（自动补齐 runtime=0）
 	"media_people_backfill_enabled":      {validate: bool01}, // 演员表回填（自动补齐演员表与海报）
+	"emby_hide_music_library":            {validate: bool01}, // Emby 视图隐藏音乐库（默认开）
 	"mappings_json":                      {validate: jsonArrayOrEmpty},
 	"ua_strategy":                        {validate: enumOf("client", "fixed")},
 	"ua_fixed":                           {validate: maxLen(512)},
@@ -328,6 +329,7 @@ var boolKeys = map[string]bool{
 	"collection_auto_backfill":       true,
 	"media_runtime_backfill_enabled": true,
 	"media_people_backfill_enabled":  true,
+	"emby_hide_music_library":        true,
 	"login_alert_enabled":            true,
 	"notify_batch_enabled":           true,
 	"archive_subtitle_only":          true,

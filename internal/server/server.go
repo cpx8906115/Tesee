@@ -59,7 +59,7 @@ type Deps struct {
 	AdminAddr  string
 	MediaAddr  string
 	WebAddr    string
-	Media2Addr string
+	MusicAddr  string
 }
 
 // AdminHandler builds the admin/web mux.

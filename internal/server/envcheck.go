@@ -60,7 +60,7 @@ func (d Deps) portRoles() []struct{ name, addr string } {
 		{"管理", def(d.AdminAddr, ":8220")},
 		{"Emby", def(d.MediaAddr, ":8240")},
 		{"媒体网页", def(d.WebAddr, ":8320")},
-		{"Emby（媒体）", def(d.Media2Addr, ":8340")},
+		{"音乐", def(d.MusicAddr, ":8360")},
 	}
 }
 

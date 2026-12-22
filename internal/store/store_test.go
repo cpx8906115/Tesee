@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 35 {
-		t.Fatalf("schema version = %d, %v; want 35", v, err)
+	if err != nil || v != 36 {
+		t.Fatalf("schema version = %d, %v; want 36", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,7 +36,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 35 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 39 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	// v22 dropped the dead direct_url_cache / sso_used_tokens.
@@ -72,7 +72,7 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 35 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 36 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }

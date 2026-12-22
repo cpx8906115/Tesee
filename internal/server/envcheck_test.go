@@ -66,7 +66,7 @@ func TestEnvCheckPorts(t *testing.T) {
 	defer func() { dialPort = old }()
 	dialPort = func(string) error { return nil }
 	d := Deps{AdminAddr: ":8220", MediaAddr: ":8240",
-		WebAddr: ":8320", Media2Addr: ":8340"}
+		WebAddr: ":8320", MusicAddr: ":8360"}
 	it := d.checkPorts()
 	if it.Status != checkOK || !strings.Contains(it.Detail, "管理 :8220") {
 		t.Fatalf("ports ok: %+v", it)
@@ -81,7 +81,7 @@ func TestEnvCheckPorts(t *testing.T) {
 	if it.Status != checkWarn || !strings.Contains(it.Detail, "媒体网页 :8320 未监听") {
 		t.Fatalf("ports warn: %+v", it)
 	}
-	d.Media2Addr = ":8220" // duplicate
+	d.MusicAddr = ":8220" // duplicate
 	it = d.checkPorts()
 	if !strings.Contains(it.Detail, "同为 8220 端口") {
 		t.Fatalf("ports dup: %+v", it)

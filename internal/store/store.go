@@ -1306,6 +1306,58 @@ CREATE TABLE IF NOT EXISTS chart_memberships (
 );
 CREATE INDEX IF NOT EXISTS idx_chart_memberships_item ON chart_memberships(item_id);
 `,
+	// v36 (2026-12-21 自动归类）: items.library_source marks
+	// titles whose library was assigned by the metadata
+	// auto-classifier (mediaserver.AutoClassifyLibraries)
+	// rather than by their scan root. The scanner upsert
+	// preserves library_id for 'auto' rows, so a foreign
+	// series scanned from the mixed 光鸭「剧集」root stays in
+	// 欧美剧 instead of reverting to 国产剧 on every scan.
+	// '' = root-assigned (the pre-v36 behaviour for all rows).
+	`
+ALTER TABLE items ADD COLUMN IF NOT EXISTS library_source TEXT NOT NULL DEFAULT '';
+`,
+	// v37 (2026-12-21 音乐端口歌词）: lyrics cache per track
+	// (LRCLIB synced/plain; empty row = negative cache).
+	`
+CREATE TABLE IF NOT EXISTS music_lyrics (
+    item_id    BIGINT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    synced     TEXT NOT NULL DEFAULT '',
+    plain      TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`,
+	// v38 (2026-12-21 音乐海报歌词/合辑）: artist avatar cache
+	// (Deezer/Wikipedia; empty avatar_url = negative cache).
+	`
+CREATE TABLE IF NOT EXISTS music_artists (
+    name       TEXT PRIMARY KEY,
+    avatar_url TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`,
+	// v39 (2026-12-22 链接同步增量）: per-directory listing
+	// fingerprints for link-sync. A run lists the watch root,
+	// descends only into new/changed directories and
+	// re-verifies a rotating slice of the oldest-checked
+	// rows, instead of re-listing the whole tree every run.
+	// fingerprint='seed' = seeded from the local STRM tree,
+	// not yet verified against the cloud.
+	`
+CREATE TABLE IF NOT EXISTS link_sync_dirs (
+    task_id     BIGINT NOT NULL,
+    logical     TEXT NOT NULL,
+    dir_id      TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    modified    BIGINT NOT NULL DEFAULT 0,
+    checked_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, logical)
+);
+CREATE INDEX IF NOT EXISTS idx_link_sync_dirs_checked
+    ON link_sync_dirs(task_id, checked_at);
+`,
 }
 
 // migrationLockKey serializes migrations across instances
