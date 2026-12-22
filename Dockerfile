@@ -53,7 +53,7 @@ ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app \
     TESEA_DATABASE_URL=postgres://tesea@localhost:5432/tesea?sslmode=disable \
     PGDATA=/data/pgdata
 VOLUME ["/data"]
-EXPOSE 8220 8240 8320 8340
+EXPOSE 8220 8240 8320 8360
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD ["/tesea", "healthcheck"]
 ENTRYPOINT ["/entrypoint.sh"]

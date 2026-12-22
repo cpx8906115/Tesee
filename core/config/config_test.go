@@ -10,7 +10,7 @@ var testDefaults = Defaults{
 	AdminAddr:   ":8220",
 	MediaAddr:   ":8240",
 	WebAddr:     ":8320",
-	Media2Addr:  ":8340",
+	MusicAddr:   ":8360",
 }
 
 func TestLoadPrefixAndValidation(t *testing.T) {

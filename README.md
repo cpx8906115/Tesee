@@ -1,6 +1,6 @@
 # Tesea
 
-当前版本：0.10.2-dev。
+当前版本：0.10.15-dev。
 
 Go 媒体自动化服务：Emby 兼容媒体服务端 + 云盘直连播放 + 订阅追更 +
 PT 站点 + 签到 + Telegram 机器人 + AI 助手。单静态二进制
@@ -44,7 +44,7 @@ Docker 单容器（内嵌 PostgreSQL 17，5432 仅容器内监听）：
 
 ```bash
 docker compose -f docker-compose.example.yml up -d --build
-# 管理 8220 / Emby 8240 / 媒体网页 8320 / Emby 8340（单应用单库四端口）
+# 管理 8220 / Emby 8240 / 媒体网页 8320 / 音乐 8360（单应用单库四端口）
 ```
 
 或使用 GHCR 预构建镜像（amd64 / arm64）：
@@ -58,7 +58,7 @@ services:
       - "8220:8220"
       - "8240:8240"
       - "8320:8320"
-      - "8340:8340"
+      - "8360:8360"
     volumes:
       - ./data:/data
       - ./media:/media:ro
@@ -100,7 +100,7 @@ TESEA_DATA_DIR=./data ./bin/tesea
 | `TESEA_ADMIN_ADDR` | `:8220` | 管理端监听 |
 | `TESEA_MEDIA_ADDR` | `:8240` | Emby 媒体端监听 |
 | `TESEA_WEB_ADDR` | `:8320` | 媒体网页监听 |
-| `TESEA_MEDIA2_ADDR` | `:8340` | 第二 Emby 监听 |
+| `TESEA_MUSIC_ADDR` | `:8360` | 音乐网页监听 |
 | `TESEA_IMAGE_CACHE_DIR` | `$TESEA_DATA_DIR/image-cache` | 海报缩略图缓存目录 |
 | `TESEA_IMAGE_CACHE_MAX_MB` | `512` | 缩略图缓存上限（MB），`0` = 不限 |
 | `TESEA_IMAGE_DIR` | 空 | 相对图片路径（如 `media-images/…`）的解析根目录 |
@@ -176,7 +176,7 @@ CI（`.github/workflows/ci.yml`）在 PostgreSQL 17 service 上跑
 （PR 只构建不推送）。
 
 模块划分：`cmd/tesea` 入口；`internal/` 下 config / store（迁移+设置）/
-auth / mediaserver / mediaweb（8320 网页 + 8340 Emby）/ drives / unlock /
+auth / mediaserver / mediaweb（8320 网页 + 8360 音乐）/ drives / unlock /
 archive / subs / pt / checkin / tgbot / scheduler / ai / backup / web；
 `core/` 为同仓共享包（drives / playback / httpx / imagex 等，见
 `core/README.md`）。标准库优先

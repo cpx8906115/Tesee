@@ -29,8 +29,8 @@ type Config struct {
 	MediaAddr string
 	// WebAddr is the media web UI (:8320).
 	WebAddr string
-	// Media2Addr is the second Emby listener (:8340).
-	Media2Addr string
+	// MusicAddr is the music web UI (:8360).
+	MusicAddr string
 	// LogLevel: debug, info, warn, error.
 	LogLevel string
 	// SecretKeyB64 optionally supplies the settings-encryption key
@@ -46,7 +46,7 @@ type Defaults struct {
 	AdminAddr   string
 	MediaAddr   string
 	WebAddr     string
-	Media2Addr  string
+	MusicAddr   string
 }
 
 // Default is the single source of process defaults: Load
@@ -61,7 +61,7 @@ func Default(d Defaults) Config {
 		AdminAddr:   d.AdminAddr,
 		MediaAddr:   d.MediaAddr,
 		WebAddr:     d.WebAddr,
-		Media2Addr:  d.Media2Addr,
+		MusicAddr:   d.MusicAddr,
 		LogLevel:    "info",
 	}
 }
@@ -93,8 +93,8 @@ func Load(prefix string, d Defaults) (Config, error) {
 	if v := env("WEB_ADDR"); v != "" {
 		c.WebAddr = v
 	}
-	if v := env("MEDIA2_ADDR"); v != "" {
-		c.Media2Addr = v
+	if v := env("MUSIC_ADDR"); v != "" {
+		c.MusicAddr = v
 	}
 	if v := env("LOG_LEVEL"); v != "" {
 		c.LogLevel = strings.ToLower(v)
@@ -113,7 +113,7 @@ func Load(prefix string, d Defaults) (Config, error) {
 		return c, fmt.Errorf("%s_LOG_LEVEL %q: want debug/info/warn/error", prefix, c.LogLevel)
 	}
 	seen := map[string]bool{}
-	for _, a := range []string{c.AdminAddr, c.MediaAddr, c.WebAddr, c.Media2Addr} {
+	for _, a := range []string{c.AdminAddr, c.MediaAddr, c.WebAddr, c.MusicAddr} {
 		if a == "" {
 			continue
 		}

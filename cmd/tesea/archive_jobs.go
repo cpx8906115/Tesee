@@ -22,6 +22,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -41,6 +42,7 @@ const (
 	jobArchivePoll  = "archive-poll"
 	jobQBArchive    = "qb-archive"
 	jobRecycleClean = "recycle-clean"
+	jobLinkSync     = "link-sync"
 )
 
 // archivePollInterval is the polling fallback cadence (Tesee task
@@ -58,6 +60,7 @@ type archiveJobDeps struct {
 	pollRun        func(ctx context.Context) error
 	qbRun          func(ctx context.Context) error
 	recycleRun     func(ctx context.Context) error
+	linkSyncRun    func(ctx context.Context) error
 	// qbInterval is read once at startup from qb_poll_interval_sec
 	// (Tesee default 60s, floor 30s); changing it needs a restart,
 	// unlike the gates which are re-read every run.
@@ -95,6 +98,25 @@ func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error 
 		Run: deps.qbRun,
 	}); err != nil {
 		return err
+	}
+	if deps.linkSyncRun != nil {
+		if err := sched.Add(scheduler.Job{
+			// Incremental slices (manifest + rotation, bounded
+			// directory budget per run): 15 minutes keeps new
+			// top-level packs fresh without re-listing the
+			// whole tree (2026-12-22 Davide: 不要全数重扫）.
+			Name: jobLinkSync, Interval: 15 * time.Minute,
+			QuietSuccess:    true,
+			Timeout:         30 * time.Minute,
+			RunImmediately:  true,
+			FailureInterval: 15 * time.Minute,
+			Enabled: func(ctx context.Context) bool {
+				return deps.writeEnabled(ctx) && deps.pollConfigured(ctx)
+			},
+			Run: deps.linkSyncRun,
+		}); err != nil {
+			return err
+		}
 	}
 	// 清空回收站 every 12h (115 + 光鸭）, write-gated like the
 	// other cloud jobs. Not RunImmediately: first empty is 12h
@@ -196,10 +218,20 @@ func productionArchiveJobs(
 			mon.Logger = log
 			mon.Record = pg.RecordArchive
 			_, err := mon.Run(ctx)
+			if isQBOffline(err) {
+				// qB stopped by hand is a known state, not a
+				// failure: skip silently instead of WARNing
+				// every poll (2026-12-22).
+				log.Debug("qb-archive skipped: qBittorrent unreachable")
+				return nil
+			}
 			return err
 		},
 		recycleRun: func(ctx context.Context) error {
 			return archiveexec.CleanRecycleBins(ctx, st, settings)
+		},
+		linkSyncRun: func(ctx context.Context) error {
+			return archiveexec.RunLinkSync(ctx, st, settings)
 		},
 		qbInterval: qbInterval,
 	}
@@ -211,3 +243,11 @@ var (
 	pollExecutor = archiveexec.PollSources
 	qbExecutor   = archiveexec.QBArchiver
 )
+
+// isQBOffline reports whether err is qB being unreachable
+// (stopped / network), as opposed to an auth or archive error
+// that should still surface.
+func isQBOffline(err error) bool {
+	var qe *archive.QBError
+	return errors.As(err, &qe) && strings.Contains(qe.Msg, "网络请求失败")
+}

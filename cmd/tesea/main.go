@@ -357,35 +357,35 @@ func run() error {
 	// One failed-login budget across web + Emby login surfaces.
 	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
 	deps := server.Deps{
-		Store:      st,
-		Settings:   settings,
-		Auth:       authSvc,
-		Media:      mediaSvc,
-		Cloud:      cloudSvc,
-		Subs:       subsEngine,
-		Radar:      radarSvc,
-		PT:         ptSvc,
-		Checkin:    checkinEngine,
-		Scheduler:  sched,
-		Links:      bot.LinkService(),
-		Log:        log,
-		DataDir:    cfg.DataDir,
-		AdminAddr:  cfg.AdminAddr,
-		MediaAddr:  cfg.MediaAddr,
-		WebAddr:    cfg.WebAddr,
-		Media2Addr: cfg.Media2Addr,
+		Store:     st,
+		Settings:  settings,
+		Auth:      authSvc,
+		Media:     mediaSvc,
+		Cloud:     cloudSvc,
+		Subs:      subsEngine,
+		Radar:     radarSvc,
+		PT:        ptSvc,
+		Checkin:   checkinEngine,
+		Scheduler: sched,
+		Links:     bot.LinkService(),
+		Log:       log,
+		DataDir:   cfg.DataDir,
+		AdminAddr: cfg.AdminAddr,
+		MediaAddr: cfg.MediaAddr,
+		WebAddr:   cfg.WebAddr,
+		MusicAddr: cfg.MusicAddr,
 	}
 	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
 	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
 	webDeps := mediaweb.Deps{Version: server.Version, Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log}
 	web := server.NewHTTPServer(cfg.WebAddr, mediaweb.WebHandler(webDeps))
-	media2 := server.NewHTTPServer(cfg.Media2Addr, mediaweb.MediaHandler(webDeps))
+	music := server.NewHTTPServer(cfg.MusicAddr, mediaweb.MusicHandler(webDeps))
 
 	errCh := make(chan error, 4)
 	for _, srv := range []struct {
 		name string
 		s    *http.Server
-	}{{"admin", admin}, {"media", media}, {"web", web}, {"media2", media2}} {
+	}{{"admin", admin}, {"media", media}, {"web", web}, {"music", music}} {
 		go func(name string, srv *http.Server) {
 			log.Info(name+" listening", "addr", srv.Addr, "version", server.Version)
 			errCh <- srv.ListenAndServe()
@@ -417,6 +417,8 @@ func run() error {
 		logx.Go(log, "collection-backfill", func() { collectionBackfill(bgCtx, settings, mediaSvc, log) })
 		logx.Go(log, "runtime-backfill", func() { runtimeBackfill(bgCtx, mediaSvc, log) })
 		logx.Go(log, "people-backfill", func() { peopleBackfill(bgCtx, mediaSvc, log) })
+		logx.Go(log, "auto-classify", func() { autoClassify(bgCtx, settings, mediaSvc, log) })
+		logx.Go(log, "music-scrape", func() { musicScrape(bgCtx, settings, mediaSvc, log) })
 	}
 	delayRaw, _ := settings.Get(ctx, "startup_delay_sec", "0")
 	if delay := parseStartupDelay(delayRaw); delay > 0 {
@@ -445,7 +447,7 @@ func run() error {
 	_ = admin.Shutdown(shutdownCtx)
 	_ = media.Shutdown(shutdownCtx)
 	_ = web.Shutdown(shutdownCtx)
-	_ = media2.Shutdown(shutdownCtx)
+	_ = music.Shutdown(shutdownCtx)
 	return nil
 }
 
@@ -595,6 +597,74 @@ func peopleBackfill(ctx context.Context, mediaSvc *mediaserver.Service, log *slo
 				"posters", res.Posters, "backdrops", res.Backdrops,
 				"people", res.People, "links", res.Links,
 				"failed", res.Failed, "remaining", res.Remaining)
+		}
+	}
+}
+
+// autoClassify advances 自动归类 (metadata-based physical
+// library assignment): first pass 30s after start (stock
+// repair), then every 5m so newly scraped titles land in the
+// right library without waiting for a rescan.
+// media_auto_classify_enabled=0 disables.
+func autoClassify(ctx context.Context, settings *store.Settings, mediaSvc *mediaserver.Service, log *slog.Logger) {
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(5 * time.Minute)
+		if v, _ := settings.Get(ctx, "media_auto_classify_enabled", "1"); v == "0" {
+			continue
+		}
+		runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		res, err := mediaSvc.AutoClassifyLibraries(runCtx)
+		cancel()
+		if err != nil {
+			log.Warn("auto classify", "err", err)
+			continue
+		}
+		if res.MovedTitles > 0 || res.UpdatedRows > 0 {
+			log.Info("auto classify", "moved_titles", res.MovedTitles,
+				"updated_rows", res.UpdatedRows, "undecided", res.Undecided,
+				"moves", res.Moves)
+		}
+	}
+}
+
+// musicScrape backfills music covers/year/duration from
+// iTunes Search (60 albums/tracks/lyrics + 60 avatars a minute,
+// 4-6 workers per section, per-source pacing inside
+// the batch; media_music_scrape_enabled=0 disables).
+func musicScrape(ctx context.Context, settings *store.Settings, media *mediaserver.Service, log *slog.Logger) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	rounds, albumHits := 0, 0
+	for {
+		if v, _ := settings.Get(ctx, "media_music_scrape_enabled", "1"); v != "0" {
+			if albumHit, n, err := media.MusicScrapeBatch(ctx, 90); err != nil && ctx.Err() == nil {
+				log.Warn("music scrape batch", "err", err)
+			} else {
+				// One summary per 10 rounds instead of a line
+				// a minute; album hits broken out so a stuck
+				// cover count is visible.
+				rounds++
+				albumHits += albumHit
+				_ = n
+				if rounds >= 10 {
+					cov, total := media.MusicScrapeCoverage(ctx)
+					log.Info("music scrape", "album_hit_10m", albumHits,
+						"album_cover", cov, "album_total", total)
+					rounds, albumHits = 0, 0
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
 		}
 	}
 }

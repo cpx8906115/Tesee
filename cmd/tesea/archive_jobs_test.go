@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
 )
 
@@ -76,5 +77,17 @@ func TestRegisterArchiveJobsGates(t *testing.T) {
 	}
 	if err := sched.Trigger(ctx, jobRecycleClean); err != nil || recycleRuns != 1 {
 		t.Fatalf("recycle trigger err=%v runs=%d", err, recycleRuns)
+	}
+}
+
+func TestIsQBOffline(t *testing.T) {
+	if !isQBOffline(&archive.QBError{Msg: "qBittorrent 网络请求失败"}) {
+		t.Fatal("network error should be offline")
+	}
+	if isQBOffline(&archive.QBError{Msg: "qBittorrent 登录失败"}) {
+		t.Fatal("auth error must still surface")
+	}
+	if isQBOffline(errors.New("boom")) || isQBOffline(nil) {
+		t.Fatal("non-qB errors must surface")
 	}
 }

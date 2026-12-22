@@ -2,6 +2,7 @@ package drives
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -602,4 +603,19 @@ func (c *Guangya) Status(ctx context.Context) AccountStatus {
 		return AccountStatus{Configured: true, Message: "光鸭状态异常：" + err2.Error(),
 			NeedsLogin: KindOf(err2) == KindAuth, NeedsManual: KindOf(err2) == KindManual}
 	}
+}
+
+// RawPostDebug is a temporary operator-debug helper (2026-12-21
+// 动漫目录异常排查): POST an arbitrary JSON body and return the
+// raw response object as JSON. Remove after the incident.
+func (c *Guangya) RawPostDebug(ctx context.Context, path string, body map[string]any) (string, error) {
+	if _, err := c.EnsureToken(ctx, PriorityBatch); err != nil {
+		return "", err
+	}
+	payload, err := c.apiPost(ctx, path, body, guangyaAPIOptions{auth: true, retryAuth: true, priority: PriorityBatch})
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(payload)
+	return string(b), nil
 }

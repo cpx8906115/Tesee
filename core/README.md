@@ -1,7 +1,7 @@
 # core — Tesea 同仓共享包
 
 Tesea 单仓单二进制（2026-12-16 起：原 Teseo 媒体网页/第二 Emby
-监听并入同一进程，四端口 8220/8240/8320/8340、单库）。`core/`
+监听并入同一进程，四端口 8220/8240/8320/8360、单库）。`core/`
 是仓内共享包目录，引用路径 `github.com/cpx8906115/Tesee/core/...`，
 不再有第二份副本、不再跨仓同步。
 
@@ -60,5 +60,5 @@ vet + 全量测试，`TESEA_REQUIRE_TEST_DB=1` 保证 DB 用例真跑。
 镜像构建 context 是本仓根目录：`make docker` 或
 `docker compose -f docker-compose.example.yml up -d --build`。
 单容器四端口（8220 管理 / 8240 Emby / 8320 媒体网页 /
-8340 Emby），PG 5432 仅容器内，数据在 `/data`
+8360 音乐），PG 5432 仅容器内，数据在 `/data`
 （`pgdata/` + `app/`）。
