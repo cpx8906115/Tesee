@@ -50,16 +50,32 @@ func DSN(t testing.TB) string {
 	}
 	name := "core_test_" + hex.EncodeToString(suffix)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, admin)
-	if err != nil {
-		t.Fatalf("connect test PostgreSQL: %v", err)
+	// CI runs every package in parallel against one PostgreSQL;
+	// bursts of CREATE DATABASE can transiently hit
+	// max_connections / lock contention and fail an otherwise
+	// green run (CI #186 flaked this way on an identical tree).
+	// Retry with backoff instead of failing the test outright.
+	var lastErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		conn, err := pgx.Connect(ctx, admin)
+		if err == nil {
+			// name is generated above from hex only; safe to interpolate.
+			_, err = conn.Exec(ctx, `CREATE DATABASE "`+name+`"`)
+			conn.Close(ctx)
+		}
+		cancel()
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = err
 	}
-	defer conn.Close(ctx)
-	// name is generated above from hex only; safe to interpolate.
-	if _, err := conn.Exec(ctx, `CREATE DATABASE "`+name+`"`); err != nil {
-		t.Fatalf("create test database: %v", err)
+	if lastErr != nil {
+		t.Fatalf("create test database %s: %v", name, lastErr)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
