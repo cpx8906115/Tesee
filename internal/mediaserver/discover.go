@@ -287,7 +287,7 @@ func (s *Service) ServeItemPoster(w http.ResponseWriter, r *http.Request, id int
 
 // serveCompilationMosaic renders a 2x2 SVG collage from track
 // covers for a 合辑 album that has no cover of its own yet
-// (Davide 2026-12-21 合辑海报拼图）. Returns false when the
+// (用户 2026-12-21 合辑海报拼图）. Returns false when the
 // album is not a compilation or <2 track covers exist.
 func (s *Service) serveCompilationMosaic(w http.ResponseWriter, r *http.Request, id int64) bool {
 	var name, typ string
