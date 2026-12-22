@@ -70,6 +70,7 @@ func (d Deps) registerAPI(mux *http.ServeMux) {
 	// through the admin-only subs API.
 	reg("GET /api/discover", d.discover)
 	reg("GET /api/discover/detail", d.discoverDetail)
+	regAdmin("POST /api/discover/favorite", d.discoverFavorite)
 	// Douban discover sources (douban.go): public rexxar lists/
 	// detail, same-origin poster proxy, TMDB resolve for the
 	// manual subscribe button. Same RequireAuth read surface.
@@ -1521,6 +1522,7 @@ func (d Deps) discover(w http.ResponseWriter, r *http.Request) {
 		Poster    string  `json:"poster,omitempty"`
 		InLib     bool    `json:"in_library"`
 		Subbed    bool    `json:"subscribed"`
+		Favorite  bool    `json:"favorite"`
 	}
 	// Batch in-library/subscribed checks: one query for all ids
 	// instead of an EXISTS pair per result.
@@ -1569,6 +1571,7 @@ WHERE tmdb_id = ANY($1) AND media_type = $3`, ids, itemType, mediaType)
 			return
 		}
 	}
+	favSet := d.discoverFavoriteKeys(ctx)
 	out := []item{}
 	for i, it := range results {
 		poster := ""
@@ -1577,7 +1580,7 @@ WHERE tmdb_id = ANY($1) AND media_type = $3`, ids, itemType, mediaType)
 		}
 		out = append(out, item{it.ID, it.TitleText(), mediaType, it.Year(),
 			it.VoteAverage, it.VoteCount, (page-1)*20 + i + 1,
-			it.Overview, poster, inLibSet[it.ID], subSet[it.ID]})
+			it.Overview, poster, inLibSet[it.ID], subSet[it.ID], favSet[discFavKey(mediaType, it.ID, "")]})
 	}
 	if total < len(out) {
 		total = len(out)
@@ -1586,6 +1589,60 @@ WHERE tmdb_id = ANY($1) AND media_type = $3`, ids, itemType, mediaType)
 		"configured": true, "items": out, "list": list,
 		"list_title": title, "page": page, "total": total, "stale": stale,
 	})
+}
+
+
+// --- discover favorites (manual 收藏 on poster cards) ---
+// Stored as one JSON list in settings KV; key is
+// tmdb:<type>:<id> or douban:<type>:<id>. Manual only.
+type discFav struct {
+ Key string `json:"key"`; Title string `json:"title"`
+ Year int `json:"year,omitempty"`; MediaType string `json:"media_type"`
+ Poster string `json:"poster,omitempty"`
+}
+func discFavKey(mediaType string, tmdbID int64, doubanID string) string {
+ if doubanID != "" { return "douban:" + mediaType + ":" + doubanID }
+ return "tmdb:" + mediaType + ":" + strconv.FormatInt(tmdbID, 10)
+}
+func (d Deps) discoverFavorites(ctx context.Context) []discFav {
+ if d.Settings == nil { return nil }
+ v, err := d.Settings.Get(ctx, "discover_favorites", "[]")
+ if err != nil { return nil }
+ var out []discFav
+ if json.Unmarshal([]byte(v), &out) != nil { return nil }
+ return out
+}
+func (d Deps) discoverFavoriteKeys(ctx context.Context) map[string]bool {
+ out := map[string]bool{}
+ for _, f := range d.discoverFavorites(ctx) { out[f.Key] = true }
+ return out
+}
+func (d Deps) discoverFavorite(w http.ResponseWriter, r *http.Request) {
+ var in struct {
+  TMDBID int64 `json:"tmdb_id"`; DoubanID string `json:"douban_id"`
+  Title string `json:"title"`; Year int `json:"year"`
+  MediaType string `json:"media_type"`; Poster string `json:"poster"`
+ }
+ if json.NewDecoder(r.Body).Decode(&in) != nil || in.Title == "" ||
+  (in.MediaType != "movie" && in.MediaType != "tv") ||
+  (in.TMDBID <= 0 && in.DoubanID == "") {
+  httpx.WriteJSON(w, 400, map[string]string{"error": "收藏参数不完整"}); return
+ }
+ key := discFavKey(in.MediaType, in.TMDBID, in.DoubanID)
+ favs := d.discoverFavorites(r.Context())
+ kept := favs[:0]; found := false
+ for _, f := range favs {
+  if f.Key == key { found = true; continue }
+  kept = append(kept, f)
+ }
+ if !found {
+  kept = append(kept, discFav{key, in.Title, in.Year, in.MediaType, in.Poster})
+ }
+ b, _ := json.Marshal(kept)
+ if err := d.Settings.Set(r.Context(), "discover_favorites", string(b)); err != nil {
+  httpx.WriteJSON(w, 500, map[string]string{"error": "收藏保存失败"}); return
+ }
+ httpx.WriteJSON(w, 200, map[string]any{"favorite": !found, "count": len(kept)})
 }
 
 // discoverDetail backs the Sy-style 发现详情 page: one TMDB

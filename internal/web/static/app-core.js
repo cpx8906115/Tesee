@@ -123,6 +123,7 @@ const NAV=[
  ['overview','总览',[
    ['','仪表盘','/',ICON.grid],
    ['media','媒体库','media:',ICON.film],
+   ['music','音乐','music:',ICON.play],
    ['plugins','插件','/plugins',ICON.box],
    ['logs','日志','/logs',ICON.file]]],
  ['subs','订阅',[
@@ -242,7 +243,12 @@ function navLink(p,label,href,icon){
  const a=el('a',navActive(p)?'active':'',
   `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`+
   (p==='settings'?'<span class="dot dot-muted" data-drive-dot aria-hidden="true"></span>':''));
- if(href==='media:'){
+ if(href==='music:'){
+  a.href=`${location.protocol}//${location.hostname}:8360/`;
+  a.title='打开音乐';
+  a.onclick=e=>{if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+   e.preventDefault();location.assign(a.href)};
+ }else if(href==='media:'){
   a.href=mediaBase()+'/';
   a.dataset.mediaLink=''; /* media_url setting may override href */
   a.title='打开媒体库';
@@ -268,7 +274,7 @@ function buildNav(mode){
     dead links / permanent zeros. */
  const isAdmin=!currentMe||currentMe.is_admin;
  for(const[key,group,items]of NAV){
-  const visible=isAdmin?items:items.filter(([p])=>p==='media');
+  const visible=isAdmin?items:items.filter(([p])=>p==='media'||p==='music');
   if(!visible.length)continue;
   const block=el('div','nav-group-block');block.dataset.navGroup=key;
   if(mode==='drawer'&&localStorage.getItem('tesea-nav-'+key)==='0')

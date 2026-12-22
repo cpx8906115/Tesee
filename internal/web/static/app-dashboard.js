@@ -166,7 +166,9 @@ async function dashboard(){
   if(text)wallStatus.append(el('span','',esc(text)));
   if(retry){const b=el('button','btn btn-sm','重试');b.onclick=loadMore;wallStatus.append(b)}};
  const loadMore=async()=>{if(loading||done)return;loading=true;setWallStatus('正在加载…');
-  try{const d=await api(`/api/media/items?limit=36&sort=added_desc${cursor?'&cursor='+encodeURIComponent(cursor):''}`);
+  /* 仪表盘只显示影视：hero+海报墙同源，types 限定电影/剧集，
+     音乐专辑/有声书不进（音乐库与 8320 货架不受影响）。 */
+  try{const d=await api(`/api/media/items?limit=36&sort=added_desc&types=movie,series${cursor?'&cursor='+encodeURIComponent(cursor):''}`);
    cursor=d.next_cursor||'';
    const items=d.items||[];
    if(!heroItems.length&&items.length){

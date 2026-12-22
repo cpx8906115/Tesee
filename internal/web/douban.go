@@ -306,6 +306,7 @@ type doubanItem struct {
 	Season        int     `json:"season,omitempty"`
 	InLib         bool    `json:"in_library"`
 	Subbed        bool    `json:"subscribed"`
+	Favorite      bool    `json:"favorite"`
 }
 
 func doubanPosterProxy(raw string) string {
@@ -427,6 +428,10 @@ func normDoubanTitle(s string) string {
 func (d Deps) doubanFlags(ctx context.Context, items []doubanItem) error {
 	if len(items) == 0 {
 		return nil
+	}
+	favSet := d.discoverFavoriteKeys(ctx)
+	for i := range items {
+		items[i].Favorite = favSet[discFavKey(items[i].MediaType, 0, items[i].DoubanID)]
 	}
 	if d.Store == nil {
 		slog.Default().Warn("douban flags skipped: no store")
