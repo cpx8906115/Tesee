@@ -63,11 +63,14 @@ async function dashboard(){
     <div class="dash-disk-segs">${segs}</div>`;
    sys.append(disk);
   }
-  media.innerHTML='';
+  /* 海报墙常驻：只清 mediaBody，wallWrap 不摘下重挂——每 10s 刷新
+     若 media.innerHTML='' 后重 append wall，WKWebView 会把横向
+     scrollLeft 归零，海报自己跳回第一组（2026-12-22 用户 截图）。 */
+  mediaBody.innerHTML='';
   const mh=el('div','dash-card-head');
   mh.innerHTML=`<span class="dash-card-icon">${ICON.db}</span><h2>媒体库</h2>`;
   mh.append(seg([['library','媒体库'],['trend','构成']],mediaTab,v=>{mediaTab=v;renderStatus(s)}));
-  media.append(mh);
+  mediaBody.append(mh);
   const works=(it.movie||0)+(it.series||0);
   if(mediaTab==='trend'){
    const rows=[['电影',it.movie||0],['电视剧',it.series||0],['集',it.episode||0]];
@@ -76,21 +79,21 @@ async function dashboard(){
    rows.forEach(([label,n])=>{const r=el('div','dash-trend-row');
     r.innerHTML=`<span>${label}</span><div class="dash-trend-bar"><i style="width:${Math.round(n/max*100)}%"></i></div><strong>${n}</strong>`;
     box.append(r)});
-   media.append(box);
+   mediaBody.append(box);
   }else{
    const big=el('div','dash-media-big');
    big.innerHTML=`<div><strong>${it.episode||0}</strong><span> 集</span></div><div class="dash-media-works">${works} 部</div>`;
-   media.append(big);
+   mediaBody.append(big);
    const sub=el('div','dash-foot',`电影 ${it.movie||0} · 电视剧 ${it.series||0} · 平均每部 ${it.series?Math.round((it.episode||0)/it.series):0} 集`);
-   media.append(sub);
+   mediaBody.append(sub);
   }
   const actions=el('div','dash-actions');
   actions.innerHTML='<a class="btn btn-sm" href="/media">打开海报墙</a><a class="btn btn-sm" href="/libraries">媒体服务端面板</a>';
   actions.append(badgeBtn(()=>location.reload()));
-  media.append(actions);
-  media.append(wallWrap);
+  mediaBody.append(actions);
  };
- const wallWrap=el('div');
+ const mediaBody=el('div');media.append(mediaBody);
+ const wallWrap=el('div');media.append(wallWrap);
  const wall=el('div','poster-wall-grid');wall.setAttribute('aria-label','最近入库海报，左滑加载更多');
  const wallStatus=el('div','poster-wall-status');wallStatus.setAttribute('aria-live','polite');
  wallWrap.append(wall,wallStatus);
