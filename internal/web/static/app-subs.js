@@ -345,11 +345,13 @@ async function subsPage(){
    sr.append(opBtn('保存'+name+'设置',()=>saveSettingsIn(c).catch(e=>toastError(e.message)),'btn-primary'));
    c.append(sr);body.append(c)}
   return}
- /* Sy 订阅页：筛选栏（类型/状态/更新）+ 搜索标题 + 添加订阅，
-    海报墙按状态分组；一键删除/立即检查保留为次级操作。 */
+ /* Sy 订阅页：筛选栏（类型/状态/更新）+ 合并搜索（筛选已有
+    订阅 / TMDB+豆瓣添加），海报墙按状态分组；一键删除/立即
+    检查保留为次级操作。 */
  const filt={type:['tv','movie'].includes(qs.get('mtype'))?qs.get('mtype'):'all',
   status:'all',upd:'all',q:''};
- const filterCard=el('div','card sy-filter');
+ const filterCard=el('div','card sy-filter subs-panel');
+ const summary=el('div','subs-summary');const stats=el('span','subs-stats');summary.append(stats);body.append(summary);
  const chipRow=(label,opts,key)=>{const row=el('div','sy-filter-row');
   row.append(el('span','sy-filter-label',label));
   const chips=el('div','sy-chips');
@@ -357,72 +359,133 @@ async function subsPage(){
    b.onclick=()=>{filt[key]=v;[...chips.children].forEach(x=>x.classList.toggle('is-active',x===b));renderSubs()};
    chips.append(b)});
   row.append(chips);return row};
- filterCard.append(
-  chipRow('类型',[['all','全部'],['tv','电视剧'],['movie','电影']],'type'),
+ const filtRows=[chipRow('类型',[['all','全部'],['tv','电视剧'],['movie','电影']],'type'),
   chipRow('状态',[['all','全部'],['following','未完成'],['paused','已暂停'],['done','已完成']],'status'),
-  chipRow('更新',[['all','全部'],['today','今日更新'],['3d','三日更新'],['week','本周更新']],'upd'));
+  chipRow('更新',[['all','全部'],['today','今日'],['3d','三日'],['week','本周']],'upd')];
+ /* 合并搜索（2026-12-23 Davide：两个搜索框重复）：一个框
+    输入即筛选已有订阅，回车/点搜索查 TMDB+豆瓣海报卡添加；
+    来源可切换全部/TMDB/豆瓣，类型全部/剧集/电影。 */
  const toolRow=el('div','toolbar sy-tools');
- toolRow.innerHTML=`<input type="search" id="fq" placeholder="搜索标题..." style="flex:1;min-width:140px">
-  <button class="btn btn-primary" id="add-toggle">添加订阅</button>
-  <button class="btn" id="run">立即检查</button>
-  <button class="btn btn-ghost btn-sm" id="clear-all" hidden>一键删除全部</button>`;
- filterCard.append(toolRow);body.append(filterCard);
- const search=el('div','card');search.hidden=true;
- search.innerHTML=`<div class="toolbar" style="margin:0"><input type="search" id="q" placeholder="TMDB 搜索添加" style="flex:1">
-  <select id="mt"><option value="tv">剧集</option><option value="movie">电影</option></select>
-  <button class="btn btn-primary" id="go">搜索</button></div><div class="list" id="hits" style="margin-top:10px"></div>`;
+ toolRow.innerHTML=`<span class="subs-search-icon" aria-hidden="true">${ICON.search}</span><input type="search" id="q" placeholder="搜索片名" aria-label="搜索片名">
+  <select id="mt" aria-label="类型"><option value="">全部</option><option value="tv">剧集</option><option value="movie">电影</option></select>
+  <button class="btn btn-primary" id="go">搜索</button>`;
+ filterCard.append(toolRow,...filtRows);
+ const srcRow=el('div','sy-filter-row subs-src-row');
+ srcRow.append(el('span','sy-filter-label','来源'));
+ const srcChips=el('div','sy-chips');
+ let searchSource='all';
+ [['all','全部'],['tmdb','TMDB'],['douban','豆瓣']].forEach(([v,t])=>{
+  const b=el('button','sy-chip'+(v==='all'?' is-active':''),t);b.type='button';
+  b.onclick=()=>{searchSource=v;
+   [...srcChips.children].forEach(x=>x.classList.toggle('is-active',x===b));
+   if(lastSearchKey)invalidateSearch()};
+  srcChips.append(b)});
+ srcRow.append(srcChips);
+ const runBtn=el('button','btn btn-sm subs-run-btn');runBtn.id='run';runBtn.innerHTML=ICON.search+'<span>立即检查</span>';
+ const clearBtn=el('button','btn btn-ghost btn-sm subs-clear-btn','清空');clearBtn.title='一键删除全部订阅';
+ clearBtn.id='clear-all';clearBtn.hidden=true;
+ summary.append(runBtn,clearBtn);
+ filterCard.append(srcRow);body.append(filterCard);
+ const search=el('div','subs-search-results');search.hidden=true;
+ search.innerHTML=`<div class="list" id="hits"></div>`;
  body.append(search);
- filterCard.querySelector('#add-toggle').onclick=()=>{search.hidden=!search.hidden;
-  if(!search.hidden)search.querySelector('#q').focus()};
- filterCard.querySelector('#fq').oninput=e=>{filt.q=e.target.value.trim();renderSubs()};
- onBusy(filterCard.querySelector('#run'),async()=>{await api('/api/subs/run',{method:'POST',timeout:180000});toast('检查完成');load()});
+ const qInput=filterCard.querySelector('#q');
+ let lastSearchKey='';
+ const invalidateSearch=()=>{searchSeq.invalidate();search.hidden=true;lastSearchKey=''};
+ qInput.oninput=e=>{filt.q=e.target.value.trim();renderSubs();
+  /* Editing the keyword/source/type after a search left the
+     old TMDB+豆瓣 results on screen under the new filter —
+     they no longer match what the box says. */
+  if(lastSearchKey&&filt.q!==lastSearchKey.split('|')[0])invalidateSearch();
+  if(!filt.q)search.hidden=true};
+ onBusy(runBtn,async()=>{await api('/api/subs/run',{method:'POST',timeout:180000});toast('检查完成');load()});
  const searchSeq=makeSeq();
- onBusy(search.querySelector('#go'),async()=>{
+ const runSubSearch=async()=>{
+  const q=qInput.value.trim();
+  if(!q){toast('请输入关键词');return}
   const my=searchSeq.next();
-  const hits=search.querySelector('#hits');hits.innerHTML=loadingState('搜索中…');
-  try{const rs=await api(`/api/subs/search?q=${encodeURIComponent(search.querySelector('#q').value)}&media_type=${search.querySelector('#mt').value}`);
-   if(!searchSeq.current(my))return;
-   hits.innerHTML='';
-   rs.forEach(r=>hits.append(recCard(r.title||r.name||'',
-    `<span>${r.year||''} · TMDB ${r.tmdb_id||r.id||''}</span>`,
-    [opBtn('订阅',async ev=>{await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(r)});
-      ev.currentTarget.dataset.done='1';ev.currentTarget.textContent='已订阅';
-      toast('已订阅');load()},'btn-primary')])));
-   if(!rs.length)hits.innerHTML=emptyState('无结果',true);
-  }catch(e){if(searchSeq.current(my)){hits.innerHTML='';hits.append(errorState(e.message))}}});
+  const mt=filterCard.querySelector('#mt').value;
+  lastSearchKey=q+'|'+mt+'|'+searchSource;
+  search.hidden=false;
+  const hits=search.querySelector('#hits');hits.innerHTML='';
+  const jobs=[];
+  if(searchSource!=='douban')jobs.push({label:'TMDB',
+   p:api(`/api/subs/search?q=${encodeURIComponent(q)}&media_type=${mt}`),
+   render:(box,rs)=>renderTmdbHits(box,rs,load)});
+  if(searchSource!=='tmdb')jobs.push({label:'豆瓣',
+   p:api(`/api/discover/douban/search?q=${encodeURIComponent(q)}&type=${mt}`),
+   render:(box,rs)=>renderDoubanHits(box,rs&&rs.items,load,rs&&rs.total)});
+  /* Render each source as it settles: 豆瓣 is rate-limited and
+     slow, and allSettled held the TMDB cards hostage to it. */
+  await Promise.allSettled(jobs.map(async job=>{
+   const head=el('h2','sub-group-title subs-hit-head');
+   head.innerHTML=`<span class="subs-src-badge subs-src-${job.label==='TMDB'?'tmdb':'douban'}">${esc(job.label)}</span><span class="muted subs-hit-count"></span>`;hits.append(head);
+   const box=el('div','list subs-hit-list');box.innerHTML=loadingState('搜索中…');hits.append(box);
+   try{
+    const value=await job.p;
+    if(!searchSeq.current(my))return;
+    const n=job.render(box,value);
+    head.querySelector('.subs-hit-count').textContent=n?n+' 条':'';
+    if(!n)box.innerHTML=emptyState(job.label+' 无结果，换个名称试试',true);
+   }catch(e){
+    if(!searchSeq.current(my))return;
+    box.innerHTML='';box.append(errorState(e.message));
+   }}))};
+ onBusy(filterCard.querySelector('#go'),runSubSearch);
+ filterCard.querySelector('#mt').onchange=()=>{if(lastSearchKey)invalidateSearch()};
+ qInput.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.isComposing)filterCard.querySelector('#go').click()});
  const list=el('div','list');body.append(list);
  let allSubs=[],subCount=0;
- filterCard.querySelector('#clear-all').onclick=async ev=>{
+ clearBtn.onclick=async ev=>{
+  const btn=ev.currentTarget;
   if(!subCount){toast('暂无订阅');return}
   if(!await confirmModal(`一键删除全部 ${subCount} 条订阅？此操作不可恢复（媒体库文件不受影响）。`))return;
-  const btn=ev.currentTarget;btn.disabled=true;
+  btn.disabled=true;
   try{const r=await api('/api/subs',{method:'DELETE'});
    toast(`已删除 ${r.deleted||0} 条订阅`);load()}
   catch(e){toastError(e.message)}finally{btn.disabled=false}};
  const subPosterCard=s=>{
-  const c=el('div','rec');c.style.flexDirection='column';c.style.alignItems='stretch';
+  const c=el('div','rec sub-card is-'+s.status);
   const badge=s.media_type==='movie'
    ?(s.have_count?'已入库':'未入库')
    :(s.total_episodes?(s.missing_count?'缺 '+s.missing_count+' 集':'已入库 '+s.have_count+'/'+s.total_episodes):'待补');
-  c.innerHTML=`<span class="media-poster-wrap" style="aspect-ratio:2/3">
+  const pct=s.media_type==='tv'&&s.total_episodes?Math.min(100,Math.round((s.have_count||0)/s.total_episodes*100)):null;
+  c.innerHTML=`<span class="media-poster-wrap">
     <span class="media-poster-fallback" aria-hidden="true">${esc((s.title||'?').slice(0,1))}</span>
     ${s.poster?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(s.poster)}" alt="${esc(s.title)} 海报" onerror="this.classList.add('is-broken')">`:''}
-    <span class="badge ${s.missing_count?'badge-warn':'badge-ok'} media-played-badge">${badge}</span></span>
-   <span class="media-card-body"><span class="media-card-title">${esc(s.title)}</span>
-   <span class="media-card-meta">${s.media_type==='tv'?`电视剧 · S${s.season} · ${s.have_count||0}/${s.total_episodes||'?'} 集`:'电影'}${s.year?' · '+s.year:''}</span>
-   <span class="media-card-meta">${s.status==='done'?'已完成':s.status==='paused'?'已暂停':'下次 '+fmtTime(s.next_check_at)}</span></span>`;
-  const row=el('div','ops');
-  if(s.status!=='done')row.append(
-   opBtn(s.status==='paused'?'恢复':'暂停',async()=>{
+    <span class="badge ${s.missing_count?'badge-warn':'badge-ok'} media-played-badge">${badge}</span>
+    ${pct!==null?`<span class="sub-progress" role="img" aria-label="已入库 ${pct}%"><i style="width:${pct}%"></i></span>`:''}</span>
+   <span class="media-card-body"><span class="media-card-title" title="${esc(s.title)}">${esc(s.title)}</span>
+   <span class="media-card-meta">${s.media_type==='tv'?`S${s.season} · ${s.have_count||0}/${s.total_episodes||'?'} 集`:'电影'+(s.year?' · '+s.year:'')}</span>
+   <span class="media-card-meta sub-next">${s.status==='done'?'已完成':s.status==='paused'?'已暂停':'下次 '+fmtTime(s.next_check_at).replace(/:\d\d$/,'')}${s.media_type==='tv'&&(s.episode_from||s.episode_to)?' · '+(s.episode_from?'E'+s.episode_from+' 起':'')+(s.episode_to?'至 E'+s.episode_to:''):''}</span></span>`;
+  const row=el('div','ops sub-ops');
+  /* done rows get 恢复 too: before, a completed subscription
+     could not be resumed anywhere (search card blocked the
+     season, wall had no button) short of delete+recreate. */
+  row.append(
+   iconBtn(s.status==='following'?ICON.pause:ICON.play,s.status==='following'?'暂停订阅':'恢复订阅',async()=>{
     await api(`/api/subs/${s.id}/status`,{method:'POST',
-     body:JSON.stringify({status:s.status==='paused'?'following':'paused'})});load()}),
-   opBtn('搜索',async()=>{try{const r=await api(`/api/subs/${s.id}/check`,{method:'POST',timeout:120000});
+     body:JSON.stringify({status:s.status==='following'?'paused':'following'})});load()}));
+  /* 暂停中点搜索后端必拒（先恢复）——不给必报错的按钮。 */
+  if(s.status==='following')row.append(
+   iconBtn(ICON.search,'搜索资源',async()=>{try{const r=await api(`/api/subs/${s.id}/check`,{method:'POST',timeout:120000});
      toast(`检查完成 · 连续失败 ${r.fail_streak||0} · 下次 ${fmtTime(r.next_check_at)}`);load()}
-    catch(e){toastError(e.message)}}),
-   );
-  const cancelSubBtn=opBtn('取消',async()=>{if(!await confirmModal('确认取消订阅？'))return;
-    await api('/api/subs/'+s.id,{method:'DELETE'});load()},'btn-danger');
-  cancelSubBtn.title='取消订阅';cancelSubBtn.setAttribute('aria-label','取消订阅');row.append(cancelSubBtn);
+    catch(e){toastError(e.message)}}));
+  if(s.media_type==='tv')row.append(iconBtn(ICON.hash,'设置集数范围',async()=>{
+    const from=await promptModal('从第几集开始订阅（留空=第1集）',s.episode_from||'');
+    if(from===null)return;
+    const to=await promptModal('订阅到第几集（留空=不限/跟播）',s.episode_to||'');
+    if(to===null)return;
+    const bad=v=>v.trim()!==''&&!/^\d+$/.test(v.trim());
+    if(bad(from)||bad(to)){toastError('集数范围不对：请输入正整数或留空');return}
+    const ef=parseInt(from,10)||0,et=parseInt(to,10)||0;
+    if(ef<0||et<0||(ef&&et&&et<ef)){toastError('集数范围不对');return}
+    try{await api('/api/subs/'+s.id,{method:'PUT',body:JSON.stringify({...s,episode_from:ef,episode_to:et})});
+     toast('集数范围已保存，下轮检查生效');load()}
+    catch(e){toastError(e.message)}}));
+  row.append(iconBtn(ICON.x,'取消订阅',async()=>{if(!await confirmModal('确认取消订阅？'))return;
+    await api('/api/subs/'+s.id,{method:'DELETE'});load()},'btn-danger'));
   c.append(row);return c};
  const renderSubs=()=>{list.innerHTML='';
   const now=Date.now(),day=864e5;
@@ -435,16 +498,18 @@ async function subsPage(){
   for(const[st,label]of[['following','未完成'],['paused','已暂停'],['done','已完成']]){
    const group=shown.filter(s=>s.status===st);
    if(!group.length)continue;
-   const head=el('h2','sub-group-title');head.innerHTML=`${label}<span class="muted">${group.length} 部</span>`;list.append(head);
+   const head=el('h2','sub-group-title');head.innerHTML=`<span class="sub-group-dot is-${st}"></span>${label}<span class="sub-group-count">${group.length}</span>`;list.append(head);
    const grid=el('div','poster-grid');
    group.forEach(s=>grid.append(subPosterCard(s)));
    list.append(grid)}
-  if(!shown.length)list.innerHTML=emptyState(allSubs.length?'当前筛选下暂无订阅':'暂无订阅，点「添加订阅」或去发现页订阅')};
+  if(!shown.length)list.innerHTML=emptyState(allSubs.length?'当前筛选下暂无订阅':'暂无订阅，在上方搜索片名添加，或去发现页订阅')};
  const load=async()=>{list.innerHTML=loadingState();
   try{allSubs=await api('/api/subs')}
   catch(e){subCount=0;list.innerHTML='';list.append(errorState(e.message,load));return}
   subCount=allSubs.length;
-  filterCard.querySelector('#clear-all').hidden=!subCount;
+  clearBtn.hidden=!subCount;
+  const cnt=st=>allSubs.filter(x=>x.status===st).length;
+  stats.innerHTML=allSubs.length?`<span class="subs-stat"><b>${cnt('following')}</b>未完成</span><span class="subs-stat"><b>${cnt('paused')}</b>已暂停</span><span class="subs-stat"><b>${cnt('done')}</b>已完成</span>`:'';
   renderSubs()};
  load();
 }
@@ -482,7 +547,7 @@ function discoverPosterCard(it,typeLabel,onOpen,actions){
    ${state?`<span class="disc-badge disc-badge-state">${state}</span>`:''}
    <span class="disc-card-actions">
     <button type="button" class="disc-act disc-act-fav${it.favorite?' is-on':''}" aria-pressed="${!!it.favorite}" aria-label="${it.favorite?'取消收藏':'收藏'} ${esc(it.title)}">${it.favorite?'♥ 已收藏':'♡ 收藏'}</button>
-    ${it.in_library?'':`<button type="button" class="disc-act disc-act-sub${it.subscribed?' is-on':''}" ${it.subscribed?'disabled':''} aria-label="${it.subscribed?'已订阅':'订阅'} ${esc(it.title)}">${it.subscribed?'✓ 已订阅':'＋ 订阅'}</button>`}
+    <button type="button" class="disc-act disc-act-sub${it.subscribed?' is-on':''}" ${it.subscribed?'disabled':''} aria-label="${it.subscribed?'已订阅':'订阅'} ${esc(it.title)}">${it.subscribed?'✓ 已订阅':'＋ 订阅'}</button>
    </span></span>
   <span class="disc-title">${esc(it.title)}</span>
   <span class="disc-year">${it.year||''}${it.rank?' · 第 '+it.rank+' 名':''}${it.episodes_info?' · '+esc(it.episodes_info):''}</span>`;
@@ -490,7 +555,6 @@ function discoverPosterCard(it,typeLabel,onOpen,actions){
  if(actions){
   const fav=c.querySelector('.disc-act-fav'),sub=c.querySelector('.disc-act-sub');
   fav.onclick=e=>{e.stopPropagation();actions.fav(it,fav)};
-  /* 已入库不渲染订阅位按钮（左上已有已入库角标），sub 可为 null。 */
   if(sub)sub.onclick=e=>{e.stopPropagation();actions.sub(it,sub)};
  }
  c.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();onOpen()}};
@@ -550,8 +614,21 @@ function renderDiscover(body){
   }catch(e){toastError(e.message)}finally{btn.disabled=false}
  }
  async function cardSub(it,btn){
-  if(btn.disabled||it.subscribed||it.in_library)return;btn.disabled=true;
+  if(btn.disabled||it.subscribed)return;btn.disabled=true;
   const mediaType=it.media_type||filt.type;
+  /* 已入库电视剧海报快捷订阅先问集数范围：不问就整季订阅
+     且立即到期检查，可能在改范围前就搜/解锁前面的集。
+     取消任一步即不订阅。未入库保持一键订阅。 */
+  let range={};
+  if(mediaType==='tv'&&it.in_library){
+   const from=await promptModal('从第几集开始订阅（留空=第1集）','');
+   if(from===null){btn.disabled=false;return}
+   const to=await promptModal('订阅到第几集（留空=不限/跟播）','');
+   if(to===null){btn.disabled=false;return}
+   const ef=parseInt(from,10)||0,et=parseInt(to,10)||0;
+   if(ef<0||et<0||(ef&&et&&et<ef)){toastError('集数范围不对');btn.disabled=false;return}
+   range={episode_from:ef,episode_to:et};
+  }
   try{
    if(it.douban_id){
     const q=new URLSearchParams({type:mediaType,title:it.title,
@@ -561,10 +638,11 @@ function renderDiscover(body){
     if(!m.matched){toastError('未在 TMDB 匹配到《'+it.title+'》，未订阅');btn.disabled=false;return}
     await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
      {id:m.tmdb_id,title:m.title,year:m.year,media_type:m.media_type,
-      season:m.season||it.season||0,total_episodes:it.episodes_count||0})});
+      season:m.season||it.season||0,total_episodes:it.episodes_count||0,...range})});
    }else{
     await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
-     {id:it.tmdb_id,title:it.title,year:it.year,media_type:mediaType})});
+     {id:it.tmdb_id,title:it.title,year:it.year,media_type:mediaType,
+      season:it.season||0,total_episodes:it.episodes_count||0,...range})});
    }
    it.subscribed=true;btn.classList.add('is-on');btn.textContent='✓ 已订阅';
    toast('已订阅《'+it.title+'》，可在「订阅」查看');
@@ -786,6 +864,10 @@ function renderDiscover(body){
     ${err?`<div class="disc-detail-err">详情加载失败：${esc(err)}，以下为榜单信息</div>`:''}
     <p class="disc-detail-overview is-clamped">${esc(d.overview||'暂无简介')}</p>
     <button class="disc-detail-expand" type="button">展开</button>
+    ${mediaType==='tv'?`<div class="disc-ep-range">
+      <label>从第 <input type="number" min="1" inputmode="numeric" id="dep-from" placeholder="1"> 集</label>
+      <label>到第 <input type="number" min="1" inputmode="numeric" id="dep-to" placeholder="不限"> 集</label>
+     </div>`:''}
     <div class="disc-detail-actions"></div>
     ${d.douban_url?`<a class="disc-detail-douban" href="${esc(d.douban_url)}">在豆瓣查看</a>`:''}
    </div>`;
@@ -797,7 +879,12 @@ function renderDiscover(body){
   else expand.onclick=()=>{const clamped=ov.classList.toggle('is-clamped');
    expand.textContent=clamped?'展开':'收起'};
   const actions=wrap.querySelector('.disc-detail-actions');
-  const sub=opBtn(d.subscribed?'已订阅':d.in_library?'已入库':'订阅',async()=>{
+  const epRange=()=>{const f=wrap.querySelector('#dep-from'),t=wrap.querySelector('#dep-to');
+   return{episode_from:f?parseInt(f.value,10)||0:0,episode_to:t?parseInt(t.value,10)||0:0}};
+  const sub=opBtn(d.subscribed?'已订阅':'订阅',async()=>{
+   const range=epRange();
+   if(range.episode_from&&range.episode_to&&range.episode_to<range.episode_from){
+    toastError('集数范围不对：结束集小于起始集');return}
    if(douban){
     /* 豆瓣条目先匹配 TMDB（标题+年份），匹配不到不订、不假报。 */
     const q=new URLSearchParams({type:mediaType,title:d.title||it.title,
@@ -809,17 +896,21 @@ function renderDiscover(body){
     await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
      {id:m.tmdb_id,title:m.title,year:m.year,media_type:m.media_type,
       season:m.season||d.season||it.season||0,
-      total_episodes:d.episodes_count||0})});
+      total_episodes:d.episodes_count||0,...range})});
     it.subscribed=true;d.subscribed=true;
     sub.dataset.done='1';sub.textContent='已订阅';sub.classList.add('is-done');
     toast('已订阅《'+m.title+'》，可在「订阅」查看');return;
    }
    await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
-    {id:it.tmdb_id,title:d.title||it.title,year:d.year||it.year,media_type:mediaType})});
+    {id:it.tmdb_id,title:d.title||it.title,year:d.year||it.year,media_type:mediaType,
+     season:d.season||it.season||0,
+     /* TMDB 详情 total_episodes 是全剧总集数：只有单季剧
+        才能当本季总集数，否则留 0 等 totals 同步补。 */
+     total_episodes:d.total_seasons===1?(d.total_episodes||0):0,...range})});
    it.subscribed=true;d.subscribed=true;
    sub.dataset.done='1';sub.textContent='已订阅';sub.classList.add('is-done');
    toast('已订阅，可在「订阅」查看')},'btn-primary disc-detail-sub');
-  if(d.subscribed||d.in_library){sub.dataset.done='1';sub.disabled=true;sub.classList.add('is-done')}
+  if(d.subscribed){sub.dataset.done='1';sub.disabled=true;sub.classList.add('is-done')}
   actions.append(sub);
  }
  /* 滚动即重置连拉计数并检查哨兵（IntersectionObserver 的兜底，

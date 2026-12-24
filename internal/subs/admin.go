@@ -6,6 +6,7 @@ import (
 	"github.com/cpx8906115/Tesee/core/imagex"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -198,16 +199,34 @@ func pathID(r *http.Request) int64 {
 }
 
 func writeErr(w http.ResponseWriter, err error) {
+	// The UI shows this verbatim: Chinese, and never the English
+	// sentinel prefix ("invalid subscription: ...").
+	msg := err.Error()
 	switch {
 	case errors.Is(err, ErrNotFound):
-		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-	case errors.Is(err, ErrInvalid):
-		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		msg = "订阅不存在"
 	case errors.Is(err, ErrAlreadyRunning):
-		httpx.WriteJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-	case errors.Is(err, ErrNoSearcher), errors.Is(err, ErrNoBriefSender):
-		httpx.WriteJSON(w, http.StatusNotImplemented, map[string]string{"error": err.Error()})
+		msg = "订阅检查正在运行，请稍后再试"
+	case errors.Is(err, ErrNoBriefSender):
+		msg = "简报发送未配置"
 	default:
-		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		for _, p := range []string{"invalid subscription: ", "invalid subscription"} {
+			msg = strings.TrimPrefix(msg, p)
+		}
+		if msg == "" {
+			msg = "订阅参数不对"
+		}
+	}
+	switch {
+	case errors.Is(err, ErrNotFound):
+		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"error": msg})
+	case errors.Is(err, ErrInvalid):
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+	case errors.Is(err, ErrAlreadyRunning):
+		httpx.WriteJSON(w, http.StatusConflict, map[string]string{"error": msg})
+	case errors.Is(err, ErrNoSearcher), errors.Is(err, ErrNoBriefSender):
+		httpx.WriteJSON(w, http.StatusNotImplemented, map[string]string{"error": msg})
+	default:
+		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": msg})
 	}
 }

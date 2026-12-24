@@ -23,7 +23,7 @@ h2{font-size:16px;margin:20px 0 10px}
 .row.playing{border-color:#2563eb}.row .info{flex:1;min-width:0}
 .row .name{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row .meta{color:#8b96a8;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
-.iconbtn{border:0;background:transparent;color:#8b96a8;font-size:18px;padding:6px;cursor:pointer}.iconbtn.fav{color:#f43f5e}
+.iconbtn{border:0;background:transparent;color:#8b96a8;font-size:18px;padding:6px;cursor:pointer;min-width:40px;min-height:40px}.iconbtn.fav{color:#f43f5e}
 #sentinel{height:1px}.loading{text-align:center;color:#8b96a8;font-size:12px;padding:14px 0}
 .more{width:100%;padding:12px;border-radius:10px;border:1px solid #263041;background:#141a26;color:#c6cfdd;font-size:14px;margin-top:6px}
 .empty{color:#8b96a8;text-align:center;padding:40px 0}
@@ -74,6 +74,7 @@ input.num{width:84px;font-size:16px;padding:8px;border-radius:10px;border:1px so
 .statgrid .stat{padding:10px 4px}.statgrid .stat b{font-size:16px}
 .logrow{display:flex;gap:8px;padding:8px 0;border-bottom:1px solid #1c2330;font-size:12px;color:#8b96a8}
 .logrow:last-child{border-bottom:0}.logrow .grow{flex:1;min-width:0;color:#c6cfdd}
+.randbtn{width:100%;padding:14px;border:0;border-radius:12px;background:#2563eb;color:#fff;font-size:16px;font-weight:600;margin-top:12px;cursor:pointer}
 .badge{display:inline-block;background:#7c3aed;color:#fff;border-radius:6px;padding:0 6px;font-size:11px;margin-left:6px;vertical-align:2px}
 </style></head><body>
 <div id="app"></div>
@@ -82,7 +83,7 @@ input.num{width:84px;font-size:16px;padding:8px;border-radius:10px;border:1px so
  <div class="prog"><span id="cur">0:00</span><input id="seek" type="range" min="0" max="1000" value="0"><span id="dur">0:00</span></div>
  <div class="controls">
   <button id="shuffleBtn" title="随机">⇄</button>
-  <button id="prevBtn">⏮</button><button id="playBtn">▶</button><button id="nextBtn">⏭</button>
+  <button id="prevBtn" title="上一首" aria-label="上一首">⏮</button><button id="playBtn" title="播放/暂停" aria-label="播放/暂停">▶</button><button id="nextBtn" title="下一首" aria-label="下一首">⏭</button>
   <button id="loopBtn" title="循环">↻</button><button id="lyricsBtn" title="歌词">词</button><button id="queueBtn" title="播放列表">☰</button>
  </div>
  <div id="lyrics"></div><div id="queue"></div>
@@ -90,7 +91,18 @@ input.num{width:84px;font-size:16px;padding:8px;border-radius:10px;border:1px so
 <audio id="audio" preload="metadata"></audio>
 <script>
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(p,opt){const r=await fetch(p,opt);if(r.status===401){renderLogin();throw new Error('401')}if(!r.ok)throw new Error(r.status);return r.json()}
+async function api(p,opt){let r;try{r=await fetch(p,opt)}catch(e){if(e.name==='AbortError')throw e;throw new Error('网络连接失败，请检查网络后重试')}
+ if(r.status===401){renderLogin();throw new Error('401')}
+ if(!r.ok){let msg='';try{msg=(await r.json()).error||''}catch(e){}
+  throw new Error(msg&&msg!=='internal'?msg:'加载失败（HTTP '+r.status+'），请重试')}
+ return r.json()}
+let loadSeq=0,loadCtl=null;
+function beginLoad(){const my=++loadSeq;if(loadCtl)loadCtl.abort();loadCtl=new AbortController();
+ return{my,signal:loadCtl.signal,current:()=>my===loadSeq}}
+function loadError(e,retry){if(e.name==='AbortError'||e.message==='401')return;
+ const m=$('#main');if(!m)return;
+ m.innerHTML=`<div class="empty">${esc(e.message||'加载失败')}<br><br><button class="more" id="retryLoad" style="width:auto;padding:10px 28px">重试</button></div>`;
+ $('#retryLoad').onclick=retry}
 let tab='home',query='',offset=0,total=0,artistFilter='',compFilter='',loadingMore=false,hasMore=false,curList=[];
 let queue=[],qIndex=-1,shuffle=false,loopMode=0; // 0顺序 1列表循环 2单曲
 const audio=$('#audio');
@@ -100,21 +112,31 @@ function renderLogin(){$('#player').style.display='none';$('#app').innerHTML=`<d
 <input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password">
 <button id="loginBtn">登录</button><div class="empty" id="loginErr"></div></div>`;
  $('#loginBtn').onclick=async()=>{try{await api('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('#u').value,password:$('#p').value})});boot()}catch(e){$('#loginErr').textContent='登录失败'}}}
-function shell(body){$('#app').innerHTML=`<header><div class="logo">Te<b>sea</b> 音乐</div><div class="sub" id="subline"></div>
+function shell(body,keepSearch){const hadFocus=keepSearch&&document.activeElement&&document.activeElement.id==='q';
+ const caret=hadFocus?document.activeElement.selectionStart:null;
+ $('#app').innerHTML=`<header><div class="logo">Te<b>sea</b> 音乐</div><div class="sub" id="subline"></div>
 <div class="tabs">${[['home','首页'],['albums','专辑'],['artists','歌手'],['tracks','单曲'],['fav','收藏'],['settings','设置']].map(([k,l])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${l}</button>`).join('')}</div>
-<div class="search"><input id="q" placeholder="搜索专辑 / 歌手 / 单曲" value="${esc(query)}"></div></header><main id="main">${body||''}</main>`;
+${tab==='settings'?'':`<div class="search"><input id="q" type="search" aria-label="搜索" placeholder="搜索${{albums:'专辑',artists:'歌手',tracks:'单曲',fav:'收藏单曲'}[tab]||'专辑 / 歌手 / 单曲'}" value="${esc(query)}"></div>`}</header><main id="main">${body||''}</main>`;
  document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;artistFilter='';offset=0;load()});
- let t;$('#q').oninput=e=>{clearTimeout(t);t=setTimeout(()=>{query=e.target.value.trim();offset=0;if(tab==='home')tab='tracks';load(true)},350)}}
+ const qEl=$('#q');if(!qEl)return;
+ /* shell() rebuilds the header on every load: without this the
+    search box lost focus (keyboard closed) 350ms after typing
+    paused — load(keepSearch) was passed but never honoured. */
+ if(hadFocus){qEl.focus();try{qEl.setSelectionRange(caret,caret)}catch(e){}}
+ let t;qEl.oninput=e=>{clearTimeout(t);t=setTimeout(()=>{query=e.target.value.trim();offset=0;if(tab==='home')tab='tracks';load(true)},350)}}
 function albumCard(a){return `<div class="card" data-album="${a.id}">${a.poster_url?`<img loading="lazy" src="${esc(a.poster_url)}" alt="" onerror="this.outerHTML='<div class=ph>♪</div>'">`:'<div class="ph">♪</div>'}
 <div class="t">${esc(a.name)}${a.compilation?'<span class="badge">合辑</span>':''}</div><div class="m">${a.compilation?'群星/合辑 · ':''}${a.child_count?a.child_count+' 首 · ':''}${fmtDate(a.added_at)}</div></div>`}
 function trackRow(t,i,list){return `<div class="row ${queue[qIndex]&&queue[qIndex].id===t.id?'playing':''}" data-track="${i}">
 <div class="info"><div class="name">${esc(t.name)}</div><div class="meta">${esc(t.album_name||'')}${t.added_at?' · '+fmtDate(t.added_at):''}</div></div>
-<button class="iconbtn ${t.favorite?'fav':''}" data-fav="${t.id}" data-on="${t.favorite?1:0}">${t.favorite?'♥':'♡'}</button></div>`}
+<button class="iconbtn ${t.favorite?'fav':''}" data-fav="${t.id}" data-on="${t.favorite?1:0}" title="${t.favorite?'取消收藏':'收藏'}" aria-label="${t.favorite?'取消收藏':'收藏'}">${t.favorite?'♥':'♡'}</button></div>`}
 function bindTracks(list){curList=list;document.querySelectorAll('[data-track]').forEach(el=>el.onclick=e=>{
  if(e.target.closest('[data-fav]'))return;playList(curList,+el.dataset.track)});
  document.querySelectorAll('[data-fav]').forEach(b=>b.onclick=async e=>{e.stopPropagation();
-  const on=b.dataset.on!=='1';await api(`/api/media/items/${b.dataset.fav}/favorite`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorite:on})});
-  b.dataset.on=on?'1':'0';b.textContent=on?'♥':'♡';b.classList.toggle('fav',on)})}
+  const on=b.dataset.on!=='1';
+  try{await api(`/api/media/items/${b.dataset.fav}/favorite`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorite:on})})}
+  catch(e){b.title='收藏失败，请重试';return}
+  b.dataset.on=on?'1':'0';b.textContent=on?'♥':'♡';b.classList.toggle('fav',on);
+  b.title=on?'取消收藏':'收藏';b.setAttribute('aria-label',b.title)})}
 function bindAlbums(){document.querySelectorAll('[data-album]').forEach(el=>el.onclick=()=>openAlbum(+el.dataset.album))}
 
 function artistRow(a){return `<div class="row" data-artist="${esc(a.name)}" data-comp="${a.compilation?1:0}">${a.avatar_url?`<img class="avatar" loading="lazy" src="${esc(a.avatar_url)}" alt="" onerror="this.remove()">`:''}<div class="info"><div class="name">${esc(a.name)}${a.compilation?'<span class="badge">合辑</span>':''}</div><div class="meta">${a.count} ${a.compilation?'张专辑':'首'}</div></div></div>`}
@@ -126,23 +148,37 @@ function setupSentinel(){const el=$('#sentinel');if(!el||!hasMore)return;
   const el2=$('#sentinel');if(el2&&hasMore)ob.observe(el2);else ob.disconnect()},{rootMargin:'600px'});
  ob.observe(el)}
 async function loadMore(){
- if(tab==='albums'){offset+=60;const d=await api(`/api/music/albums?q=${encodeURIComponent(query)}&compilation=${compFilter}&limit=60&offset=${offset}`);
-  total=d.total;hasMore=offset+60<total;$('.grid').insertAdjacentHTML('beforeend',d.items.map(albumCard).join(''));bindAlbums()}
- else if(tab==='artists'){offset+=100;const d=await api(`/api/music/artists?q=${encodeURIComponent(query)}&limit=100&offset=${offset}`);
-  hasMore=d.items.length===100;$('#listBox').insertAdjacentHTML('beforeend',d.items.map(artistRow).join(''));bindArtists()}
- else if(tab==='tracks'||tab==='fav'){offset+=100;const d=await api(`/api/music/tracks?q=${encodeURIComponent(query)}&artist=${encodeURIComponent(artistFilter)}&fav=${tab==='fav'?1:0}&limit=100&offset=${offset}`);
-  total=d.total;hasMore=offset+100<total;const base=curList.length;curList=curList.concat(d.items);
-  $('#listBox').insertAdjacentHTML('beforeend',d.items.map((t,i)=>trackRow(t,base+i,curList)).join(''));bindTracks(curList)}
+ /* Capture the page identity: a query/tab change mid-flight
+    must not append the old page to the new list, and a failed
+    page must roll offset back or the sentinel retry skips it. */
+ const myTab=tab,myQuery=query,mySeq=loadSeq,prevOffset=offset;
+ const step=myTab==='albums'?60:100;offset+=step;
+ try{
+  if(myTab==='albums'){const d=await api(`/api/music/albums?q=${encodeURIComponent(myQuery)}&compilation=${compFilter}&limit=60&offset=${offset}`);
+   if(mySeq!==loadSeq||tab!==myTab)return;total=d.total;hasMore=offset+60<total;
+   $('.grid').insertAdjacentHTML('beforeend',d.items.map(albumCard).join(''));bindAlbums()}
+  else if(myTab==='artists'){const d=await api(`/api/music/artists?q=${encodeURIComponent(myQuery)}&limit=100&offset=${offset}`);
+   if(mySeq!==loadSeq||tab!==myTab)return;total=d.total||0;hasMore=offset+100<total;
+   $('#listBox').insertAdjacentHTML('beforeend',d.items.map(artistRow).join(''));bindArtists()}
+  else if(myTab==='tracks'||myTab==='fav'){const d=await api(`/api/music/tracks?q=${encodeURIComponent(myQuery)}&artist=${encodeURIComponent(artistFilter)}&fav=${myTab==='fav'?1:0}&limit=100&offset=${offset}`);
+   if(mySeq!==loadSeq||tab!==myTab)return;total=d.total;hasMore=offset+100<total;const base=curList.length;curList=curList.concat(d.items);
+   $('#listBox').insertAdjacentHTML('beforeend',d.items.map((t,i)=>trackRow(t,base+i,curList)).join(''));bindTracks(curList)}
+ }catch(e){if(mySeq===loadSeq){offset=prevOffset;
+   const ld=$('#loadingMore');if(ld)ld.textContent='加载失败，上滑重试'}return}
  const ld=$('#loadingMore');if(ld)ld.textContent=hasMore?'上滑加载更多':'已到底'}
-async function load(keepSearch){loadingMore=false;hasMore=false;
- if(tab==='home'){shell('<div class="empty">加载中…</div>');
-  const o=await api('/api/music/overview');
+async function load(keepSearch){const ctx=beginLoad();
+ try{await loadInner(keepSearch,ctx)}catch(e){if(ctx.current())loadError(e,()=>load(keepSearch))}}
+async function loadInner(keepSearch,ctx){loadingMore=false;hasMore=false;
+ const sig={signal:ctx.signal};
+ if(tab==='home'){shell('<div class="empty">加载中…</div>',keepSearch);
+  const o=await api('/api/music/overview',sig);if(!ctx.current())return;
   $('#subline').textContent=`专辑 ${o.albums} · 单曲 ${o.tracks} · 歌手 ${o.artists}`;
   const sc=o.scrape||{};
   const bar=(lb,done,total,extra)=>{const p=total>0?Math.min(100,done/total*100):0;
    return `<div class="sbar"><span class="lb">${lb}</span><div class="track"><div class="fill" style="width:${p.toFixed(1)}%"></div></div><span class="num"><span class="pct">${p.toFixed(1)}%</span> ${done}/${total}${extra||''}</span></div>`};
   $('#main').innerHTML=`<div class="stats"><div class="stat"><b>${o.albums}</b><span>专辑</span></div>
   <div class="stat"><b>${o.tracks}</b><span>单曲</span></div><div class="stat"><b>${o.artists}</b><span>歌手</span></div></div>
+  <button class="randbtn" id="randPlay">⇄ 全库随机播放</button>
   <div class="scrape"><h3>刮削进度</h3>
   ${bar('专辑封面',sc.album_cover||0,sc.album_total||0,sc.compilation_albums?`（合辑 ${sc.compilation_albums}）`:'')}
   ${bar('单曲时长',sc.track_duration||0,sc.track_total||0)}
@@ -150,21 +186,22 @@ async function load(keepSearch){loadingMore=false;hasMore=false;
   ${bar('歌手头像',sc.artist_avatar||0,sc.artist_total||0)}
   </div>
   <h2>最近入库专辑</h2><div class="grid">${(o.recent_albums||[]).map(albumCard).join('')||'<div class="empty">暂无专辑</div>'}</div>`;
-  bindAlbums();return}
- if(tab==='albums'){shell('<div class="empty">加载中…</div>');
-  const d=await api(`/api/music/albums?q=${encodeURIComponent(query)}&compilation=${compFilter}&limit=60&offset=${offset}`);total=d.total;
+  bindAlbums();bindRandom();return}
+ if(tab==='albums'){shell('<div class="empty">加载中…</div>',keepSearch);
+  const d=await api(`/api/music/albums?q=${encodeURIComponent(query)}&compilation=${compFilter}&limit=60&offset=${offset}`,sig);if(!ctx.current())return;total=d.total;
   const chips=`<div class="chips">${[['','全部'],['1','合辑'],['0','单歌手']].map(([k,l])=>`<button data-comp="${k}" class="${compFilter===k?'on':''}">${l}</button>`).join('')}</div>`;
   hasMore=offset+60<total;
-  $('#main').innerHTML=chips+`<div class="grid">${d.items.map(albumCard).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
+  $('#main').innerHTML=chips+`<div class="sub" style="margin-bottom:10px">共 ${total} 张专辑${query?'（搜索「'+esc(query)+'」）':''}</div><div class="grid">${d.items.map(albumCard).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
   document.querySelectorAll('[data-comp]').forEach(b=>b.onclick=()=>{compFilter=b.dataset.comp;offset=0;load()});
   bindAlbums();setupSentinel();return}
- if(tab==='artists'){shell('<div class="empty">加载中…</div>');
-  const d=await api(`/api/music/artists?q=${encodeURIComponent(query)}&limit=100&offset=${offset}`);
-  hasMore=d.items.length===100;
-  $('#main').innerHTML=`<div id="listBox">${d.items.map(artistRow).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
+ if(tab==='artists'){shell('<div class="empty">加载中…</div>',keepSearch);
+  const d=await api(`/api/music/artists?q=${encodeURIComponent(query)}&limit=100&offset=${offset}`,sig);if(!ctx.current())return;
+  total=d.total||0;hasMore=offset+100<total;
+  $('#main').innerHTML=`<div class="sub" style="margin-bottom:10px">共 ${total} 位歌手${query?'（搜索「'+esc(query)+'」）':''}</div><div id="listBox">${d.items.map(artistRow).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
   bindArtists();setupSentinel();return}
- if(tab==='settings'){shell('<div class="empty">加载中…</div>');
-  let d;try{d=await api('/api/music/settings')}catch(e){$('#main').innerHTML='<div class="empty">仅管理员可看音乐设置</div>';return}
+ if(tab==='settings'){shell('<div class="empty">加载中…</div>',keepSearch);
+  let d;try{d=await api('/api/music/settings',sig)}catch(e){if(e.name==='AbortError'||!ctx.current())return;$('#main').innerHTML='<div class="empty">仅管理员可看音乐设置</div>';return}
+  if(!ctx.current())return;
   const st=d.settings,sc=d.scrape||{},ls=d.stats||{};
   const row=(k,name,meta)=>`<div class="setrow"><div class="info"><div class="name">${name}</div><div class="meta">${meta}</div></div><label class="switch"><input type="checkbox" data-set="${k}" ${st[k]?'checked':''}><i></i></label></div>`;
   const bar=(lb,n,t)=>{const pct=t?Math.min(100,Math.round(n*100/t)):0;return `<div class="sbar"><span class="lb">${lb}</span><span class="track"><span class="fill" style="display:block;width:${pct}%"></span></span><span class="num"><span class="pct">${pct}%</span> ${n}/${t}</span></div>`};
@@ -266,23 +303,32 @@ async function load(keepSearch){loadingMore=false;hasMore=false;
    $('#setMsg').textContent=`已清理 ${r.cleared} 条`});
   return}
  // tracks / fav
- shell('<div class="empty">加载中…</div>');
- const d=await api(`/api/music/tracks?q=${encodeURIComponent(query)}&artist=${encodeURIComponent(artistFilter)}&fav=${tab==='fav'?1:0}&limit=100&offset=${offset}`);
+ shell('<div class="empty">加载中…</div>',keepSearch);
+ const d=await api(`/api/music/tracks?q=${encodeURIComponent(query)}&artist=${encodeURIComponent(artistFilter)}&fav=${tab==='fav'?1:0}&limit=100&offset=${offset}`,sig);if(!ctx.current())return;
  total=d.total;
  hasMore=total>offset+100;curList=d.items.slice();
- $('#main').innerHTML=(artistFilter?`<div class="back" id="backArtist">‹ 歌手：${esc(artistFilter)}（${total} 首）</div><br>`:'')+
-  `<div id="listBox">${d.items.map((t,i)=>trackRow(t,i,d.items)).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
+ $('#main').innerHTML=(artistFilter?`<div class="back" id="backArtist">‹ 歌手：${esc(artistFilter)}（${total} 首）</div><br>`
+  :`<div class="sub" style="margin-bottom:10px">共 ${total} 首${query?'（搜索「'+esc(query)+'」）':''}</div>`)+
+  `<button class="randbtn" id="randPlay" style="margin:0 0 12px">⇄ 全库随机播放</button><div id="listBox">${d.items.map((t,i)=>trackRow(t,i,d.items)).join('')||'<div class="empty">无结果</div>'}</div><div class="loading" id="loadingMore">${hasMore?'上滑加载更多':''}</div><div id="sentinel"></div>`;
  const bk=$('#backArtist');if(bk)bk.onclick=()=>{artistFilter='';tab='artists';offset=0;load()};
  bindTracks(curList);setupSentinel()}
-async function openAlbum(id){shell('<div class="empty">加载中…</div>');
- const d=await api('/api/music/albums/'+id);
+async function openAlbum(id){const ctx=beginLoad();shell('<div class="empty">加载中…</div>');
+ let d;try{d=await api('/api/music/albums/'+id,{signal:ctx.signal})}catch(e){if(ctx.current())loadError(e,()=>openAlbum(id));return}
+ if(!ctx.current())return;
  $('#main').innerHTML=`<div class="back" id="backBtn">‹ 返回</div><h2>${esc(d.album.name)}</h2>
  <div class="sub">${d.total} 首 · ${fmtDate(d.album.added_at)}</div><br>
  <button class="more" id="playAll">▶ 播放全部</button><br><br>`+
  d.tracks.map((t,i)=>trackRow(t,i,d.tracks)).join('');
- $('#backBtn').onclick=()=>load();
+ $('#backBtn').onclick=()=>{offset=0;load()};
  $('#playAll').onclick=()=>playList(d.tracks,0);
  bindTracks(d.tracks)}
+async function randomPlay(btn){btn.disabled=true;btn.textContent='加载中…';
+ try{const d=await api('/api/music/tracks?random=1&limit=200');
+  if(!d.items.length){btn.textContent='暂无歌曲';return}
+  shuffle=true;$('#shuffleBtn').classList.add('on');playList(d.items,0)}
+ catch(e){btn.textContent='加载失败，重试'}
+ finally{btn.disabled=false;if(btn.textContent==='加载中…')btn.textContent='⇄ 全库随机播放'}}
+function bindRandom(){const b=$('#randPlay');if(b)b.onclick=()=>randomPlay(b)}
 function playList(list,i){queue=list.slice();qIndex=i;playCurrent()}
 function playCurrent(){const t=queue[qIndex];if(!t)return;
  $('#player').style.display='block';

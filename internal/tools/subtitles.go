@@ -9,11 +9,11 @@ package tools
 //     streams (media_streams), the external subtitle index
 //     (item_subtitles) and sidecar files beside the item, and no
 //     unknown-language sidecar exists.
-//   - Provider: OpenSubtitles official REST API, searched by
-//     tmdb_id + season/episode when known. Search needs only the
-//     Api-Key secret; download may need the account username /
-//     password secrets (login token). Missing key = explicit
-//     error before any attempt, no record rows, no fake success.
+//   - Provider: OpenSubtitles hosted MCP (/mcp only), searched
+//     by tmdb_id + season/episode when known. Search is free
+//     and anonymous; download uses one daily-quota unit
+//     (free account 20/day when the
+//     username/password secrets are configured).
 //   - Execution: one item, or a batch of at most MaxSubtitleBatch
 //     (20) further capped by the subtitle_daily_max budget
 //     (default 20, 0 = paused) minus today's fills. Every attempt
@@ -23,17 +23,12 @@ package tools
 //     it in item_subtitles so Emby delivery serves it at once.
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/episodemark"
 	"github.com/cpx8906115/Tesee/core/titlesim"
-	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,8 +39,6 @@ import (
 
 	"github.com/cpx8906115/Tesee/core/httpx"
 )
-
-const openSubtitlesBase = "https://api.opensubtitles.com/api/v1"
 
 var subtitleExts = map[string]bool{
 	".srt": true, ".ass": true, ".ssa": true, ".vtt": true, ".sup": true,
@@ -292,8 +285,20 @@ SELECT count(*) FILTER (WHERE type='movie'),
 		`SELECT count(*) FROM subtitle_completion_records`).Scan(&records)
 	provider := strings.ToLower(s.setting(ctx, KeySubtitleProvider, "opensubtitles"))
 	httpx.WriteJSON(w, 200, map[string]any{
-		"configured":          s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "",
-		"search_configured":   true, // MCP search needs no key/login
+		"configured": s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "" ||
+			(s.setting(ctx, KeyOpenSubtitlesUser, "") != "" &&
+				s.setting(ctx, KeyOpenSubtitlesPass, "") != ""),
+		"search_configured": true, // MCP search needs no key/login
+		"download_configured": s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "" ||
+			(s.setting(ctx, KeyOpenSubtitlesUser, "") != "" &&
+				s.setting(ctx, KeyOpenSubtitlesPass, "") != ""),
+		"provider_endpoint": openSubtitlesMCPURL,
+		"quota": map[string]any{
+			"anonymous_daily": 5, "free_account_daily": 20,
+			"rate_limit_per_minute": 120,
+			"login_configured": s.setting(ctx, KeyOpenSubtitlesUser, "") != "" &&
+				s.setting(ctx, KeyOpenSubtitlesPass, "") != "",
+		},
 		"provider":            provider,
 		"username_configured": s.setting(ctx, KeyOpenSubtitlesUser, "") != "",
 		"password_configured": s.setting(ctx, KeyOpenSubtitlesPass, "") != "",
@@ -324,11 +329,13 @@ func (s *Service) subtitleScan(w http.ResponseWriter, r *http.Request) {
 		items = items[:limit]
 	}
 	httpx.WriteJSON(w, 200, map[string]any{
-		"configured": s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "",
-		"scanned":    scanned,
-		"missing":    len(missing),
-		"languages":  s.desiredLanguages(ctx),
-		"items":      items,
+		"configured": s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "" ||
+			(s.setting(ctx, KeyOpenSubtitlesUser, "") != "" &&
+				s.setting(ctx, KeyOpenSubtitlesPass, "") != ""),
+		"scanned":   scanned,
+		"missing":   len(missing),
+		"languages": s.desiredLanguages(ctx),
+		"items":     items,
 	})
 }
 
@@ -345,15 +352,6 @@ type subtitleCandidate struct {
 	DownloadCount int    `json:"download_count"`
 }
 
-type openSubtitles struct {
-	apiKey   string
-	username string
-	password string
-	base     string
-	client   *http.Client
-	token    string
-}
-
 // validateSubtitleProvider accepts only OpenSubtitles (empty =
 // default). Any other stored value — including legacy values from
 // removed placeholder providers — is a hard configuration error,
@@ -368,35 +366,6 @@ func validateSubtitleProvider(provider string) error {
 	return nil
 }
 
-func (s *Service) newProvider(ctx context.Context) (*openSubtitles, error) {
-	if err := validateSubtitleProvider(s.setting(ctx, KeySubtitleProvider, "opensubtitles")); err != nil {
-		return nil, err
-	}
-	key := s.setting(ctx, KeyOpenSubtitlesAPIKey, "")
-	if key == "" {
-		return nil, &providerError{status: 422,
-			msg: "OpenSubtitles API Key 尚未配置（设置 opensubtitles_api_key 后启用）"}
-	}
-	base := s.opts.OpenSubtitlesBaseURL
-	if base == "" {
-		base = openSubtitlesBase
-	}
-	client := s.opts.HTTPClient
-	if client == nil {
-		client = httpx.NewClient(30 * time.Second)
-	}
-	return &openSubtitles{
-		apiKey:   key,
-		username: s.setting(ctx, KeyOpenSubtitlesUser, ""),
-		password: s.setting(ctx, KeyOpenSubtitlesPass, ""),
-		base:     strings.TrimSuffix(base, "/"),
-		client:   client,
-	}, nil
-}
-
-// providerError carries the HTTP status for configuration-class
-// failures (missing key / unimplemented provider), which abort the
-// whole request before any attempt or record.
 type providerError struct {
 	status int
 	msg    string
@@ -404,212 +373,17 @@ type providerError struct {
 
 func (e *providerError) Error() string { return e.msg }
 
-func (p *openSubtitles) request(ctx context.Context, method, path string,
-	query url.Values, body any, auth bool) (int, []byte, error) {
-	u := p.base + path
-	if len(query) > 0 {
-		u += "?" + query.Encode()
-	}
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return 0, nil, err
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, reader)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Api-Key", p.apiKey)
-	req.Header.Set("User-Agent", "Tesea v1.0")
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if auth && p.token != "" {
-		req.Header.Set("Authorization", "Bearer "+p.token)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return 0, nil, fmt.Errorf("OpenSubtitles 网络请求失败")
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("OpenSubtitles 网络请求失败")
-	}
-	return resp.StatusCode, raw, nil
-}
-
-func (p *openSubtitles) login(ctx context.Context) error {
-	if p.token != "" || p.username == "" || p.password == "" {
-		return nil
-	}
-	status, raw, err := p.request(ctx, http.MethodPost, "/login", nil,
-		map[string]string{"username": p.username, "password": p.password}, false)
-	if err != nil {
-		return err
-	}
-	if status >= 400 {
-		return fmt.Errorf("OpenSubtitles 登录失败，请检查用户名/密码")
-	}
-	var payload struct {
-		Token string `json:"token"`
-	}
-	_ = json.Unmarshal(raw, &payload)
-	p.token = payload.Token
-	return nil
-}
-
-func (p *openSubtitles) search(ctx context.Context, it missingItem, wanted []string) ([]subtitleCandidate, error) {
-	title := it.SeriesTitle
-	if title == "" {
-		title = it.Title
-	}
-	langs := make([]string, len(wanted))
-	for i, l := range wanted {
-		langs[i] = strings.ToLower(l)
-	}
-	q := url.Values{
-		"query":     {title},
-		"languages": {strings.Join(langs, ",")},
-	}
-	if it.TMDBID > 0 {
-		q.Set("tmdb_id", strconv.FormatInt(it.TMDBID, 10))
-	}
-	if it.Season != nil {
-		q.Set("season_number", strconv.Itoa(*it.Season))
-	}
-	if it.Episode != nil {
-		q.Set("episode_number", strconv.Itoa(*it.Episode))
-	}
-	status, raw, err := p.request(ctx, http.MethodGet, "/subtitles", q, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	if status >= 400 {
-		return nil, fmt.Errorf("OpenSubtitles 搜索失败（HTTP %d）", status)
-	}
-	var payload struct {
-		Data []struct {
-			Attributes struct {
-				Language      string `json:"language"`
-				Release       string `json:"release"`
-				DownloadCount int    `json:"download_count"`
-				Feature       struct {
-					Title        string `json:"title"`
-					MovieName    string `json:"movie_name"`
-					SeasonNumber *int   `json:"season_number"`
-					EpisodeNum   *int   `json:"episode_number"`
-				} `json:"feature_details"`
-				Files []struct {
-					FileID   json.RawMessage `json:"file_id"`
-					FileName string          `json:"file_name"`
-				} `json:"files"`
-			} `json:"attributes"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("OpenSubtitles 返回了非 JSON 响应")
-	}
-	var out []subtitleCandidate
-	for _, entry := range payload.Data {
-		attrs := entry.Attributes
-		if len(attrs.Files) == 0 {
-			continue
-		}
-		fileID := strings.Trim(string(attrs.Files[0].FileID), `"`)
-		if fileID == "" || fileID == "null" {
-			continue
-		}
-		featureTitle := attrs.Feature.Title
-		if featureTitle == "" {
-			featureTitle = attrs.Feature.MovieName
-		}
-		out = append(out, subtitleCandidate{
-			FileID: fileID, FileName: attrs.Files[0].FileName,
-			Language: attrs.Language, Release: attrs.Release,
-			FeatureTitle:  featureTitle,
-			Season:        attrs.Feature.SeasonNumber,
-			Episode:       attrs.Feature.EpisodeNum,
-			DownloadCount: attrs.DownloadCount,
-		})
-	}
-	return out, nil
-}
-
 const maxSubtitleBytes = 10 << 20
 
-func (p *openSubtitles) download(ctx context.Context, cand subtitleCandidate) ([]byte, error) {
-	if err := p.login(ctx); err != nil {
-		return nil, err
-	}
-	var fileID any = cand.FileID
-	if n, err := strconv.ParseInt(cand.FileID, 10, 64); err == nil {
-		fileID = n
-	}
-	status, raw, err := p.request(ctx, http.MethodPost, "/download", nil,
-		map[string]any{"file_id": fileID}, true)
-	if err != nil {
-		return nil, err
-	}
-	if status == 401 || status == 403 {
-		return nil, fmt.Errorf("OpenSubtitles 下载需要账号登录，请在设置填写 opensubtitles_username/password")
-	}
-	if status >= 400 {
-		return nil, fmt.Errorf("OpenSubtitles 下载失败（HTTP %d）", status)
-	}
-	var payload struct {
-		Link string `json:"link"`
-	}
-	_ = json.Unmarshal(raw, &payload)
-	if payload.Link == "" {
-		return nil, fmt.Errorf("OpenSubtitles 未返回下载链接")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, payload.Link, nil)
-	if err != nil {
-		return nil, fmt.Errorf("字幕文件下载失败")
-	}
-	req.Header.Set("User-Agent", "Tesea v1.0")
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("字幕文件下载失败")
-	}
-	defer resp.Body.Close()
-	content, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
-	if err != nil || resp.StatusCode >= 400 || len(content) == 0 ||
-		len(content) > maxSubtitleBytes {
-		return nil, fmt.Errorf("字幕文件下载失败")
-	}
-	// A zip payload: take the first subtitle entry.
-	if bytes.HasPrefix(content, []byte("PK\x03\x04")) {
-		zr, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
-		if err != nil {
-			return nil, fmt.Errorf("字幕文件下载失败（压缩包损坏）")
-		}
-		for _, f := range zr.File {
-			if !subtitleExts[strings.ToLower(filepath.Ext(f.Name))] {
-				continue
-			}
-			rc, err := f.Open()
-			if err != nil {
-				continue
-			}
-			inner, err := io.ReadAll(io.LimitReader(rc, maxSubtitleBytes+1))
-			rc.Close()
-			if err == nil && len(inner) > 0 && len(inner) <= maxSubtitleBytes {
-				return inner, nil
-			}
-		}
-		return nil, fmt.Errorf("字幕文件下载失败（压缩包内无字幕）")
-	}
-	if bytes.Contains(bytes.ToLower(content[:min(len(content), 512)]),
-		[]byte("<html")) {
-		return nil, fmt.Errorf("字幕文件下载失败（返回了网页而非字幕）")
-	}
-	return content, nil
+// downloadConfigured: hosted MCP download needs a login
+// (account quota) or an own Api-Key (anonymous quota);
+// search alone is anonymous. Verified live 2026-12-23:
+// without either, download_subtitle refuses with a
+// login-required error and consumes no quota.
+func (s *Service) downloadConfigured(ctx context.Context) bool {
+	return s.setting(ctx, KeyOpenSubtitlesAPIKey, "") != "" ||
+		(s.setting(ctx, KeyOpenSubtitlesUser, "") != "" &&
+			s.setting(ctx, KeyOpenSubtitlesPass, "") != "")
 }
 
 // --- candidate scoring (Tesee score_candidate) ------------------------
@@ -708,7 +482,7 @@ func (s *Service) recordSubtitle(ctx context.Context, it missingItem,
 INSERT INTO subtitle_completion_records(
   item_id, source_item_id, title, season, episode,
   language, provider, status, saved_path, error)
-VALUES($1,$2,$3,$4,$5,$6,'opensubtitles',$7,$8,$9)
+VALUES($1,$2,$3,$4,$5,$6,'opensubtitles-mcp',$7,$8,$9)
 RETURNING id`,
 		it.ItemID, strconv.FormatInt(it.ItemID, 10), it.Title,
 		it.Season, it.Episode, language, status, savedPath,
@@ -770,7 +544,7 @@ func (s *Service) saveSubtitle(it missingItem, language, ext string, content []b
 	return target, nil
 }
 
-func (s *Service) fillOne(ctx context.Context, provider *openSubtitles, it missingItem) fillResult {
+func (s *Service) fillOne(ctx context.Context, it missingItem) fillResult {
 	wanted := s.desiredLanguages(ctx)
 	res := fillResult{ItemID: it.ItemID, Title: it.Title, Status: "failed"}
 	fail := func(status, language, msg string) fillResult {
@@ -778,7 +552,7 @@ func (s *Service) fillOne(ctx context.Context, provider *openSubtitles, it missi
 		res.RecordID = s.recordSubtitle(ctx, it, status, language, "", msg)
 		return res
 	}
-	cands, err := provider.search(ctx, it, wanted)
+	cands, err := s.mcpSearchForItem(ctx, it, wanted)
 	if err != nil {
 		return fail("failed", "", err.Error())
 	}
@@ -787,7 +561,7 @@ func (s *Service) fillOne(ctx context.Context, provider *openSubtitles, it missi
 		return fail("not_found", "", "字幕源未找到匹配字幕")
 	}
 	language := normalizeLanguage(best.Language)
-	content, err := provider.download(ctx, *best)
+	content, _, err := s.mcpDownload(ctx, *best)
 	if err != nil {
 		return fail("failed", language, err.Error())
 	}
@@ -833,14 +607,14 @@ func (s *Service) subtitleFill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	provider, err := s.newProvider(ctx)
-	if err != nil {
-		if pe, ok := err.(*providerError); ok {
-			httpx.WriteJSON(w, pe.status, map[string]any{
-				"error": pe.msg, "configured": false})
-			return
-		}
-		writeErr(w, 500, "internal")
+	if err := validateSubtitleProvider(s.setting(ctx, KeySubtitleProvider, "opensubtitles")); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if !s.downloadConfigured(ctx) {
+		httpx.WriteJSON(w, 422, map[string]any{
+			"error":      "OpenSubtitles 下载需账号登录：请在设置填写 opensubtitles_username/password（免费账号每日 20 次），或填写 opensubtitles_api_key",
+			"configured": false})
 		return
 	}
 	_, missing, err := s.scanMissing(ctx)
@@ -873,7 +647,7 @@ func (s *Service) subtitleFill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.fillMu.Unlock()
-	res := s.fillOne(ctx, provider, *target)
+	res := s.fillOne(ctx, *target)
 	httpx.WriteJSON(w, 200, res)
 }
 
@@ -894,14 +668,14 @@ func (s *Service) subtitleFillBatch(w http.ResponseWriter, r *http.Request) {
 		limit = MaxSubtitleBatch
 	}
 	ctx := r.Context()
-	provider, err := s.newProvider(ctx)
-	if err != nil {
-		if pe, ok := err.(*providerError); ok {
-			httpx.WriteJSON(w, pe.status, map[string]any{
-				"error": pe.msg, "configured": false})
-			return
-		}
-		writeErr(w, 500, "internal")
+	if err := validateSubtitleProvider(s.setting(ctx, KeySubtitleProvider, "opensubtitles")); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if !s.downloadConfigured(ctx) {
+		httpx.WriteJSON(w, 422, map[string]any{
+			"error":      "OpenSubtitles 下载需账号登录：请在设置填写 opensubtitles_username/password（免费账号每日 20 次），或填写 opensubtitles_api_key",
+			"configured": false})
 		return
 	}
 	dailyMax := s.settingInt(ctx, KeySubtitleDailyMax, 20)
@@ -947,7 +721,7 @@ func (s *Service) subtitleFillBatch(w http.ResponseWriter, r *http.Request) {
 			case <-time.After(interval):
 			}
 		}
-		results = append(results, s.fillOne(ctx, provider, it))
+		results = append(results, s.fillOne(ctx, it))
 	}
 	okCount := 0
 	for _, res := range results {

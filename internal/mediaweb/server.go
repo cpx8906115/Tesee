@@ -270,7 +270,7 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	userID := uid(r)
 	zero := int64(0)
 	top := []string{mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo}
-	// 8320 home is film/TV only (用户 2026-12-22): music and
+	// 8320 home is film/TV only (Davide 2026-12-22): music and
 	// audiobooks live on the 8360 music end, so no audio types
 	// in any home shelf (resume/recent/covers).
 
@@ -456,10 +456,21 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && n > 0 {
 		offset = n
 	}
+	// quick=1 is the typeahead dropdown (renders 8 rows): it
+	// must not pay the full search page's bill per keystroke —
+	// COUNT, the all-matches dedupe scan (TopLevelSearchIDs
+	// materialises every match) and quality badges. Name
+	// matches still page from the DB and the actor/pinyin
+	// tails still fill a short page; only the total is
+	// approximate (len) and tail dedupe is page-local.
+	quick := r.URL.Query().Get("quick") == "1"
+	if quick && limit > 8 {
+		limit = 8
+	}
 	zero := int64(0)
 	items, total, err := d.Media.ListItems(r.Context(), mediaserver.ItemFilter{
 		ParentID: &zero, Search: q, Sort: "added_desc", Limit: limit, Offset: offset, UserID: uid(r),
-		Types: searchTypes,
+		Types: searchTypes, SkipTotal: quick,
 	})
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -473,7 +484,7 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 	// Dedupe the actor/pinyin tails against ALL name matches,
 	// not this page only: a name match on page 2 previously
 	// reappeared as an extra (duplicate row + inflated total).
-	if allIDs, err := d.Media.TopLevelSearchIDs(r.Context(), q, uid(r)); err == nil {
+	if allIDs, err := d.Media.TopLevelSearchIDs(r.Context(), q, uid(r)); !quick && err == nil {
 		for _, id := range allIDs {
 			seen[id] = true
 		}
@@ -523,7 +534,9 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 		items = []mediaserver.Item{}
 	}
 	fillURLs(items)
-	d.Media.AttachQualityBadges(r.Context(), items)
+	if !quick {
+		d.Media.AttachQualityBadges(r.Context(), items)
+	}
 	mediaserver.SlimListItems(items, false)
 	// 热搜/最近搜索 feed (async, never blocks the response).
 	d.recordSearchTerm(uid(r), q)

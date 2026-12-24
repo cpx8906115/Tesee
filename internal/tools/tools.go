@@ -80,9 +80,6 @@ func (a p115Adapter) UploadFile(ctx context.Context, path, pid string, opts driv
 
 // Options carries test seams; zero values are production defaults.
 type Options struct {
-	// OpenSubtitlesBaseURL overrides the official API base
-	// (tests point it at an httptest server).
-	OpenSubtitlesBaseURL string
 	// OpenSubtitlesMCPURL overrides the hosted MCP endpoint
 	// (tests point it at an httptest server).
 	OpenSubtitlesMCPURL string

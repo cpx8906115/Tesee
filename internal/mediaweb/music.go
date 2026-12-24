@@ -1,6 +1,6 @@
 package mediaweb
 
-// MusicHandler builds the :8360 music web (2026-12-21 用户:
+// MusicHandler builds the :8360 music web (2026-12-21 Davide:
 // 单独音乐端口). Same container, same account/cookie (host-scoped,
 // port-independent), audio streams 302 via Media.StreamItem.
 import (
@@ -45,6 +45,10 @@ func musicPageParams(r *http.Request) (int, int) {
 }
 
 func (d Deps) musicTracks(r *http.Request, where string, args []any, limit, offset int) ([]musicTrack, int, error) {
+	return d.musicTracksOrdered(r, where, args, limit, offset, "i.name")
+}
+
+func (d Deps) musicTracksOrdered(r *http.Request, where string, args []any, limit, offset int, order string) ([]musicTrack, int, error) {
 	pool := d.Store.Pool()
 	var total int
 	if err := pool.QueryRow(r.Context(),
@@ -59,7 +63,7 @@ func (d Deps) musicTracks(r *http.Request, where string, args []any, limit, offs
 		LEFT JOIN items p ON p.id=i.parent_id
 		LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$`+strconv.Itoa(len(args)-2)+`
 		WHERE i.type='audio' AND i.missing_rounds=0 `+where+`
-		ORDER BY i.name LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)), args...)
+		ORDER BY `+order+` LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -198,6 +202,31 @@ func MusicHandler(d Deps) http.Handler {
 	reg("GET /api/music/artists", func(w http.ResponseWriter, r *http.Request) {
 		limit, offset := musicPageParams(r)
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		// Escaped LIKE + name_chars pre-filter (141k tracks:
+		// the raw query made "%" match every artist and a CJK
+		// substring seq-scanned; album search via ListItems
+		// already had both guards).
+		charsCond, charsArg, hasChars := mediaserver.NameCharsCond(q, 5)
+		args := []any{d.musicLibraryID(r), mediaserver.EscapeLike(q), limit, offset}
+		if hasChars {
+			args = append(args, charsArg)
+		}
+		// Total for the truncation note (artists used to return
+		// none, so a capped list looked complete).
+		var artistTotal int
+		countCond, _, _ := mediaserver.NameCharsCond(q, 3)
+		countArgs := args[:2]
+		if hasChars {
+			countArgs = append(append([]any{}, args[:2]...), charsArg)
+		}
+		_ = d.Store.Pool().QueryRow(r.Context(), `
+			SELECT count(*) FROM (
+			  SELECT 1 FROM items i
+			  WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
+			    AND i.name LIKE '% - %'
+			    AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
+			    AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\')`+countCond+`
+			  GROUP BY split_part(i.name,' - ',1)) t`, countArgs...).Scan(&artistTotal)
 		rows, err := d.Store.Pool().Query(r.Context(), `
 			SELECT split_part(i.name,' - ',1) AS artist, count(*) AS c,
 			       coalesce(max(ma.avatar_url),'')
@@ -206,9 +235,8 @@ func MusicHandler(d Deps) http.Handler {
 			WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
 			  AND i.name LIKE '% - %'
 			  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
-			  AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%')
-			GROUP BY 1 ORDER BY c DESC, artist LIMIT $3 OFFSET $4`,
-			d.musicLibraryID(r), q, limit, offset)
+			  AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\')`+charsCond+`
+			GROUP BY 1 ORDER BY c DESC, artist LIMIT $3 OFFSET $4`, args...)
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return
@@ -238,14 +266,24 @@ func MusicHandler(d Deps) http.Handler {
 				out = append(out, a)
 			}
 		}
-		httpx.WriteJSON(w, 200, map[string]any{"items": out})
+		httpx.WriteJSON(w, 200, map[string]any{"items": out, "total": artistTotal})
 	})
 	reg("GET /api/music/tracks", func(w http.ResponseWriter, r *http.Request) {
 		limit, offset := musicPageParams(r)
 		where, args := `AND i.library_id=$1`, []any{d.musicLibraryID(r)}
 		if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
-			args = append(args, q)
-			where += ` AND i.name ILIKE '%'||$` + strconv.Itoa(len(args)) + `||'%'`
+			// Escaped + sort_name (pinyin) + name_chars
+			// pre-filter, same as album/ListItems search:
+			// raw ILIKE made "%" match all 141k tracks,
+			// pinyin queries found albums but never tracks,
+			// and CJK substrings seq-scanned twice (count+page).
+			args = append(args, mediaserver.EscapeLike(q))
+			n := strconv.Itoa(len(args))
+			where += ` AND (i.name ILIKE '%'||$` + n + `||'%' ESCAPE '\' OR i.sort_name ILIKE '%'||$` + n + `||'%' ESCAPE '\')`
+			if cond, arg, ok := mediaserver.NameCharsCond(q, len(args)+1); ok {
+				args = append(args, arg)
+				where += cond
+			}
 		}
 		if a := strings.TrimSpace(r.URL.Query().Get("artist")); a != "" {
 			args = append(args, a)
@@ -256,7 +294,11 @@ func MusicHandler(d Deps) http.Handler {
 			where += ` AND EXISTS (SELECT 1 FROM play_states pf WHERE pf.item_id=i.id AND pf.user_id=$` +
 				strconv.Itoa(len(args)) + ` AND pf.favorite)`
 		}
-		tracks, total, err := d.musicTracks(r, where, args, limit, offset)
+		order := "i.name"
+		if r.URL.Query().Get("random") == "1" {
+			order = "random()"
+		}
+		tracks, total, err := d.musicTracksOrdered(r, where, args, limit, offset, order)
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return

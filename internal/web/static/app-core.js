@@ -112,6 +112,10 @@ const ICON={
  gear:svg('<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>'),
  chart:svg('<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>'),
  folder:svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+ pause:svg('<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7M14 8.5v7"/>'),
+ search:svg('<circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/>'),
+ hash:svg('<path d="M9 3L7 21M17 3l-2 18M4 8h17M3 16h17"/>'),
+ x:svg('<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>'),
 };
 
 /* Sidebar groups follow Symedia （总览/订阅/链接/归档/系统）,
@@ -452,7 +456,7 @@ async function shell(title,opts={}){
  const searchToggle=top.querySelector('#search-toggle');
  searchToggle.onclick=()=>{const open=searchBox.classList.toggle('is-open');
   searchToggle.setAttribute('aria-expanded',String(open));if(open)input.focus()};
- let activeIdx=-1,deb=null;
+ let activeIdx=-1,deb=null,searchCtl=null;
  const closeResults=()=>{results.hidden=true;input.setAttribute('aria-expanded','false');activeIdx=-1};
  const renderResults=(pagesFound,items)=>{
   results.innerHTML='';activeIdx=-1;
@@ -469,14 +473,23 @@ async function shell(title,opts={}){
     a.href='/item?id='+it.id;a.setAttribute('role','option');results.append(a)})}
   results.hidden=false;input.setAttribute('aria-expanded','true')};
  input.addEventListener('input',()=>{clearTimeout(deb);
-  const q=input.value.trim();if(!q){closeResults();return}
+  const q=input.value.trim();
+  if(searchCtl)searchCtl.abort();
+  if(!q){closeResults();return}
+  const pagesFound=SEARCH_PAGES.filter(([l])=>l.includes(q)&&
+   (me.is_admin||l==='媒体库'));
+  /* Page hits render instantly; media hits fill in when the
+     quick search returns (old keystroke requests are aborted
+     so they cannot queue behind each other on the server). */
+  renderResults(pagesFound,[]);
+  results.append(el('div','search-empty','搜索中…'));
   deb=setTimeout(async()=>{
-   const pagesFound=SEARCH_PAGES.filter(([l])=>l.includes(q)&&
-    (me.is_admin||l==='媒体库'));
+   searchCtl=new AbortController();
    let items=[];
-   try{const d=await api('/api/media/items?limit=8&search='+encodeURIComponent(q));
-    items=d.items||[]}catch(e){}
-   if(input.value.trim()===q)renderResults(pagesFound,items)},220)});
+   try{const d=await api('/api/media/items?quick=1&limit=8&search='+encodeURIComponent(q),
+     {signal:searchCtl.signal,timeout:10000});
+    items=d.items||[]}catch(e){if(searchCtl.signal.aborted)return}
+   if(input.value.trim()===q)renderResults(pagesFound,items)},120)});
  input.addEventListener('keydown',e=>{
   const opts=[...results.querySelectorAll('.search-item')];
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(!opts.length)return;
@@ -562,6 +575,199 @@ const opBtn=(label,fn,cls)=>{const b=el('button','btn btn-sm'+(cls?' '+cls:''),l
       stay disabled instead of re-arming a duplicate submit. */
    if(!b.dataset.done)b.disabled=false}};
  return b};
+/* 纯图标按钮（2026-12-23 订阅卡美化）：只显示图标，
+   含义靠 title + aria-label。 */
+const iconBtn=(icon,title,fn,cls)=>{const b=opBtn(icon,fn,(cls?cls+' ':'')+'btn-icon');
+ b.title=title;b.setAttribute('aria-label',title);return b};
+/* TMDB 选片搜索结果卡（2026-12-23）：海报+年份/评分/简介，
+   紧凑横卡，订阅按钮在信息列下方。订阅页与搜索页共用。
+   按钮元素同步捕获——await 后 ev.currentTarget 已被 WebKit
+   置 null（同日订阅按钮报错根因）。
+   跟进（同日审计）：卡上标已入库/已订阅季；电视剧可改季号与
+   集数范围（此前固定订 S1 整季，已入库整季重订还可能重复
+   搜/解锁已拥有的集）；已订的季点订阅只提示不重复建。 */
+function tmdbHitCard(r,onDone){
+ const title=r.title||r.name||'';
+ const isTV=r.media_type!=='movie';
+ const subSeasons=Array.isArray(r.subscribed_seasons)?r.subscribed_seasons.slice():[];
+ const subStatus={...(r.subscribed_season_status||{})};
+ const statusLabel=st=>st==='paused'?'已暂停':st==='done'?'已完成':'';
+ const seasonTag=sn=>'S'+sn+(statusLabel(subStatus[sn])?'·'+statusLabel(subStatus[sn]):'');
+ const c=el('div','rec tmdb-hit');
+ const meta=[isTV?'电视剧':'电影',
+  String(r.date||r.year||'').slice(0,4),
+  r.rating?'★ '+Number(r.rating).toFixed(1)+(r.vote_count?'（'+r.vote_count+' 人）':''):'',
+  'TMDB '+(r.tmdb_id||r.id||'')].filter(Boolean).join(' · ');
+ const stateTag=()=>{const parts=[];
+  if(r.in_library)parts.push('<span class="tag ok">已入库</span>');
+  if(isTV&&subSeasons.length)parts.push(`<span class="tag warn">已订阅 ${subSeasons.map(seasonTag).join('、')}</span>`);
+  if(!isTV&&r.subscribed)parts.push(`<span class="tag warn">已订阅${statusLabel(subStatus[0])?'·'+statusLabel(subStatus[0]):''}</span>`);
+  return parts.join(' ')};
+ c.innerHTML=`<span class="tmdb-hit-poster">
+   <span class="media-poster-fallback" aria-hidden="true">${esc(title.slice(0,1)||'?')}</span>
+   ${r.poster?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(r.poster)}" alt="${esc(title)} 海报" onerror="this.classList.add('is-broken')">`:''}</span>
+  <span class="tmdb-hit-body"><span class="t">${esc(title)}</span>
+   ${r.original_title&&r.original_title!==title?`<span class="tmdb-hit-orig">${esc(r.original_title)}</span>`:''}
+   <span class="m">${esc(meta)}</span>
+   <span class="m tmdb-hit-state">${stateTag()}</span>
+   ${r.overview?`<span class="tmdb-hit-overview">${esc(r.overview)}</span>`:''}</span>`;
+ const body=c.querySelector('.tmdb-hit-body');
+ let seasonIn,fromIn,toIn;
+ if(isTV){
+  /* 默认季号 = 第一个未订阅的季（已订 S1 时打开就是 S2，
+     不用先点一次才知道）；集数范围留空=整季/跟播，已入库
+     时与发现页口径一致、先定范围再订。 */
+  let defSeason=1;while(subSeasons.includes(defSeason)&&
+   (subStatus[defSeason]||'following')==='following')defSeason++;
+  const ctl=el('div','tmdb-hit-ctl');
+  ctl.innerHTML=`<label>第 <input type="number" min="1" inputmode="numeric" class="th-season" value="${defSeason}" aria-label="订阅季号"> 季</label>
+   <label>从 <input type="number" min="1" inputmode="numeric" class="th-from" placeholder="1" aria-label="从第几集开始"> 集</label>
+   <label>到 <input type="number" min="1" inputmode="numeric" class="th-to" placeholder="不限" aria-label="订阅到第几集"> 集</label>`;
+  seasonIn=ctl.querySelector('.th-season');
+  fromIn=ctl.querySelector('.th-from');toIn=ctl.querySelector('.th-to');
+  body.append(ctl);
+ }
+ const ops=el('div','ops');
+ const movieDone=!isTV&&r.subscribed&&(subStatus[0]||'following')==='following';
+ const subBtn=opBtn(movieDone?'✓ 已订阅':(!isTV&&r.subscribed?'↻ 恢复订阅':'＋ 订阅'),async ev=>{
+  const btn=ev.currentTarget;
+  const payload={...r};
+  delete payload.in_library;delete payload.subscribed;delete payload.subscribed_seasons;
+  delete payload.subscribed_season_status;
+  let season=0;
+  if(isTV){
+   season=parseInt(seasonIn.value,10)||0;
+   const ef=parseInt(fromIn.value,10)||0,et=parseInt(toIn.value,10)||0;
+   if(season<1){toastError('季号不对');return}
+   if(ef<0||et<0||(ef&&et&&et<ef)){toastError('集数范围不对：结束集小于起始集');return}
+   if(subSeasons.includes(season)&&
+    (subStatus[season]||'following')==='following'){
+    toastError('第 '+season+' 季已订阅，订其他季请改季号');return}
+   payload.season=season;payload.episode_from=ef;payload.episode_to=et;
+  }
+  const reactivating=isTV?subSeasons.includes(season):!!r.subscribed;
+  await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(payload)});
+  if(isTV){
+   if(!subSeasons.includes(season))subSeasons.push(season);
+   subSeasons.sort((a,b)=>a-b);subStatus[season]='following';
+   r.subscribed=true;r.subscribed_seasons=subSeasons;
+   c.querySelector('.tmdb-hit-state').innerHTML=stateTag();
+   let next=1;while(subSeasons.includes(next)&&
+    (subStatus[next]||'following')==='following')next++;
+   seasonIn.value=next;
+   toast((reactivating?'已恢复订阅第 ':'已订阅第 ')+season+' 季，可在「订阅」查看');
+  }else{
+   r.subscribed=true;subStatus[0]='following';
+   c.querySelector('.tmdb-hit-state').innerHTML=stateTag();
+   btn.dataset.done='1';btn.textContent='✓ 已订阅';
+   toast(reactivating?'已恢复订阅':'已订阅');
+  }
+  if(onDone)onDone()},'btn-primary hit-sub');
+ if(movieDone){subBtn.dataset.done='1';subBtn.disabled=true}
+ ops.append(subBtn);
+ body.append(ops);
+ return c}
+/* 搜索结果渲染（订阅页/搜索页共用）：TMDB 只回第一页 20 条，
+   满页时明示截断，别让第 21 条像不存在。 */
+function renderTmdbHits(container,rs,onDone){
+ container.innerHTML='';
+ (rs||[]).forEach(r=>container.append(tmdbHitCard(r,onDone)));
+ if(rs&&rs.length>=20){
+  const note=el('p','muted small','仅显示前 '+rs.length+' 条，换更准确的名称可缩小结果');
+  container.append(note);
+ }
+ return (rs||[]).length}
+/* 豆瓣搜索结果卡（2026-12-23 订阅页合并搜索）：与 TMDB 卡
+   同版式；订阅先按标题+年份匹配 TMDB（resolve），匹配不到
+   不订并明示，季号/集数范围与 TMDB 卡一致可改。 */
+function doubanHitCard(it,onDone){
+ const isTV=it.media_type!=='movie';
+ const c=el('div','rec tmdb-hit');
+ const meta=['豆瓣',isTV?'电视剧':'电影',it.year||'',
+  it.rating?'★ '+Number(it.rating).toFixed(1)+(it.rating_count?'（'+it.rating_count+' 人）':''):'',
+  it.episodes_info||''].filter(Boolean).join(' · ');
+ const subSeasons=Array.isArray(it.subscribed_seasons)?it.subscribed_seasons.slice():[];
+ const subStatus={...(it.subscribed_season_status||{})};
+ const statusLabel=st=>st==='paused'?'已暂停':st==='done'?'已完成':'';
+ const stateTag=()=>{const parts=[];
+  if(it.in_library)parts.push('<span class="tag ok">已入库</span>');
+  if(isTV&&subSeasons.length)parts.push(`<span class="tag warn">已订阅 ${subSeasons.map(sn=>'S'+sn+(statusLabel(subStatus[sn])?'·'+statusLabel(subStatus[sn]):'')).join('、')}</span>`);
+  else if(it.subscribed)parts.push(`<span class="tag warn">已订阅${statusLabel(subStatus[0])?'·'+statusLabel(subStatus[0]):''}</span>`);
+  return parts.join(' ')};
+ c.innerHTML=`<span class="tmdb-hit-poster">
+   <span class="media-poster-fallback" aria-hidden="true">${esc((it.title||'?').slice(0,1))}</span>
+   ${it.poster?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(it.poster)}" alt="${esc(it.title)} 海报" onerror="this.classList.add('is-broken')">`:''}</span>
+  <span class="tmdb-hit-body"><span class="t">${esc(it.title)}</span>
+   ${it.original_title&&it.original_title!==it.title?`<span class="tmdb-hit-orig">${esc(it.original_title)}</span>`:''}
+   <span class="m">${esc(meta)}</span>
+   <span class="m tmdb-hit-state">${stateTag()}</span>
+   ${it.overview?`<span class="tmdb-hit-overview">${esc(it.overview)}</span>`:''}</span>`;
+ const body=c.querySelector('.tmdb-hit-body');
+ let seasonIn,fromIn,toIn;
+ if(isTV){
+  const ctl=el('div','tmdb-hit-ctl');
+  let defSeason=it.season||1;
+  while(subSeasons.includes(defSeason)&&
+   (subStatus[defSeason]||'following')==='following')defSeason++;
+  ctl.innerHTML=`<label>第 <input type="number" min="1" inputmode="numeric" class="th-season" value="${defSeason}" aria-label="订阅季号"> 季</label>
+   <label>从 <input type="number" min="1" inputmode="numeric" class="th-from" placeholder="1" aria-label="从第几集开始"> 集</label>
+   <label>到 <input type="number" min="1" inputmode="numeric" class="th-to" placeholder="不限" aria-label="订阅到第几集"> 集</label>`;
+  seasonIn=ctl.querySelector('.th-season');
+  fromIn=ctl.querySelector('.th-from');toIn=ctl.querySelector('.th-to');
+  body.append(ctl);
+ }
+ const ops=el('div','ops');
+ const movieDone=!isTV&&it.subscribed&&(subStatus[0]||'following')==='following';
+ const subBtn=opBtn(movieDone?'✓ 已订阅':(!isTV&&it.subscribed?'↻ 恢复订阅':'＋ 订阅'),async ev=>{
+  const btn=ev.currentTarget;
+  let season=0,range={};
+  if(isTV){
+   season=parseInt(seasonIn.value,10)||0;
+   const ef=parseInt(fromIn.value,10)||0,et=parseInt(toIn.value,10)||0;
+   if(season<1){toastError('季号不对');return}
+   if(ef<0||et<0||(ef&&et&&et<ef)){toastError('集数范围不对：结束集小于起始集');return}
+   range={episode_from:ef,episode_to:et};
+  }
+  const q=new URLSearchParams({type:it.media_type,title:it.title,
+   year:String(it.year||''),original_title:it.original_title||''});
+  const m=await api('/api/discover/douban/resolve?'+q);
+  if(!m.configured){toastError('未配置 TMDB，无法订阅');return}
+  if(!m.matched){toastError('未在 TMDB 匹配到《'+it.title+'》，未订阅');return}
+  /* Resolve carries the authoritative subscribed state for the
+     matched TMDB id (the card flag is title-matched only):
+     a following season/movie is refused here instead of
+     silently deduping in Create; paused/done reactivates. */
+  const mStatus=m.subscribed_season_status||{};
+  const mSeasons=Array.isArray(m.subscribed_seasons)?m.subscribed_seasons:[];
+  const reactivating=isTV?mSeasons.includes(season):mSeasons.length>0;
+  if(reactivating&&(mStatus[isTV?season:0]||'following')==='following'){
+   toastError(isTV?'第 '+season+' 季已订阅，订其他季请改季号':'《'+it.title+'》已订阅');return}
+  await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(
+   {id:m.tmdb_id,title:m.title,year:m.year,media_type:m.media_type,
+    season:isTV?season:0,...range})});
+  it.subscribed=true;
+  if(isTV){if(!subSeasons.includes(season))subSeasons.push(season);
+   subSeasons.sort((a,b)=>a-b);subStatus[season]='following';
+   let next=1;while(subSeasons.includes(next)&&
+    (subStatus[next]||'following')==='following')next++;
+   seasonIn.value=next}
+  else subStatus[0]='following';
+  c.querySelector('.tmdb-hit-state').innerHTML=stateTag();
+  if(!isTV){btn.dataset.done='1';btn.textContent='✓ 已订阅'}
+  toast((reactivating?'已恢复订阅《':'已订阅《')+it.title+'》，可在下方订阅列表查看');
+  if(onDone)onDone()},'btn-primary hit-sub');
+ if(movieDone){subBtn.dataset.done='1';subBtn.disabled=true}
+ ops.append(subBtn);
+ body.append(ops);
+ return c}
+function renderDoubanHits(container,rs,onDone,total){
+ container.innerHTML='';
+ (rs||[]).forEach(it=>container.append(doubanHitCard(it,onDone)));
+ if(total&&rs&&total>rs.length){
+  const note=el('p','muted small','豆瓣共 '+total+' 条匹配，仅显示前 '+rs.length+' 条，换更准确的名称可缩小结果');
+  container.append(note);
+ }
+ return (rs||[]).length}
 /* 真开关（左文右开关）：复用 .mw-switch 轨道样式，靠右对齐
    用 inline style（CSS 另有任务）。input 必须紧贴 track，
    :checked + .mw-switch-track 才生效。 */

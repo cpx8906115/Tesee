@@ -187,6 +187,12 @@ type Error struct {
 	StatusCode int
 	Code       string // provider business code, if any
 	Provider   string
+	// CooldownUntil is the upstream-declared recovery time for a
+	// throttle / API-key cooldown, when the provider supplied one
+	// (Retry-After, a structured field, or a timestamp in the
+	// message). Zero means the caller must choose a conservative
+	// local cooldown instead of guessing from the HTTP status.
+	CooldownUntil time.Time
 }
 
 func (e *Error) Error() string {
@@ -242,7 +248,8 @@ func IsSourceRestricted(err error) bool {
 	}
 	for _, kw := range []string{
 		"操作行为异常", "页面已过期", "页面过期", "操作频繁",
-		"请求过于频繁", "账号受限", "权限受限", "风控", "限制访问",
+		"请求过于频繁", "请求过于密集", "冷静期", "异常调用",
+		"账号受限", "权限受限", "风控", "限制访问",
 	} {
 		if strings.Contains(e.Message, kw) {
 			return true
@@ -274,7 +281,8 @@ func IsCooldownRestriction(err error) bool {
 func IsCooldownRestrictionText(msg string) bool {
 	for _, kw := range []string{
 		"操作行为异常", "已暂时限制", "暂时限制", "操作频繁",
-		"请求过于频繁", "账号受限", "风控限制",
+		"请求过于频繁", "请求过于密集", "冷静期", "异常调用",
+		"账号受限", "风控限制",
 	} {
 		if strings.Contains(msg, kw) {
 			return true

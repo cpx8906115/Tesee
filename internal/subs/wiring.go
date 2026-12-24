@@ -253,6 +253,9 @@ type cloudWiring struct {
 	mu      sync.Mutex
 	clients *UnlockClients
 	thisRun int // unlocks performed in the current RunOnce
+	// jyingSearches counts 聚影 candidate searches attempted in
+	// the current RunOnce/CheckOne (batch cap below).
+	jyingSearches int
 	// clientOverride lets tests inject mock clients.
 	clientOverride *UnlockClients
 	// shareTransfer executes radar direct-link candidates
@@ -269,6 +272,7 @@ func newCloudWiring(pool *pgxpool.Pool, settings *store.Settings) *cloudWiring {
 func (w *cloudWiring) beginRun() {
 	w.mu.Lock()
 	w.thisRun = 0
+	w.jyingSearches = 0
 	w.mu.Unlock()
 }
 
@@ -292,15 +296,82 @@ func (w *cloudWiring) clientsFor(ctx context.Context) *UnlockClients {
 // SourceCooldownDuration is how long a risk-restricted source
 // （风控： 操作行为异常/已暂时限制） is paused, shared by every path
 // that can hit the upstream account: subscription search,
-// subscription unlock, TG-forwarded links, radar and the manual
-// transfer endpoint. Before 2026-12-18 only search consulted it,
-// so repeated TG forwards kept hammering a restricted account
-// and extended the restriction. Check-in is deliberately
-// unaffected (separate daily sign-in, no unlock). Persisted in
+// subscription unlock, check-in, TG-forwarded links, radar and
+// the manual transfer endpoint. Before 2026-12-18 only search
+// consulted it, so repeated TG forwards kept hammering a
+// restricted account and extended the restriction. Persisted in
 // settings so a restart does not resume hammering; a re-login of
 // THAT source (its own fingerprint change, P2-7) clears it
 // immediately — rotating another source's key must not.
 const SourceCooldownDuration = 6 * time.Hour
+
+// ThrottleCooldownDuration is for a plain HTTP 429 （请求过于频繁）
+// with no explicit risk-restriction wording: a short pause, not
+// the 6h 风控 cooldown.
+const ThrottleCooldownDuration = 30 * time.Minute
+
+// JyingThrottleCooldownDuration is the floor for any 聚影
+// throttle / personal-Key cooldown without a declared recovery
+// time. 2026-12-23 the upstream Key cooldown ran a full hour
+// (07:12 → 08:12:28, "短时间内请求过于密集"); the previous 30m
+// local pause would have retried mid-cooldown and risked
+// escalation ("再次触发会升级处理"). 65m clears a 1h upstream
+// window with buffer. When upstream declares a recovery time,
+// that time + 5m wins instead (see MaybeStartSourceCooldown).
+const JyingThrottleCooldownDuration = 65 * time.Minute
+
+// maxJyingSearchesPerRun caps 聚影 candidate searches in one
+// subscription round (poll is 30m): at most 6 subscriptions ×
+// ≤5 paced requests per round; the rest wait for the next round
+// (HDHaven still searches). Manual CheckOne is a single
+// subscription and unaffected in practice.
+const maxJyingSearchesPerRun = 6
+
+// cooldownReasonMarker tags rows written with the current
+// duration policy, so the legacy plain-429 migration cap in
+// SourceCooldownUntil (which assumed a 6h row) never shortens a
+// fresh 65m 聚影 row back into the upstream cooldown window.
+const cooldownReasonMarker = " [cooldown-v2]"
+
+// isPlainThrottleReason reports whether a cooldown reason is a
+// plain rate-limit (429/请求过于频繁） rather than an explicit
+// restriction or a declared personal-Key cooldown
+// （冷静期/请求过于密集/异常调用）.
+func isPlainThrottleReason(reason string) bool {
+	for _, kw := range []string{
+		"操作行为异常", "暂时限制", "账号受限", "风控限制",
+		"冷静期", "请求过于密集", "异常调用", "暂时暂停",
+	} {
+		if strings.Contains(reason, kw) {
+			return false
+		}
+	}
+	return strings.Contains(reason, "429") || strings.Contains(reason, "请求过于频繁")
+}
+
+// isKeyCooldownReason reports a declared API-key cooldown
+// （冷静期/请求过于密集/异常调用）: auto-recovering, ~1h upstream.
+func isKeyCooldownReason(reason string) bool {
+	for _, kw := range []string{"冷静期", "请求过于密集", "异常调用", "暂时暂停"} {
+		if strings.Contains(reason, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func cooldownDurationFor(source, reason string) time.Duration {
+	if isKeyCooldownReason(reason) {
+		return JyingThrottleCooldownDuration
+	}
+	if isPlainThrottleReason(reason) {
+		if source == unlock.SourceJying {
+			return JyingThrottleCooldownDuration
+		}
+		return ThrottleCooldownDuration
+	}
+	return SourceCooldownDuration
+}
 
 func sourceCooldownKey(source string) string {
 	return "source_cooldown_until_" + source
@@ -350,6 +421,24 @@ func SourceCooldownUntil(ctx context.Context, settings *store.Settings,
 	if err != nil || !until.After(time.Now()) {
 		return time.Time{}
 	}
+	// Migrate pre-fix plain-429 rows: they were written with the
+	// 6h duration, so start = until-6h and the effective expiry
+	// is start+30m. Rows written under the current policy carry
+	// cooldownReasonMarker and are never capped — a fresh 65m
+	// 聚影 row must not be shortened into the upstream window.
+	reason := ""
+	if len(parts) > 2 {
+		reason = parts[2]
+	}
+	if isPlainThrottleReason(reason) &&
+		!strings.Contains(reason, cooldownReasonMarker) &&
+		time.Until(until) > ThrottleCooldownDuration {
+		capped := until.Add(-SourceCooldownDuration).Add(ThrottleCooldownDuration)
+		if !capped.After(time.Now()) {
+			return time.Time{}
+		}
+		return capped
+	}
 	return until
 }
 
@@ -376,15 +465,21 @@ WHERE source=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`,
 			return time.Time{}
 		}
 	}
-	until := updated.Add(SourceCooldownDuration)
+	until := updated.Add(cooldownDurationFor(source, detail))
 	if !until.After(time.Now()) || !unlock.IsCooldownRestrictionText(detail) {
 		return time.Time{}
+	}
+	seedReason := "ledger: 操作行为异常，已暂时限制"
+	if isKeyCooldownReason(detail) {
+		seedReason = "ledger: 个人 API Key 冷静期，短时间内请求过于密集"
+	} else if isPlainThrottleReason(detail) {
+		seedReason = "ledger: 请求过于频繁（429）"
 	}
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_ = settings.Set(bg, sourceCooldownKey(source),
 		until.Format(time.RFC3339)+"|"+clients.SourceHash(source)+
-			"|ledger: 操作行为异常，已暂时限制")
+			"|"+seedReason+cooldownReasonMarker)
 	slog.Default().Warn("source cooldown seeded from unlock ledger",
 		"source", source, "until", until.Format("01-02 15:04"))
 	return until
@@ -395,12 +490,22 @@ WHERE source=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`,
 // only when the new expiry is later (never shortened).
 func StartSourceCooldown(ctx context.Context, settings *store.Settings,
 	clients *UnlockClients, source, reason string) time.Time {
-	until := time.Now().Add(SourceCooldownDuration)
+	return startSourceCooldownUntil(ctx, settings, clients, source,
+		time.Now().Add(cooldownDurationFor(source, reason)), reason)
+}
+
+// startSourceCooldownUntil persists a cooldown ending at until
+// (never shortening an already-active one).
+func startSourceCooldownUntil(ctx context.Context, settings *store.Settings,
+	clients *UnlockClients, source string, until time.Time, reason string) time.Time {
 	if settings == nil {
 		return until
 	}
 	if cur := SourceCooldownUntil(ctx, settings, clients, source, nil); cur.After(until) {
 		return cur
+	}
+	if !strings.Contains(reason, cooldownReasonMarker) {
+		reason += cooldownReasonMarker
 	}
 	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -412,11 +517,25 @@ func StartSourceCooldown(ctx context.Context, settings *store.Settings,
 }
 
 // MaybeStartSourceCooldown starts the shared cooldown when err is
-// an explicit risk restriction; returns (until, true) then.
+// an explicit risk restriction; returns (until, true) then. An
+// upstream-declared recovery time (Error.CooldownUntil) is
+// honoured with a 5m buffer and never undercut by the local
+// duration policy.
 func MaybeStartSourceCooldown(ctx context.Context, settings *store.Settings,
 	clients *UnlockClients, source string, err error) (time.Time, bool) {
 	if !unlock.IsCooldownRestriction(err) {
 		return time.Time{}, false
+	}
+	if e := unlock.AsError(err); e != nil && e.CooldownUntil.After(time.Now()) {
+		until := e.CooldownUntil.Add(5 * time.Minute)
+		// The local floor still applies if upstream declared a
+		// shorter window than this source's throttle policy.
+		if floor := time.Now().Add(cooldownDurationFor(source, err.Error())); floor.After(until) &&
+			(isPlainThrottleReason(err.Error()) || isKeyCooldownReason(err.Error())) {
+			until = floor
+		}
+		return startSourceCooldownUntil(ctx, settings, clients, source,
+			until, err.Error()), true
 	}
 	return StartSourceCooldown(ctx, settings, clients, source, err.Error()), true
 }
@@ -466,10 +585,30 @@ func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, mi
 				until.Format("01-02 15:04")+"）")
 			continue
 		}
+		if source == unlock.SourceJying {
+			// Batch cap: bound 聚影 searches per round so a large
+			// due batch cannot turn into a request burst against
+			// the personal Key. Skipped subscriptions keep their
+			// HDHaven results and rotate in next round.
+			w.mu.Lock()
+			if w.jyingSearches >= maxJyingSearchesPerRun {
+				w.mu.Unlock()
+				w.log.Debug("subs jying batch cap reached, skipping",
+					"sub", sub.ID, "cap", maxJyingSearchesPerRun)
+				failures = append(failures, source+
+					": 本轮聚影搜索批量上限，下轮再搜")
+				continue
+			}
+			w.jyingSearches++
+			w.mu.Unlock()
+		}
 		cands, err := clients.Client(source).Search(ctx, query)
 		if err != nil {
 			if unlock.IsSourceRestricted(err) {
-				w.startCooldown(ctx, source, clients.SourceHash(source), err.Error())
+				if _, started := MaybeStartSourceCooldown(ctx, w.settings,
+					clients, source, err); !started {
+					w.startCooldown(ctx, source, clients.SourceHash(source), err.Error())
+				}
 				failures = append(failures, source+": 来源受限（风控），已进入风控冷却")
 				continue
 			}

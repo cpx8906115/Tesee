@@ -1,6 +1,6 @@
 package mediaweb
 
-// Navidrome native API compatibility (2026-12-22 用户 DS One
+// Navidrome native API compatibility (2026-12-22 Davide DS One
 // returned HTTP 405: DS One logs in via POST /auth/login, the
 // Navidrome native API, not Subsonic /rest). Login returns a JWT
 // plus subsonicToken/subsonicSalt for subsequent /rest calls.
@@ -239,6 +239,9 @@ func (d Deps) navidromeAPI(w http.ResponseWriter, r *http.Request) {
 		items := []any{}
 		for _, a := range albums {
 			m := a.dto()
+			m["coverArtId"] = albumID(a.ID)
+			m["albumArtist"] = a.Artist
+			m["albumArtistId"] = artistID(a.Artist)
 			m["createdAt"] = a.AddedAt.UTC().Format(time.RFC3339)
 			m["updatedAt"] = m["createdAt"]
 			m["maxYear"] = a.Year
@@ -256,7 +259,9 @@ func (d Deps) navidromeAPI(w http.ResponseWriter, r *http.Request) {
 		for _, a := range artists {
 			items = append(items, a)
 		}
-		ndList(w, items, len(items), offset)
+		var total int
+		_ = d.Store.Pool().QueryRow(ctx, `SELECT count(DISTINCT split_part(name,' - ',1)) FROM items WHERE type='audio' AND missing_rounds=0 AND library_id=$1 AND name LIKE '% - %' AND split_part(name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists') AND ($2='' OR split_part(name,' - ',1) ILIKE '%'||$2||'%')`, sc.lib, search).Scan(&total)
+		ndList(w, items, total, offset)
 	case "playlist", "genre", "radio", "share":
 		ndList(w, []any{}, 0, 0)
 	case "user":

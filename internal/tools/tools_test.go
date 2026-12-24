@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -140,62 +139,59 @@ func writeFile(t *testing.T, path, content string) {
 // --- fake OpenSubtitles -----------------------------------------------
 
 type fakeOS struct {
-	mu           sync.Mutex
-	apiKeys      []string
-	queries      []map[string]string
-	loginBodies  []string
-	downloadAuth []string
-	empty        bool // search returns no candidates
-	download401  bool
+	mu          sync.Mutex
+	apiKeys     []string
+	usernames   []string
+	queries     []map[string]any
+	downloadIDs []float64
+	empty       bool
+	download401 bool
 }
 
 func (f *fakeOS) handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /subtitles", func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(raw, &rpc)
 		f.mu.Lock()
 		f.apiKeys = append(f.apiKeys, r.Header.Get("Api-Key"))
-		q := map[string]string{}
-		for k := range r.URL.Query() {
-			q[k] = r.URL.Query().Get(k)
+		f.usernames = append(f.usernames, r.Header.Get("X-OpenSubtitles-Username"))
+		empty, unauth := f.empty, f.download401
+		if rpc.Params.Name == "search_subtitles" {
+			f.queries = append(f.queries, rpc.Params.Arguments)
 		}
-		f.queries = append(f.queries, q)
-		empty := f.empty
-		f.mu.Unlock()
-		if empty {
-			fmt.Fprint(w, `{"data":[]}`)
-			return
+		if rpc.Params.Name == "download_subtitle" {
+			if id, ok := rpc.Params.Arguments["file_id"].(float64); ok {
+				f.downloadIDs = append(f.downloadIDs, id)
+			}
 		}
-		season, _ := strconv.Atoi(r.URL.Query().Get("season_number"))
-		episode, _ := strconv.Atoi(r.URL.Query().Get("episode_number"))
-		fmt.Fprintf(w, `{"data":[{"attributes":{
-			"language":"zh-cn","release":%q,"download_count":42,
-			"feature_details":{"title":%q,"season_number":%d,"episode_number":%d},
-			"files":[{"file_id":12345,"file_name":"sub.chi.srt"}]}}]}`,
-			r.URL.Query().Get("query"), r.URL.Query().Get("query"), season, episode)
-	})
-	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		f.mu.Lock()
-		f.loginBodies = append(f.loginBodies, string(raw))
 		f.mu.Unlock()
-		fmt.Fprint(w, `{"token":"tok-1"}`)
-	})
-	mux.HandleFunc("POST /download", func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		f.downloadAuth = append(f.downloadAuth, r.Header.Get("Authorization"))
-		unauth := f.download401
-		f.mu.Unlock()
-		if unauth {
-			w.WriteHeader(401)
-			fmt.Fprint(w, `{"message":"unauthorized"}`)
-			return
+		switch rpc.Params.Name {
+		case "search_subtitles":
+			if empty {
+				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"total_count":0,"results":[]}}}`)
+				return
+			}
+			season, _ := rpc.Params.Arguments["season_number"].(float64)
+			episode, _ := rpc.Params.Arguments["episode_number"].(float64)
+			query, _ := rpc.Params.Arguments["query"].(string)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"total_count":1,"results":[{"file_id":12345,"language":"zh-CN","release":%q,"download_count":42,"files":[{"file_name":"sub.chi.srt"}],"feature":{"title":%q,"season_number":%d,"episode_number":%d}}]}}}`,
+				query, query, int(season), int(episode))
+		case "download_subtitle":
+			if unauth {
+				fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"login required: unauthorized"}]}}`)
+				return
+			}
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"content":"1\n00:00:01,000 --> 00:00:02,000\n你好\n","format":"srt","quota":{"remaining":19}}}}`)
+		default:
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{}}}`)
 		}
-		fmt.Fprintf(w, `{"link":"http://%s/file.srt"}`, r.Host)
 	})
-	mux.HandleFunc("GET /file.srt", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "1\n00:00:01,000 --> 00:00:02,000\n你好\n")
-	})
-	return mux
 }
 
 // --- subtitles --------------------------------------------------------
@@ -221,11 +217,12 @@ func TestSubtitleGateAndMissingKey(t *testing.T) {
 		t.Fatalf("scan ungated = %d, want 200", code)
 	}
 
-	// Gate open but no API key: explicit 422, no fake records.
+	// Gate open, no account/key: download needs login, explicit
+	// 422 before any attempt or record.
 	h.set(t, KeyWriteEnabled, "1")
 	code, raw := h.do(t, "POST", "/api/subtitles/fill-batch", `{}`)
-	if code != 422 || !strings.Contains(string(raw), "尚未配置") {
-		t.Fatalf("missing key = %d %s, want 422 尚未配置", code, raw)
+	if code != 422 || !strings.Contains(string(raw), "账号登录") {
+		t.Fatalf("no-login batch = %d %s, want 422 账号登录", code, raw)
 	}
 	var n int
 	if err := h.st.Pool().QueryRow(context.Background(),
@@ -233,7 +230,8 @@ func TestSubtitleGateAndMissingKey(t *testing.T) {
 		t.Fatalf("records after missing-key refusal = %d err=%v, want 0", n, err)
 	}
 	code, raw = h.do(t, "GET", "/api/subtitles/status", "")
-	if code != 200 || !strings.Contains(string(raw), `"configured":false`) {
+	if code != 200 || !strings.Contains(string(raw), `"configured":false`) ||
+		!strings.Contains(string(raw), `"anonymous_daily":5`) {
 		t.Fatalf("status = %d %s", code, raw)
 	}
 }
@@ -242,7 +240,7 @@ func TestSubtitleScanAndFillBatch(t *testing.T) {
 	fake := &fakeOS{}
 	osSrv := httptest.NewServer(fake.handler())
 	t.Cleanup(osSrv.Close)
-	h := newHarness(t, Options{OpenSubtitlesBaseURL: osSrv.URL})
+	h := newHarness(t, Options{OpenSubtitlesMCPURL: osSrv.URL})
 	ctx := context.Background()
 	lib := h.seedLibrary(t)
 	mediaDir := filepath.Join(h.dir, "media")
@@ -334,19 +332,19 @@ VALUES($1,'[{"Type":"Subtitle","Language":"chi"}]'::jsonb)`, embID); err != nil 
 	}
 	sawTMDB, sawEpisode := false, false
 	for _, q := range fake.queries {
-		if q["tmdb_id"] == "42" {
+		if q["tmdb_id"] == float64(42) {
 			sawTMDB = true
 		}
-		if q["season_number"] == "1" && q["episode_number"] == "1" && q["tmdb_id"] == "99" {
+		if q["season_number"] == float64(1) && q["episode_number"] == float64(1) && q["tmdb_id"] == float64(99) {
 			sawEpisode = true
 		}
 	}
 	if !sawTMDB || !sawEpisode {
 		t.Fatalf("search queries = %v", fake.queries)
 	}
-	if len(fake.loginBodies) == 0 || len(fake.downloadAuth) == 0 ||
-		fake.downloadAuth[0] != "Bearer tok-1" {
-		t.Fatalf("login/download auth = %v / %v", fake.loginBodies, fake.downloadAuth)
+	if len(fake.downloadIDs) == 0 || fake.downloadIDs[0] != 12345 ||
+		len(fake.usernames) == 0 || fake.usernames[0] != "user1" {
+		t.Fatalf("download ids/usernames = %v / %v", fake.downloadIDs, fake.usernames)
 	}
 	fake.mu.Unlock()
 	_, raw = h.do(t, "GET", "/api/subtitles/status", "")
@@ -376,7 +374,7 @@ func TestSubtitleNotFoundDailyCapAndDownload401(t *testing.T) {
 	fake := &fakeOS{empty: true}
 	osSrv := httptest.NewServer(fake.handler())
 	t.Cleanup(osSrv.Close)
-	h := newHarness(t, Options{OpenSubtitlesBaseURL: osSrv.URL})
+	h := newHarness(t, Options{OpenSubtitlesMCPURL: osSrv.URL})
 	lib := h.seedLibrary(t)
 	p := filepath.Join(h.dir, "media", "None (2020).mkv")
 	writeFile(t, p, "x")

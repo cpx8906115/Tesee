@@ -283,6 +283,20 @@ func (s *Service) runAsyncScan(libID int64, scrape bool) {
 func (s *Service) registerItemRead(reg routeReg) {
 	// Poster wall / item browsing.
 	reg("GET /api/media/items", func(w http.ResponseWriter, r *http.Request) {
+		// Typeahead (topbar / search page): lightweight path, no
+		// total count / badges / wide DTO (search_quick.go).
+		if qbool(r, "quick") {
+			limit := qint(r, 8, "limit")
+			items, err := s.QuickSearch(r.Context(), qget(r, "search", "q"), limit)
+			if err != nil {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+				return
+			}
+			httpx.WriteJSON(w, 200, itemListResponse{
+				Items: items, Total: len(items), Limit: limit,
+			})
+			return
+		}
 		f := ItemFilter{
 			// UserID drives unplayed counts: without it the
 			// web badge's 未看 mode silently showed totals.

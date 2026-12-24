@@ -1,7 +1,7 @@
 package mediaweb
 
 // Subsonic/Navidrome-compatible REST API on :8360 /rest/*
-// (2026-12-22 用户: DS One 音乐页只认 AudioStation/Navidrome,
+// (2026-12-22 Davide: DS One 音乐页只认 AudioStation/Navidrome,
 // Emby 音乐进不去). Core endpoints for DS One-class clients.
 // Auth: Tesea account via u/p (plain or enc:<hex>) or t/s
 // token+salt. bcrypt cannot verify md5(password+salt), so a
@@ -9,6 +9,7 @@ package mediaweb
 // settings (same secret store as cloud tokens) to enable t/s
 // afterwards; token-first clients need one p login first.
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/subtle"
@@ -17,6 +18,10 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -196,7 +201,7 @@ func (a subAlbum) dto() map[string]any {
 	m := map[string]any{
 		"id": albumID(a.ID), "name": a.Name, "title": a.Name,
 		"artist": a.Artist, "artistId": artistID(a.Artist),
-		"coverArt": albumID(a.ID), "songCount": a.SongCount,
+		"coverArt": albumID(a.ID), "coverArtId": albumID(a.ID), "songCount": a.SongCount,
 		"duration": a.Duration, "created": a.AddedAt.UTC().Format(time.RFC3339),
 		"isDir": true, "parent": artistID(a.Artist),
 	}
@@ -210,6 +215,7 @@ func (a subAlbum) dto() map[string]any {
 }
 
 type subSong struct {
+	Source   string
 	ID       int64
 	Name     string
 	Path     string
@@ -228,17 +234,30 @@ func (s subSong) dto() map[string]any {
 	if title == "" {
 		title = s.Name
 	}
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(s.Path)), ".")
-	if ext == "strm" {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(s.Source)), ".")
+	if ext == "" || ext == "strm" {
+		ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(s.Path)), ".")
+	}
+	if ext == "" || ext == "strm" {
 		ext = "mp3"
+	}
+	ct := "audio/" + ext
+	if ext == "mp3" {
+		ct = "audio/mpeg"
+	}
+	if ext == "wav" {
+		ct = "audio/wav"
+	}
+	if ext == "m4a" {
+		ct = "audio/mp4"
 	}
 	m := map[string]any{
 		"id": songID(s.ID), "parent": albumID(s.AlbumID),
 		"title": title, "album": s.Album, "albumId": albumID(s.AlbumID),
 		"artist": artist, "artistId": artistID(artist),
-		"coverArt": albumID(s.AlbumID), "isDir": false,
+		"coverArt": albumID(s.AlbumID), "coverArtId": albumID(s.AlbumID), "isDir": false,
 		"duration": s.Duration, "size": s.Size, "suffix": ext,
-		"contentType": "audio/" + ext, "type": "music",
+		"contentType": ct, "bitRate": 320, "type": "music",
 		"created":   s.AddedAt.UTC().Format(time.RFC3339),
 		"playCount": s.PlayCnt,
 	}
@@ -255,7 +274,7 @@ const subAlbumCols = `i.id,i.name,coalesce((SELECT split_part(t.name,' - ',1) FR
 	WHERE t.parent_id=i.id AND t.type='audio' AND t.name LIKE '% - %'
 	GROUP BY 1 ORDER BY count(*) DESC LIMIT 1),'群星'),
 	i.year,(SELECT count(*) FROM items t WHERE t.parent_id=i.id AND t.type='audio' AND t.missing_rounds=0),
-	coalesce((SELECT sum(t.runtime_ticks)/10000000 FROM items t WHERE t.parent_id=i.id AND t.type='audio'),0),
+	coalesce((SELECT (sum(t.runtime_ticks)/10000000)::bigint FROM items t WHERE t.parent_id=i.id AND t.type='audio'),0),
 	i.added_at,coalesce(ps.favorite,false)`
 
 func (d Deps) subAlbums(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int) []subAlbum {
@@ -284,8 +303,8 @@ func (d Deps) subAlbums(ctx context.Context, sc *subCtx, where string, args []an
 	return out
 }
 
-const subSongCols = `i.id,i.name,i.path,coalesce(i.parent_id,0),coalesce(p.name,''),
-	i.file_size,i.runtime_ticks/10000000,i.year,i.added_at,
+const subSongCols = `i.id,i.name,i.path,coalesce(i.source_path,''),coalesce(i.parent_id,0),coalesce(p.name,''),
+	i.file_size,(i.runtime_ticks/10000000)::bigint,i.year,i.added_at,
 	coalesce(ps.favorite,false),coalesce(ps.play_count,0)`
 
 func (d Deps) subSongs(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int) []subSong {
@@ -307,7 +326,7 @@ func (d Deps) subSongs(ctx context.Context, sc *subCtx, where string, args []any
 	var out []subSong
 	for rows.Next() {
 		var s subSong
-		if rows.Scan(&s.ID, &s.Name, &s.Path, &s.AlbumID, &s.Album, &s.Size,
+		if rows.Scan(&s.ID, &s.Name, &s.Path, &s.Source, &s.AlbumID, &s.Album, &s.Size,
 			&s.Duration, &s.Year, &s.AddedAt, &s.Favorite, &s.PlayCnt) == nil {
 			out = append(out, s)
 		}
@@ -515,17 +534,17 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 			order = "coalesce((SELECT max(ps2.last_played_at) FROM play_states ps2 JOIN items t ON t.id=ps2.item_id WHERE t.parent_id=i.id AND ps2.user_id=$2),'epoch') DESC"
 		case "starred":
 			albums := d.subAlbums(ctx, sc, `AND ps.favorite`, nil, "i.added_at DESC", size, offset)
-			subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}})
+			subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
 			return
 		case "byYear":
 			from, to := intParam(r, "fromYear", 0, 0), intParam(r, "toYear", 9999, 0)
 			albums := d.subAlbums(ctx, sc, `AND i.year BETWEEN $3 AND $4`,
 				[]any{from, to}, "i.year, i.name", size, offset)
-			subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}})
+			subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
 			return
 		}
 		albums := d.subAlbums(ctx, sc, "", nil, order, size, offset)
-		subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}})
+		subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
 	case "getRandomSongs":
 		size := intParam(r, "size", 10, 500)
 		songs := d.subSongs(ctx, sc, "", nil, "random()", size, 0)
@@ -544,7 +563,7 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 			[]any{query}, "i.name", albumCount, intParam(r, "albumOffset", 0, 0))
 		songs := d.subSongs(ctx, sc, `AND i.name ILIKE '%'||$3||'%'`,
 			[]any{query}, "i.name", songCount, intParam(r, "songOffset", 0, 0))
-		subWrite(w, r, map[string]any{"searchResult3": map[string]any{
+		subWrite(w, r, map[string]any{"searchResult2": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "searchResult3": map[string]any{
 			"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}})
 	case "stream", "download":
 		id, ok := parsePrefixed(q.Get("id"), "so-")
@@ -555,9 +574,9 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 		// StreamItem records play start for GET with userID>0;
 		// scrobble is the Subsonic play-count signal, so pass 0
 		// to avoid double counting / probe records.
-		d.Media.StreamItem(w, r, id, 0)
+		d.Media.StreamItemProxy(w, r, id)
 	case "getCoverArt":
-		id := q.Get("id")
+		id := normalizeCoverID(q.Get("id"))
 		if name, ok := parseArtistID(id); ok {
 			var avatar string
 			_ = d.Store.Pool().QueryRow(ctx,
@@ -566,8 +585,11 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, avatar, http.StatusFound)
 				return
 			}
-			w.Header().Set("Content-Type", "image/svg+xml")
-			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
+			writeCoverPlaceholder(w)
+			if false {
+				w.Header().Set("Content-Type", "image/svg+xml")
+				_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
+			}
 			return
 		}
 		if aid, ok := parsePrefixed(id, "al-"); ok {
@@ -585,11 +607,18 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				d.subCover(w, r, pls[i].SongIDs[0])
 				return
 			}
-			w.Header().Set("Content-Type", "image/svg+xml")
-			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
+			writeCoverPlaceholder(w)
+			if false {
+				w.Header().Set("Content-Type", "image/svg+xml")
+				_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
+			}
 			return
 		}
-		http.NotFound(w, r)
+		if nid, err := strconv.ParseInt(id, 10, 64); err == nil && nid > 0 {
+			d.subCover(w, r, nid)
+			return
+		}
+		writeCoverPlaceholder(w)
 	case "getLyrics":
 		d.subLyrics(w, r, sc)
 	case "star", "unstar":
@@ -627,7 +656,7 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				"id": artistID(name), "name": name, "coverArt": artistID(name),
 				"starred": time.Now().UTC().Format(time.RFC3339)})
 		}
-		subWrite(w, r, map[string]any{"starred2": map[string]any{
+		subWrite(w, r, map[string]any{"starred": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "starred2": map[string]any{
 			"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}})
 	case "scrobble":
 		if guest {
@@ -737,9 +766,41 @@ func (d Deps) subCover(w http.ResponseWriter, r *http.Request, id int64) {
 			_, _ = w.Write(rec.body)
 			return
 		}
-		w.Header().Set("Content-Type", "image/svg+xml")
-		w.Header().Set("Cache-Control", "public, max-age=3600")
-		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
+		writeCoverPlaceholder(w)
+		if false {
+			w.Header().Set("Content-Type", "image/svg+xml")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
+		}
+		return
+	}
+	// DS One may not follow cover 302s: proxy external art.
+	if strings.HasPrefix(poster, "http") {
+		// Proxy external art (DS One does not follow cover 302s);
+		// retry once, then placeholder rather than redirect.
+		for attempt := 0; attempt < 2; attempt++ {
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, poster, nil)
+			if err != nil {
+				break
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
+			req.Header.Set("Accept", "image/*")
+			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if err != nil {
+				continue
+			}
+			if resp.StatusCode == 200 {
+				if ct := resp.Header.Get("Content-Type"); ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+				_, _ = io.Copy(w, resp.Body)
+				resp.Body.Close()
+				return
+			}
+			resp.Body.Close()
+		}
+		writeCoverPlaceholder(w)
 		return
 	}
 	d.Media.ServeItemPoster(w, r, id)
@@ -763,4 +824,70 @@ func (c *coverRecorder) Write(b []byte) (int, error) {
 	}
 	c.body = append(c.body, b...)
 	return len(b), nil
+}
+
+// normalizeCoverID accepts Navidrome-style ids clients may
+// construct themselves: al-<id>, al-al-<id> (prefix added to an
+// already-prefixed album id), mf-<songId>, <id>_0 / <id>_<hash>
+// suffixes, and bare numeric ids. Returns canonical al-/so-/ar-.
+func normalizeCoverID(id string) string {
+	id = strings.TrimSpace(id)
+	for {
+		switch {
+		case strings.HasPrefix(id, "al-al-"):
+			id = strings.TrimPrefix(id, "al-")
+		case strings.HasPrefix(id, "ar-ar-"):
+			id = strings.TrimPrefix(id, "ar-")
+		case strings.HasPrefix(id, "mf-"):
+			id = "so-" + strings.TrimPrefix(id, "mf-")
+		default:
+			goto suffix
+		}
+	}
+suffix:
+	if i := strings.LastIndex(id, "_"); i > 0 {
+		if _, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimPrefix(id[:i], "al-"), "so-"), 10, 64); err == nil {
+			id = id[:i]
+		}
+	}
+	return id
+}
+
+// 600x600 placeholder (a 1x1 transparent PNG renders as a blank
+// cover in DS One's recommended-album carousel).
+var coverPlaceholderPNG = func() []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 600, 600))
+	bg := color.RGBA{28, 37, 54, 255}
+	circle := color.RGBA{43, 58, 84, 255}
+	note := color.RGBA{120, 160, 220, 255}
+	for y := 0; y < 600; y++ {
+		for x := 0; x < 600; x++ {
+			c := bg
+			dx, dy := x-300, y-300
+			if dx*dx+dy*dy < 150*150 {
+				c = circle
+			}
+			// music note: stem + flag + head
+			if x >= 320 && x < 338 && y >= 200 && y < 400 {
+				c = note
+			}
+			if x >= 320 && x < 425 && y >= 200 && y < 265 && y-200 > (x-320)/3 {
+				c = note
+			}
+			dx, dy = (x-285)*2, (y-395)*3
+			if dx*dx+dy*dy < 95*95 {
+				c = note
+			}
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}()
+
+func writeCoverPlaceholder(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(coverPlaceholderPNG)
 }

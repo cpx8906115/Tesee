@@ -108,14 +108,12 @@ WHERE tmdb_id = ANY($1) AND type='movie' AND missing_rounds=0`, ids)
 		}
 		have := haveTV[[2]int64{s.TmdbID, int64(s.Season)}]
 		s.HaveCount = len(have)
-		if s.TotalEpisodes > 0 {
-			missing := 0
-			for ep := 1; ep <= s.TotalEpisodes; ep++ {
-				if !have[ep] {
-					missing++
-				}
-			}
-			s.MissingCount = missing
+		eps := make([]int, 0, len(have))
+		for ep := range have {
+			eps = append(eps, ep)
+		}
+		if m := MissingEpisodes(*s, eps); m != nil {
+			s.MissingCount = len(m)
 		}
 	}
 	return subs, nil

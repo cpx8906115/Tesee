@@ -403,3 +403,27 @@ func TestPollAdvisoryLockSingleInstance(t *testing.T) {
 		t.Fatal("first Poll did not stop on cancel")
 	}
 }
+
+// Bot API 10.5: getMe returns BotFullInfo (not User), with
+// active_usernames and bot-only capability fields.
+func TestGetMeBotFullInfo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/getMe") {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"Tesea","active_usernames":["tesea_bot","tesea_agent"],"can_join_groups":true,"can_read_all_group_messages":false,"supports_inline_queries":true,"inline_query_placeholder":"search","needs_inline_query_location":true,"has_main_web_app":true,"has_topic_sidebar":true}}`))
+	}))
+	defer srv.Close()
+	b := &Bot{BaseURL: srv.URL, LoadConfig: func(context.Context) (Config, error) {
+		return Config{Token: "test-token"}, nil
+	}}
+	me, err := b.GetMe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.ID != 42 || !me.IsBot || me.PrimaryUsername() != "tesea_bot" ||
+		!me.CanJoinGroups || !me.SupportsInlineQueries || !me.NeedsInlineQueryLocation ||
+		me.InlineQueryPlaceholder != "search" || !me.HasTopicSidebar {
+		t.Fatalf("me = %+v", me)
+	}
+}

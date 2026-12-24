@@ -241,11 +241,15 @@ func TestArchivePollNonAuthFailureNotRecorded(t *testing.T) {
 		entries: map[string]drives.Entry{}, dirIndex: map[string]string{}}
 	ctx := context.Background()
 
+	// Transient network failures degrade to a quiet skip
+	// (2026-12-23): no job ERROR for an isolated blip, and no
+	// login-health recording / backoff either.
 	for i := 0; i < 2; i++ {
-		if _, err := src.list(ctx); err == nil {
-			t.Fatal("list should fail on network error")
+		if obs, err := src.list(ctx); err != nil || obs != nil {
+			t.Fatalf("transient list obs=%v err=%v, want nil,nil skip", obs, err)
 		}
 	}
+	clearTransientListFailure(DriveGuangya, 0)
 	if drv.resolveCalls != 2 {
 		t.Fatalf("resolveCalls=%d, want 2 (no backoff for non-auth)", drv.resolveCalls)
 	}

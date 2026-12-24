@@ -221,6 +221,26 @@ func vetoReasons(sub Subscription, in CandidateInput) []DebugReason {
 	return reasons
 }
 
+// candidateOutsideRange reports whether a candidate's known
+// episode range lies entirely outside the subscription's
+// followed range. Unknown candidate range (from<=0) and
+// unbounded subscriptions never count as outside.
+func candidateOutsideRange(sub Subscription, from, to int) bool {
+	if sub.MediaType != MediaTV || from <= 0 {
+		return false
+	}
+	if to < from {
+		to = from
+	}
+	if sub.EpisodeFrom > 0 && to < sub.EpisodeFrom {
+		return true
+	}
+	if sub.EpisodeTo > 0 && from > sub.EpisodeTo {
+		return true
+	}
+	return false
+}
+
 // identityVetoReasons is the year/season/sequel hard vetoes.
 func identityVetoReasons(sub Subscription, in CandidateInput) []DebugReason {
 	var reasons []DebugReason
@@ -256,6 +276,15 @@ func identityVetoReasons(sub Subscription, in CandidateInput) []DebugReason {
 		if !explicitMismatch && len(markers) > 0 && sub.Season > 0 &&
 			!containsInt(markers, sub.Season) {
 			add("season_marker", "续作序号不符（标题季标记 %v ≠ 订阅第 %d 季）", markers, sub.Season)
+		}
+		// Episode range: a candidate whose known range lies
+		// entirely outside the subscribed range can never fill
+		// it. Without this veto, a from-N subscription with
+		// unknown total (missing=nil, best candidate wins)
+		// could unlock a pack of episodes before N.
+		if candidateOutsideRange(sub, in.EpisodeFrom, in.EpisodeTo) {
+			add("episode_range_outside", "集数范围外（候选 E%d-E%d 不在订阅范围内）",
+				in.EpisodeFrom, max(in.EpisodeTo, in.EpisodeFrom))
 		}
 		// 2. Season field mismatch (explicit source data; a
 		// multi-season pack leaves the field unset).

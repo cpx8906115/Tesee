@@ -264,7 +264,7 @@ async function api(path, opts) {
   }
   return data;
 }
-const apiGet = (p) => api(p);
+const apiGet = (p, opts) => api(p, opts);
 const apiPost = (p, body, opts) => api(p, Object.assign({ method: 'POST', body: body == null ? {} : body }, opts || {}));
 const apiPut = (p, body) => api(p, { method: 'PUT', body: body == null ? {} : body });
 const apiDelete = (p) => api(p, { method: 'DELETE' });
@@ -616,12 +616,18 @@ function searchRowMeta(it) {
     it.series_name && it.type === 'episode' ? it.series_name : '',
   ].filter(Boolean).join(' · ');
 }
+let searchCtl = null;
 async function runSearchDrop(q) {
   const seq = ++searchSeq;
   searchDrop.hidden = false;
   searchDrop.innerHTML = '<div class="search-empty">搜索中…</div>';
+  /* 下拉只渲染 8 条：quick=1 走轻量路径（免 COUNT/全量去重
+     扫描/徽章），旧键请求直接 abort 不在服务端排队。 */
+  if (searchCtl) searchCtl.abort();
+  searchCtl = new AbortController();
   try {
-    const data = await apiGet(`/api/search?q=${encodeURIComponent(q)}`);
+    const data = await apiGet(`/api/search?quick=1&limit=8&q=${encodeURIComponent(q)}`,
+      { signal: searchCtl.signal });
     if (seq !== searchSeq) return;
     searchResults = remember((data && data.items) || []).slice(0, 8);
     searchSel = -1;

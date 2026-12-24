@@ -6,6 +6,7 @@ import (
 	"github.com/cpx8906115/Tesee/core/episodemark"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,15 +39,24 @@ type Jying struct {
 	OnTokenRefresh func(token string)
 	// Relogin returns a fresh token after an auth failure.
 	Relogin func(ctx context.Context) (string, error)
-	// SearchInterval (default 3s via NewJying), UnlockInterval (0.3s).
+	// SearchInterval paces every query/check-in request (the
+	// movie search AND each resource-page expansion — pacing only
+	// the first request let one search burst up to nine resource
+	// calls and tripped the personal-Key cooldown 2026-12-23).
+	// UnlockInterval paces unlock POSTs. NewJying defaults both
+	// to 6s; zero disables pacing (tests).
 	SearchInterval time.Duration
 	UnlockInterval time.Duration
 
-	searchLimiter rateLimiter
-	unlockLimiter rateLimiter
-	mu            sync.Mutex
-	unlockCache   map[string]jyingCacheEntry
+	mu          sync.Mutex
+	unlockCache map[string]jyingCacheEntry
 }
+
+// jyingRequestLimiter is process-wide, not per-client: subs,
+// check-in and manual paths construct separate Jying clients, and
+// a per-client limiter would let those paths burst in parallel
+// against the same personal API Key / account.
+var jyingRequestLimiter rateLimiter
 
 type jyingCacheEntry struct {
 	at  time.Time
@@ -66,11 +76,12 @@ var jyingAuthHints = []string{
 	"登录已过期", "用户名或密码错误", "账号或密码错误",
 }
 
-// NewJying builds a client with Tesee's throttling.
+// NewJying builds a client with conservative throttling: one
+// upstream request start every 6s across the whole process.
 func NewJying(token string) *Jying {
 	return &Jying{
 		BaseURL: jyingDefaultBase, Token: token,
-		SearchInterval: 3 * time.Second, UnlockInterval: 300 * time.Millisecond,
+		SearchInterval: 6 * time.Second, UnlockInterval: 6 * time.Second,
 	}
 }
 
@@ -165,6 +176,18 @@ func (c *Jying) requestAuth(ctx context.Context, method, path string,
 	} else if tok := c.token(); tok != "" {
 		headers.Set("X-App-User-Token", tok)
 	}
+	// Pace EVERY upstream request start, including resource-page
+	// expansion, check-in and the auth fallback retry. The old
+	// code paced only the initial movie search, so a single
+	// subscription check could fire the search plus up to nine
+	// resource requests back-to-back.
+	interval := c.SearchInterval
+	if strings.Contains(path, "/access/") {
+		interval = c.UnlockInterval
+	}
+	if err := jyingRequestLimiter.wait(ctx, interval); err != nil {
+		return nil, err
+	}
 	client := c.HTTP
 	if client == nil {
 		client = defaultHTTPClient()
@@ -177,9 +200,7 @@ func (c *Jying) requestAuth(ctx context.Context, method, path string,
 		c.setToken(refreshed)
 	}
 	if resp.Status == http.StatusTooManyRequests {
-		e := newError(SourceJying, KindThrottle, "聚影请求过于频繁（429）")
-		e.StatusCode = 429
-		return nil, e
+		return nil, jyingThrottleError(resp)
 	}
 	if resp.Status >= 500 {
 		e := newError(SourceJying, KindNetwork,
@@ -210,10 +231,8 @@ func (c *Jying) requestAuth(ctx context.Context, method, path string,
 	status := firstStr(bodyMap, "status")
 	message := firstStr(bodyMap, "message", "msg", "error")
 	if status == "error" || (resp.Status >= 400 && status != "success") {
-		if strings.Contains(message, "频繁") {
-			e := newError(SourceJying, KindThrottle, "聚影资源访问过于频繁，请稍后再试")
-			e.StatusCode = resp.Status
-			return nil, e
+		if isJyingThrottleMessage(message) {
+			return nil, jyingThrottleError(resp)
 		}
 		authish := resp.Status == http.StatusUnauthorized
 		for _, hint := range jyingAuthHints {
@@ -256,6 +275,127 @@ func jyingAuthMessage(useAPIKey bool) string {
 	return "聚影登录已失效，请重新登录"
 }
 
+func isJyingThrottleMessage(message string) bool {
+	for _, kw := range []string{
+		"频繁", "冷静期", "请求过于密集", "异常调用",
+		"暂时暂停", "限流", "rate limit", "too many requests",
+	} {
+		if strings.Contains(strings.ToLower(message), kw) {
+			return true
+		}
+	}
+	return false
+}
+
+var jyingCooldownTimeRe = regexp.MustCompile(
+	`\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?`)
+
+// jyingThrottleError preserves the upstream throttle/cooldown
+// wording and recovery time instead of collapsing every 429 to a
+// generic message. 2026-12-23 the personal-Key cooldown ran a
+// full hour (to 08:12:28) while the local plain-429 pause was
+// only 30m, so an automatic retry would have re-hit upstream
+// during its cooldown and risked escalation.
+func jyingThrottleError(resp *rawResponse) *Error {
+	message := ""
+	if resp.JSON != nil {
+		message = firstStr(resp.JSON, "message", "msg", "error", "detail")
+		if message == "" {
+			message = firstStr(asMap(resp.JSON["data"]),
+				"message", "msg", "error", "detail")
+		}
+	}
+	if message == "" && len(resp.Body) > 0 && !resp.JSONOK {
+		// Non-JSON throttle page: keep only a bounded snippet so a
+		// declared recovery timestamp can still be parsed.
+		message = strings.TrimSpace(string(resp.Body))
+	}
+	if !isJyingThrottleMessage(message) {
+		message = "聚影请求过于频繁（429）"
+	} else if r := []rune(message); len(r) > 200 {
+		message = string(r[:200])
+	}
+	e := newError(SourceJying, KindThrottle, message)
+	e.StatusCode = resp.Status
+	e.CooldownUntil = parseJyingCooldownUntil(resp, message)
+	return e
+}
+
+func parseJyingCooldownUntil(resp *rawResponse, message string) time.Time {
+	now := time.Now()
+	// Retry-After: delta-seconds or HTTP-date.
+	if resp.Header != nil {
+		if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
+			if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+				return now.Add(time.Duration(secs) * time.Second)
+			}
+			if t, err := http.ParseTime(v); err == nil && t.After(now) {
+				return t
+			}
+		}
+	}
+	// Structured fields, top level or under data.
+	maps := []map[string]any{resp.JSON, asMap(resp.JSON["data"])}
+	for _, m := range maps {
+		if m == nil {
+			continue
+		}
+		for _, key := range []string{
+			"retry_after", "retry_after_seconds", "cooldown_seconds",
+		} {
+			if v, ok := firstValue(m, key); ok {
+				if secs := toInt(v, 0); secs > 0 {
+					return now.Add(time.Duration(secs) * time.Second)
+				}
+			}
+		}
+		for _, key := range []string{
+			"cooldown_until", "recover_at", "recovery_at",
+			"resume_at", "available_at", "unlock_at", "retry_at",
+		} {
+			if v, ok := firstValue(m, key); ok {
+				if t := parseJyingTime(stringify(v)); t.After(now) {
+					return t
+				}
+			}
+		}
+	}
+	// Timestamp embedded in the human message, e.g.
+	// "2026/12/23 08:12:28 后自动恢复".
+	if loc := jyingCooldownTimeRe.FindString(message); loc != "" {
+		if t := parseJyingTime(loc); t.After(now) {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func parseJyingTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.FixedZone("CST", 8*60*60)
+	}
+	for _, layout := range []string{
+		"2006/01/02 15:04:05", "2006/1/2 15:04:05",
+		"2006-01-02 15:04:05", "2006-1-2 15:04:05",
+		"2006/01/02 15:04", "2006/1/2 15:04",
+		"2006-01-02 15:04", "2006-1-2 15:04",
+		"2006-01-02T15:04:05", "2006/01/02T15:04:05",
+	} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
 func (c *Jying) relogin(ctx context.Context) error {
 	tok, err := c.Relogin(ctx)
 	if err != nil {
@@ -291,15 +431,14 @@ func (c *Jying) Profile(ctx context.Context) (Profile, error) {
 }
 
 // Search finds candidates by title (TMDB id alone is not supported by
-// 聚影； the title drives the search). At most 3 matching movies'
-// resources are expanded, as in Tesee.
+// 聚影； the title drives the search). Expansion is deliberately
+// small — at most 2 matching movies × 2 resource pages, so one
+// subscription costs at most 5 paced requests (was 1 + 3×3 = 10,
+// mostly unpaced, before the 2026-12-23 Key cooldown).
 func (c *Jying) Search(ctx context.Context, q SearchQuery) ([]Candidate, error) {
 	keyword := strings.TrimSpace(q.Title)
 	if keyword == "" {
 		return nil, nil
-	}
-	if err := c.searchLimiter.wait(ctx, c.SearchInterval); err != nil {
-		return nil, err
 	}
 	body, err := c.request(ctx, http.MethodGet, "/api/app/movies/", url.Values{
 		"page": {"1"}, "page_size": {"30"}, "count": {"1"}, "q": {keyword},
@@ -325,7 +464,7 @@ func (c *Jying) Search(ctx context.Context, q SearchQuery) ([]Candidate, error) 
 			continue
 		}
 		movies = append(movies, item)
-		if len(movies) >= 3 {
+		if len(movies) >= 2 {
 			break
 		}
 	}
@@ -347,7 +486,7 @@ func (c *Jying) movieResources(ctx context.Context, movie map[string]any, mediaT
 	}
 	movieTitle := firstStr(movie, "title", "name")
 	var out []Candidate
-	for page := 1; page <= 3; page++ {
+	for page := 1; page <= 2; page++ {
 		body, err := c.request(ctx, http.MethodGet,
 			"/api/app/movie/"+url.PathEscape(movieID)+"/resources/",
 			url.Values{"page": {strconv.Itoa(page)}, "page_size": {"50"}}, nil, true)
@@ -531,9 +670,7 @@ func (c *Jying) Unlock(ctx context.Context, cand Candidate, maxPoints int) (Resu
 		return Result{}, newError(SourceJying, KindAuth,
 			"聚影解锁需登录令牌（个人 API Key 未绑定 AppID 只能查询与签到），请在设置填聚影令牌")
 	}
-	if err := c.unlockLimiter.wait(ctx, c.UnlockInterval); err != nil {
-		return Result{}, err
-	}
+	// Pacing happens in requestAuth (shared process-wide limiter).
 	// retryAuth=false: the access POST spends points and is
 	// non-idempotent; an auth failure returns for a later fresh
 	// attempt instead of blindly re-sending the spend.

@@ -93,3 +93,69 @@ UPDATE unlock_ledger SET status='unlocked', detail='{"link":"https://example.com
 		t.Fatalf("success after restriction must not seed cooldown, got %v", until)
 	}
 }
+
+// 聚影 plain throttle / Key cooldown floor is 65m (upstream Key
+// cooldown ran a full hour 2026-12-23), and a fresh row is never
+// shortened by the legacy plain-429 migration cap. An
+// upstream-declared recovery time wins with a 5m buffer.
+func TestJyingCooldownFloorAndUpstreamUntil(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, Options{})
+	clients := &UnlockClients{Hash: "h", configured: map[string]bool{}}
+
+	until := StartSourceCooldown(ctx, f.settings, clients,
+		unlock.SourceJying, "jying: 聚影请求过于频繁（429）")
+	if d := time.Until(until); d < 64*time.Minute || d > 66*time.Minute {
+		t.Fatalf("jying plain throttle until in %v, want ~65m", d)
+	}
+	if got := SourceCooldownUntil(ctx, f.settings, clients,
+		unlock.SourceJying, nil); !got.Equal(until.Truncate(time.Second)) &&
+		time.Until(got) < 64*time.Minute {
+		t.Fatalf("fresh jying cooldown shortened: got %v want %v", got, until)
+	}
+
+	// Upstream-declared recovery 2h out: honoured + 5m buffer,
+	// never undercut by the 65m floor.
+	recoverAt := time.Now().Add(2 * time.Hour)
+	err := &unlock.Error{Kind: unlock.KindThrottle, Provider: unlock.SourceJying,
+		Message:       "个人 API Key 冷静期：短时间内请求过于密集",
+		CooldownUntil: recoverAt}
+	until, started := MaybeStartSourceCooldown(ctx, f.settings, clients,
+		unlock.SourceJying, err)
+	if !started {
+		t.Fatal("cooldown not started")
+	}
+	if d := until.Sub(recoverAt); d < 4*time.Minute || d > 6*time.Minute {
+		t.Fatalf("upstream until buffer %v, want ~5m", d)
+	}
+}
+
+// Per-round 聚影 search batch cap: the 7th subscription in one
+// round does not call upstream.
+func TestJyingSearchBatchCapPerRun(t *testing.T) {
+	ctx := context.Background()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `{"status":"success","results":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+	f := newFixture(t, Options{})
+	f.engine.wiring.clientOverride = &UnlockClients{
+		Jying:      &unlock.Jying{BaseURL: srv.URL, APIKey: "pk"},
+		configured: map[string]bool{unlock.SourceJying: true},
+	}
+	f.engine.wiring.beginRun()
+	sub := Subscription{ID: 1, Title: "片", MediaType: MediaMovie}
+	for i := 0; i < maxJyingSearchesPerRun; i++ {
+		if _, err := f.engine.wiring.SearchCandidates(ctx, sub, nil); err != nil {
+			t.Fatalf("search %d: %v", i, err)
+		}
+	}
+	if _, err := f.engine.wiring.SearchCandidates(ctx, sub, nil); err == nil {
+		t.Fatal("batch-capped search must error when no other source succeeds")
+	}
+	if hits.Load() != maxJyingSearchesPerRun {
+		t.Fatalf("upstream hits=%d want cap %d", hits.Load(), maxJyingSearchesPerRun)
+	}
+}

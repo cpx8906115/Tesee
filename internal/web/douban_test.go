@@ -72,6 +72,19 @@ func newDoubanUpstream(t *testing.T) *doubanUpstream {
 			 "subtitle":"2026 / 中国大陆","rating":{"value":8.8,"count":5},
 			 "cover_url":"https://img3.doubanio.com/view/photo/m_ratio_poster/public/p3.jpg"}
 		]}`)
+	handle("GET /search/subjects", `{
+		"subjects": {"total": 2, "count": 20, "items": [
+			{"layout":"subject","target":{"id":"35639782","title":"遮天 年番1",
+			 "uri":"douban://douban.com/tv/35639782","year":"2023",
+			 "rating":{"value":6.0,"count":11756},
+			 "cover_url":"https://qnmob3-sign.doubanio.com/view/photo/large/public/p9.jpg?sa_ct=abc&imageView2/0/q/80/format/jpg",
+			 "card_subtitle":"中国大陆 / 动画 奇幻"}},
+			{"layout":"subject","target":{"id":"1292052","title":"肖申克的救赎",
+			 "uri":"douban://douban.com/movie/1292052","year":"1994",
+			 "rating":{"value":9.7,"count":3375132},
+			 "cover_url":"https://img3.doubanio.com/view/photo/m_ratio_poster/public/p2.jpg",
+			 "card_subtitle":"美国 / 剧情 犯罪"}}
+		]}}`)
 	handle("GET /movie/1292052", `{
 		"id":"1292052","title":"肖申克的救赎","original_title":"The Shawshank Redemption",
 		"year":"1994","type":"movie","is_tv":false,"genres":["剧情","犯罪"],
@@ -347,5 +360,39 @@ VALUES('云初令','tv',2026,1,24,'following')`); err != nil {
 	}
 	if items[3].InLib || items[4].InLib || items[4].Subbed {
 		t.Errorf("false flags: %+v %+v", items[3], items[4])
+	}
+}
+
+func TestDoubanSearch(t *testing.T) {
+	u := newDoubanUpstream(t)
+	d := u.deps()
+	// Empty query never reaches upstream.
+	if code, out := callDouban(t, d.doubanSearch,
+		"/api/discover/douban/search?q=%20"); code != 400 ||
+		out["error"] != "请输入关键词" {
+		t.Fatalf("empty search: %d %+v", code, out)
+	}
+	code, out := callDouban(t, d.doubanSearch,
+		"/api/discover/douban/search?q="+url.QueryEscape("遮天"))
+	if code != 200 || out["total"] != float64(2) {
+		t.Fatalf("search: %d %+v", code, out)
+	}
+	items := out["items"].([]any)
+	first := items[0].(map[string]any)
+	// Media type comes from the uri; the signed imageView2
+	// cover (path ends /format/jpg) still gets a poster proxy.
+	if first["media_type"] != "tv" || first["douban_id"] != "35639782" ||
+		first["year"] != float64(2023) ||
+		!strings.HasPrefix(first["poster"].(string),
+			"/api/discover/douban/poster?u=") {
+		t.Fatalf("first hit: %+v", first)
+	}
+	// type filter keeps only the requested kind.
+	_, out = callDouban(t, d.doubanSearch,
+		"/api/discover/douban/search?q=x&type=movie")
+	items = out["items"].([]any)
+	if len(items) != 1 ||
+		items[0].(map[string]any)["media_type"] != "movie" {
+		t.Fatalf("movie filter: %+v", items)
 	}
 }

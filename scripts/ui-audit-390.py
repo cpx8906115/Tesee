@@ -300,6 +300,18 @@ def build_api(static: Path, version: str):
             {"id": 1, "name": "高分电影", "enabled": True, "item_count": 128,
              "rules": {"types": ["movie"], "rating_min": 8}}],
         "/api/subs": SUBS,
+        "/api/subs/search": [
+            {"id": 224839, "title": "遮天", "year": 2023,
+             "media_type": "tv", "season": 1, "date": "2023-05-03",
+             "rating": 8.6, "vote_count": 1234,
+             "original_title": "遮天",
+             "poster": poster("遮天", 210),
+             "overview": "种子简介：九龙拉棺，星空古路。叶凡与同学们被带到北斗星域，踏上修行之路。" * 3},
+            {"id": 196270, "title": "素手遮天", "year": 2018,
+             "media_type": "tv", "season": 1, "date": "2018-01-01",
+             "rating": 6.1, "vote_count": 88, "poster": "",
+             "overview": ""}],
+        "/api/subs/from-tmdb": {"id": 99, "title": "遮天"},
         "/api/subs/gaps": {"summary": {"series": 2, "missing_seasons": 3,
                                        "missing_episodes": 48},
                            "rows": [
@@ -566,6 +578,19 @@ class AuditServer:
             items = [] if empty else disc_items(kind)
             return send(200, {"configured": True, "items": items,
                               "source": q.get("source", ["hot"])[0]})
+        if p == "/api/discover/douban/search":
+            items = [] if empty else [
+                {"douban_id": "35639782", "title": "遮天 年番1",
+                 "media_type": "tv", "year": 2023, "rating": 6.0,
+                 "rating_count": 11756, "poster": poster("遮天", 210),
+                 "overview": "中国大陆 / 动画 奇幻 冒险",
+                 "in_library": True, "subscribed": False},
+                {"douban_id": "26787146", "title": "遮天",
+                 "media_type": "tv", "year": 2026, "rating": 0,
+                 "poster": "", "overview": "中国大陆 / 剧情",
+                 "in_library": False, "subscribed": False}]
+            return send(200, {"configured": True, "total": len(items),
+                              "items": items})
         if p == "/api/discover/douban/detail":
             kind = q.get("type", ["movie"])[0]
             it = disc_items(kind)[1]
@@ -826,6 +851,14 @@ async def run_audit(args):
             await visit("interact-discover-detail-tv",
                         "/subs?tab=discover&dtab=tv",
                         full=True, action=open_detail)
+            async def subs_search_subscribe():
+                await page.locator("#q").fill("遮天")
+                await page.locator("#go").click()
+                await page.wait_for_selector(".tmdb-hit", timeout=5000)
+                await page.locator(".tmdb-hit .ops .btn").first.click()
+                await page.wait_for_timeout(700)
+            await visit("interact-subs-search", "/subs",
+                        full=True, action=subs_search_subscribe)
         if "/settings" in pages and not args.only:
             # Each settings tab + cross-group search.
             await page.goto(base + "/settings", wait_until="networkidle")

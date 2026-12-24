@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -671,4 +672,62 @@ func audioContentType(source string) string {
 		return "audio/x-ms-wma"
 	}
 	return ""
+}
+
+// StreamItemProxy serves audio bytes with Range forwarding for
+// Subsonic clients (DS One) that fail on 302 to cloud direct
+// links / wrong suffix. No play record (scrobble signals it).
+func (s *Service) StreamItemProxy(w http.ResponseWriter, r *http.Request, id int64) {
+	it, err := s.streamItem(r.Context(), id)
+	if err != nil || !it.Playable() {
+		http.Error(w, "not playable", 404)
+		return
+	}
+	source := it.SourcePath
+	if source == "" {
+		source = it.Path
+	}
+	url := ""
+	if playback.IsHTTPURL(source) {
+		url = source
+	} else if s.playback != nil {
+		d := s.playback.Resolve(r.Context(), source, r.UserAgent())
+		if d.Action == playback.ActionRedirect {
+			url = d.URL
+		}
+	}
+	if url == "" {
+		s.serveStream(w, r, it)
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, url, nil)
+	if err != nil {
+		http.Error(w, "bad upstream", 502)
+		return
+	}
+	if v := r.Header.Get("Range"); v != "" {
+		req.Header.Set("Range", v)
+	}
+	req.Header.Set("User-Agent", r.UserAgent())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		http.Error(w, "upstream failed", 502)
+		return
+	}
+	defer resp.Body.Close()
+	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	if ct := audioContentType(source); ct != "" && (resp.Header.Get("Content-Type") == "" || strings.Contains(resp.Header.Get("Content-Type"), "octet")) {
+		w.Header().Set("Content-Type", ct)
+	}
+	if w.Header().Get("Accept-Ranges") == "" {
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
+	w.WriteHeader(resp.StatusCode)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, resp.Body)
+	}
 }

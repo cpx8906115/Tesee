@@ -127,6 +127,40 @@ func TestChannelPageButtons(t *testing.T) {
 	}
 }
 
+// WebKit nulls ev.currentTarget once the click dispatch ends, so
+// an async handler must capture the button synchronously before
+// any await — reading ev.currentTarget after await api() threw
+// "null is not an object (evaluating 'ev.currentTarget.dataset')"
+// on the subscribe-search 订阅 button (2026-12-23).
+func TestNoCurrentTargetAfterAwait(t *testing.T) {
+	for _, f := range jsSplitFiles {
+		b, err := os.ReadFile(filepath.Join("static", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(b)
+		for _, bad := range []string{
+			"ev.currentTarget.dataset", "ev.currentTarget.textContent",
+			"e.currentTarget.dataset", "e.currentTarget.textContent",
+		} {
+			if strings.Contains(src, bad) {
+				t.Errorf("%s reads %s directly; capture const btn=ev.currentTarget before await", f, bad)
+			}
+		}
+	}
+	b, err := os.ReadFile(filepath.Join("static", "app-subs.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	clearAll := strings.Index(src, "clearBtn.onclick")
+	capture := strings.Index(src[clearAll:], "const btn=ev.currentTarget")
+	confirm := strings.Index(src[clearAll:], "await confirmModal")
+	if clearAll < 0 || capture < 0 || confirm < 0 || capture > confirm {
+		t.Errorf("clear-all handler must capture ev.currentTarget before awaiting confirmModal")
+	}
+}
+
 func TestPagesAndStatic(t *testing.T) {
 	srv, client, _ := newWebServer(t)
 	for _, p := range []string{"/", "/login", "/setup", "/media", "/item", "/play",

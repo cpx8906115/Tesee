@@ -679,3 +679,59 @@ func TestRunOnceAllFailed(t *testing.T) {
 		t.Fatalf("all-fail run: res=%+v err=%v", res, err)
 	}
 }
+
+func TestMissingEpisodesRange(t *testing.T) {
+	sub := Subscription{MediaType: MediaTV, Season: 1, TotalEpisodes: 10, EpisodeFrom: 5}
+	if got := MissingEpisodes(sub, []int{1, 2, 3, 4, 5, 7}); len(got) != 4 || got[0] != 6 || got[3] != 10 {
+		t.Fatalf("from-range missing = %v, want [6 8 9 10]", got)
+	}
+	sub.EpisodeTo = 7
+	if got := MissingEpisodes(sub, []int{5, 6, 7}); len(got) != 0 {
+		t.Fatalf("bounded complete missing = %v", got)
+	}
+	sub.TotalEpisodes = 0
+	if got := MissingEpisodes(sub, []int{5, 7}); len(got) != 1 || got[0] != 6 {
+		t.Fatalf("bounded unknown-total missing = %v", got)
+	}
+}
+
+// Range follow-ups: candidates entirely outside the subscribed
+// range are vetoed and never offered (even with unknown total,
+// where missing=nil and the best candidate would otherwise win),
+// and a bounded range completes instead of parking as returning.
+func TestRangeCandidateOutsideAndBoundedDone(t *testing.T) {
+	sub := Subscription{Title: "某剧", MediaType: MediaTV, Season: 1,
+		Year: 2026, EpisodeFrom: 5, EpisodeTo: 7}
+	if _, vetoed, _ := ScoreCandidate(sub, CandidateInput{
+		Title: "某剧 S01E01-E04 1080p", Year: 2026,
+		EpisodeFrom: 1, EpisodeTo: 4}, nil, nil); !vetoed {
+		t.Fatal("candidate before range not vetoed")
+	}
+	if _, vetoed, _ := ScoreCandidate(sub, CandidateInput{
+		Title: "某剧 S01E08-E10 1080p", Year: 2026,
+		EpisodeFrom: 8, EpisodeTo: 10}, nil, nil); !vetoed {
+		t.Fatal("candidate after range not vetoed")
+	}
+	if _, vetoed, _ := ScoreCandidate(sub, CandidateInput{
+		Title: "某剧 S01E05-E07 1080p", Year: 2026,
+		EpisodeFrom: 5, EpisodeTo: 7}, nil, nil); vetoed {
+		t.Fatal("candidate inside range vetoed")
+	}
+	pool := []Candidate{
+		{ID: 1, Status: CandidatePending, Score: 95, EpisodeFrom: 1, EpisodeTo: 4},
+		{ID: 2, Status: CandidatePending, Score: 90, EpisodeFrom: 5, EpisodeTo: 7},
+	}
+	// From-only range with unknown total: missing=nil.
+	fromOnly := sub
+	fromOnly.EpisodeTo = 0
+	if _, pick, _ := pickOfferable(fromOnly, nil, pool, 50, nil); pick != 1 {
+		t.Fatalf("pickOfferable unknown-total pick = %d, want 1 (inside range)", pick)
+	}
+	if parkReturning(sub) {
+		t.Fatal("bounded range must not park as returning")
+	}
+	sub.EpisodeTo = 0
+	if !parkReturning(sub) {
+		t.Fatal("unbounded TV range should park as returning")
+	}
+}

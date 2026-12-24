@@ -41,6 +41,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,6 +255,8 @@ type doubanRawItem struct {
 	} `json:"pic"`
 	CardSubtitle string `json:"card_subtitle"`
 	Subtitle     string `json:"subtitle"` // doulist items
+	URI          string `json:"uri"`      // search items: douban://douban.com/tv|movie/<id>
+	Abstract     string `json:"abstract"` // search items
 	Description  string `json:"description"`
 	Comment      string `json:"comment"`
 	EpisodesInfo string `json:"episodes_info"`
@@ -306,7 +309,14 @@ type doubanItem struct {
 	Season        int     `json:"season,omitempty"`
 	InLib         bool    `json:"in_library"`
 	Subbed        bool    `json:"subscribed"`
-	Favorite      bool    `json:"favorite"`
+	// SubSeasons/SubStatus: title-matched subscription seasons
+	// (display only — the authoritative per-TMDB check happens
+	// in doubanResolve, since a same-title row may be another
+	// work). Without it a TV hit already subscribed S1 looked
+	// identical to a fresh one on the 豆瓣 card.
+	SubSeasons []int          `json:"subscribed_seasons,omitempty"`
+	SubStatus  map[int]string `json:"subscribed_season_status,omitempty"`
+	Favorite   bool           `json:"favorite"`
 }
 
 func doubanPosterProxy(raw string) string {
@@ -323,7 +333,17 @@ func (r doubanRawItem) toItem(fallbackType string) (doubanItem, bool) {
 	}
 	mediaType := r.Type
 	if mediaType != "movie" && mediaType != "tv" {
-		mediaType = fallbackType
+		// Search targets carry no type field; the uri does
+		// (douban://douban.com/tv/<id>), and it outranks the
+		// caller's fallback (a movie search still returns TV).
+		switch {
+		case strings.Contains(r.URI, "/tv/"):
+			mediaType = "tv"
+		case strings.Contains(r.URI, "/movie/"):
+			mediaType = "movie"
+		default:
+			mediaType = fallbackType
+		}
 	}
 	if id == "" || r.Title == "" || (mediaType != "movie" && mediaType != "tv") {
 		return doubanItem{}, false
@@ -331,6 +351,14 @@ func (r doubanRawItem) toItem(fallbackType string) (doubanItem, bool) {
 	overview := strings.TrimSpace(r.Description)
 	if overview == "" {
 		overview = strings.TrimSpace(r.Comment)
+	}
+	if overview == "" {
+		overview = strings.TrimSpace(r.Abstract)
+	}
+	if overview == "" && r.URI != "" {
+		// Search targets: card_subtitle （国家/类型/主创） is
+		// the only descriptive text on the card.
+		overview = strings.TrimSpace(r.CardSubtitle)
 	}
 	if runes := []rune(overview); len(runes) > 300 {
 		overview = string(runes[:300]) + "…"
@@ -451,13 +479,15 @@ func (d Deps) doubanFlags(ctx context.Context, items []doubanItem) error {
 		name, media string
 		year        int
 		inLib       bool
+		season      int
+		status      string
 	}
 	rows, err := d.Store.Pool().Query(ctx, `
-SELECT lower(name), year, CASE type WHEN 'movie' THEN 'movie' ELSE 'tv' END, TRUE
+SELECT lower(name), year, CASE type WHEN 'movie' THEN 'movie' ELSE 'tv' END, TRUE, 0, ''
 FROM items WHERE type IN ('movie','series') AND missing_rounds = 0
   AND lower(name) = ANY($1)
 UNION
-SELECT lower(title), year, media_type, FALSE
+SELECT lower(title), year, media_type, FALSE, season, status
 FROM subscriptions WHERE lower(title) = ANY($1)`, titles)
 	if err != nil {
 		return err
@@ -466,7 +496,7 @@ FROM subscriptions WHERE lower(title) = ANY($1)`, titles)
 	var found []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.name, &r.year, &r.media, &r.inLib); err != nil {
+		if err := rows.Scan(&r.name, &r.year, &r.media, &r.inLib, &r.season, &r.status); err != nil {
 			return err
 		}
 		found = append(found, r)
@@ -501,8 +531,18 @@ FROM subscriptions WHERE lower(title) = ANY($1)`, titles)
 				it.InLib = true
 			} else {
 				it.Subbed = true
+				if it.SubStatus == nil {
+					it.SubStatus = map[int]string{}
+				}
+				if _, dup := it.SubStatus[r.season]; !dup {
+					it.SubSeasons = append(it.SubSeasons, r.season)
+				}
+				it.SubStatus[r.season] = r.status
 			}
 		}
+	}
+	for i := range items {
+		sort.Ints(items[i].SubSeasons)
 	}
 	return nil
 }
@@ -672,6 +712,64 @@ func (d Deps) doubanList(w http.ResponseWriter, r *http.Request) {
 		"configured": true, "source": source, "list_title": listTitle,
 		"total": total, "start": start, "skipped": skipped,
 		"stale": stale, "items": items,
+	})
+}
+
+// --- search endpoint ---------------------------------------------------
+
+// doubanSearch backs GET /api/discover/douban/search?q=&type=
+// （订阅页合并搜索的豆瓣源，2026-12-23): rexxar
+// /search/subjects returns subject targets whose media type
+// lives in the uri; type=tv|movie filters client-side of the
+// upstream page, empty/all keeps both. Same cache/rate-limit
+// discipline as the lists; subscribing a hit resolves to TMDB
+// first (doubanResolve), nothing auto-subscribes.
+func (d Deps) doubanSearch(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		httpx.WriteJSON(w, 400, map[string]string{"error": "请输入关键词"})
+		return
+	}
+	mediaType := r.URL.Query().Get("type")
+	path := "/search/subjects?q=" + url.QueryEscape(q) + "&type=movie"
+	body, stale, err := d.doubanSvc().getJSON(ctx, path, 10*time.Minute, false)
+	if err != nil {
+		doubanErr(w, err)
+		return
+	}
+	var payload struct {
+		Subjects struct {
+			Total int `json:"total"`
+			Items []struct {
+				Target doubanRawItem `json:"target"`
+			} `json:"items"`
+		} `json:"subjects"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		doubanErr(w, errDoubanUpstream)
+		return
+	}
+	items := []doubanItem{}
+	for _, entry := range payload.Subjects.Items {
+		it, ok := entry.Target.toItem("")
+		if !ok {
+			continue
+		}
+		if (mediaType == "tv" || mediaType == "movie") &&
+			it.MediaType != mediaType {
+			continue
+		}
+		items = append(items, it)
+	}
+	if err := d.doubanFlags(ctx, items); err != nil {
+		slog.Default().Warn("douban flags query failed", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "在库状态查询失败"})
+		return
+	}
+	httpx.WriteJSON(w, 200, map[string]any{
+		"configured": true, "source": "douban-search",
+		"total": payload.Subjects.Total, "stale": stale, "items": items,
 	})
 }
 
@@ -882,12 +980,40 @@ func (d Deps) doubanResolve(w http.ResponseWriter, r *http.Request) {
 			"configured": true, "matched": false})
 		return
 	}
-	httpx.WriteJSON(w, 200, map[string]any{
+	resp := map[string]any{
 		"configured": true, "matched": true,
 		"tmdb_id": best.ID, "title": best.TitleText(),
 		"year": best.Year(), "media_type": mediaType,
 		"season": doubanSeason(title),
-	})
+	}
+	// Authoritative subscribed state for the matched TMDB id:
+	// the card's title-matched flag cannot tell which season /
+	// status, and re-subscribing a following season must be
+	// refused up front (Create would silently dedupe), while
+	// paused/done may reactivate. Query failure = omit the
+	// fields; Create's dedupe still protects the data.
+	if d.Store != nil {
+		if rows, err := d.Store.Pool().Query(ctx, `
+SELECT season, status FROM subscriptions
+WHERE tmdb_id=$1 AND media_type=$2 ORDER BY season`, best.ID, mediaType); err == nil {
+			seasons := []int{}
+			status := map[int]string{}
+			for rows.Next() {
+				var season int
+				var st string
+				if rows.Scan(&season, &st) == nil {
+					seasons = append(seasons, season)
+					status[season] = st
+				}
+			}
+			rows.Close()
+			if len(seasons) > 0 {
+				resp["subscribed_seasons"] = seasons
+				resp["subscribed_season_status"] = status
+			}
+		}
+	}
+	httpx.WriteJSON(w, 200, resp)
 }
 
 // --- poster proxy --------------------------------------------------------
@@ -905,7 +1031,10 @@ func validDoubanPosterURL(raw string) (*url.URL, bool) {
 		return nil, false
 	}
 	lower := strings.ToLower(u.Path)
-	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp"} {
+	// Search covers come signed with an imageView2 transform
+	// whose path ends /format/jpg instead of .jpg.
+	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp",
+		"/format/jpg", "/format/png", "/format/webp"} {
 		if strings.HasSuffix(lower, ext) {
 			return u, true
 		}

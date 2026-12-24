@@ -190,6 +190,21 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 	}
 	obs, err := s.listCloud(ctx)
 	if err != nil {
+		// Transient cloud network/throttle failures are routine:
+		// clients already retry internally, and one failed list
+		// must not fail the whole job (ERROR in the log page).
+		// Degrade to a quiet skip; only a sustained streak
+		// (>=3 consecutive, ~15m) escalates, then at most hourly.
+		if isTransientListError(err) {
+			if n, escalate := noteTransientListFailure(s.kind, s.task.ID, time.Now()); !escalate {
+				s.cfg.log().Warn("archive poll: transient list failure, skipping source this round",
+					"drive", s.kind, "task", s.task.label(), "streak", n, "err", err)
+				return nil, nil
+			} else {
+				s.cfg.log().Warn("archive poll: transient list failures sustained, escalating",
+					"drive", s.kind, "task", s.task.label(), "streak", n, "err", err)
+			}
+		}
 		// Record auth failures in the shared login-health
 		// tracker so the panel stops showing 已登录 and the
 		// backoff above gates the next cycles. Non-auth
@@ -204,6 +219,7 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 		s.cfg.observeLoginError(ctx, s.kind, err)
 		return nil, err
 	}
+	clearTransientListFailure(s.kind, s.task.ID)
 	drives.RecordSuccess(s.kind)
 	s.cfg.observeLoginOK(s.kind)
 	return obs, nil
@@ -784,4 +800,63 @@ func (s *taskSource) pruneEmptyDirs(ctx context.Context, drv cloudDrive,
 		}
 		current = path.Dir(current)
 	}
+}
+
+// --- transient list-failure degradation ---------------------------
+// A single 光鸭/115 network blip used to fail the whole
+// archive-poll job and surface as ERROR (2026-12-23 screenshot:
+// two isolated failures hours apart, each an ERROR row). The
+// drive clients already retry transport errors internally, so a
+// list failure that still escapes is either a longer outage or a
+// throttle: skip that source this round, keep other sources
+// archiving, and only escalate after a sustained streak.
+
+func isTransientListError(err error) bool {
+	// Login expiry / manual verification have their own
+	// backoff + alert path; never degrade them as network.
+	if isLoginExpiredError(err) || isManualVerificationError(err) {
+		return false
+	}
+	switch drives.KindOf(err) {
+	case drives.KindNetwork, drives.KindThrottle, drives.KindUnknown:
+		return true
+	}
+	return false
+}
+
+type transientStreak struct {
+	n            int
+	lastEscalate time.Time
+}
+
+var (
+	transientMu      sync.Mutex
+	transientStreaks = map[string]*transientStreak{}
+)
+
+// noteTransientListFailure records one transient failure and
+// reports whether it should escalate to a job failure: at the
+// 3rd consecutive failure, then at most once per hour while the
+// outage continues.
+func noteTransientListFailure(kind string, taskID int64, now time.Time) (int, bool) {
+	key := fmt.Sprintf("%s/%d", kind, taskID)
+	transientMu.Lock()
+	defer transientMu.Unlock()
+	st := transientStreaks[key]
+	if st == nil {
+		st = &transientStreak{}
+		transientStreaks[key] = st
+	}
+	st.n++
+	if st.n >= 3 && (st.lastEscalate.IsZero() || now.Sub(st.lastEscalate) >= time.Hour) {
+		st.lastEscalate = now
+		return st.n, true
+	}
+	return st.n, false
+}
+
+func clearTransientListFailure(kind string, taskID int64) {
+	transientMu.Lock()
+	delete(transientStreaks, fmt.Sprintf("%s/%d", kind, taskID))
+	transientMu.Unlock()
 }

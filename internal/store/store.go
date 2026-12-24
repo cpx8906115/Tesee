@@ -1358,6 +1358,14 @@ CREATE TABLE IF NOT EXISTS link_sync_dirs (
 CREATE INDEX IF NOT EXISTS idx_link_sync_dirs_checked
     ON link_sync_dirs(task_id, checked_at);
 `,
+	// v40 (2026-12-23 订阅集数范围）: episode_from/episode_to
+	// bound which episodes a TV subscription follows (0 =
+	// unbounded), so an in-library show can be subscribed from
+	// episode N onward instead of re-following the whole season.
+	`
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS episode_from INT NOT NULL DEFAULT 0;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS episode_to INT NOT NULL DEFAULT 0;
+`,
 }
 
 // migrationLockKey serializes migrations across instances

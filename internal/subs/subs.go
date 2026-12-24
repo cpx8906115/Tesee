@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/cpx8906115/Tesee/core/tmdb"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -60,7 +61,7 @@ var (
 	ErrNotFound       = errors.New("subscription not found")
 	ErrInvalid        = errors.New("invalid subscription")
 	ErrAlreadyRunning = errors.New("subscription check already running")
-	ErrNoSearcher     = errors.New("tmdb searcher not configured")
+	ErrNoSearcher     = errors.New("TMDB 搜索未配置")
 	ErrNoBriefSender  = errors.New("brief sender not configured")
 	// ErrCandidateDeferred is returned by OnCandidate when execution
 	// is currently gated off (cloud_write_enabled=0, unlock gate
@@ -89,7 +90,12 @@ type Subscription struct {
 	Year          int    `json:"year"`
 	Season        int    `json:"season"` // tv only; 0 for movies
 	TotalEpisodes int    `json:"total_episodes"`
-	Status        string `json:"status"` // following|done|paused
+	// EpisodeFrom/EpisodeTo bound the followed range (tv only,
+	// 0 = unbounded): subscribe from episode N, or N..M.
+	// Missing-episode judgement only counts inside the range.
+	EpisodeFrom int    `json:"episode_from,omitempty"`
+	EpisodeTo   int    `json:"episode_to,omitempty"`
+	Status      string `json:"status"` // following|done|paused
 	// IncludeRegex / ExcludeRegex are optional per-subscription
 	// candidate-title rules (RE2 syntax, case-sensitive unless
 	// the pattern carries (?i)): a non-empty include pattern the
@@ -163,6 +169,34 @@ type TMDBResult struct {
 	MediaType     string `json:"media_type"` // movie|tv
 	TotalEpisodes int    `json:"total_episodes"`
 	Season        int    `json:"season"`
+	EpisodeFrom   int    `json:"episode_from,omitempty"`
+	EpisodeTo     int    `json:"episode_to,omitempty"`
+	// Display fields for the 选片 search cards (2026-12-23:
+	// 搜索列出媒体信息包括海报，然后订阅). Poster is a
+	// same-origin proxy URL; empty when TMDB has no poster.
+	Poster        string  `json:"poster,omitempty"`
+	Rating        float64 `json:"rating,omitempty"`
+	VoteCount     int     `json:"vote_count,omitempty"`
+	Overview      string  `json:"overview,omitempty"`
+	OriginalTitle string  `json:"original_title,omitempty"`
+	Date          string  `json:"date,omitempty"` // release / first-air date
+	// Library/subscription state for the search cards
+	// (2026-12-23 follow-up): without it an already-owned or
+	// already-subscribed hit looked identical to a fresh one,
+	// and re-subscribing a complete in-library season created
+	// a following row with unknown total that could re-search
+	// (and re-unlock) episodes already owned. Subscribed is
+	// any-season (movie: the film); SubscribedSeasons is the
+	// TV detail the card needs to offer the next season.
+	InLibrary         bool  `json:"in_library,omitempty"`
+	Subscribed        bool  `json:"subscribed,omitempty"`
+	SubscribedSeasons []int `json:"subscribed_seasons,omitempty"`
+	// SubscribedSeasonStatus: season -> following|paused|done
+	// (movie: key 0). A paused/done row re-subscribing through
+	// Create reactivates it, so the card must not block those
+	// seasons like a following one — done rows had no resume
+	// path at all (card blocked, wall had no button).
+	SubscribedSeasonStatus map[int]string `json:"subscribed_season_status,omitempty"`
 }
 
 // Searcher is the injected TMDB search (wiring adapts
@@ -383,7 +417,7 @@ func normalizeSub(s *Subscription) error {
 	s.IncludeRegex = strings.TrimSpace(s.IncludeRegex)
 	s.ExcludeRegex = strings.TrimSpace(s.ExcludeRegex)
 	if s.Title == "" {
-		return fmt.Errorf("%w: title is required", ErrInvalid)
+		return fmt.Errorf("%w: 缺少标题", ErrInvalid)
 	}
 	if s.MediaType == "" {
 		if s.Season > 0 || s.TotalEpisodes > 1 {
@@ -406,8 +440,13 @@ func normalizeSub(s *Subscription) error {
 	if s.MediaType == MediaTV && s.Season <= 0 {
 		s.Season = 1
 	}
+	if s.EpisodeFrom < 0 || s.EpisodeTo < 0 ||
+		(s.EpisodeFrom > 0 && s.EpisodeTo > 0 && s.EpisodeTo < s.EpisodeFrom) {
+		return fmt.Errorf("%w: 集数范围不对（E%d-E%d）", ErrInvalid, s.EpisodeFrom, s.EpisodeTo)
+	}
 	if s.MediaType == MediaMovie {
 		s.Season = 0
+		s.EpisodeFrom, s.EpisodeTo = 0, 0
 		if s.TotalEpisodes <= 0 {
 			s.TotalEpisodes = 1
 		}
@@ -426,14 +465,14 @@ func normalizeSub(s *Subscription) error {
 // columns.
 const subCols = `id, title, tmdb_id, media_type, year, season, total_episodes,
 	status, last_checked_at, next_check_at, fail_streak, created_at, updated_at,
-	include_regex, exclude_regex`
+	include_regex, exclude_regex, episode_from, episode_to`
 
 func scanSub(row pgx.Row) (Subscription, error) {
 	var s Subscription
 	err := row.Scan(&s.ID, &s.Title, &s.TmdbID, &s.MediaType, &s.Year,
 		&s.Season, &s.TotalEpisodes, &s.Status, &s.LastCheckedAt,
 		&s.NextCheckAt, &s.FailStreak, &s.CreatedAt, &s.UpdatedAt,
-		&s.IncludeRegex, &s.ExcludeRegex)
+		&s.IncludeRegex, &s.ExcludeRegex, &s.EpisodeFrom, &s.EpisodeTo)
 	return s, err
 }
 
@@ -491,19 +530,30 @@ ORDER BY id LIMIT 1`, s.TmdbID, s.MediaType, s.Season, s.Title, s.Year))
 	if err == nil {
 		reactivate := s.Status == StatusFollowing && existing.Status != StatusFollowing
 		rulesProvided := s.IncludeRegex != "" || s.ExcludeRegex != ""
-		if reactivate || rulesProvided {
+		rangeProvided := s.EpisodeFrom > 0 || s.EpisodeTo > 0
+		// A row created before its season total was known
+		// (search hits carried total=0) adopts the total a
+		// later create learned from TMDB details; without it
+		// missing judgement stayed nil forever (never
+		// complete, owned episodes re-searched).
+		totalBackfill := s.TotalEpisodes > 0 && existing.TotalEpisodes <= 0
+		if reactivate || rulesProvided || rangeProvided || totalBackfill {
 			existing, err = scanSub(tx.QueryRow(ctx, `
 UPDATE subscriptions SET
   status=CASE WHEN $5 THEN 'following' ELSE status END,
   fail_streak=CASE WHEN $5 THEN 0 ELSE fail_streak END,
+  total_episodes=CASE WHEN $11 THEN $10 ELSE total_episodes END,
   next_check_at=CASE WHEN $5 THEN COALESCE($2, now())
-    WHEN $6 AND status='following' THEN now() ELSE next_check_at END,
+    WHEN ($6 OR $7 OR $11) AND status='following' THEN now() ELSE next_check_at END,
   include_regex=CASE WHEN $6 THEN $3 ELSE include_regex END,
   exclude_regex=CASE WHEN $6 THEN $4 ELSE exclude_regex END,
+  episode_from=CASE WHEN $7 THEN $8 ELSE episode_from END,
+  episode_to=CASE WHEN $7 THEN $9 ELSE episode_to END,
   updated_at=now()
 WHERE id=$1 RETURNING `+subCols,
 				existing.ID, next, s.IncludeRegex, s.ExcludeRegex,
-				reactivate, rulesProvided))
+				reactivate, rulesProvided, rangeProvided, s.EpisodeFrom, s.EpisodeTo,
+				s.TotalEpisodes, totalBackfill))
 			if err != nil {
 				return Subscription{}, err
 			}
@@ -518,11 +568,13 @@ WHERE id=$1 RETURNING `+subCols,
 	}
 	created, err := scanSub(tx.QueryRow(ctx, `
 INSERT INTO subscriptions(title, tmdb_id, media_type, year, season,
-	total_episodes, status, next_check_at, include_regex, exclude_regex)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+	total_episodes, status, next_check_at, include_regex, exclude_regex,
+	episode_from, episode_to)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 RETURNING `+subCols,
 		s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
-		s.TotalEpisodes, s.Status, next, s.IncludeRegex, s.ExcludeRegex))
+		s.TotalEpisodes, s.Status, next, s.IncludeRegex, s.ExcludeRegex,
+		s.EpisodeFrom, s.EpisodeTo))
 	if err != nil {
 		return Subscription{}, err
 	}
@@ -533,17 +585,97 @@ RETURNING `+subCols,
 }
 
 // CreateFromTMDB builds a subscription from a TMDB search hit the
-// user picked. Season defaults to 1 for TV when the hit carries none.
+// user picked. Season defaults to 1 for TV when the hit carries
+// none; the card may carry any season the user picked. For TV the
+// season total is resolved from TMDB details here — search hits
+// never carry it, and a total=0 row judges missing as nil
+// (unknown): it never completes and its candidate offer ignores
+// episodes already in the library, so re-subscribing an owned
+// season could re-unlock it. A details failure (other than a dead
+// id) does not block subscribing; the daily totals refresh now
+// also covers subscription-only series and backfills later.
 func (e *Engine) CreateFromTMDB(ctx context.Context, r TMDBResult) (Subscription, error) {
+	if r.Season < 0 {
+		return Subscription{}, fmt.Errorf("%w: 季号不对", ErrInvalid)
+	}
+	if r.MediaType == MediaTV && r.ID > 0 && e.settings != nil {
+		season := r.Season
+		if season <= 0 {
+			season = 1
+		}
+		if client := tmdb.FromSettings(ctx, e.settings); client != nil {
+			meta, err := client.Details(ctx, MediaTV, r.ID)
+			switch {
+			case err == nil:
+				found := false
+				for _, sn := range meta.Seasons {
+					if sn.SeasonNumber == season {
+						found = true
+						if sn.EpisodeCount > 0 {
+							r.TotalEpisodes = sn.EpisodeCount
+						}
+					}
+				}
+				if len(meta.Seasons) > 0 && !found {
+					// Not a hard reject: discover's Douban
+					// path derives the season from the title
+					// （第2季） while TMDB may carry that season
+					// as its own 1-season entry — rejecting
+					// would break a subscribe that worked.
+					// Total stays unknown; totals sync judges
+					// only seasons TMDB knows.
+					slog.Default().Warn("subs: 订阅季号不在 TMDB 季列表内，总集数按未知处理",
+						"tmdb", r.ID, "season", season, "total_seasons", meta.TotalSeasons)
+				}
+				e.cacheTVTotals(ctx, r.ID, meta)
+			case errors.Is(err, tmdb.ErrNotFound):
+				return Subscription{}, fmt.Errorf(
+					"%w: TMDB 条目不存在，可能已合并或删除", ErrInvalid)
+			default:
+				slog.Default().Warn("subs: 订阅时拉 TMDB 详情补总集数失败，先按未知总集数订阅",
+					"tmdb", r.ID, "err", err)
+			}
+		}
+	}
 	return e.Create(ctx, Subscription{
 		Title: r.Title, TmdbID: r.ID, MediaType: r.MediaType,
 		Year: r.Year, Season: r.Season, TotalEpisodes: r.TotalEpisodes,
+		EpisodeFrom: r.EpisodeFrom, EpisodeTo: r.EpisodeTo,
 		Status: StatusFollowing,
 	})
 }
 
-// SearchTMDB passes through to the injected searcher (选片).
+// cacheTVTotals upserts one series into tmdb_tv_totals (same shape
+// as RefreshGapTotals) so SyncSubscriptionTotals / tmdbReturning
+// see a search-subscribed show before it enters the library.
+func (e *Engine) cacheTVTotals(ctx context.Context, tmdbID int64, meta *tmdb.Meta) {
+	seasons := map[string]int{}
+	for _, sn := range meta.Seasons {
+		if sn.SeasonNumber > 0 && sn.EpisodeCount > 0 {
+			seasons[fmt.Sprint(sn.SeasonNumber)] = sn.EpisodeCount
+		}
+	}
+	raw, _ := json.Marshal(seasons)
+	if _, err := e.pool.Exec(ctx, `
+INSERT INTO tmdb_tv_totals(tmdb_id,title,status,total_episodes,seasons,fetched_at)
+VALUES($1,$2,$3,$4,$5,now())
+ON CONFLICT(tmdb_id) DO UPDATE SET title=EXCLUDED.title,
+  status=EXCLUDED.status,total_episodes=EXCLUDED.total_episodes,
+  seasons=EXCLUDED.seasons,fetched_at=now()`,
+		tmdbID, meta.Title, meta.Status, meta.TotalEpisodes, raw); err != nil {
+		slog.Default().Warn("subs: 缓存 TMDB 总集数失败", "tmdb", tmdbID, "err", err)
+	}
+}
+
+// SearchTMDB passes through to the injected searcher (选片) and
+// marks each hit's in-library / subscribed state for the card.
+// An empty query never reaches TMDB (it answered an English
+// 422 the UI showed raw).
 func (e *Engine) SearchTMDB(ctx context.Context, query, mediaType string) ([]TMDBResult, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("%w: 请输入关键词", ErrInvalid)
+	}
 	if e.opts.Searcher == nil {
 		return nil, ErrNoSearcher
 	}
@@ -551,7 +683,99 @@ func (e *Engine) SearchTMDB(ctx context.Context, query, mediaType string) ([]TMD
 	if out == nil {
 		out = []TMDBResult{}
 	}
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	if err := e.markSearchState(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// markSearchState fills InLibrary/Subscribed(/Seasons) on search
+// hits with two batch queries keyed by media_type+tmdb_id (the
+// movie/tv id spaces overlap). A query failure is an error, never
+// a fake all-false (discover flags口径).
+func (e *Engine) markSearchState(ctx context.Context, out []TMDBResult) error {
+	ids := make([]int64, 0, len(out))
+	seen := map[int64]bool{}
+	for _, r := range out {
+		if r.ID > 0 && !seen[r.ID] {
+			seen[r.ID] = true
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	type key struct {
+		mediaType string
+		id        int64
+	}
+	inLib := map[key]bool{}
+	rows, err := e.pool.Query(ctx, `
+SELECT type, tmdb_id FROM items
+WHERE tmdb_id = ANY($1) AND type IN ('movie','series') AND missing_rounds=0`, ids)
+	if err != nil {
+		return fmt.Errorf("在库状态查询失败: %w", err)
+	}
+	for rows.Next() {
+		var typ string
+		var id int64
+		if err := rows.Scan(&typ, &id); err != nil {
+			rows.Close()
+			return fmt.Errorf("在库状态查询失败: %w", err)
+		}
+		mt := MediaTV
+		if typ == "movie" {
+			mt = MediaMovie
+		}
+		inLib[key{mt, id}] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("在库状态查询失败: %w", err)
+	}
+	subSeasons := map[key][]int{}
+	subStatus := map[key]map[int]string{}
+	rows, err = e.pool.Query(ctx, `
+SELECT media_type, tmdb_id, season, status FROM subscriptions
+WHERE tmdb_id = ANY($1) ORDER BY season`, ids)
+	if err != nil {
+		return fmt.Errorf("订阅状态查询失败: %w", err)
+	}
+	for rows.Next() {
+		var mt string
+		var id int64
+		var season int
+		var status string
+		if err := rows.Scan(&mt, &id, &season, &status); err != nil {
+			rows.Close()
+			return fmt.Errorf("订阅状态查询失败: %w", err)
+		}
+		k := key{mt, id}
+		subSeasons[k] = append(subSeasons[k], season)
+		if subStatus[k] == nil {
+			subStatus[k] = map[int]string{}
+		}
+		subStatus[k][season] = status
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("订阅状态查询失败: %w", err)
+	}
+	for i := range out {
+		k := key{out[i].MediaType, out[i].ID}
+		out[i].InLibrary = inLib[k]
+		if seasons, ok := subSeasons[k]; ok {
+			out[i].Subscribed = true
+			out[i].SubscribedSeasonStatus = subStatus[k]
+			if out[i].MediaType == MediaTV {
+				out[i].SubscribedSeasons = seasons
+			}
+		}
+	}
+	return nil
 }
 
 // Get returns one subscription or ErrNotFound.
@@ -602,16 +826,35 @@ func (e *Engine) Update(ctx context.Context, s Subscription) (Subscription, erro
 	}
 	out, err := scanSub(e.pool.QueryRow(ctx, `
 UPDATE subscriptions SET title=$2, tmdb_id=$3, media_type=$4, year=$5,
-	season=$6, total_episodes=$7, status=$8,
+	season=$6, total_episodes=$7,
+	-- Editing the episode range of a done subscription (the
+	-- 集数 button sends status back unchanged) reopens it:
+	-- widening the range must resume following, and the next
+	-- check re-completes it if the new range is already齐.
+	status=CASE WHEN status='done' AND $8='done'
+		AND (episode_from IS DISTINCT FROM $12
+			OR episode_to IS DISTINCT FROM $13)
+		THEN 'following' ELSE $8 END,
+	fail_streak=CASE WHEN status='done' AND $8='done'
+		AND (episode_from IS DISTINCT FROM $12
+			OR episode_to IS DISTINCT FROM $13)
+		THEN 0 ELSE fail_streak END,
 	include_regex=$10, exclude_regex=$11,
-	next_check_at=CASE WHEN $8='following' AND (next_check_at IS NULL
+	episode_from=$12, episode_to=$13,
+	next_check_at=CASE WHEN ($8='following' AND (next_check_at IS NULL
 		OR include_regex IS DISTINCT FROM $10
-		OR exclude_regex IS DISTINCT FROM $11)
+		OR exclude_regex IS DISTINCT FROM $11
+		OR episode_from IS DISTINCT FROM $12
+		OR episode_to IS DISTINCT FROM $13))
+		OR (status='done' AND $8='done'
+			AND (episode_from IS DISTINCT FROM $12
+				OR episode_to IS DISTINCT FROM $13))
 		THEN $9 ELSE next_check_at END,
 	updated_at=now()
 WHERE id=$1 RETURNING `+subCols,
 		s.ID, s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
-		s.TotalEpisodes, s.Status, e.now(), s.IncludeRegex, s.ExcludeRegex))
+		s.TotalEpisodes, s.Status, e.now(), s.IncludeRegex, s.ExcludeRegex,
+		s.EpisodeFrom, s.EpisodeTo))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Subscription{}, ErrNotFound
 	}
@@ -833,6 +1076,26 @@ func MissingEpisodes(sub Subscription, have []int) []int {
 		}
 		return []int{1}
 	}
+	if sub.EpisodeFrom > 0 || sub.EpisodeTo > 0 {
+		lo := sub.EpisodeFrom
+		if lo <= 0 {
+			lo = 1
+		}
+		hi := sub.EpisodeTo
+		if hi <= 0 {
+			hi = sub.TotalEpisodes
+		}
+		if hi <= 0 {
+			return nil // from N, total unknown: still following
+		}
+		out := []int{}
+		for ep := lo; ep <= hi; ep++ {
+			if !present[ep] {
+				out = append(out, ep)
+			}
+		}
+		return out
+	}
 	if sub.TotalEpisodes <= 0 {
 		return nil
 	}
@@ -866,10 +1129,18 @@ func MissingEpisodes(sub Subscription, have []int) []int {
 // complete reports whether missing judgement proves the subscription
 // is finished (unknown TV total never does).
 func complete(sub Subscription, missing []int) bool {
-	if sub.MediaType == MediaTV && sub.TotalEpisodes <= 0 {
+	if sub.MediaType == MediaTV && sub.TotalEpisodes <= 0 && sub.EpisodeTo <= 0 {
 		return false
 	}
 	return len(missing) == 0
+}
+
+// parkReturning reports whether a complete subscription should
+// stay following on a long recheck because the show is still
+// returning. A bounded range (episode_to set) the user chose
+// explicitly is done once齐, even if the show continues.
+func parkReturning(sub Subscription) bool {
+	return sub.MediaType == MediaTV && sub.EpisodeTo <= 0
 }
 
 // Missing asks the injected library lookup what is already入库 and
@@ -1011,7 +1282,11 @@ func (e *Engine) CheckOne(ctx context.Context, id int64) (Subscription, error) {
 		return Subscription{}, err
 	}
 	if sub.Status != StatusFollowing {
-		return sub, fmt.Errorf("%w: subscription is %s", ErrInvalid, sub.Status)
+		label := map[string]string{StatusPaused: "已暂停", StatusDone: "已完成"}[sub.Status]
+		if label == "" {
+			label = sub.Status
+		}
+		return sub, fmt.Errorf("%w: 订阅%s，请先恢复再搜索", ErrInvalid, label)
 	}
 	if !e.runMu.TryLock() {
 		return sub, ErrAlreadyRunning
@@ -1063,7 +1338,7 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		// A still-returning show at today's total is not done:
 		// next season/episode growth must reopen it. Park it
 		// on a long recheck instead of closing forever.
-		if sub.MediaType == MediaTV && e.tmdbReturning(ctx, sub.TmdbID) {
+		if parkReturning(sub) && e.tmdbReturning(ctx, sub.TmdbID) {
 			next := now.Add(7 * 24 * time.Hour)
 			err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
 			return outcomeChecked, 0, err
@@ -1272,7 +1547,7 @@ ORDER BY s.id LIMIT 200`)
 		}
 		e.reconcileAccepted(ctx, sub, missing)
 		if complete(sub, missing) &&
-			!(sub.MediaType == MediaTV && e.tmdbReturning(ctx, sub.TmdbID)) {
+			!(parkReturning(sub) && e.tmdbReturning(ctx, sub.TmdbID)) {
 			if err := e.advance(ctx, sub.ID, e.now(), nil, 0, StatusDone); err == nil {
 				done++
 			}
@@ -1395,6 +1670,13 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 			continue
 		}
 		if veto, _ := evalRegexRules(sub, c.Title); veto != nil {
+			continue
+		}
+		// Pool rows persisted before the range was set/tightened
+		// carry no range veto; never offer one lying entirely
+		// outside the followed range (matters when missing is
+		// nil and the best candidate would otherwise win).
+		if candidateOutsideRange(sub, c.EpisodeFrom, c.EpisodeTo) {
 			continue
 		}
 		if sub.MediaType == MediaMovie || len(missing) == 0 {

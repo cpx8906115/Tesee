@@ -655,3 +655,87 @@ func TestJyingPersonalAPIKeyFallbackToToken(t *testing.T) {
 		t.Fatalf("fallback to login token: %v", err)
 	}
 }
+
+// Personal-Key cooldown: the upstream recovery timestamp in the
+// message must survive into Error.CooldownUntil (2026-12-23:
+// cooldown to 08:12:28, local pause must not retry before it),
+// and a 429 must not fall back from the Key to the login token.
+func TestJyingCooldownUntilParsed(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	recoverAt := time.Now().In(loc).Add(2 * time.Hour).Truncate(time.Second)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprintf(w, `{"status":"error","message":"个人 API Key 冷静期：因异常调用暂时暂停，%s 后自动恢复。本次原因：短时间内请求过于密集。"}`,
+			recoverAt.Format("2006/01/02 15:04:05"))
+	}))
+	defer srv.Close()
+	c := &Jying{BaseURL: srv.URL, Token: "tok", APIKey: "pk"}
+	_, err := c.Search(context.Background(), SearchQuery{Title: "片"})
+	e := AsError(err)
+	if e == nil || e.Kind != KindThrottle {
+		t.Fatalf("want throttle, got %v", err)
+	}
+	if !e.CooldownUntil.Equal(recoverAt) {
+		t.Fatalf("CooldownUntil=%v want %v", e.CooldownUntil, recoverAt)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("cooldown must not fall back to token, hits=%d", hits.Load())
+	}
+
+	// Retry-After delta-seconds is honoured too.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"status":"error","message":"请求过于频繁"}`)
+	}))
+	defer srv2.Close()
+	c2 := &Jying{BaseURL: srv2.URL, APIKey: "pk"}
+	_, err = c2.Search(context.Background(), SearchQuery{Title: "片"})
+	if d := time.Until(AsError(err).CooldownUntil); d < 59*time.Minute || d > 61*time.Minute {
+		t.Fatalf("Retry-After CooldownUntil in %v, want ~1h", d)
+	}
+}
+
+// Every upstream request is paced (search + resource expansion),
+// and expansion is capped at 2 movies × 2 pages = 5 requests.
+func TestJyingSearchPacingAndExpansionCap(t *testing.T) {
+	var mu sync.Mutex
+	var starts []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		starts = append(starts, time.Now())
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/api/read/v1/movies/":
+			fmt.Fprint(w, `{"status":"success","results":[
+				{"id":1,"title":"片","media_type":"movie","resource_count":9},
+				{"id":2,"title":"片2","media_type":"movie","resource_count":9},
+				{"id":3,"title":"片3","media_type":"movie","resource_count":9}]}`)
+		case strings.HasPrefix(r.URL.Path, "/api/read/v1/movie/"):
+			fmt.Fprint(w, `{"status":"success","resources":[
+				{"id":11,"title":"片 2160p","points":0,"share_link":"https://115.com/s/x"}],
+				"has_more":true}`)
+		default:
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"status":"error","message":"nope"}`)
+		}
+	}))
+	defer srv.Close()
+	c := &Jying{BaseURL: srv.URL, APIKey: "pk", SearchInterval: 30 * time.Millisecond}
+	if _, err := c.Search(context.Background(),
+		SearchQuery{Title: "片", MediaType: "movie"}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(starts) != 5 {
+		t.Fatalf("requests=%d want 5 (1 search + 2 movies × 2 pages)", len(starts))
+	}
+	for i := 1; i < len(starts); i++ {
+		if gap := starts[i].Sub(starts[i-1]); gap < 25*time.Millisecond {
+			t.Fatalf("request %d gap %v, want paced >= ~30ms", i, gap)
+		}
+	}
+}

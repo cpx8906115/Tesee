@@ -99,6 +99,12 @@ FROM pt_sites WHERE name='测试站'`); err != nil {
 		until+"|fp|历史冷却"); err != nil {
 		t.Fatal(err)
 	}
+	// An auto-recovering personal-Key cooldown needs no operator
+	// action and must not count as 待处理 (total below unchanged).
+	if err := settings.Set(ctx, "source_cooldown_until_jying",
+		until+"|fp|聚影个人 API Key 冷静期：短时间内请求过于密集"); err != nil {
+		t.Fatal(err)
+	}
 	drives.ResetLoginHealth("p115")
 	drives.RecordAuthFailure("p115", errors.New("登录超时，请重新登录"))
 	drives.RecordAuthFailure("p115", errors.New("登录超时，请重新登录"))

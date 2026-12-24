@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/imagex"
 	"github.com/cpx8906115/Tesee/core/logx"
+	"github.com/cpx8906115/Tesee/core/tmdb"
 	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/auth"
@@ -228,6 +230,59 @@ func run() error {
 		return eps, rows.Err()
 	}
 	subsEngine := subs.New(st, settings, subs.Options{
+		// TMDB 选片 search: reuse the shared settings client
+		// (hot-read per call so a key saved in 设置 works
+		// without restart). Was never wired — /api/subs/search
+		// always answered "tmdb searcher not configured".
+		Searcher: subs.SearcherFunc(func(ctx context.Context, query, mediaType string) ([]subs.TMDBResult, error) {
+			client := tmdb.FromSettings(ctx, settings)
+			if client == nil {
+				return nil, fmt.Errorf("TMDB 未配置：请先在设置里填写 TMDB API Key")
+			}
+			types := []string{mediaType}
+			if mediaType != "movie" && mediaType != "tv" {
+				types = []string{"tv", "movie"}
+			}
+			var out []subs.TMDBResult
+			for _, mt := range types {
+				hits, err := client.Search(ctx, mt, query, 0)
+				if err != nil {
+					// The search card shows this verbatim:
+					// Chinese, with the upstream cause kept
+					// short (bad key / rate limit / outage
+					// read very differently to the user).
+					msg := err.Error()
+					switch {
+					case strings.Contains(msg, "status 401"), strings.Contains(msg, "status 403"):
+						return nil, fmt.Errorf("TMDB API Key 无效或无权限，请在设置里核对")
+					case strings.Contains(msg, "429"), strings.Contains(msg, "rate limited"):
+						return nil, fmt.Errorf("TMDB 请求太频繁，请稍后再试")
+					case strings.Contains(msg, "server error"):
+						return nil, fmt.Errorf("TMDB 服务暂时不可用，请稍后再试")
+					default:
+						return nil, fmt.Errorf("TMDB 搜索失败，请检查网络后重试")
+					}
+				}
+				for _, h := range hits {
+					poster := ""
+					if h.PosterPath != "" {
+						poster = "/api/subs/hot/poster?w=342&path=" + url.QueryEscape(h.PosterPath)
+					}
+					date := h.ReleaseDate
+					if date == "" {
+						date = h.FirstAirDate
+					}
+					out = append(out, subs.TMDBResult{
+						ID: h.ID, Title: h.TitleText(), Year: h.Year(),
+						MediaType: mt, Season: map[bool]int{true: 1}[mt == "tv"],
+						Poster: poster, Rating: h.VoteAverage,
+						VoteCount: h.VoteCount, Overview: h.Overview,
+						OriginalTitle: h.OriginalText(), Date: date,
+					})
+				}
+			}
+			return out, nil
+		}),
 		LibraryEpisodes: libraryEpisodes,
 		BriefSender:     brief,
 		// Radar direct-link candidates execute through the same

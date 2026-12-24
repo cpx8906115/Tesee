@@ -370,6 +370,61 @@ type User struct {
 	Username string `json:"username"`
 }
 
+// BotFullInfo is the Bot API 10.5+ getMe return type, split out
+// from User on 2026-11-22. Bot-only capability fields live here,
+// not on User; message senders still arrive as User above.
+type BotFullInfo struct {
+	ID                         int64    `json:"id"`
+	IsBot                      bool     `json:"is_bot"`
+	FirstName                  string   `json:"first_name"`
+	Username                   string   `json:"username"`
+	ActiveUsernames            []string `json:"active_usernames"`
+	CanJoinGroups              bool     `json:"can_join_groups"`
+	CanReadAllGroupMessages    bool     `json:"can_read_all_group_messages"`
+	SupportsGuestQueries       bool     `json:"supports_guest_queries"`
+	SupportsInlineQueries      bool     `json:"supports_inline_queries"`
+	InlineQueryPlaceholder     string   `json:"inline_query_placeholder"`
+	NeedsInlineQueryLocation   bool     `json:"needs_inline_query_location"`
+	CanConnectToBusiness       bool     `json:"can_connect_to_business"`
+	HasMainWebApp              bool     `json:"has_main_web_app"`
+	HasTopicsEnabled           bool     `json:"has_topics_enabled"`
+	AllowsUsersToCreateTopics  bool     `json:"allows_users_to_create_topics"`
+	HasTopicSidebar            bool     `json:"has_topic_sidebar"`
+	CanManageBots              bool     `json:"can_manage_bots"`
+	SupportsJoinRequestQueries bool     `json:"supports_join_request_queries"`
+}
+
+// PrimaryUsername returns username, falling back to the first
+// active username (Bot API 10.5) when username is omitted.
+func (m BotFullInfo) PrimaryUsername() string {
+	if m.Username != "" {
+		return m.Username
+	}
+	if len(m.ActiveUsernames) > 0 {
+		return m.ActiveUsernames[0]
+	}
+	return ""
+}
+
+// GetMe validates the configured token against getMe and parses
+// the BotFullInfo response. It is not called by the poll loop, so
+// polling/unlock behaviour is unchanged.
+func (b *Bot) GetMe(ctx context.Context) (BotFullInfo, error) {
+	cfg, err := b.Config(ctx)
+	if err != nil {
+		return BotFullInfo{}, err
+	}
+	result, err := b.call(ctx, cfg, "getMe", map[string]any{})
+	if err != nil {
+		return BotFullInfo{}, err
+	}
+	var me BotFullInfo
+	if err := json.Unmarshal(result, &me); err != nil || me.ID == 0 || !me.IsBot {
+		return BotFullInfo{}, &APIError{Method: "getMe", Description: "返回了非预期响应"}
+	}
+	return me, nil
+}
+
 type Chat struct {
 	ID   int64  `json:"id"`
 	Type string `json:"type"`

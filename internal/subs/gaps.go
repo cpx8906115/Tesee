@@ -378,7 +378,10 @@ func (e *Engine) GapInventory(ctx context.Context) (GapReport, error) {
 }
 
 // RefreshGapTotals fetches TMDB details for up to limit stale
-// series (never fetched first, then oldest) and caches their
+// series (in-library plus subscription-only — a search-subscribed
+// show not yet入库 used to never get totals, so its total stayed
+// 0 and missing judgement nil forever; never fetched first, then
+// oldest) and caches their
 // per-season totals. Returns fetched / remaining-stale / errors.
 // The shared TMDB client rate-limits (tmdb_rate_ms, default
 // 250ms), so a 200 batch takes ~1 minute worst case.
@@ -388,11 +391,13 @@ func (e *Engine) RefreshGapTotals(ctx context.Context, limit int) (fetched, rema
 	}
 	client := tmdb.FromSettings(ctx, e.settings)
 	if client == nil {
-		return 0, 0, nil, fmt.Errorf("%w: tmdb api key not configured", ErrInvalid)
+		return 0, 0, nil, fmt.Errorf("%w: TMDB 未配置：请先在设置里填写 TMDB API Key", ErrInvalid)
 	}
 	rows, err := e.pool.Query(ctx, `
-SELECT s.tmdb_id FROM (SELECT DISTINCT tmdb_id FROM items
-  WHERE type='series' AND tmdb_id>0) s
+SELECT s.tmdb_id FROM (SELECT tmdb_id FROM items
+  WHERE type='series' AND tmdb_id>0
+  UNION SELECT tmdb_id FROM subscriptions
+  WHERE media_type='tv' AND tmdb_id>0) s
 LEFT JOIN tmdb_tv_totals t ON t.tmdb_id=s.tmdb_id
 WHERE t.tmdb_id IS NULL OR t.fetched_at < now()-interval '7 days'
 ORDER BY t.fetched_at ASC NULLS FIRST, s.tmdb_id
@@ -454,8 +459,10 @@ ON CONFLICT(tmdb_id) DO UPDATE SET title=EXCLUDED.title,
 		fetched++
 	}
 	err = e.pool.QueryRow(ctx, `
-SELECT count(*) FROM (SELECT DISTINCT tmdb_id FROM items
-  WHERE type='series' AND tmdb_id>0) s
+SELECT count(*) FROM (SELECT tmdb_id FROM items
+  WHERE type='series' AND tmdb_id>0
+  UNION SELECT tmdb_id FROM subscriptions
+  WHERE media_type='tv' AND tmdb_id>0) s
 LEFT JOIN tmdb_tv_totals t ON t.tmdb_id=s.tmdb_id
 WHERE t.tmdb_id IS NULL OR t.fetched_at < now()-interval '7 days'`).Scan(&remaining)
 	if err == nil {
@@ -660,7 +667,7 @@ WHERE NOT EXISTS (SELECT 1 FROM subscriptions
 func (e *Engine) SyncSubscriptionTotals(ctx context.Context) error {
 	rows, err := e.pool.Query(ctx, `
 SELECT s.id, s.tmdb_id, s.season, s.total_episodes, s.status,
-       t.total_episodes, t.seasons
+       t.total_episodes, t.seasons, s.episode_from, s.episode_to
 FROM subscriptions s JOIN tmdb_tv_totals t ON t.tmdb_id=s.tmdb_id
 WHERE s.media_type='tv' AND s.status IN ('following','done')`)
 	if err != nil {
@@ -672,13 +679,14 @@ WHERE s.media_type='tv' AND s.status IN ('following','done')`)
 		status        string
 		overall       int
 		seasons       map[string]int
+		epFrom, epTo  int
 	}
 	var subs []row
 	for rows.Next() {
 		var r row
 		var raw []byte
 		if err := rows.Scan(&r.id, &r.tmdbID, &r.season, &r.total,
-			&r.status, &r.overall, &raw); err != nil {
+			&r.status, &r.overall, &raw, &r.epFrom, &r.epTo); err != nil {
 			rows.Close()
 			return err
 		}
@@ -722,13 +730,20 @@ WHERE id=$1 AND status='following'
 			// Reopen when the total grew OR holes reappeared
 			// (episodes deleted after completion). classify
 			// keeps absolute-numbered complete seasons done.
-			reopen := total > r.total
+			// A ranged subscription only reopens for holes
+			// inside its range: growth or deletions outside
+			// the chosen range are not its business.
+			reopen := total > r.total && r.epTo <= 0
 			if !reopen {
 				have, herr := e.librarySeasonEpisodes(ctx, r.tmdbID, r.season)
 				if herr != nil {
 					return herr
 				}
-				if kind, _ := classifySeason(total, have); kind == "missing" {
+				if r.epFrom > 0 || r.epTo > 0 {
+					sub := Subscription{MediaType: MediaTV, Season: r.season,
+						TotalEpisodes: total, EpisodeFrom: r.epFrom, EpisodeTo: r.epTo}
+					reopen = len(MissingEpisodes(sub, have)) > 0
+				} else if kind, _ := classifySeason(total, have); kind == "missing" {
 					reopen = true
 				}
 			}

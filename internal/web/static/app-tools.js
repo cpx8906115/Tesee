@@ -144,11 +144,11 @@ async function backupPage(){
   ops.append(go,opBtn('取消',()=>{diffBox.innerHTML=''}));
   card.append(ops);diffBox.innerHTML='';diffBox.append(card);
   card.scrollIntoView({block:'start'})};
- bar.querySelector('#create').onclick=async e=>{
-  e.target.disabled=true;e.target.textContent='备份中…';
+ bar.querySelector('#create').onclick=async e=>{const btn=e.currentTarget;
+  btn.disabled=true;btn.textContent='备份中…';
   try{const b=await api('/api/backups',{method:'POST',timeout:180000});toast('已备份 '+b.name);load()}
   catch(err){toastError(err.message)}
-  e.target.disabled=false;e.target.textContent='创建备份'};
+  btn.disabled=false;btn.textContent='创建备份'};
  load();
 }
 
@@ -380,7 +380,7 @@ async function subtitlesPage(){
  const stBox=el('div');card.append(stBox);
  stBox.innerHTML=st.error
   ?`<div class="muted small">状态加载失败：${esc(st.error)}</div>`
-  :`<div class="muted small">${st.configured?'字幕服务已配置':'搜索免登录可用（试搜不下载）；下载需在设置填写字幕服务密钥'}
+  :`<div class="muted small">${st.configured?'字幕下载已配置（免费账号每日 20 次）':'搜索免登录可用；下载需在设置填写 OpenSubtitles 用户名/密码（免费账号每日 20 次）'}
     · 电影 ${st.movies||0} · 集 ${st.episodes||0}
     · 今日已补全 ${st.filled_today||0}/${st.daily_max||0}
     · ${st.records?'累计补全记录 '+st.records+' 条':'暂无补全记录'}</div>`+
@@ -659,30 +659,43 @@ async function extensionsPage(){
 async function searchPage(){
  const body=await shell('搜索');if(!body)return;
  const card=el('div','card');
- card.innerHTML=`<div class="toolbar" style="margin:0"><input type="search" id="q" placeholder="输入电影、电视剧名称" style="flex:1;min-width:160px">
-  <select id="mt"><option value="tv">电视剧</option><option value="movie">电影</option></select>
+ /* Same sources as the 订阅页 merged search (TMDB+豆瓣, 全部
+    type): this page used to be TMDB-only with 电视剧 preselected,
+    so the same keyword gave different answers per entry point. */
+ card.innerHTML=`<div class="toolbar" style="margin:0"><input type="search" id="q" placeholder="输入电影、电视剧名称" aria-label="搜索片名" style="flex:1;min-width:160px">
+  <select id="mt" aria-label="类型"><option value="">全部</option><option value="tv">电视剧</option><option value="movie">电影</option></select>
   <button class="btn btn-primary" id="go">搜索</button></div>`;
  body.append(card);
  const libCard=sectionCard('库内结果');const libList=el('div','list');libCard.append(libList);body.append(libCard);
  const tmdbCard=sectionCard('TMDB 结果');const tmdbList=el('div','list');tmdbCard.append(tmdbList);body.append(tmdbCard);
- libList.innerHTML=emptyState('输入关键词搜索',true);tmdbList.innerHTML=emptyState('输入关键词搜索',true);
+ const doubanCard=sectionCard('豆瓣结果');const doubanList=el('div','list');doubanCard.append(doubanList);body.append(doubanCard);
+ libList.innerHTML=emptyState('输入关键词搜索',true);tmdbList.innerHTML=emptyState('输入关键词搜索',true);doubanList.innerHTML=emptyState('输入关键词搜索',true);
+ /* 连打竞态：只有最后一次搜索能落屏（此前慢的旧请求后到
+    会盖掉新结果）；库内与 TMDB 并行，TMDB 不再等库内查完。 */
+ const searchSeq=makeSeq();
  const run=async()=>{const q=card.querySelector('#q').value.trim();if(!q){toast('请输入关键词');return}
-  libList.innerHTML=loadingState('搜索中…');tmdbList.innerHTML=loadingState('搜索中…');
-  try{const d=await api('/api/media/items?limit=20&search='+encodeURIComponent(q));
-   libList.innerHTML='';
-   (d.items||[]).forEach(it=>libList.append(recCard(it.name,
-    `<span>${it.year||''}${it.episode_count?' · '+it.episode_count+' 集':''}</span>`,
-    [opBtn('打开',()=>location.href='/item?id='+it.id)])));
-   if(!(d.items||[]).length)libList.innerHTML=emptyState('库内无结果',true);
-  }catch(e){libList.innerHTML='';libList.append(errorState(e.message))}
-  try{const rs=await api(`/api/subs/search?q=${encodeURIComponent(q)}&media_type=${card.querySelector('#mt').value}`);
-   tmdbList.innerHTML='';
-   rs.forEach(r=>tmdbList.append(recCard(r.title||r.name||'',
-    `<span>${r.year||''} · TMDB ${r.tmdb_id||r.id||''}</span>`,
-    [opBtn('订阅',async ev=>{await api('/api/subs/from-tmdb',{method:'POST',body:JSON.stringify(r)});
-      ev.currentTarget.dataset.done='1';ev.currentTarget.textContent='已订阅';toast('已订阅')},'btn-primary')])));
-   if(!rs.length)tmdbList.innerHTML=emptyState('TMDB 无结果',true);
-  }catch(e){tmdbList.innerHTML='';tmdbList.append(errorState(e.message))}};
+  const my=searchSeq.next();
+  libList.innerHTML=loadingState('搜索中…');tmdbList.innerHTML=loadingState('搜索中…');doubanList.innerHTML=loadingState('搜索中…');
+  const libP=(async()=>{
+   try{const d=await api('/api/media/items?quick=1&limit=20&search='+encodeURIComponent(q));
+    if(!searchSeq.current(my))return;
+    libList.innerHTML='';
+    (d.items||[]).forEach(it=>libList.append(recCard(it.name,
+     `<span>${it.year||''}${it.episode_count?' · '+it.episode_count+' 集':''}</span>`,
+     [opBtn('打开',()=>location.href='/item?id='+it.id)])));
+    if(!(d.items||[]).length)libList.innerHTML=emptyState('库内无结果',true);
+   }catch(e){if(searchSeq.current(my)){libList.innerHTML='';libList.append(errorState(e.message))}}})();
+  const tmdbP=(async()=>{
+   try{const rs=await api(`/api/subs/search?q=${encodeURIComponent(q)}&media_type=${card.querySelector('#mt').value}`);
+    if(!searchSeq.current(my))return;
+    if(!renderTmdbHits(tmdbList,rs))tmdbList.innerHTML=emptyState('TMDB 无结果，换个名称试试',true);
+   }catch(e){if(searchSeq.current(my)){tmdbList.innerHTML='';tmdbList.append(errorState(e.message))}}})();
+  const doubanP=(async()=>{
+   try{const rs=await api(`/api/discover/douban/search?q=${encodeURIComponent(q)}&type=${card.querySelector('#mt').value}`);
+    if(!searchSeq.current(my))return;
+    if(!renderDoubanHits(doubanList,rs&&rs.items,null,rs&&rs.total))doubanList.innerHTML=emptyState('豆瓣无结果，换个名称试试',true);
+   }catch(e){if(searchSeq.current(my)){doubanList.innerHTML='';doubanList.append(errorState(e.message))}}})();
+  await Promise.allSettled([libP,tmdbP,doubanP])};
  card.querySelector('#go').onclick=run;
  card.querySelector('#q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing)run()});
 }
