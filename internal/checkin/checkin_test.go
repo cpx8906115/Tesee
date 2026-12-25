@@ -455,6 +455,8 @@ func openDB(t *testing.T) (*store.Store, *store.Settings) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = settings.Set(context.Background(), "checkin_enabled", "1")
+	_ = settings.Set(context.Background(), "p115_checkin_enabled", "1")
 	// Migration v4 (parent agent) provides checkin_records; create it
 	// here with the specified shape so tests run before and after v4
 	// lands (IF NOT EXISTS makes it a no-op afterwards).

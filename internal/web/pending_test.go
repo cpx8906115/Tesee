@@ -34,6 +34,8 @@ func TestPendingAggregatesAllSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = settings.Set(ctx, "pt_enabled", "1")
+	_ = settings.Set(ctx, "checkin_enabled", "1")
 	mux := http.NewServeMux()
 	authSvc := auth.New(st, false)
 	mux.HandleFunc("POST /api/auth/setup", authSvc.HandleSetup)

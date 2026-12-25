@@ -80,6 +80,7 @@ func TestSiteCRUDAndCookieSecret(t *testing.T) {
 
 func TestCheckinIdempotentAndFailureRecord(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	ctx := context.Background()
 	var hits atomic.Int32
 	var mode atomic.Value
@@ -159,6 +160,7 @@ func (f *fakeAdder) AddTorrentFile(_ context.Context, name string, _ []byte, _ s
 
 func TestCheckSubFlow(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	ctx := context.Background()
 	// One mock site serving search + torrent download.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +243,7 @@ func TestCheckSubFlow(t *testing.T) {
 
 func TestRegisterAdminSmoke(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	ctx := context.Background()
 	site, err := svc.CreateSite(ctx, "管理站", "https://pt.example.com", true, "uid=secret")
 	if err != nil {
@@ -339,6 +342,7 @@ func TestMasterSwitchOffBlocksAllPTActivity(t *testing.T) {
 // the per-site rows still populated (no fake job success).
 func TestCheckinAllAllFailed(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, loggedInMark+"签到页结构变了")

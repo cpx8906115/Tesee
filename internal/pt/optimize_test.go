@@ -16,6 +16,7 @@ import (
 // exactly one run hit the site.
 func TestCheckinConcurrentClaimSingleHit(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	ctx := context.Background()
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +56,7 @@ func TestCheckinConcurrentClaimSingleHit(t *testing.T) {
 // A hung attendance page is bounded by the per-request timeout.
 func TestCheckinRequestTimeout(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	svc.CheckinTimeout = 100 * time.Millisecond
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +85,7 @@ func TestCheckinRequestTimeout(t *testing.T) {
 // with the same pick does not re-download/re-push.
 func TestCheckSubLedgerNoDuplicatePush(t *testing.T) {
 	svc := openTestService(t)
+	_ = svc.Settings.Set(context.Background(), KeyEnabled, "1")
 	ctx := context.Background()
 	var downloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

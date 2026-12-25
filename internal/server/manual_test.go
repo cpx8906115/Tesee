@@ -88,6 +88,8 @@ func TestManualEndpointsGateAuthAndFlows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = settings.Set(ctx, "pt_enabled", "1")
+	_ = settings.Set(ctx, "checkin_enabled", "1")
 	cloud := cloudsvc.New(st, settings)
 	okSrc := &fakeCheckinSource{name: "oksrc"}
 	failSrc := &fakeCheckinSource{name: "failsrc", fail: true}
