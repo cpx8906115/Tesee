@@ -723,7 +723,7 @@ func TestJyingSearchPacingAndExpansionCap(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := &Jying{BaseURL: srv.URL, APIKey: "pk", SearchInterval: 30 * time.Millisecond}
+	c := &Jying{BaseURL: srv.URL, APIKey: "pk", SearchInterval: 100 * time.Millisecond}
 	if _, err := c.Search(context.Background(),
 		SearchQuery{Title: "片", MediaType: "movie"}); err != nil {
 		t.Fatal(err)
@@ -734,8 +734,8 @@ func TestJyingSearchPacingAndExpansionCap(t *testing.T) {
 		t.Fatalf("requests=%d want 5 (1 search + 2 movies × 2 pages)", len(starts))
 	}
 	for i := 1; i < len(starts); i++ {
-		if gap := starts[i].Sub(starts[i-1]); gap < 25*time.Millisecond {
-			t.Fatalf("request %d gap %v, want paced >= ~30ms", i, gap)
+		if gap := starts[i].Sub(starts[i-1]); gap < 80*time.Millisecond {
+			t.Fatalf("request %d gap %v, want paced >= ~100ms", i, gap)
 		}
 	}
 }
