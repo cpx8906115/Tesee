@@ -69,11 +69,14 @@ func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 	reg("GET", "/Users", s.embyAuth(s.embyUsers))
 	reg("GET", "/Users/Query", s.embyAuth(s.embyUsersQuery))
 	reg("GET", "/Users/{userId}", s.embyAuth(s.embyUserDetail))
+	reg("GET", "/Users/{userId}/Configuration", s.embyAuth(s.embyUserConfiguration))
 	reg("GET", "/Users/{userId}/Views", s.embyAuth(s.embyViews))
 	reg("GET", "/Users/{userId}/Items", s.embyAuth(s.embyItems))
 	reg("GET", "/Users/{userId}/Items/Resume", s.embyAuth(s.embyResume))
 	reg("GET", "/Users/{userId}/Items/Latest", s.embyAuth(s.embyLatest))
+	reg("GET", "/Users/{userId}/Items/Counts", s.embyAuth(s.embyCounts))
 	reg("GET", "/Users/{userId}/Items/{itemId}", s.embyAuth(s.embyItemDetail))
+	reg("GET", "/Users/{userId}/Items/{itemId}/Similar", s.embyAuth(s.embySimilar))
 	reg("POST", "/Users/{userId}/PlayedItems/{itemId}", s.embyAuth(s.embyMarkPlayed(true)))
 	reg("DELETE", "/Users/{userId}/PlayedItems/{itemId}", s.embyAuth(s.embyMarkPlayed(false)))
 	reg("POST", "/Users/{userId}/FavoriteItems/{itemId}", s.embyAuth(s.embyMarkFavorite(true)))
@@ -81,6 +84,15 @@ func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 	reg("GET", "/Items", s.embyAuth(s.embyItems))
 	reg("GET", "/Items/Counts", s.embyAuth(s.embyCounts))
 	reg("GET", "/Items/{itemId}", s.embyAuth(s.embyItemDetail))
+	reg("GET", "/Items/{itemId}/Similar", s.embyAuth(s.embySimilar))
+	// Facet lists clients probe on library screens
+	// (emby_compat.go): real aggregation, Studios honestly
+	// empty (no studio data stored).
+	reg("GET", "/Genres", s.embyAuth(s.embyGenres(false)))
+	reg("GET", "/MusicGenres", s.embyAuth(s.embyGenres(true)))
+	reg("GET", "/Years", s.embyAuth(s.embyYears))
+	reg("GET", "/Studios", s.embyAuth(s.embyStudios))
+	reg("GET", "/Artists", s.embyAuth(s.embyArtists))
 	reg("GET", "/Collections", s.embyAuth(s.embyCollections))
 	reg("GET", "/Collections/{collectionId}", s.embyAuth(s.embyCollectionDetail))
 	reg("GET", "/Collections/{collectionId}/Items", s.embyAuth(s.embyCollectionItems))
@@ -105,11 +117,11 @@ func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 	}))
 	reg("GET", "/Library/VirtualFolders", s.embyAuth(s.embyVirtualFolders))
 	reg("GET", "/Library/MediaFolders", s.embyAuth(s.embyViews))
-	reg("GET", "/DisplayPreferences/{id}", s.embyAuth(func(w http.ResponseWriter, r *http.Request, u *store.User) {
-		httpx.WriteJSON(w, 200, map[string]any{
-			"Id": r.PathValue("id"), "CustomPrefs": map[string]any{},
-		})
-	}))
+	reg("GET", "/DisplayPreferences/{id}", s.embyAuth(s.embyDisplayPreferencesGet))
+	reg("POST", "/DisplayPreferences/{id}", s.embyAuth(s.embyDisplayPreferencesPost))
+	reg("GET", "/Search/Hints", s.embyAuth(s.embySearchHints))
+	reg("GET", "/Items/{itemId}/Download", s.embyAuth(s.embyDownload))
+	reg("HEAD", "/Items/{itemId}/Download", s.embyAuth(s.embyDownload))
 }
 
 var embyTokenRe = regexp.MustCompile(`Token="([^"]+)"`)
@@ -198,11 +210,18 @@ func (s *Service) serverName(r *http.Request) string {
 	return name
 }
 
-func (s *Service) embyInfoPublic(w http.ResponseWriter, r *http.Request) {
-	version := s.Version
-	if version == "" {
-		version = "0.2.0-dev"
+// versionOrDev is the injected build version (server.Version
+// via main); bare/dev builds report "dev", never a stale
+// hardcoded release number.
+func (s *Service) versionOrDev() string {
+	if s.Version == "" {
+		return "dev"
 	}
+	return s.Version
+}
+
+func (s *Service) embyInfoPublic(w http.ResponseWriter, r *http.Request) {
+	version := s.versionOrDev()
 	httpx.WriteJSON(w, 200, map[string]any{
 		"LocalAddress":           "http://" + r.Host,
 		"ServerName":             s.serverName(r),
@@ -215,10 +234,7 @@ func (s *Service) embyInfoPublic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) embyInfo(w http.ResponseWriter, r *http.Request, u *store.User) {
-	version := s.Version
-	if version == "" {
-		version = "0.2.0-dev"
-	}
+	version := s.versionOrDev()
 	httpx.WriteJSON(w, 200, map[string]any{
 		"LocalAddress": "http://" + r.Host, "ServerName": s.serverName(r),
 		"Version": version, "ProductName": "Tesea",
@@ -237,15 +253,7 @@ func userDTO(u *store.User, serverID string) map[string]any {
 		"HasPassword": true, "HasConfiguredPassword": true,
 		"HasConfiguredEasyPassword": false, "EnableAutoLogin": false,
 		"LastLoginDate": embyTime(time.Now()),
-		"Configuration": map[string]any{
-			"PlayDefaultAudioTrack": true, "SubtitleLanguagePreference": "",
-			"DisplayMissingEpisodes": false, "GroupedFolders": []any{},
-			"SubtitleMode": "Default", "DisplayCollectionsView": false,
-			"EnableLocalPassword": false, "OrderedViews": []any{},
-			"LatestItemsExcludes": []any{}, "MyMediaExcludes": []any{},
-			"HidePlayedInLatest": true, "RememberAudioSelections": true,
-			"RememberSubtitleSelections": true, "EnableNextEpisodeAutoPlay": true,
-		},
+		"Configuration": userConfiguration(),
 		"Policy": map[string]any{
 			"IsAdministrator": u.IsAdmin, "IsHidden": false,
 			"EnableCollectionManagement":     u.IsAdmin,
@@ -1214,6 +1222,25 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 		if n, err := strconv.Atoi(strings.TrimSpace(y)); err == nil && n > 0 {
 			f.Years = append(f.Years, n)
 		}
+	}
+	// Facet-Id round-trip (emby_compat.go): facet Ids are the
+	// facet names, so GenreIds/YearIds/ArtistIds filter exactly
+	// like Genres/Years/artist names. Studios have no backing
+	// data: a studio filter matches nothing instead of being
+	// silently ignored into an unfiltered library dump.
+	f.Genres = append(f.Genres,
+		parseFacetFilterNames(r, "GenreIds", "GenreId", "MusicGenreIds")...)
+	for _, y := range parseFacetFilterNames(r, "YearIds", "YearId") {
+		if n, err := strconv.Atoi(y); err == nil && n > 0 {
+			f.Years = append(f.Years, n)
+		}
+	}
+	f.Artists = parseFacetFilterNames(r,
+		"ArtistIds", "ArtistId", "AlbumArtistIds", "Artists", "AlbumArtists")
+	if len(parseFacetFilterNames(r, "StudioIds", "StudioId", "Studios", "Studio")) > 0 {
+		_, startIdx := pageParams(r, 100)
+		s.itemsResponse(w, r, []Item{}, 0, startIdx)
+		return
 	}
 	for _, name := range []string{"PersonIds", "PersonId"} {
 		for _, part := range strings.Split(qget(r, name), ",") {

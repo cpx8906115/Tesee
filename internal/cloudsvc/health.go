@@ -376,7 +376,7 @@ func (s *Service) cachedDriveHealth(drive string, present bool) driveHealthView 
 		msg := driveLabel(drive) + " 需要人工安全验证（911），归档源已暂停"
 		if !snap.ManualRecheckAt.IsZero() {
 			msg += "，下次自动复检 " +
-				snap.ManualRecheckAt.Format("01-02 15:04")
+				snap.ManualRecheckAt.Format("01-02 15:04:05")
 		}
 		return driveHealthView{
 			State: driveHealthDegraded, Message: msg,
@@ -393,7 +393,7 @@ func (s *Service) cachedDriveHealth(drive string, present bool) driveHealthView 
 		return driveHealthView{
 			State: driveHealthOK,
 			Message: driveLabel(drive) + " 已登录（最近探活 " +
-				snap.LastOK.Format("01-02 15:04") + "）",
+				snap.LastOK.Format("01-02 15:04:05") + "）",
 			LastOKAt: snap.LastOK.Format(time.RFC3339),
 		}
 	}

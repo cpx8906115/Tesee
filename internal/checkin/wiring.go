@@ -8,7 +8,8 @@ package checkin
 //
 // Execution stays behind the engine's Enabled gate, wired to
 // cloud_write_enabled (the master cloud-write gate). The 115
-// toggle mirrors Tesee: p115_checkin_enabled, default on.
+// toggle: p115_checkin_enabled, default off on new installs
+// (v44 seeds existing installs that relied on default-on).
 // A source whose login state is absent reports Skipped instead of
 // failing the day.
 
@@ -67,8 +68,8 @@ func toggleOn(ctx context.Context, settings *store.Settings, key string) bool {
 	if key == "" || settings == nil {
 		return true
 	}
-	v, _ := settings.Get(ctx, key, "1")
-	return boolx.Parse(v, true)
+	v, _ := settings.Get(ctx, key, "0")
+	return boolx.Parse(v, false)
 }
 
 // unlockCheckinSource adapts an unlock.Client's Checkin.
@@ -99,7 +100,7 @@ func (s *unlockCheckinSource) Checkin(ctx context.Context) (Result, error) {
 	if until := subs.SourceCooldownUntil(ctx, s.settings, clients,
 		s.source, s.settings.Pool()); until.After(time.Now()) {
 		return Result{Skipped: true, NoRetry: true,
-			Detail: "风控冷却中（至 " + until.Format("15:04") +
+			Detail: "风控冷却中（至 " + until.Format("01-02 15:04:05") +
 				"），今日不再重试，明日只试一次"}, nil
 	}
 	res, err := clients.Client(s.source).Checkin(ctx)

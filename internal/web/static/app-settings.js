@@ -62,7 +62,18 @@ const FIELD_LABELS={
  guest_enabled:'开启访客用户',guest_username:'访客用户名',
  search_tokenized:'启用分词搜索',search_similarity_enabled:'启用相似度匹配',
  search_tmdb_persist:'启用 TMDB 信息持久化',search_cache_hours:'搜索缓存有效期（小时）',
- search_rules_cron:'规则自动更新 Cron 表达式'};
+ search_rules_cron:'规则自动更新 Cron 表达式',
+ media_auto_classify_enabled:'自动归类（按元数据把影视分到对应库）',
+ media_music_scrape_enabled:'音乐刮削总开关',music_scrape_batch:'音乐刮削每分钟批次（10-200）',
+ music_scrape_domestic_enabled:'音乐刮削国内源',music_scrape_foreign_enabled:'音乐刮削国外源',
+ music_lyrics_prefetch_enabled:'歌词预取',music_avatar_enabled:'歌手头像刮削',
+ music_source_priority:'音乐刮削来源优先级（domestic_first/foreign_first）',
+ music_lyrics_source:'歌词来源（domestic_first/lrclib_first/domestic_only/lrclib_only）',
+ music_compilation_scrape_enabled:'合辑刮削',music_src_netease_enabled:'音乐源：网易云',
+ music_src_qq_enabled:'音乐源：QQ音乐',music_src_kugou_enabled:'音乐源：酷狗',
+ music_src_itunes_enabled:'音乐源：iTunes',music_src_deezer_enabled:'音乐源：Deezer',
+ music_src_musicbrainz_enabled:'音乐源：MusicBrainz',navidrome_enabled:'Navidrome/Subsonic 接口（8360）',
+ };
 const FIELD_DEFAULTS={candidate_score_weight_resolution:'40',candidate_score_weight_subtitle:'20',
  candidate_score_weight_size:'15',candidate_score_weight_source:'25',
  candidate_score_weight_release_type:'1',candidate_score_weight_dolby_vision:'1',
@@ -76,11 +87,11 @@ const BOOL_KEYS=new Set(['cloud_write_enabled','auto_unlock','tg_poll_enabled',
  'scan_warm_guangya_cache','scan_warm_115_cache','qb_archive_enabled','checkin_enabled',
  'p115_checkin_enabled','pt_enabled','pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya',
- 'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only']);
+ 'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled']);
 /* Bool settings whose backend default is ON: unset shows 开. */
-const BOOL_DEFAULT_ON=new Set(['notify_event_archive','notify_event_subs','scan_warm_guangya_cache','scan_warm_115_cache','checkin_enabled','tg_notify_enabled','tg_notify_daily_briefing',
- 'p115_checkin_enabled','pt_enabled','pt_free_first',
- 'prefetch_next_episode','archive_api_115','archive_api_guangya','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_missing_integrity_gate','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','search_similarity_enabled']);
+const BOOL_DEFAULT_ON=new Set(['notify_event_archive','notify_event_subs','scan_warm_guangya_cache','scan_warm_115_cache','tg_notify_enabled','tg_notify_daily_briefing',
+ 'pt_free_first',
+ 'prefetch_next_episode','archive_api_115','archive_api_guangya','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_missing_integrity_gate','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','search_similarity_enabled','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled']);
 /* Mirror backend boolx.Parse: 1/true/yes/y/on/t vs 0/false/no/n/off/f,
    anything else falls back to the setting's default. */
 function parseBoolSetting(key,value){
@@ -98,13 +109,14 @@ const SECRET_KEYS=new Set(['tmdb_api_key','tg_bot_token','ai_api_key','p115_cook
 const SETTING_GROUPS=[
  ['常规设置',[['常用设置',['startup_delay_sec','file_manager_root','http_proxy_url','public_url','tmdb_base_url','tmdb_image_base_url','open_api_key']],
   ['网盘账号',['p115_recycle_password','guangya_access_token','guangya_refresh_token']],
-  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','mappings_json']]]],
+  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_auto_classify_enabled','mappings_json']]]],
  ['通知',[['Telegram设置',['tg_notify_enabled','tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id']],
   ['微信设置',['wechat_notify_enabled','wechat_webhook_url']],
   ['OnePush设置',['onepush_notify_enabled','onepush_provider','onepush_url','onepush_token']],
   ['通知事件',['notify_event_archive','notify_event_subs','notify_event_sync','login_alert_enabled','notify_batch_enabled','notify_template']]]],
  ['外观主题',[['主题外观',[]]]],
  ['媒体服务端',[['媒体服务',['tmdb_api_key','tmdb_language','tmdb_rate_ms','ai_base_url','ai_model','ai_api_key','opensubtitles_api_key','opensubtitles_username','opensubtitles_password','subtitle_provider','subtitle_languages','subtitle_daily_max','subtitle_interval_sec']],
+  ['音乐（8360）',['media_music_scrape_enabled','music_scrape_batch','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_source_priority','music_lyrics_source','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled','emby_hide_music_library']],
   ['播放',['ua_strategy','ua_fixed','url_cache_expire','drive_min_interval_sec','prefetch_next_episode','hdhaven_direct_max_points','media_p115_mount_prefix','media_p115_api_bases','media_guangya_mount_prefix','media_guangya_api_bases']]]],
  ['网盘与转存',[['归档触发（轮询）',['cloud_write_enabled','archive_api_guangya','archive_api_115','archive_subtitle_only']],
   ['下载器',['qb_url','qb_username','qb_password','qb_archive_enabled','qb_poll_interval_sec','qb_archive_retry_max','qb_archive_task_id','qb_download_dir']]]],
@@ -386,7 +398,7 @@ function envCheckBlock(){
    const [olabel,ocls]=badgeOf(r.overall);
    const total=(r.items||[]).length;
    const head=recCard('环境与链路一键体检',
-    `<span class="badge ${ocls}">${olabel}</span><span>已通过 ${r.counts?.ok??0} / ${total} 项 · ${esc(r.checked_at||'')}</span>`);
+    `<span class="badge ${ocls}">${olabel}</span><span>已通过 ${r.counts?.ok??0} / ${total} 项 · ${esc(fmtTime(r.checked_at))}</span>`);
    head.classList.add('ext-status-row');out.append(head);
    (r.items||[]).forEach(it=>{
     const [label,cls]=badgeOf(it.status);

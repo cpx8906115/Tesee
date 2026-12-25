@@ -107,7 +107,8 @@ let tab='home',query='',offset=0,total=0,artistFilter='',compFilter='',loadingMo
 let queue=[],qIndex=-1,shuffle=false,loopMode=0; // 0顺序 1列表循环 2单曲
 const audio=$('#audio');
 function fmt(s){if(!isFinite(s)||s<0)s=0;s=Math.floor(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
-function fmtDate(t){const d=new Date(t);return isNaN(d)?'':`${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`}
+/* Shared display format across 8220/8320/8360: local MM-DD HH:MM:SS; invalid/zero shows —, never raw ISO. */
+function fmtDate(t){if(!t)return'—';const d=new Date(t);if(isNaN(d)||d.getFullYear()<=1)return'—';const p=n=>String(n).padStart(2,'0');return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`}
 function renderLogin(){$('#player').style.display='none';$('#app').innerHTML=`<div class="login"><div class="logo">Te<b>sea</b> 音乐</div>
 <input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password">
 <button id="loginBtn">登录</button><div class="empty" id="loginErr"></div></div>`;

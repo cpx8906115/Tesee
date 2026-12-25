@@ -283,8 +283,14 @@ func TestMasterSwitchOffBlocksAllPTActivity(t *testing.T) {
 	if _, err := svc.CreateSite(ctx, "开关站", srv.URL, true, "uid=1"); err != nil {
 		t.Fatal(err)
 	}
+	if svc.Enabled(ctx) {
+		t.Fatal("PT should default to disabled on new installs")
+	}
+	if err := svc.Settings.Set(ctx, KeyEnabled, "1"); err != nil {
+		t.Fatal(err)
+	}
 	if !svc.Enabled(ctx) {
-		t.Fatal("PT should default to enabled")
+		t.Fatal("pt_enabled=1 should enable PT")
 	}
 	if err := svc.Settings.Set(ctx, KeyEnabled, "0"); err != nil {
 		t.Fatal(err)

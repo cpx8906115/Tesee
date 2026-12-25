@@ -31,7 +31,7 @@ func (m *memSubKV) Set(_ context.Context, key, value string) error {
 
 func subTestDeps() (Deps, *subCtx) {
 	d := Deps{subKVOverride: &memSubKV{kv: map[string]string{}}}
-	sc := &subCtx{user: &store.User{ID: 7, Username: "davide"}, lib: 1}
+	sc := &subCtx{user: &store.User{ID: 7, Username: "alice"}, lib: 1}
 	return d, sc
 }
 
@@ -62,7 +62,7 @@ func TestSubPlaylistRoundTrip(t *testing.T) {
 	if resp["status"] != "ok" || !strings.HasPrefix(id, "pl-") {
 		t.Fatalf("create = %v", resp)
 	}
-	if pl["songCount"] != float64(2) || pl["owner"] != "davide" {
+	if pl["songCount"] != float64(2) || pl["owner"] != "alice" {
 		t.Fatalf("create playlist fields = %v", pl)
 	}
 
@@ -197,7 +197,7 @@ func TestSubPlayQueueRoundTrip(t *testing.T) {
 	resp := callExtra(t, d, sc, false, "getPlayQueue", "")
 	pq, _ := resp["playQueue"].(map[string]any)
 	if pq["current"] != "so-22" || pq["position"] != float64(42000) ||
-		pq["username"] != "davide" || pq["changedBy"] != "DSOne" {
+		pq["username"] != "alice" || pq["changedBy"] != "DSOne" {
 		t.Fatalf("playQueue = %v", pq)
 	}
 	if _, ok := pq["entry"].([]any); !ok {
@@ -215,9 +215,9 @@ func TestSubMiscEndpointsAndUnknown(t *testing.T) {
 	if e, _ := resp["nowPlaying"].(map[string]any)["entry"].([]any); e == nil || len(e) != 0 {
 		t.Fatalf("getNowPlaying = %v", resp)
 	}
-	resp = callExtra(t, d, sc, false, "getUser", "username=davide")
+	resp = callExtra(t, d, sc, false, "getUser", "username=alice")
 	u, _ := resp["user"].(map[string]any)
-	if u["username"] != "davide" || u["streamRole"] != true {
+	if u["username"] != "alice" || u["streamRole"] != true {
 		t.Fatalf("getUser = %v", resp)
 	}
 	resp = callExtra(t, d, sc, false, "getUser", "username=someoneelse")

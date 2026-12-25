@@ -1,6 +1,6 @@
 package mediaweb
 
-// MusicHandler builds the :8360 music web (2026-12-21 Davide:
+// MusicHandler builds the :8360 music web (2026-12-21 用户:
 // 单独音乐端口). Same container, same account/cookie (host-scoped,
 // port-independent), audio streams 302 via Media.StreamItem.
 import (
@@ -202,6 +202,29 @@ func MusicHandler(d Deps) http.Handler {
 	reg("GET /api/music/artists", func(w http.ResponseWriter, r *http.Request) {
 		limit, offset := musicPageParams(r)
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		if isASCIIletters(q) {
+			sc := &subCtx{lib: d.musicLibraryID(r)}
+			matched := d.pinyinArtists(r.Context(), sc, q)
+			type artist struct {
+				Name      string `json:"name"`
+				Count     int    `json:"count"`
+				AvatarURL string `json:"avatar_url,omitempty"`
+			}
+			out := []artist{}
+			page := matched
+			if offset < len(page) {
+				page = page[offset:min(offset+limit, len(page))]
+			} else {
+				page = nil
+			}
+			for _, a := range page {
+				av, _ := a["artistImageUrl"].(string)
+				out = append(out, artist{Name: a["name"].(string),
+					Count: a["albumCount"].(int), AvatarURL: av})
+			}
+			httpx.WriteJSON(w, 200, map[string]any{"items": out, "total": len(matched)})
+			return
+		}
 		// Escaped LIKE + name_chars pre-filter (141k tracks:
 		// the raw query made "%" match every artist and a CJK
 		// substring seq-scanned; album search via ListItems
@@ -225,7 +248,7 @@ func MusicHandler(d Deps) http.Handler {
 			  WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
 			    AND i.name LIKE '% - %'
 			    AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
-			    AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\')`+countCond+`
+			    AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\' OR i.sort_name ILIKE $2||'%' ESCAPE '\')`+countCond+`
 			  GROUP BY split_part(i.name,' - ',1)) t`, countArgs...).Scan(&artistTotal)
 		rows, err := d.Store.Pool().Query(r.Context(), `
 			SELECT split_part(i.name,' - ',1) AS artist, count(*) AS c,
@@ -235,7 +258,7 @@ func MusicHandler(d Deps) http.Handler {
 			WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
 			  AND i.name LIKE '% - %'
 			  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
-			  AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\')`+charsCond+`
+			  AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\' OR i.sort_name ILIKE $2||'%' ESCAPE '\')`+charsCond+`
 			GROUP BY 1 ORDER BY c DESC, artist LIMIT $3 OFFSET $4`, args...)
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -284,6 +307,13 @@ func MusicHandler(d Deps) http.Handler {
 				args = append(args, arg)
 				where += cond
 			}
+			if names := d.pinyinArtistNames(r.Context(),
+				&subCtx{lib: d.musicLibraryID(r)}, q); len(names) > 0 {
+				args = append(args, names)
+				where = strings.Replace(where,
+					"AND (i.name ILIKE", "AND (split_part(i.name,' - ',1) = ANY($"+
+						strconv.Itoa(len(args))+") OR i.name ILIKE", 1)
+			}
 		}
 		if a := strings.TrimSpace(r.URL.Query().Get("artist")); a != "" {
 			args = append(args, a)
@@ -297,6 +327,19 @@ func MusicHandler(d Deps) http.Handler {
 		order := "i.name"
 		if r.URL.Query().Get("random") == "1" {
 			order = "random()"
+			if len(args) == 1 && offset == 0 {
+				// Full-library shuffle: page sampling instead
+				// of sorting ~141k rows (B组3). Filtered
+				// random keeps ORDER BY random() on the
+				// already-narrowed set.
+				tracks, total, err := d.musicTracksRandom(r, limit)
+				if err != nil {
+					httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+					return
+				}
+				httpx.WriteJSON(w, 200, map[string]any{"items": tracks, "total": total})
+				return
+			}
 		}
 		tracks, total, err := d.musicTracksOrdered(r, where, args, limit, offset, order)
 		if err != nil {
@@ -394,4 +437,46 @@ func (d Deps) musicLyrics(w http.ResponseWriter, r *http.Request) {
 		id, synced, plain, source)
 	httpx.WriteJSON(w, 200, map[string]string{
 		"synced": synced, "plain": plain, "source": source})
+}
+
+// musicTracksRandom is the 8360 full-library shuffle: count
+// once, TABLESAMPLE SYSTEM a page slice, shuffle the sample.
+// Widens until the page fills; 100% = plain ORDER BY random().
+func (d Deps) musicTracksRandom(r *http.Request, limit int) ([]musicTrack, int, error) {
+	lib := d.musicLibraryID(r)
+	var total int
+	if err := d.Store.Pool().QueryRow(r.Context(),
+		`SELECT count(*) FROM items WHERE type='audio' AND missing_rounds=0 AND library_id=$1`,
+		lib).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	pct := samplePct(total, limit)
+	for {
+		rows, err := d.Store.Pool().Query(r.Context(), `
+			SELECT i.id,i.name,coalesce(i.parent_id,0),coalesce(p.name,''),
+			       coalesce(ps.favorite,false),i.added_at
+			FROM items i`+sampleClause(pct)+`
+			LEFT JOIN items p ON p.id=i.parent_id
+			LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$2
+			WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
+			ORDER BY random() LIMIT $3`, lib, uid(r), limit)
+		if err != nil {
+			return nil, 0, err
+		}
+		out := []musicTrack{}
+		for rows.Next() {
+			var t musicTrack
+			if err := rows.Scan(&t.ID, &t.Name, &t.AlbumID, &t.AlbumName, &t.Favorite, &t.AddedAt); err == nil {
+				if i := strings.Index(t.Name, " - "); i > 0 {
+					t.Artist = strings.TrimSpace(t.Name[:i])
+				}
+				out = append(out, t)
+			}
+		}
+		rows.Close()
+		if len(out) >= limit || pct >= 100 {
+			return out, total, nil
+		}
+		pct = min(pct*4, 100)
+	}
 }

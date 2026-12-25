@@ -1,6 +1,6 @@
 package mediaweb
 
-// Navidrome native API compatibility (2026-12-22 Davide DS One
+// Navidrome native API compatibility (2026-12-22 用户 DS One
 // returned HTTP 405: DS One logs in via POST /auth/login, the
 // Navidrome native API, not Subsonic /rest). Login returns a JWT
 // plus subsonicToken/subsonicSalt for subsequent /rest calls.
@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
@@ -176,11 +177,14 @@ func ndList(w http.ResponseWriter, items []any, total, offset int) {
 	ndWriteJSON(w, 200, items)
 }
 
-func (d Deps) navidromeCount(r *http.Request, sc *subCtx, typ string) int {
+// navidromeCountWhere is the real filtered total for
+// X-Total-Count (search pages previously reported len(page),
+// so clients stopped paging after the first search page).
+func (d Deps) navidromeCountWhere(r *http.Request, sc *subCtx, typ, where string, args []any) int {
 	var n int
 	_ = d.Store.Pool().QueryRow(r.Context(),
-		`SELECT count(*) FROM items WHERE type=$1 AND missing_rounds=0 AND library_id=$2`,
-		typ, sc.lib).Scan(&n)
+		`SELECT count(*) FROM items i WHERE i.type=$1 AND i.missing_rounds=0 AND i.library_id=$2 `+where,
+		append([]any{typ, sc.lib}, args...)...).Scan(&n)
 	return n
 }
 
@@ -207,12 +211,21 @@ func (d Deps) navidromeAPI(w http.ResponseWriter, r *http.Request) {
 	case "song":
 		where, args := "", []any(nil)
 		if search != "" {
-			where, args = `AND i.name ILIKE '%'||$3||'%'`, []any{search}
+			where, args = searchCond(search, 3)
+			if names := d.pinyinArtistNames(ctx, sc, search); len(names) > 0 {
+				// Pinyin initials via matched artists.
+				where = `AND (split_part(i.name,' - ',1) = ANY($3) OR i.name ILIKE '%'||$4||'%' ESCAPE '\')`
+				args = []any{names, mediaserver.EscapeLike(search)}
+			}
 		}
 		if aid := r.URL.Query().Get("album_id"); aid != "" {
 			if id, ok := parsePrefixed(aid, "al-"); ok {
 				where, args = `AND i.parent_id=$3`, []any{id}
 			}
+		}
+		if gid := r.URL.Query().Get("genre_id"); gid != "" {
+			where = `AND (i.genres ? $3 OR EXISTS (SELECT 1 FROM items p2 WHERE p2.id=i.parent_id AND p2.genres ? $3))`
+			args = []any{gid}
 		}
 		songs := d.subSongs(ctx, sc, where, args, "i.name", limit, offset)
 		items := []any{}
@@ -225,15 +238,21 @@ func (d Deps) navidromeAPI(w http.ResponseWriter, r *http.Request) {
 			m["updatedAt"] = m["createdAt"]
 			items = append(items, m)
 		}
-		total := d.navidromeCount(r, sc, "audio")
-		if search != "" {
-			total = len(items)
-		}
-		ndList(w, items, total, offset)
+		ndList(w, items, d.navidromeCountWhere(r, sc, "audio", where, args), offset)
 	case "album":
 		where, args := "", []any(nil)
 		if search != "" {
-			where, args = `AND i.name ILIKE '%'||$3||'%'`, []any{search}
+			where, args = searchCond(search, 3)
+			if isASCIIletters(search) {
+				if ids := d.pinyinSearch(ctx, strings.ToLower(search), 500); len(ids) > 0 {
+					where = `AND (i.id = ANY($3) OR i.name ILIKE '%'||$4||'%' ESCAPE '\')`
+					args = []any{ids, mediaserver.EscapeLike(search)}
+				}
+			}
+		}
+		if gid := r.URL.Query().Get("genre_id"); gid != "" {
+			where = `AND (i.genres ? $3 OR EXISTS (SELECT 1 FROM items t WHERE t.parent_id=i.id AND t.type='audio' AND t.genres ? $3))`
+			args = []any{gid}
 		}
 		albums := d.subAlbums(ctx, sc, where, args, "i.name", limit, offset)
 		items := []any{}
@@ -248,21 +267,62 @@ func (d Deps) navidromeAPI(w http.ResponseWriter, r *http.Request) {
 			m["minYear"] = a.Year
 			items = append(items, m)
 		}
-		total := d.navidromeCount(r, sc, "album")
-		if search != "" {
-			total = len(items)
-		}
-		ndList(w, items, total, offset)
+		ndList(w, items, d.navidromeCountWhere(r, sc, "album", where, args), offset)
 	case "artist":
 		artists := d.subArtists(ctx, sc, search, limit, offset)
 		items := []any{}
 		for _, a := range artists {
 			items = append(items, a)
 		}
-		var total int
-		_ = d.Store.Pool().QueryRow(ctx, `SELECT count(DISTINCT split_part(name,' - ',1)) FROM items WHERE type='audio' AND missing_rounds=0 AND library_id=$1 AND name LIKE '% - %' AND split_part(name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists') AND ($2='' OR split_part(name,' - ',1) ILIKE '%'||$2||'%')`, sc.lib, search).Scan(&total)
+		ndList(w, items, d.subArtistCount(ctx, sc, search), offset)
+	case "playlist":
+		// Same per-user playlists Subsonic serves (KV store),
+		// Navidrome native field names.
+		pls := loadPlaylists(ctx, d.subKV(), sc.user.ID)
+		items := []any{}
+		for _, p := range pls {
+			if search != "" && !strings.Contains(strings.ToLower(p.Name), strings.ToLower(search)) {
+				continue
+			}
+			songs := d.subSongsByIDs(ctx, sc, p.SongIDs)
+			var dur int64
+			for _, sg := range songs {
+				dur += sg.Duration
+			}
+			items = append(items, map[string]any{
+				"id": p.ID, "name": p.Name, "comment": p.Comment,
+				"ownerId": strconv.FormatInt(sc.user.ID, 10), "ownerName": p.Owner,
+				"public": p.Public, "songCount": len(p.SongIDs),
+				"duration": dur, "createdAt": p.Created, "updatedAt": p.Changed,
+			})
+		}
+		total := len(items)
+		if offset < len(items) {
+			items = items[offset:min(offset+limit, len(items))]
+		} else {
+			items = []any{}
+		}
 		ndList(w, items, total, offset)
-	case "playlist", "genre", "radio", "share":
+	case "genre":
+		genres := d.subGenres(ctx, sc)
+		items := []any{}
+		for _, g := range genres {
+			if search != "" && !strings.Contains(strings.ToLower(g["value"].(string)), strings.ToLower(search)) {
+				continue
+			}
+			items = append(items, map[string]any{
+				"id": g["value"], "name": g["value"],
+				"songCount": g["songCount"], "albumCount": g["albumCount"],
+			})
+		}
+		total := len(items)
+		if offset < len(items) {
+			items = items[offset:min(offset+limit, len(items))]
+		} else {
+			items = []any{}
+		}
+		ndList(w, items, total, offset)
+	case "radio", "share":
 		ndList(w, []any{}, 0, 0)
 	case "user":
 		ndList(w, []any{map[string]any{

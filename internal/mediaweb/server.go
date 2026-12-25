@@ -270,7 +270,7 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	userID := uid(r)
 	zero := int64(0)
 	top := []string{mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo}
-	// 8320 home is film/TV only (Davide 2026-12-22): music and
+	// 8320 home is film/TV only (用户 2026-12-22): music and
 	// audiobooks live on the 8360 music end, so no audio types
 	// in any home shelf (resume/recent/covers).
 

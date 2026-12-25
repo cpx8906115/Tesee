@@ -582,7 +582,7 @@ func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, mi
 			w.log.Debug("subs source in search cooldown, skipping",
 				"source", source, "until", until.Format("01-02 15:04"))
 			failures = append(failures, source+": 风控冷却中（至 "+
-				until.Format("01-02 15:04")+"）")
+				until.Format("01-02 15:04:05")+"）")
 			continue
 		}
 		if source == unlock.SourceJying {

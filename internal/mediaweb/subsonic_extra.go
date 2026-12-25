@@ -330,7 +330,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 	now := func() string { return time.Now().UTC().Format(time.RFC3339) }
 	guestWrite := func() bool {
 		if guest {
-			subError(w, r, 50, "访客只读")
+			d.subError(w, r, 50, "访客只读")
 			return true
 		}
 		return false
@@ -343,16 +343,16 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		for _, p := range pls {
 			out = append(out, playlistDTO(p, d.subSongsByIDs(ctx, sc, p.SongIDs), false))
 		}
-		subWrite(w, r, map[string]any{"playlists": map[string]any{"playlist": out}})
+		d.subWrite(w, r, map[string]any{"playlists": map[string]any{"playlist": out}})
 	case "getPlaylist":
 		pls := loadPlaylists(ctx, kv, sc.user.ID)
 		i := findPlaylist(pls, q.Get("id"))
 		if i < 0 {
-			subError(w, r, 70, "播放列表不存在")
+			d.subError(w, r, 70, "播放列表不存在")
 			return true
 		}
 		p := pls[i]
-		subWrite(w, r, map[string]any{"playlist": playlistDTO(p, d.subSongsByIDs(ctx, sc, p.SongIDs), true)})
+		d.subWrite(w, r, map[string]any{"playlist": playlistDTO(p, d.subSongsByIDs(ctx, sc, p.SongIDs), true)})
 	case "createPlaylist":
 		if guestWrite() {
 			return true
@@ -363,18 +363,18 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			// Spec: createPlaylist with playlistId replaces songs.
 			i := findPlaylist(pls, pid)
 			if i < 0 {
-				subError(w, r, 70, "播放列表不存在")
+				d.subError(w, r, 70, "播放列表不存在")
 				return true
 			}
 			pls[i].SongIDs = songIDs
 			pls[i].Changed = now()
 			_ = savePlaylists(ctx, kv, sc.user.ID, pls)
-			subWrite(w, r, map[string]any{"playlist": playlistDTO(pls[i], d.subSongsByIDs(ctx, sc, songIDs), true)})
+			d.subWrite(w, r, map[string]any{"playlist": playlistDTO(pls[i], d.subSongsByIDs(ctx, sc, songIDs), true)})
 			return true
 		}
 		name := strings.TrimSpace(q.Get("name"))
 		if name == "" {
-			subError(w, r, 10, "缺少播放列表名称")
+			d.subError(w, r, 10, "缺少播放列表名称")
 			return true
 		}
 		p := subPlaylist{
@@ -384,7 +384,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		}
 		pls = append(pls, p)
 		_ = savePlaylists(ctx, kv, sc.user.ID, pls)
-		subWrite(w, r, map[string]any{"playlist": playlistDTO(p, d.subSongsByIDs(ctx, sc, songIDs), true)})
+		d.subWrite(w, r, map[string]any{"playlist": playlistDTO(p, d.subSongsByIDs(ctx, sc, songIDs), true)})
 	case "updatePlaylist":
 		if guestWrite() {
 			return true
@@ -392,7 +392,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		pls := loadPlaylists(ctx, kv, sc.user.ID)
 		i := findPlaylist(pls, q.Get("playlistId"))
 		if i < 0 {
-			subError(w, r, 70, "播放列表不存在")
+			d.subError(w, r, 70, "播放列表不存在")
 			return true
 		}
 		p := &pls[i]
@@ -420,7 +420,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		p.SongIDs = append(p.SongIDs, parseSongIDs(q["songIdToAdd"])...)
 		p.Changed = now()
 		_ = savePlaylists(ctx, kv, sc.user.ID, pls)
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	case "deletePlaylist":
 		if guestWrite() {
 			return true
@@ -428,39 +428,18 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		pls := loadPlaylists(ctx, kv, sc.user.ID)
 		i := findPlaylist(pls, q.Get("id"))
 		if i < 0 {
-			subError(w, r, 70, "播放列表不存在")
+			d.subError(w, r, 70, "播放列表不存在")
 			return true
 		}
 		pls = append(pls[:i], pls[i+1:]...)
 		_ = savePlaylists(ctx, kv, sc.user.ID, pls)
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	case "getGenres":
 		out := []any{}
-		if d.Store == nil {
-			subWrite(w, r, map[string]any{"genres": map[string]any{"genre": out}})
-			return true
+		for _, g := range d.subGenres(ctx, sc) {
+			out = append(out, g)
 		}
-		rows, err := d.Store.Pool().Query(ctx, `
-			SELECT g,
-			  count(DISTINCT i.id) FILTER (WHERE i.type='audio'),
-			  count(DISTINCT CASE WHEN i.type='album' THEN i.id ELSE i.parent_id END)
-			FROM items i, jsonb_array_elements_text(i.genres) AS g
-			WHERE i.library_id=$1 AND i.missing_rounds=0
-			  AND i.type IN ('audio','album')
-			  AND jsonb_typeof(i.genres)='array'
-			GROUP BY g ORDER BY g`, sc.lib)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var name string
-				var songCount, albumCount int
-				if rows.Scan(&name, &songCount, &albumCount) == nil && name != "" {
-					out = append(out, map[string]any{
-						"value": name, "songCount": songCount, "albumCount": albumCount})
-				}
-			}
-		}
-		subWrite(w, r, map[string]any{"genres": map[string]any{"genre": out}})
+		d.subWrite(w, r, map[string]any{"genres": map[string]any{"genre": out}})
 	case "getSongsByGenre":
 		genre := q.Get("genre")
 		count := intParam(r, "count", 10, 500)
@@ -469,14 +448,14 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			`AND (i.genres ? $3 OR EXISTS (SELECT 1 FROM items p2
 				WHERE p2.id=i.parent_id AND p2.genres ? $3))`,
 			[]any{genre}, "i.name", count, offset)
-		subWrite(w, r, map[string]any{"songsByGenre": map[string]any{"song": songDTOs(songs)}})
+		d.subWrite(w, r, map[string]any{"songsByGenre": map[string]any{"song": songDTOs(songs)}})
 	case "getTopSongs":
 		artist := q.Get("artist")
 		count := intParam(r, "count", 50, 500)
 		songs := d.subSongs(ctx, sc,
 			`AND split_part(i.name,' - ',1)=$3`, []any{artist},
 			"coalesce(ps.play_count,0) DESC, i.name", count, 0)
-		subWrite(w, r, map[string]any{"topSongs": map[string]any{"song": songDTOs(songs)}})
+		d.subWrite(w, r, map[string]any{"topSongs": map[string]any{"song": songDTOs(songs)}})
 	case "getSimilarSongs", "getSimilarSongs2":
 		count := intParam(r, "count", 50, 500)
 		songs := d.subSimilarSongs(ctx, sc, q.Get("id"), count)
@@ -484,11 +463,11 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		if ep == "getSimilarSongs2" {
 			key = "similarSongs2"
 		}
-		subWrite(w, r, map[string]any{key: map[string]any{"song": songDTOs(songs)}})
+		d.subWrite(w, r, map[string]any{key: map[string]any{"song": songDTOs(songs)}})
 	case "getArtistInfo", "getArtistInfo2":
 		name, ok := parseArtistID(q.Get("id"))
 		if !ok {
-			subError(w, r, 70, "歌手不存在")
+			d.subError(w, r, 70, "歌手不存在")
 			return true
 		}
 		count := intParam(r, "count", 20, 100)
@@ -517,16 +496,16 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		if ep == "getArtistInfo2" {
 			key = "artistInfo2"
 		}
-		subWrite(w, r, map[string]any{key: info})
+		d.subWrite(w, r, map[string]any{key: info})
 	case "getAlbumInfo", "getAlbumInfo2":
 		id, ok := parsePrefixed(q.Get("id"), "al-")
 		if !ok {
-			subError(w, r, 70, "专辑不存在")
+			d.subError(w, r, 70, "专辑不存在")
 			return true
 		}
 		albums := d.subAlbums(ctx, sc, `AND i.id=$3`, []any{id}, "i.id", 1, 0)
 		if len(albums) == 0 {
-			subError(w, r, 70, "专辑不存在")
+			d.subError(w, r, 70, "专辑不存在")
 			return true
 		}
 		var overview string
@@ -538,20 +517,94 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		if ep == "getAlbumInfo2" {
 			key = "albumInfo2"
 		}
-		subWrite(w, r, map[string]any{key: map[string]any{
+		d.subWrite(w, r, map[string]any{key: map[string]any{
 			"notes": overview, "musicBrainzId": "", "lastFmUrl": "",
 			"coverArt": albumID(id),
 		}})
 	case "getNowPlaying":
-		subWrite(w, r, map[string]any{"nowPlaying": map[string]any{"entry": []any{}}})
+		// Real registry: stream starts + scrobble
+		// submission=false, entries expire after 15min.
+		entries := []any{}
+		for _, e := range nowPlayingEntries() {
+			songs := d.subSongs(ctx, sc, `AND i.id=$3`, []any{e.songID}, "i.id", 1, 0)
+			if len(songs) == 0 {
+				continue
+			}
+			m := songs[0].dto()
+			m["username"] = e.username
+			m["minutesAgo"] = int(time.Since(e.at).Minutes())
+			m["playerId"] = 1
+			m["playerName"] = e.player
+			entries = append(entries, m)
+		}
+		d.subWrite(w, r, map[string]any{"nowPlaying": map[string]any{"entry": entries}})
+	case "getBookmarks":
+		out := []any{}
+		for _, bm := range loadBookmarks(ctx, kv, sc.user.ID) {
+			songs := d.subSongsByIDs(ctx, sc, []int64{bm.SongID})
+			if len(songs) == 0 {
+				continue
+			}
+			out = append(out, map[string]any{
+				"position": bm.Position, "username": sc.user.Username,
+				"comment": bm.Comment, "created": bm.Created,
+				"changed": bm.Changed, "entry": songs[0].dto(),
+			})
+		}
+		d.subWrite(w, r, map[string]any{"bookmarks": map[string]any{"bookmark": out}})
+	case "createBookmark":
+		if guestWrite() {
+			return true
+		}
+		sid, ok := parsePrefixed(q.Get("id"), "so-")
+		if !ok {
+			d.subError(w, r, 70, "单曲不存在")
+			return true
+		}
+		bms := loadBookmarks(ctx, kv, sc.user.ID)
+		found := false
+		for i := range bms {
+			if bms[i].SongID == sid {
+				bms[i].Position = int64(intParam(r, "position", 0, 0))
+				bms[i].Comment = q.Get("comment")
+				bms[i].Changed = now()
+				found = true
+			}
+		}
+		if !found {
+			bms = append(bms, subBookmark{
+				SongID: sid, Position: int64(intParam(r, "position", 0, 0)),
+				Comment: q.Get("comment"), Created: now(), Changed: now(),
+			})
+		}
+		_ = saveBookmarks(ctx, kv, sc.user.ID, bms)
+		d.subWrite(w, r, nil)
+	case "deleteBookmark":
+		if guestWrite() {
+			return true
+		}
+		sid, ok := parsePrefixed(q.Get("id"), "so-")
+		if !ok {
+			d.subError(w, r, 70, "单曲不存在")
+			return true
+		}
+		bms := loadBookmarks(ctx, kv, sc.user.ID)
+		kept := bms[:0]
+		for _, bm := range bms {
+			if bm.SongID != sid {
+				kept = append(kept, bm)
+			}
+		}
+		_ = saveBookmarks(ctx, kv, sc.user.ID, kept)
+		d.subWrite(w, r, nil)
 	case "getUser":
 		username := q.Get("username")
 		if username != "" && username != sc.user.Username && !sc.user.IsAdmin {
-			subError(w, r, 50, "无权查看其他用户")
+			d.subError(w, r, 50, "无权查看其他用户")
 			return true
 		}
 		admin := sc.user.IsAdmin
-		subWrite(w, r, map[string]any{"user": map[string]any{
+		d.subWrite(w, r, map[string]any{"user": map[string]any{
 			"username": sc.user.Username, "email": "",
 			"scrobblingEnabled": true, "adminRole": admin,
 			"settingsRole": true, "downloadRole": true,
@@ -568,25 +621,25 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 				`SELECT count(*) FROM items WHERE type='audio' AND missing_rounds=0 AND library_id=$1`,
 				sc.lib).Scan(&count)
 		}
-		subWrite(w, r, map[string]any{"scanStatus": map[string]any{
+		d.subWrite(w, r, map[string]any{"scanStatus": map[string]any{
 			"scanning": false, "count": count}})
 	case "getOpenSubsonicExtensions":
 		// Advertise only what is actually implemented.
-		subWrite(w, r, map[string]any{"openSubsonicExtensions": []any{
+		d.subWrite(w, r, map[string]any{"openSubsonicExtensions": []any{
 			map[string]any{"name": "songLyrics", "versions": []any{1}},
 		}})
 	case "getLyricsBySongId":
 		id, ok := parsePrefixed(q.Get("id"), "so-")
 		if !ok {
-			subError(w, r, 70, "单曲不存在")
+			d.subError(w, r, 70, "单曲不存在")
 			return true
 		}
 		artist, title, text, found := d.subLyricsText(ctx, id)
 		if !found {
-			subError(w, r, 70, "单曲不存在")
+			d.subError(w, r, 70, "单曲不存在")
 			return true
 		}
-		subWrite(w, r, structuredLyricsDTO(artist, title, text))
+		d.subWrite(w, r, structuredLyricsDTO(artist, title, text))
 	case "savePlayQueue":
 		if guestWrite() {
 			return true
@@ -601,7 +654,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			pq.Current = cur
 		}
 		_ = savePlayQueueKV(ctx, kv, sc.user.ID, pq)
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	case "getPlayQueue":
 		pq := loadPlayQueue(ctx, kv, sc.user.ID)
 		m := map[string]any{
@@ -612,7 +665,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		if pq.Current > 0 {
 			m["current"] = songID(pq.Current)
 		}
-		subWrite(w, r, map[string]any{"playQueue": m})
+		d.subWrite(w, r, map[string]any{"playQueue": m})
 	case "setRating":
 		if guestWrite() {
 			return true
@@ -620,7 +673,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		id := q.Get("id")
 		rating := intParam(r, "rating", 0, 5)
 		if id == "" {
-			subError(w, r, 10, "缺少 id")
+			d.subError(w, r, 10, "缺少 id")
 			return true
 		}
 		ratings := loadRatings(ctx, kv, sc.user.ID)
@@ -633,7 +686,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			b, _ := json.Marshal(ratings)
 			_ = kv.Set(ctx, subUserKey("subsonic_ratings_", sc.user.ID), string(b))
 		}
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	default:
 		return false
 	}
@@ -693,6 +746,39 @@ func (d Deps) subSimilarSongs(ctx context.Context, sc *subCtx, id string, count 
 			  OR i.genres ?| ARRAY(SELECT jsonb_array_elements_text(
 			    CASE WHEN jsonb_typeof(salb.genres)='array' THEN salb.genres ELSE '[]'::jsonb END))
 			))`, []any{seedID}, "i.name", count, 0))
+	}
+	return out
+}
+
+// subGenres aggregates items.genres for the music library
+// (album genres backfilled from scrape + persisted on scrape
+// since v42; track genres count too). Shared by Subsonic
+// getGenres and the Navidrome native /api/genre list.
+func (d Deps) subGenres(ctx context.Context, sc *subCtx) []map[string]any {
+	out := []map[string]any{}
+	if d.Store == nil {
+		return out
+	}
+	rows, err := d.Store.Pool().Query(ctx, `
+		SELECT g,
+		  count(DISTINCT i.id) FILTER (WHERE i.type='audio'),
+		  count(DISTINCT CASE WHEN i.type='album' THEN i.id ELSE i.parent_id END)
+		FROM items i, jsonb_array_elements_text(i.genres) AS g
+		WHERE i.library_id=$1 AND i.missing_rounds=0
+		  AND i.type IN ('audio','album')
+		  AND jsonb_typeof(i.genres)='array' AND btrim(g) <> ''
+		GROUP BY g ORDER BY g`, sc.lib)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var songCount, albumCount int
+		if rows.Scan(&name, &songCount, &albumCount) == nil && name != "" {
+			out = append(out, map[string]any{
+				"value": name, "songCount": songCount, "albumCount": albumCount})
+		}
 	}
 	return out
 }

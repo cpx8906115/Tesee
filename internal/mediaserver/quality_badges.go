@@ -342,7 +342,7 @@ func qualityBadgesFromName(name string) []string {
 // defeats every index on q, so the planner seq-scanned all
 // ~55k items (regex + JSON stream probe per row) for every
 // one of the ~14.6k movie/series titles — the 4K HDR template
-// count alone ran >90s on FNAS (2026-12-21, rule-templates
+// count alone ran >90s on NAS (2026-12-21, rule-templates
 // 31s/500 after the client's 30s abort) while the other six
 // templates counted in 2-40ms. Split, the self branch is a PK
 // probe and the episode branch rides idx_items_series.
@@ -424,7 +424,7 @@ func resolutionTierWidth(min int) int {
 func resolutionCond(min int) string {
 	tok := `(^|[^a-z0-9])` + resolutionTierTokens(min) + `([^a-z0-9]|$)`
 	// Path tokens first: cheaper than the JSON stream probe
-	// and they settle a third of the library (FNAS 2026-12-21
+	// and they settle a third of the library (NAS 2026-12-21
 	// probe: path regex ~0.30s vs stream probe ~0.45s over
 	// 52k candidates); the OR short-circuits per row.
 	inner := `q.path ~* '` + tok + `'

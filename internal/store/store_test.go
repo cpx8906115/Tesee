@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 40 {
-		t.Fatalf("schema version = %d, %v; want 40", v, err)
+	if err != nil || v != 43 {
+		t.Fatalf("schema version = %d, %v; want 43", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,11 +36,12 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 40 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 43 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
-	// v22 dropped the dead direct_url_cache / sso_used_tokens.
-	for _, table := range []string{"direct_url_cache", "sso_used_tokens"} {
+	// v22 dropped direct_url_cache / sso_used_tokens; v43
+	// dropped hot_auto_subscribe_seen.
+	for _, table := range []string{"direct_url_cache", "sso_used_tokens", "hot_auto_subscribe_seen"} {
 		var exists bool
 		if err := st.Pool().QueryRow(ctx,
 			"SELECT to_regclass('public.' || $1) IS NOT NULL", table).Scan(&exists); err != nil || exists {
@@ -72,7 +73,7 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 40 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 44 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }

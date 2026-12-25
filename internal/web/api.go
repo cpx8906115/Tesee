@@ -834,7 +834,7 @@ func (d Deps) pendingAttention(ctx context.Context) []pendingItem {
 			if isPlainThrottleReason(reason) {
 				continue
 			}
-			detail := "风控冷却至 " + until.Format("01-02 15:04") +
+			detail := "风控冷却至 " + until.Format("01-02 15:04:05") +
 				"，期间不搜索/解锁/签到该来源"
 			if reason = strings.TrimSpace(strings.ReplaceAll(reason,
 				" [cooldown-v2]", "")); reason != "" {
@@ -891,9 +891,9 @@ func (d Deps) pendingCheckinItems(ctx context.Context, vals map[string]string) [
 	on := func(key string) bool {
 		v, ok := vals[key]
 		if !ok || strings.TrimSpace(v) == "" {
-			return true // all check-in toggles default on
+			return false // PT/check-in default off (new installs)
 		}
-		return boolx.Parse(v, true)
+		return boolx.Parse(v, false)
 	}
 	var out []pendingItem
 	if on("checkin_enabled") {

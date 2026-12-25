@@ -177,7 +177,7 @@ func (d Deps) envCheckMode(ctx context.Context, quick bool) envCheckReport {
 	}
 	return envCheckReport{
 		Version:   Version,
-		CheckedAt: time.Now().Format("2006-01-02 15:04:05"),
+		CheckedAt: time.Now().Format(time.RFC3339), // wire format; UI renders MM-DD HH:MM:SS
 		Overall:   overall,
 		Counts:    counts,
 		Items:     items,

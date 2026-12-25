@@ -300,6 +300,7 @@ func (s *Service) runManualMusicScrape(ctx context.Context, section string, roun
 // background toggle is off (explicit admin action), but
 // source switches still apply.
 func (s *Service) musicScrapeSection(ctx context.Context, section string, limit int, cfg MusicSettings) (int, int, error) {
+	ctx = s.withMusicVersion(ctx)
 	select {
 	case musicScrapeSem <- struct{}{}:
 		defer func() { <-musicScrapeSem }()

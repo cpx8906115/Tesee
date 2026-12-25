@@ -200,13 +200,14 @@ func (s *Service) log() *slog.Logger {
 	return slog.Default()
 }
 
-// Enabled reports the master PT switch (pt_enabled, default on).
+// Enabled reports the master PT switch (pt_enabled, default off
+// on new installs; v44 seeds existing installs).
 // A nil Settings (pure parsing/search tests) counts as enabled.
 func (s *Service) Enabled(ctx context.Context) bool {
 	if s.Settings == nil {
 		return true
 	}
-	v, err := s.Settings.Get(ctx, KeyEnabled, "1")
+	v, err := s.Settings.Get(ctx, KeyEnabled, "0")
 	if err != nil {
 		// Fail closed: a settings read failure must not resurrect
 		// PT while the master switch is off (暂时关闭).
@@ -214,8 +215,7 @@ func (s *Service) Enabled(ctx context.Context) bool {
 		return false
 	}
 	// Garbage stored value fails closed too: only an explicit
-	// truthy spelling enables PT (unset already defaulted to
-	// "1" above, so first-run behaviour is unchanged).
+	// truthy spelling enables PT.
 	if !boolx.Parse(v, false) {
 		if v != "" && v != "0" {
 			s.log().Warn("pt: pt_enabled value not truthy, treating PT as disabled", "value", v)

@@ -75,6 +75,7 @@ function onBusy(btn,fn){btn.onclick=async e=>{
  finally{delete btn.dataset.busy;btn.removeAttribute('aria-busy');
   if(!btn.dataset.done)btn.disabled=false}};
  return btn}
+/* Shared display format across 8220/8320/8360: local MM-DD HH:MM:SS. */
 const fmtTime=s=>{if(!s)return'—';const d=new Date(s);
  /* Go zero time (0001-01-01) means "never": show —, not 01-01. */
  if(isNaN(d)||d.getFullYear()<=1)return'—';

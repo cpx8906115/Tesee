@@ -11,7 +11,8 @@ async function aiPage(){
  card.innerHTML=`<div class="muted small">${st.error?'状态加载失败：'+esc(st.error):st.configured?esc(st.model||''):'未配置：在设置里填写 AI 接口地址 / 模型 / 密钥'}</div>
   <div id="chat" class="list" style="margin:10px 0"></div>
   <div class="toolbar" style="margin:0"><input id="q" placeholder="问库、订阅、签到…" style="flex:1" ${st.configured?'':'disabled'}>
-  <button class="btn btn-primary" id="send" ${st.configured?'':'disabled'}>发送</button></div>`;
+  <button class="btn btn-primary" id="send" ${st.configured?'':'disabled'}>发送</button>
+  <button class="btn" id="newchat">新对话</button></div>`;
  body.append(card);
  const chat=card.querySelector('#chat'),history=[];
  const TOOL_LABEL={library_stats:'媒体库统计',search_library:'搜索媒体库',
@@ -20,6 +21,13 @@ async function aiPage(){
   propose_scan_library:'提议扫描媒体库'};
  const toolLabel=n=>TOOL_LABEL[n]||'其他工具';
  let aiBusy=false;
+ /* Restore persisted conversation (server-side, schema v41):
+    reopening /ai must not force a re-ask. */
+ try{const h=await api('/api/ai/history');
+  (h.messages||[]).forEach(m=>{history.push({role:m.role,content:m.content});
+   const c=el('div','rec');
+   c.innerHTML=`<div class="m"><span>${m.role==='user'?'我':'AI'}</span></div><div style="white-space:pre-wrap;word-break:break-word">${esc(m.content)}</div>`;
+   chat.append(c)})}catch(e){}
  const bubble=(who,text)=>{const c=el('div','rec');
   c.innerHTML=`<div class="m"><span>${who}</span></div><div style="white-space:pre-wrap;word-break:break-word">${esc(text)}</div>`;
   chat.append(c);c.scrollIntoView({block:'end'});return c};
@@ -51,6 +59,9 @@ async function aiPage(){
   aiBusy=false;
   card.querySelector('#send').disabled=!st.configured};
  card.querySelector('#send').onclick=send;
+ card.querySelector('#newchat').onclick=async()=>{
+  await api('/api/ai/history',{method:'DELETE'}).catch(()=>{});
+  history.length=0;chat.innerHTML=''};
  card.querySelector('#q').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!e.isComposing)send()});
 }
@@ -69,8 +80,8 @@ const TABLE_LABEL={settings:'设置',users:'用户',sessions:'登录会话',libr
  rapid_tasks:'秒传任务',rapid_runs:'秒传运行',rapid_history:'秒传历史',
  rapid_states:'秒传状态',audit_log:'审计日志',archive_orphans:'归档孤儿',
  sso_used_tokens:'登录令牌',tmdb_tv_totals:'剧集总集数',collections:'合集',
- collection_items:'合集成员',api_keys:'API 密钥',hot_auto_subscribe_seen:'热播已见',
- schema_migrations:'结构版本'};
+ collection_items:'合集成员',api_keys:'API 密钥',
+ schema_migrations:'结构版本',ai_chat_history:'AI 对话历史'};
 const tableLabel=t=>TABLE_LABEL[t]||'其他数据表';
 const SKIP_LABEL={'live sessions are never restored':'登录会话不恢复',
  'expiring URLs are never restored':'直链缓存不恢复',
@@ -574,7 +585,7 @@ async function pluginsPage(){
  const pVal=k=>(pByKey[k]&&pByKey[k].value)||'';
  const pHas=k=>!!(pByKey[k]&&pByKey[k].has_value);
  const pOn=k=>parseBoolSetting(k,pVal(k));
- const aiConfigured=!!(pVal('ai_base_url')&&pVal('ai_model')&&pHas('ai_api_key'));
+ const aiConfigured=!!(pVal('ai_base_url')&&pVal('ai_model'));
  const pluginState=name=>{
   if(!pluginSettings)return['状态未知','badge-warn'];
   switch(name){

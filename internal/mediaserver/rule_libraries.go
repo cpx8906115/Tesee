@@ -1062,7 +1062,7 @@ const ruleTemplateCacheTTL = 60 * time.Second
 // container 1.2 cores) and cached per user for
 // ruleTemplateCacheTTL behind a singleflight mutex — the
 // serial ListItems form timed the rule page out at 30s on
-// FNAS (2026-12-21; root cause was the quality-condition OR
+// NAS (2026-12-21; root cause was the quality-condition OR
 // in qualityCandidateRows, fixed there, this is the belt).
 func (s *Service) RuleTemplates(ctx context.Context, userID int64) ([]RuleTemplate, error) {
 	s.tplMu.Lock()

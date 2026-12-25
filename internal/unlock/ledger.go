@@ -502,7 +502,7 @@ func pendingError(source, key string, e Entry) error {
 	if !e.UpdatedAt.IsZero() {
 		return fmt.Errorf("%w: %s/%s（%s 自 %s%s，需在解锁记录页人工核查回收，不自动重claim防双扣）",
 			ErrUnlockPending, source, key, e.Status,
-			e.UpdatedAt.Format("01-02 15:04"), detail)
+			e.UpdatedAt.Format("01-02 15:04:05"), detail)
 	}
 	return fmt.Errorf("%w: %s/%s%s", ErrUnlockPending, source, key, detail)
 }

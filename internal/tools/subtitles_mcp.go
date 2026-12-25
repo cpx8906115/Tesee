@@ -66,7 +66,7 @@ func (s *Service) mcpCall(ctx context.Context, name string, args any) (json.RawM
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("User-Agent", "Tesea v1.0")
+	req.Header.Set("User-Agent", "Tesea")
 	if u := s.setting(ctx, KeyOpenSubtitlesUser, ""); u != "" {
 		req.Header.Set("X-OpenSubtitles-Username", u)
 	}
@@ -235,7 +235,7 @@ func (s *Service) mcpDownload(ctx context.Context, cand subtitleCandidate) ([]by
 	if err != nil {
 		return nil, quota, fmt.Errorf("字幕文件下载失败")
 	}
-	req.Header.Set("User-Agent", "Tesea v1.0")
+	req.Header.Set("User-Agent", "Tesea")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, quota, fmt.Errorf("字幕文件下载失败")

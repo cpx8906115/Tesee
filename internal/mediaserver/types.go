@@ -823,6 +823,11 @@ type ItemFilter struct {
 	// UserID (series-shell group aware, like Played=false but
 	// composable with the other filters).
 	UnplayedOnly bool
+	// Artists matches audio tracks whose "歌手 - 歌名" name
+	// prefix is any listed artist, and albums/audiobooks
+	// containing such a track (Emby ArtistIds; facet Ids are
+	// artist names, see emby_compat.go).
+	Artists []string
 	// PersonIDs matches items credited to any listed person,
 	// including credits held by a merge-group sibling shell or
 	// the series row of a season/episode (Emby PersonIds).
@@ -1093,6 +1098,14 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	if len(f.Years) > 0 {
 		add("i.year = ANY($%d)", f.Years)
 	}
+	if len(f.Artists) > 0 {
+		// Track rows match on their own name prefix; album
+		// rows match when any contained track does.
+		add(`((i.type='audio' AND split_part(i.name,' - ',1) = ANY($%[1]d::text[]))
+			OR EXISTS (SELECT 1 FROM items t WHERE t.parent_id=i.id
+			  AND t.type='audio' AND t.missing_rounds=0
+			  AND split_part(t.name,' - ',1) = ANY($%[1]d::text[])))`, f.Artists)
+	}
 	if f.YearMin > 0 {
 		add("i.year >= $%d", f.YearMin)
 	}
@@ -1229,7 +1242,7 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	// Play-state filters as EXISTS so the partial indexes
 	// (favorite/played/resume) drive the plan; COALESCE(ps.x)
-	// over a LEFT JOIN scanned every item (74-102ms on FNAS).
+	// over a LEFT JOIN scanned every item (74-102ms on NAS).
 	if f.Resume {
 		both("EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
 			" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
@@ -1655,6 +1668,14 @@ SELECT COUNT(*) FROM (
 	FROM items e LEFT JOIN items s ON s.id=e.series_id
 	WHERE e.type='episode' AND e.missing_rounds=0) d`).Scan(&n); err == nil {
 		out[ItemEpisode] = n
+	} else {
+		// Never advertise EpisodeCount=0 (SenPlayer home
+		// stats) on a distinct-count failure: log + raw count.
+		s.log.Warn("episode distinct count failed", "err", err)
+		if err := s.pool.QueryRow(ctx,
+			`SELECT COUNT(*) FROM items WHERE type='episode' AND missing_rounds=0`).Scan(&n); err == nil {
+			out[ItemEpisode] = n
+		}
 	}
 	return out, nil
 }

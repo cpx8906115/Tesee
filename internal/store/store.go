@@ -7,7 +7,7 @@
 // playback reads, native types (boolean, timestamptz, jsonb, arrays,
 // full-text/trigram indexes for later batches), and room for
 // multi-user/multi-instance later. The cost is one extra service in
-// compose, tuned small for FNAS (see docker-compose.example.yml).
+// compose, tuned small for NAS (see docker-compose.example.yml).
 // All SQL stays inside this package.
 package store
 
@@ -361,7 +361,7 @@ CREATE INDEX idx_import_id_map_target ON import_id_map(target_table, target_id);
 	// v6: performance indexes (2026-12-14 optimization round).
 	// Poster wall / Emby Items list by (library, top-level, added
 	// desc) previously scanned idx_items_added filtering tens of
-	// thousands of episode rows (77ms cold on FNAS); ILIKE search
+	// thousands of episode rows (77ms cold on NAS); ILIKE search
 	// was a 47ms seq scan. Trigram GIN covers substring search.
 	`
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -409,7 +409,7 @@ CREATE INDEX idx_items_name_chars ON items USING gin (name_chars);
 `,
 	// v8: B-group optimization indexes (2026-12-14). Sort orders
 	// name/year/rating previously top-N sorted the whole top-level
-	// set (11-22ms on FNAS); favorite/played filters scanned
+	// set (11-22ms on NAS); favorite/played filters scanned
 	// play_states; badge counters need event/status+date indexes.
 	`
 CREATE INDEX idx_items_lib_top_name ON items(library_id, lower(name), id)
@@ -897,7 +897,7 @@ CREATE INDEX idx_media_streams_updated ON media_streams(updated_at);
 CREATE INDEX idx_play_states_updated ON play_states(updated_at);
 `,
 	// v17 (2026-12-15 B组清理): drop import_id_map (27MB / 206k
-	// rows on FNAS) — the one-time Tesee->Tesea cutover import is
+	// rows on NAS) — the one-time Tesee->Tesea cutover import is
 	// done and nothing at runtime reads it; the pre-v17 pg_dump
 	// retains it if a re-import is ever needed (the migrate CLI
 	// recreates the table on demand). Also drop idx_items_people_fetch:
@@ -924,8 +924,7 @@ CREATE INDEX idx_play_states_item ON play_states(item_id);
 	// the 全库缺集扫描. items carries no total_episodes, so the old
 	// scan page could never show a gap. One row per TMDB series:
 	// status + per-season episode_count (JSONB map season->count),
-	// refreshed in batches from TMDB details. Tesea-only table
-	// (subscriptions live here; Teseo sync does not carry it).
+	// refreshed in batches from TMDB details.
 	`
 CREATE TABLE tmdb_tv_totals (
     tmdb_id        BIGINT PRIMARY KEY,
@@ -1365,6 +1364,80 @@ CREATE INDEX IF NOT EXISTS idx_link_sync_dirs_checked
 	`
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS episode_from INT NOT NULL DEFAULT 0;
 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS episode_to INT NOT NULL DEFAULT 0;
+`,
+	// v41 (2026-12-25 AI 助手对话持久化）: per-user chat history
+	// so reopening /ai restores the conversation instead of
+	// forcing a re-ask (history was in-memory only).
+	`
+CREATE TABLE IF NOT EXISTS ai_chat_history (
+    id         BIGSERIAL PRIMARY KEY,
+    user_id    BIGINT NOT NULL,
+    role       TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_chat_history_user
+    ON ai_chat_history(user_id, id);
+`,
+	// v42 (2026-12-25 B组2/6/7): music artist aggregation index
+	// (the 歌手 lists GROUP BY split_part(name,' - ',1) over
+	// ~141k tracks; the expression index makes that an
+	// index-only scan and serves artist= lookups), parent-audio
+	// aggregate index for album songCount/duration/artist
+	// LATERAL joins, genre backfill from the iTunes genre the
+	// scrape already appended to overview ("歌手 · 流派"),
+	// and per-user Emby DisplayPreferences storage.
+	`
+CREATE INDEX IF NOT EXISTS idx_items_audio_artist
+    ON items(library_id, (split_part(name,' - ',1)), parent_id)
+    WHERE type='audio' AND missing_rounds=0 AND name LIKE '% - %';
+CREATE INDEX IF NOT EXISTS idx_items_parent_audio_agg
+    ON items(parent_id) INCLUDE (name, runtime_ticks, missing_rounds)
+    WHERE type='audio';
+CREATE INDEX IF NOT EXISTS idx_items_lib_type_id
+    ON items(library_id, type, id) WHERE missing_rounds=0;
+UPDATE items SET genres=jsonb_build_array(split_part(overview,' · ',2))
+ WHERE type='album' AND (genres IS NULL OR genres='[]'::jsonb OR genres='null'::jsonb)
+   AND overview LIKE '% · %'
+   AND split_part(overview,' · ',2) IN (
+     '華語流行樂','粵語流行樂','古典音樂','流行樂','古典跨界','華語音樂',
+     '日本流行樂','饒舌','兒童音樂','華語另類音樂','爵士樂','電子音樂',
+     '音樂劇','演奏曲','R&B/靈魂樂','動畫','搖滾樂','另類音樂','鄉村音樂',
+     '藍調','世界音樂','新世紀音樂','宗教音樂','拉丁音樂','韓國流行樂',
+     '原聲帶','有聲書','喜劇','假日音樂','健身與運動','舞蹈','嘻哈/饒舌',
+     'Pop','Rock','Jazz','Classical','Electronic','Hip-Hop/Rap','R&B/Soul',
+     'Country','Blues','Folk','Metal','Punk','Reggae','Latin','World',
+     'Soundtrack','Children''s Music','New Age','Alternative','Dance');
+CREATE TABLE IF NOT EXISTS display_preferences (
+    user_id    BIGINT NOT NULL,
+    pref_id    TEXT NOT NULL,
+    client     TEXT NOT NULL DEFAULT '',
+    prefs      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(user_id, pref_id, client)
+);
+`,
+	// v43 (2026-12-25 C组死代码清理): drop hot_auto_subscribe_seen
+	// (v25). The hot-list auto-subscribe writer that used it is
+	// gone; nothing reads or writes the table (the
+	// hot_auto_subscribe_min_rating setting stays — the discover
+	// hot list still filters by it). Pre-migration permanent
+	// backup (OpenWithHook) covers rollback of its rows.
+	`
+DROP TABLE IF EXISTS hot_auto_subscribe_seen;
+`,
+	// v44 (2026-12-25): PT/check-in default off on NEW installs
+	// (code/UI defaults flipped). Existing installs (an admin
+	// user already exists) that never set these keys relied on
+	// the old default-on, so seed explicit '1' to preserve
+	// their behaviour; explicit values (e.g. pt_enabled=0) are
+	// untouched. Fresh installs have no users yet at migration
+	// time, get no seed, and stay off until enabled in settings.
+	`
+INSERT INTO settings(key,value)
+SELECT k,'1' FROM unnest(ARRAY['pt_enabled','checkin_enabled','p115_checkin_enabled']) AS k
+WHERE EXISTS (SELECT 1 FROM users)
+  AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key=k);
 `,
 }
 

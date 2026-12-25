@@ -1,7 +1,7 @@
 package mediaweb
 
 // Subsonic/Navidrome-compatible REST API on :8360 /rest/*
-// (2026-12-22 Davide: DS One 音乐页只认 AudioStation/Navidrome,
+// (2026-12-22 用户: DS One 音乐页只认 AudioStation/Navidrome,
 // Emby 音乐进不去). Core endpoints for DS One-class clients.
 // Auth: Tesea account via u/p (plain or enc:<hex>) or t/s
 // token+salt. bcrypt cannot verify md5(password+salt), so a
@@ -21,7 +21,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -84,10 +83,19 @@ func (d Deps) subsonicAuth(r *http.Request) (*subCtx, int, string) {
 	return nil, 10, "缺少密码或 token"
 }
 
-func subWrite(w http.ResponseWriter, r *http.Request, payload map[string]any) {
+// versionOrDev is the injected build version (Deps.Version
+// from server.Version); dev builds report "dev".
+func (d Deps) versionOrDev() string {
+	if d.Version == "" {
+		return "dev"
+	}
+	return d.Version
+}
+
+func (d Deps) subWrite(w http.ResponseWriter, r *http.Request, payload map[string]any) {
 	resp := map[string]any{
 		"status": "ok", "version": "1.16.1", "type": "Tesea",
-		"serverVersion": "0.10", "openSubsonic": true,
+		"serverVersion": d.versionOrDev(), "openSubsonic": true,
 	}
 	for k, v := range payload {
 		resp[k] = v
@@ -102,10 +110,10 @@ func subWrite(w http.ResponseWriter, r *http.Request, payload map[string]any) {
 	writeXML(w, "subsonic-response", resp)
 }
 
-func subError(w http.ResponseWriter, r *http.Request, code int, msg string) {
+func (d Deps) subError(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	resp := map[string]any{
 		"status": "failed", "version": "1.16.1", "type": "Tesea",
-		"serverVersion": "0.10", "openSubsonic": true,
+		"serverVersion": d.versionOrDev(), "openSubsonic": true,
 		"error": map[string]any{"code": code, "message": msg},
 	}
 	if subParams(r).Get("f") == "json" {
@@ -270,24 +278,51 @@ func (s subSong) dto() map[string]any {
 	return m
 }
 
-const subAlbumCols = `i.id,i.name,coalesce((SELECT split_part(t.name,' - ',1) FROM items t
-	WHERE t.parent_id=i.id AND t.type='audio' AND t.name LIKE '% - %'
-	GROUP BY 1 ORDER BY count(*) DESC LIMIT 1),'群星'),
-	i.year,(SELECT count(*) FROM items t WHERE t.parent_id=i.id AND t.type='audio' AND t.missing_rounds=0),
-	coalesce((SELECT (sum(t.runtime_ticks)/10000000)::bigint FROM items t WHERE t.parent_id=i.id AND t.type='audio'),0),
-	i.added_at,coalesce(ps.favorite,false)`
-
+// subAlbums pages albums first, then LEFT JOIN LATERAL one
+// aggregate pass per returned album (songCount/duration/
+// dominant artist) instead of three correlated subqueries per
+// row. Alphabetical-by-artist must aggregate before paging, so
+// that one order keeps the lateral inside the page query.
 func (d Deps) subAlbums(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int) []subAlbum {
+	return d.subAlbumsSample(ctx, sc, where, args, order, limit, offset, 100)
+}
+
+func (d Deps) subAlbumsSample(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int, sample float64) []subAlbum {
 	if d.Store == nil {
 		return nil
 	}
 	args = append([]any{sc.lib, sc.user.ID}, args...)
-	rows, err := d.Store.Pool().Query(ctx, `
-		SELECT `+subAlbumCols+`
-		FROM items i
+	const agg = `LEFT JOIN LATERAL (
+		SELECT count(*) FILTER (WHERE t.missing_rounds=0) AS cnt,
+		       coalesce((sum(t.runtime_ticks)/10000000)::bigint,0) AS dur,
+		       (SELECT split_part(x.name,' - ',1) FROM items x
+		        WHERE x.parent_id=i.id AND x.type='audio' AND x.name LIKE '% - %'
+		        GROUP BY 1 ORDER BY count(*) DESC LIMIT 1) AS artist
+		FROM items t WHERE t.parent_id=i.id AND t.type='audio') agg ON true`
+	var query string
+	if order == "3, i.name" {
+		query = `
+		SELECT i.id,i.name,coalesce(agg.artist,'群星'),i.year,
+		       coalesce(agg.cnt,0),coalesce(agg.dur,0),i.added_at,coalesce(ps.favorite,false)
+		FROM items i` + sampleClause(sample) + `
 		LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$2
-		WHERE i.type='album' AND i.missing_rounds=0 AND i.library_id=$1 `+where+`
-		ORDER BY `+order+` LIMIT `+strconv.Itoa(limit)+` OFFSET `+strconv.Itoa(offset), args...)
+		` + agg + `
+		WHERE i.type='album' AND i.missing_rounds=0 AND i.library_id=$1 ` + where + `
+		ORDER BY coalesce(agg.artist,'群星'), i.name LIMIT ` + strconv.Itoa(limit) + ` OFFSET ` + strconv.Itoa(offset)
+	} else {
+		query = `
+		SELECT i.id,i.name,coalesce(agg.artist,'群星'),i.year,
+		       coalesce(agg.cnt,0),coalesce(agg.dur,0),i.added_at,i.favorite
+		FROM (SELECT i.id,i.name,i.year,i.added_at,coalesce(ps.favorite,false) AS favorite,
+		             row_number() OVER (ORDER BY ` + order + `) AS seq
+		      FROM items i` + sampleClause(sample) + `
+		      LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$2
+		      WHERE i.type='album' AND i.missing_rounds=0 AND i.library_id=$1 ` + where + `
+		      ORDER BY ` + order + ` LIMIT ` + strconv.Itoa(limit) + ` OFFSET ` + strconv.Itoa(offset) + `) i
+		` + agg + `
+		ORDER BY i.seq`
+	}
+	rows, err := d.Store.Pool().Query(ctx, query, args...)
 	if err != nil {
 		return nil
 	}
@@ -303,18 +338,61 @@ func (d Deps) subAlbums(ctx context.Context, sc *subCtx, where string, args []an
 	return out
 }
 
+// subAlbumsRandom / subSongsRandom: full-library shuffle via
+// page sampling (see music_query.go), widening the sample and
+// finally falling back to a full ORDER BY random() only when
+// sampling cannot fill the request (tiny library).
+func (d Deps) subAlbumsRandom(ctx context.Context, sc *subCtx, size int) []subAlbum {
+	count := d.subCount(ctx, sc, "album")
+	pct := samplePct(count, size)
+	for {
+		out := d.subAlbumsSample(ctx, sc, "", nil, "random()", size, 0, pct)
+		if len(out) >= size || pct >= 100 {
+			return out
+		}
+		pct = min(pct*4, 100)
+	}
+}
+
+func (d Deps) subSongsRandom(ctx context.Context, sc *subCtx, size int) []subSong {
+	count := d.subCount(ctx, sc, "audio")
+	pct := samplePct(count, size)
+	for {
+		out := d.subSongsSample(ctx, sc, "", nil, "random()", size, 0, pct)
+		if len(out) >= size || pct >= 100 {
+			return out
+		}
+		pct = min(pct*4, 100)
+	}
+}
+
+func (d Deps) subCount(ctx context.Context, sc *subCtx, typ string) int {
+	if d.Store == nil {
+		return 0
+	}
+	var n int
+	_ = d.Store.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM items WHERE type=$1 AND missing_rounds=0 AND library_id=$2`,
+		typ, sc.lib).Scan(&n)
+	return n
+}
+
 const subSongCols = `i.id,i.name,i.path,coalesce(i.source_path,''),coalesce(i.parent_id,0),coalesce(p.name,''),
 	i.file_size,(i.runtime_ticks/10000000)::bigint,i.year,i.added_at,
 	coalesce(ps.favorite,false),coalesce(ps.play_count,0)`
 
 func (d Deps) subSongs(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int) []subSong {
+	return d.subSongsSample(ctx, sc, where, args, order, limit, offset, 100)
+}
+
+func (d Deps) subSongsSample(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int, sample float64) []subSong {
 	if d.Store == nil {
 		return nil
 	}
 	args = append([]any{sc.lib, sc.user.ID}, args...)
 	rows, err := d.Store.Pool().Query(ctx, `
 		SELECT `+subSongCols+`
-		FROM items i
+		FROM items i`+sampleClause(sample)+`
 		LEFT JOIN items p ON p.id=i.parent_id
 		LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$2
 		WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1 `+where+`
@@ -350,9 +428,23 @@ func songDTOs(in []subSong) []any {
 }
 
 func (d Deps) subArtists(ctx context.Context, sc *subCtx, q string, limit, offset int) []map[string]any {
+	if isASCIIletters(q) {
+		matched := d.pinyinArtists(ctx, sc, q)
+		if offset >= len(matched) {
+			return nil
+		}
+		return matched[offset:min(offset+limit, len(matched))]
+	}
+	return d.subArtistsSQL(ctx, sc, q, limit, offset)
+}
+
+func (d Deps) subArtistsSQL(ctx context.Context, sc *subCtx, q string, limit, offset int) []map[string]any {
 	if d.Store == nil {
 		return nil
 	}
+	cond, condArgs := artistSearchCond(q, 2)
+	args := append([]any{sc.lib}, condArgs...)
+	args = append(args, limit, offset)
 	rows, err := d.Store.Pool().Query(ctx, `
 		SELECT split_part(i.name,' - ',1) AS artist,
 		       count(DISTINCT i.parent_id), coalesce(max(ma.avatar_url),'')
@@ -360,9 +452,8 @@ func (d Deps) subArtists(ctx context.Context, sc *subCtx, q string, limit, offse
 		LEFT JOIN music_artists ma ON ma.name=split_part(i.name,' - ',1)
 		WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
 		  AND i.name LIKE '% - %'
-		  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
-		  AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%')
-		GROUP BY 1 ORDER BY artist LIMIT $3 OFFSET $4`, sc.lib, q, limit, offset)
+		  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')`+cond+`
+		GROUP BY 1 ORDER BY artist LIMIT $`+strconv.Itoa(len(args)-1)+` OFFSET $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil
 	}
@@ -383,6 +474,28 @@ func (d Deps) subArtists(ctx context.Context, sc *subCtx, q string, limit, offse
 	return out
 }
 
+// subArtistCount is the real total behind subArtists paging
+// (Navidrome native X-Total-Count).
+func (d Deps) subArtistCount(ctx context.Context, sc *subCtx, q string) int {
+	if d.Store == nil {
+		return 0
+	}
+	if isASCIIletters(q) {
+		return len(d.pinyinArtists(ctx, sc, q))
+	}
+	cond, condArgs := artistSearchCond(q, 2)
+	args := append([]any{sc.lib}, condArgs...)
+	var n int
+	_ = d.Store.Pool().QueryRow(ctx, `
+		SELECT count(*) FROM (
+		  SELECT 1 FROM items i
+		  WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
+		    AND i.name LIKE '% - %'
+		    AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')`+cond+`
+		  GROUP BY split_part(i.name,' - ',1)) t`, args...).Scan(&n)
+	return n
+}
+
 func intParam(r *http.Request, key string, def, max int) int {
 	n, err := strconv.Atoi(subParams(r).Get(key))
 	if err != nil || n < 0 {
@@ -398,7 +511,7 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 	ep := strings.TrimSuffix(r.PathValue("ep"), ".view")
 	sc, code, msg := d.subsonicAuth(r)
 	if sc == nil {
-		subError(w, r, code, msg)
+		d.subError(w, r, code, msg)
 		return
 	}
 	ctx := r.Context()
@@ -410,12 +523,12 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 	}
 	switch ep {
 	case "ping":
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	case "getLicense":
-		subWrite(w, r, map[string]any{"license": map[string]any{
+		d.subWrite(w, r, map[string]any{"license": map[string]any{
 			"valid": true, "email": "", "licenseExpires": "2099-01-01T00:00:00.000Z"}})
 	case "getMusicFolders":
-		subWrite(w, r, map[string]any{"musicFolders": map[string]any{
+		d.subWrite(w, r, map[string]any{"musicFolders": map[string]any{
 			"musicFolder": []any{map[string]any{"id": 1, "name": "音乐"}}}})
 	case "getIndexes", "getArtists":
 		artists := d.subArtists(ctx, sc, "", 100000, 0)
@@ -446,65 +559,65 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 		if ep == "getArtists" {
 			key = "artists"
 		}
-		subWrite(w, r, map[string]any{key: map[string]any{
+		d.subWrite(w, r, map[string]any{key: map[string]any{
 			"ignoredArticles": "The El La Los Las Le Les", "index": idx}})
 	case "getArtist":
 		name, ok := parseArtistID(q.Get("id"))
 		if !ok {
-			subError(w, r, 70, "歌手不存在")
+			d.subError(w, r, 70, "歌手不存在")
 			return
 		}
 		albums := d.subAlbums(ctx, sc,
 			`AND EXISTS (SELECT 1 FROM items t WHERE t.parent_id=i.id AND t.type='audio' AND split_part(t.name,' - ',1)=$3)`,
 			[]any{name}, "i.name", 500, 0)
-		subWrite(w, r, map[string]any{"artist": map[string]any{
+		d.subWrite(w, r, map[string]any{"artist": map[string]any{
 			"id": artistID(name), "name": name, "albumCount": len(albums),
 			"coverArt": artistID(name), "album": albumDTOs(albums)}})
 	case "getAlbum":
 		id, ok := parsePrefixed(q.Get("id"), "al-")
 		if !ok {
-			subError(w, r, 70, "专辑不存在")
+			d.subError(w, r, 70, "专辑不存在")
 			return
 		}
 		albums := d.subAlbums(ctx, sc, `AND i.id=$3`, []any{id}, "i.id", 1, 0)
 		if len(albums) == 0 {
-			subError(w, r, 70, "专辑不存在")
+			d.subError(w, r, 70, "专辑不存在")
 			return
 		}
 		songs := d.subSongs(ctx, sc, `AND i.parent_id=$3`, []any{id}, "i.name", 1000, 0)
 		m := albums[0].dto()
 		m["song"] = songDTOs(songs)
-		subWrite(w, r, map[string]any{"album": m})
+		d.subWrite(w, r, map[string]any{"album": m})
 	case "getSong":
 		id, ok := parsePrefixed(q.Get("id"), "so-")
 		if !ok {
-			subError(w, r, 70, "单曲不存在")
+			d.subError(w, r, 70, "单曲不存在")
 			return
 		}
 		songs := d.subSongs(ctx, sc, `AND i.id=$3`, []any{id}, "i.id", 1, 0)
 		if len(songs) == 0 {
-			subError(w, r, 70, "单曲不存在")
+			d.subError(w, r, 70, "单曲不存在")
 			return
 		}
-		subWrite(w, r, map[string]any{"song": songs[0].dto()})
+		d.subWrite(w, r, map[string]any{"song": songs[0].dto()})
 	case "getMusicDirectory":
 		id := q.Get("id")
 		if name, ok := parseArtistID(id); ok {
 			albums := d.subAlbums(ctx, sc,
 				`AND EXISTS (SELECT 1 FROM items t WHERE t.parent_id=i.id AND t.type='audio' AND split_part(t.name,' - ',1)=$3)`,
 				[]any{name}, "i.name", 500, 0)
-			subWrite(w, r, map[string]any{"directory": map[string]any{
+			d.subWrite(w, r, map[string]any{"directory": map[string]any{
 				"id": id, "name": name, "child": albumDTOs(albums)}})
 			return
 		}
 		if aid, ok := parsePrefixed(id, "al-"); ok {
 			albums := d.subAlbums(ctx, sc, `AND i.id=$3`, []any{aid}, "i.id", 1, 0)
 			if len(albums) == 0 {
-				subError(w, r, 70, "专辑不存在")
+				d.subError(w, r, 70, "专辑不存在")
 				return
 			}
 			songs := d.subSongs(ctx, sc, `AND i.parent_id=$3`, []any{aid}, "i.name", 1000, 0)
-			subWrite(w, r, map[string]any{"directory": map[string]any{
+			d.subWrite(w, r, map[string]any{"directory": map[string]any{
 				"id": id, "name": albums[0].Name, "parent": artistID(albums[0].Artist),
 				"child": songDTOs(songs)}})
 			return
@@ -517,7 +630,7 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				"id": a["id"], "title": a["name"], "isDir": true,
 				"coverArt": a["id"]})
 		}
-		subWrite(w, r, map[string]any{"directory": map[string]any{
+		d.subWrite(w, r, map[string]any{"directory": map[string]any{
 			"id": "1", "name": "音乐", "child": children}})
 	case "getAlbumList2", "getAlbumList":
 		size := intParam(r, "size", 10, 500)
@@ -529,26 +642,35 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 		case "alphabeticalByArtist":
 			order = "3, i.name"
 		case "random":
-			order = "random()"
+			albums := d.subAlbumsRandom(ctx, sc, size)
+			d.subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
+			return
+		case "byGenre":
+			albums := d.subAlbums(ctx, sc,
+				`AND (i.genres ? $3 OR EXISTS (SELECT 1 FROM items t
+					WHERE t.parent_id=i.id AND t.type='audio' AND t.genres ? $3))`,
+				[]any{q.Get("genre")}, "i.name", size, offset)
+			d.subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
+			return
 		case "frequent", "recent":
 			order = "coalesce((SELECT max(ps2.last_played_at) FROM play_states ps2 JOIN items t ON t.id=ps2.item_id WHERE t.parent_id=i.id AND ps2.user_id=$2),'epoch') DESC"
 		case "starred":
 			albums := d.subAlbums(ctx, sc, `AND ps.favorite`, nil, "i.added_at DESC", size, offset)
-			subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
+			d.subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
 			return
 		case "byYear":
 			from, to := intParam(r, "fromYear", 0, 0), intParam(r, "toYear", 9999, 0)
 			albums := d.subAlbums(ctx, sc, `AND i.year BETWEEN $3 AND $4`,
 				[]any{from, to}, "i.year, i.name", size, offset)
-			subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
+			d.subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
 			return
 		}
 		albums := d.subAlbums(ctx, sc, "", nil, order, size, offset)
-		subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
+		d.subWrite(w, r, map[string]any{"albumList2": map[string]any{"album": albumDTOs(albums)}, "albumList": map[string]any{"album": albumDTOs(albums)}})
 	case "getRandomSongs":
 		size := intParam(r, "size", 10, 500)
-		songs := d.subSongs(ctx, sc, "", nil, "random()", size, 0)
-		subWrite(w, r, map[string]any{"randomSongs": map[string]any{"song": songDTOs(songs)}})
+		songs := d.subSongsRandom(ctx, sc, size)
+		d.subWrite(w, r, map[string]any{"randomSongs": map[string]any{"song": songDTOs(songs)}})
 	case "search3", "search2":
 		query := strings.TrimSpace(q.Get("query"))
 		artistCount := intParam(r, "artistCount", 20, 100)
@@ -559,37 +681,70 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 		for _, a := range artists {
 			artistDTOs = append(artistDTOs, a)
 		}
-		albums := d.subAlbums(ctx, sc, `AND i.name ILIKE '%'||$3||'%'`,
-			[]any{query}, "i.name", albumCount, intParam(r, "albumOffset", 0, 0))
-		songs := d.subSongs(ctx, sc, `AND i.name ILIKE '%'||$3||'%'`,
-			[]any{query}, "i.name", songCount, intParam(r, "songOffset", 0, 0))
-		subWrite(w, r, map[string]any{"searchResult2": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "searchResult3": map[string]any{
+		cond, condArgs := searchCond(query, 3)
+		albums := d.subAlbums(ctx, sc, cond, condArgs,
+			"i.name", albumCount, intParam(r, "albumOffset", 0, 0))
+		songs := d.subSongs(ctx, sc, cond, condArgs,
+			"i.name", songCount, intParam(r, "songOffset", 0, 0))
+		if isASCIIletters(query) {
+			// Pinyin initials: albums via the shared 8320
+			// initials index, songs via matched artists.
+			seen := map[int64]bool{}
+			for _, a := range albums {
+				seen[a.ID] = true
+			}
+			if ids := d.pinyinSearch(ctx, strings.ToLower(query), 500); len(ids) > 0 {
+				for _, a := range d.subAlbums(ctx, sc, `AND i.id = ANY($3)`,
+					[]any{ids}, "i.name", albumCount, 0) {
+					if !seen[a.ID] && len(albums) < albumCount {
+						albums = append(albums, a)
+					}
+				}
+			}
+			if names := d.pinyinArtistNames(ctx, sc, query); len(names) > 0 && len(songs) < songCount {
+				seenSong := map[int64]bool{}
+				for _, sg := range songs {
+					seenSong[sg.ID] = true
+				}
+				for _, sg := range d.subSongs(ctx, sc,
+					`AND split_part(i.name,' - ',1) = ANY($3)`,
+					[]any{names}, "i.name", songCount, 0) {
+					if !seenSong[sg.ID] && len(songs) < songCount {
+						songs = append(songs, sg)
+					}
+				}
+			}
+		}
+		d.subWrite(w, r, map[string]any{"searchResult2": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "searchResult3": map[string]any{
 			"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}})
 	case "stream", "download":
 		id, ok := parsePrefixed(q.Get("id"), "so-")
 		if !ok {
-			subError(w, r, 70, "单曲不存在")
+			d.subError(w, r, 70, "单曲不存在")
 			return
 		}
 		// StreamItem records play start for GET with userID>0;
 		// scrobble is the Subsonic play-count signal, so pass 0
 		// to avoid double counting / probe records.
+		if ep == "stream" {
+			noteNowPlaying(sc, id, q.Get("c"))
+		}
 		d.Media.StreamItemProxy(w, r, id)
 	case "getCoverArt":
+		if size := intParam(r, "size", 0, 2048); size > 0 {
+			qq := r.URL.Query()
+			qq.Set("w", strconv.Itoa(size))
+			r.URL.RawQuery = qq.Encode()
+		}
 		id := normalizeCoverID(q.Get("id"))
 		if name, ok := parseArtistID(id); ok {
 			var avatar string
 			_ = d.Store.Pool().QueryRow(ctx,
 				`SELECT avatar_url FROM music_artists WHERE name=$1`, name).Scan(&avatar)
-			if avatar != "" {
-				http.Redirect(w, r, avatar, http.StatusFound)
+			if avatar != "" && d.serveRemoteCover(w, r, avatar) {
 				return
 			}
 			writeCoverPlaceholder(w)
-			if false {
-				w.Header().Set("Content-Type", "image/svg+xml")
-				_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
-			}
 			return
 		}
 		if aid, ok := parsePrefixed(id, "al-"); ok {
@@ -608,10 +763,6 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeCoverPlaceholder(w)
-			if false {
-				w.Header().Set("Content-Type", "image/svg+xml")
-				_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
-			}
 			return
 		}
 		if nid, err := strconv.ParseInt(id, 10, 64); err == nil && nid > 0 {
@@ -623,7 +774,7 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 		d.subLyrics(w, r, sc)
 	case "star", "unstar":
 		if guest {
-			subError(w, r, 50, "访客只读")
+			d.subError(w, r, 50, "访客只读")
 			return
 		}
 		fav := ep == "star"
@@ -646,7 +797,7 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				d.subStarArtist(ctx, sc, name, fav)
 			}
 		}
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	case "getStarred2", "getStarred":
 		albums := d.subAlbums(ctx, sc, `AND ps.favorite`, nil, "i.name", 500, 0)
 		songs := d.subSongs(ctx, sc, `AND ps.favorite`, nil, "i.name", 1000, 0)
@@ -656,26 +807,32 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 				"id": artistID(name), "name": name, "coverArt": artistID(name),
 				"starred": time.Now().UTC().Format(time.RFC3339)})
 		}
-		subWrite(w, r, map[string]any{"starred": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "starred2": map[string]any{
+		d.subWrite(w, r, map[string]any{"starred": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "starred2": map[string]any{
 			"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}})
 	case "scrobble":
 		if guest {
-			subError(w, r, 50, "访客只读")
+			d.subError(w, r, 50, "访客只读")
 			return
 		}
-		if q.Get("submission") != "false" {
+		if q.Get("submission") == "false" {
+			for _, id := range q["id"] {
+				if sid, ok := parsePrefixed(id, "so-"); ok {
+					noteNowPlaying(sc, sid, q.Get("c"))
+				}
+			}
+		} else {
 			for _, id := range q["id"] {
 				if sid, ok := parsePrefixed(id, "so-"); ok {
 					d.Media.RecordPlayStart(ctx, sc.user.ID, sid, "subsonic:"+q.Get("c"))
 				}
 			}
 		}
-		subWrite(w, r, nil)
+		d.subWrite(w, r, nil)
 	default:
 		if d.subsonicExtra(w, r, sc, guest, ep) {
 			return
 		}
-		subError(w, r, 0, "不支持的接口: "+ep)
+		d.subError(w, r, 0, "不支持的接口: "+ep)
 	}
 }
 
@@ -723,13 +880,13 @@ func (d Deps) subLyrics(w http.ResponseWriter, r *http.Request, sc *subCtx) {
 			ORDER BY id LIMIT 1`, sc.lib, artist, title).Scan(&id)
 	}
 	if id == 0 {
-		subWrite(w, r, map[string]any{"lyrics": map[string]any{
+		d.subWrite(w, r, map[string]any{"lyrics": map[string]any{
 			"artist": artist, "title": title, "value": ""}})
 		return
 	}
 	a, t, text, found := d.subLyricsText(ctx, id)
 	if !found {
-		subError(w, r, 70, "单曲不存在")
+		d.subError(w, r, 70, "单曲不存在")
 		return
 	}
 	if artist == "" {
@@ -740,7 +897,7 @@ func (d Deps) subLyrics(w http.ResponseWriter, r *http.Request, sc *subCtx) {
 	}
 	// Subsonic getLyrics is plain text; strip LRC timestamps.
 	plain := lrcTimeRe.ReplaceAllString(text, "")
-	subWrite(w, r, map[string]any{"lyrics": map[string]any{
+	d.subWrite(w, r, map[string]any{"lyrics": map[string]any{
 		"artist": artist, "title": title, "value": strings.TrimSpace(plain)}})
 }
 
@@ -767,40 +924,17 @@ func (d Deps) subCover(w http.ResponseWriter, r *http.Request, id int64) {
 			return
 		}
 		writeCoverPlaceholder(w)
-		if false {
-			w.Header().Set("Content-Type", "image/svg+xml")
-			w.Header().Set("Cache-Control", "public, max-age=3600")
-			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600"><rect width="600" height="600" fill="#1c2536"/><text x="300" y="340" font-size="180" text-anchor="middle" fill="#5b7db1">&#9835;</text></svg>`))
-		}
 		return
 	}
-	// DS One may not follow cover 302s: proxy external art.
+	// DS One may not follow cover 302s: proxy external art
+	// through the disk cache (imagex.ServeRemote: size-capped,
+	// sniffed, negative-cached, fetch-concurrency-limited,
+	// thumbnail size honoured). Failure = placeholder, never
+	// a redirect the client drops.
 	if strings.HasPrefix(poster, "http") {
-		// Proxy external art (DS One does not follow cover 302s);
-		// retry once, then placeholder rather than redirect.
-		for attempt := 0; attempt < 2; attempt++ {
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, poster, nil)
-			if err != nil {
-				break
-			}
-			req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
-			req.Header.Set("Accept", "image/*")
-			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-			if err != nil {
-				continue
-			}
-			if resp.StatusCode == 200 {
-				if ct := resp.Header.Get("Content-Type"); ct != "" {
-					w.Header().Set("Content-Type", ct)
-				}
-				w.Header().Set("Cache-Control", "public, max-age=86400")
-				_, _ = io.Copy(w, resp.Body)
-				resp.Body.Close()
-				return
-			}
-			resp.Body.Close()
+		if !d.serveRemoteCover(w, r, poster) {
+			writeCoverPlaceholder(w)
 		}
-		writeCoverPlaceholder(w)
 		return
 	}
 	d.Media.ServeItemPoster(w, r, id)

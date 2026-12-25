@@ -611,7 +611,7 @@ func TestRuleLibrariesSeedCRUDAndEmby(t *testing.T) {
 // two EXISTS branches (PK self probe + series-index episode
 // probe with a UNION group lookup), never the single-EXISTS
 // OR form that seq-scanned all items per title (>90s for the
-// 4K HDR template count on FNAS).
+// 4K HDR template count on NAS).
 func TestQualityCondIndexFriendlyShape(t *testing.T) {
 	for name, cond := range map[string]string{
 		"resolution": resolutionCond(2160),

@@ -6,16 +6,18 @@ services:
     build: .
     container_name: Tesea
     restart: unless-stopped
-    # 资源预算：单容器(含PG) 1.2/6 核 = 20%，≤29% 内。
+    # 资源预算：单容器(含PG) 0.95/6 核 ≈ 15.8%。与同机其他容器
+    # 上限合计须 ≤25.3%（整机超 29% 有被服务商封禁风险）。
     # 内存 1GB 内分配（entrypoint.sh PG 参数与此配套）：
     # PG shared_buffers 96MB + autovacuum ≤2x64MB +
     # work_mem 4MB/节点（连接池 10），余量给 Go 应用与页缓存。
-    cpus: 1.2
+    cpus: 0.95
     mem_limit: 1024m
     # TESEA_DB_MAX_CONNS/GOMAXPROCS already default to 10/1
     # (config defaults / Dockerfile ENV) — not repeated here.
     environment:
       TZ: Asia/Shanghai
+      GOMEMLIMIT: 800MiB
       # 出站代理（可选，取消注释并改成自己的代理地址）：
       # HTTP_PROXY: http://host.docker.internal:7890
       # HTTPS_PROXY: http://host.docker.internal:7890

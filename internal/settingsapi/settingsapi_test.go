@@ -43,6 +43,16 @@ func TestWhitelistCoverage(t *testing.T) {
 		"media_missing_min_interval_minutes", "media_missing_integrity_gate",
 		"hdhaven_app_key",
 		"hdhaven_access_token", "jying_token", "pt_site_cookie_3",
+		// 音乐设置 17 键 + 自动归类 (B组8, 8220 可搜可改)
+		"media_music_scrape_enabled", "music_scrape_batch",
+		"music_scrape_domestic_enabled", "music_scrape_foreign_enabled",
+		"music_lyrics_prefetch_enabled", "music_avatar_enabled",
+		"music_source_priority", "music_lyrics_source",
+		"music_compilation_scrape_enabled", "music_src_netease_enabled",
+		"music_src_qq_enabled", "music_src_kugou_enabled",
+		"music_src_itunes_enabled", "music_src_deezer_enabled",
+		"music_src_musicbrainz_enabled", "navidrome_enabled",
+		"emby_hide_music_library", "media_auto_classify_enabled",
 	} {
 		if _, ok := lookup(key); !ok {
 			t.Errorf("whitelist missing %s", key)

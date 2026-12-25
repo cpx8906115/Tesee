@@ -745,12 +745,15 @@ function compactCardHTML(it) {
     ${epBadgeHTML(it, 'compact-badge')}
   </article>`;
 }
+/* Shared display format across 8220/8320/8360: local
+   MM-DD HH:MM:SS. Invalid / Go zero time shows —, never the
+   raw ISO string. API wire formats are unchanged. */
 function fmtTime(v) {
-  if (!v) return '';
+  if (!v) return '—';
   const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return String(v);
+  if (Number.isNaN(d.getTime()) || d.getFullYear() <= 1) return '—';
   const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 /* 通用确认 / 输入弹窗（删除、重置密码等）；不用原生
    confirm，飞牛内置浏览器里样式与触控都不可控。 */

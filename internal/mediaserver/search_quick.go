@@ -10,7 +10,7 @@ import (
 // ListItems query pays for a total COUNT, wide DTO columns, art
 // fallback, play-state/favorite joins, child/episode/unplayed
 // laterals, canonical-shell ranking and quality badges — none of
-// which a typeahead renders. On FNAS that measured 1.0–2.6s per
+// which a typeahead renders. On NAS that measured 1.0–2.6s per
 // keystroke under background load (2026-12-23), while the actual
 // name match is ~5–15ms. QuickSearch selects only the rendered
 // fields, skips the total, and dedupes duplicate series shells
@@ -111,4 +111,24 @@ func NameCharsCond(query string, placeholder int) (string, string, bool) {
 	}
 	return fmt.Sprintf(" AND i.name_chars @> string_to_array($%d, ',')", placeholder),
 		strings.Join(chars, ","), true
+}
+
+// SearchCond returns the WHERE fragment + args for a user
+// search term against items alias i: escaped ILIKE over name
+// and sort_name (pinyin) plus the name_chars GIN pre-filter
+// for pure-CJK queries. placeholder is the 1-based index the
+// escaped term will occupy; the name_chars arg (when
+// applicable) takes placeholder+1. Shared by Subsonic,
+// Navidrome-native and OpenAPI search so "%" never matches
+// the whole library on any surface.
+func SearchCond(query string, placeholder int) (string, []any) {
+	cond := fmt.Sprintf(` AND (i.name ILIKE '%%'||$%d||'%%' ESCAPE '\'`+
+		` OR i.sort_name ILIKE '%%'||$%d||'%%' ESCAPE '\')`,
+		placeholder, placeholder)
+	args := []any{EscapeLike(query)}
+	if chars, arg, ok := NameCharsCond(query, placeholder+1); ok {
+		cond += chars
+		args = append(args, arg)
+	}
+	return cond, args
 }

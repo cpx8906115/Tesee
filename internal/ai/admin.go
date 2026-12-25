@@ -6,8 +6,10 @@ package ai
 import (
 	"encoding/json"
 	"errors"
-	"github.com/cpx8906115/Tesee/core/httpx"
 	"net/http"
+
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/internal/auth"
 )
 
 // RegisterAdmin mounts /api/ai* on mux behind requireAdmin.
@@ -22,6 +24,31 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, st)
+	})
+	reg("GET /api/ai/history", func(w http.ResponseWriter, r *http.Request) {
+		u := auth.UserFromContext(r.Context())
+		if u == nil {
+			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		msgs, err := s.History(r.Context(), u.ID)
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+	})
+	reg("DELETE /api/ai/history", func(w http.ResponseWriter, r *http.Request) {
+		u := auth.UserFromContext(r.Context())
+		if u == nil {
+			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if err := s.ClearHistory(r.Context(), u.ID); err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	reg("POST /api/ai/chat", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -39,6 +66,15 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 			}
 			httpx.WriteJSON(w, status, map[string]string{"error": err.Error()})
 			return
+		}
+		// Persist the exchange so reopening /ai restores it.
+		if u := auth.UserFromContext(r.Context()); u != nil {
+			for i := len(body.Messages) - 1; i >= 0; i-- {
+				if body.Messages[i].Role == "user" {
+					s.appendHistory(r.Context(), u.ID, body.Messages[i].Content, reply.Content)
+					break
+				}
+			}
 		}
 		httpx.WriteJSON(w, http.StatusOK, reply)
 	})

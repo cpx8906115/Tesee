@@ -1,6 +1,6 @@
 # Tesea
 
-当前版本：0.10.15-dev。
+当前版本：0.10.51-dev。
 
 Go 媒体自动化服务：Emby 兼容媒体服务端 + 云盘直连播放 + 订阅追更 +
 PT 站点 + 签到 + Telegram 机器人 + AI 助手。单静态二进制
@@ -123,6 +123,12 @@ AES-256-GCM 加密落库，接口只报有无、不回明文。常用键：
 | `tg_bot_token`（secret）/ `tg_poll_enabled` | Telegram 机器人（轮询默认关） |
 | `ai_base_url` / `ai_model` / `ai_api_key`（secret） | AI 助手，如 `https://api.openai.com/v1` 或本地 `http://host:11434/v1`（本地无 key 可留空） |
 | `backup_keep` | 备份保留份数，默认 `7`，`0` = 不清理 |
+
+> **新装默认**：PT 总开关 `pt_enabled` 与签到 `checkin_enabled` /
+> `p115_checkin_enabled` 未设置时默认关，新装需在设置里手动开启
+> （实际执行仍受 `cloud_write_enabled` 云盘写门控）。存量实例升级
+> 时 v44 迁移会为未设置过的这三键补写显式 `1`，保持原有行为；
+> 已显式设置的值（如 `pt_enabled=0`）不受影响。
 
 ## 从 Tesee（Python 版）迁移
 

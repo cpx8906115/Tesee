@@ -1324,7 +1324,7 @@ html[data-theme="light"][data-color-style="vivid"]{--accent:#2563eb;--accent-dar
 .btn-icon svg{width:19px;height:19px;flex:none}
 
 /* ============================================================
-   订阅界面极致美化（2026-12-23 Davide：界面不美观）。
+   订阅界面极致美化（2026-12-23 用户：界面不美观）。
    搜索置顶大胶囊、筛选单行横滑不换行、订阅卡进度条+
    单排无框图标、搜索海报卡大海报+分段集数控件。
    颜色只走 token，vivid/deepblue/light 自动跟随。

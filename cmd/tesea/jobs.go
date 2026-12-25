@@ -40,11 +40,20 @@ func (a *app) registerJobs() {
 			return def
 		}
 	}
-	// Bool setting gate helper (default-on toggles).
+	// Bool setting gate helpers.
 	settingOn := func(key string) func(context.Context) bool {
 		return func(ctx context.Context) bool {
 			v, _ := a.settings.Get(ctx, key, "1")
 			return boolx.Parse(v, true)
+		}
+	}
+	// Default-off toggles (new installs: PT/check-in stay off
+	// until explicitly enabled; v44 migration seeds '1' for
+	// existing installs that relied on the old default-on).
+	settingOff := func(key string) func(context.Context) bool {
+		return func(ctx context.Context) bool {
+			v, _ := a.settings.Get(ctx, key, "0")
+			return boolx.Parse(v, false)
 		}
 	}
 	// Subs poll interval (subs_poll_interval_sec, Tesee default
@@ -85,7 +94,7 @@ func (a *app) registerJobs() {
 			return err
 		}})
 	checkinEnabled := func(ctx context.Context) bool {
-		return a.cloud.WriteEnabled(ctx) && settingOn("checkin_enabled")(ctx)
+		return a.cloud.WriteEnabled(ctx) && settingOff("checkin_enabled")(ctx)
 	}
 	addJob(a.sched, a.log, scheduler.Job{Name: "checkin", DailyAt: "06:30",
 		DailyAtFunc: dailyAt("checkin_time", "06:30"), Timeout: 15 * time.Minute,
@@ -293,9 +302,7 @@ DELETE FROM job_runs WHERE started_at < $1
 		fail("job_runs routine", err)
 	}
 	// Routine run logs only: play_records / check-in /
-	// ledger history is never retention-deleted here
-	// (play history also syncs bidirectionally with
-	// Teseo, so a local age-delete would fight the sync).
+	// ledger history is never retention-deleted here.
 	for _, q := range []string{
 		`DELETE FROM scan_runs WHERE started_at < $1 AND status <> 'running'`,
 		`DELETE FROM rapid_runs WHERE started_at < $1 AND status <> 'running'`,

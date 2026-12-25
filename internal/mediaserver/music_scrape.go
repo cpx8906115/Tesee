@@ -137,6 +137,27 @@ func musicCached(key string, fn func() (*musicHit, error)) (*musicHit, error) {
 	return h, err
 }
 
+type musicVersionKey struct{}
+
+// withMusicVersion carries the injected build version
+// (Service.Version) into the free-function fetch helpers so
+// the outbound User-Agent never hardcodes a release number.
+func (s *Service) withMusicVersion(ctx context.Context) context.Context {
+	v := s.Version
+	if v == "" {
+		v = "dev"
+	}
+	return context.WithValue(ctx, musicVersionKey{}, v)
+}
+
+func musicUserAgent(ctx context.Context) string {
+	v, _ := ctx.Value(musicVersionKey{}).(string)
+	if v == "" {
+		v = "dev"
+	}
+	return "Tesea/" + v + " (https://github.com/cpx8906115/Tesee) music-scrape"
+}
+
 func musicGetJSON(ctx context.Context, u string, out any) (int, error) {
 	if pu, perr := url.Parse(u); perr == nil {
 		if err := musicPace(ctx, pu.Host); err != nil {
@@ -147,7 +168,7 @@ func musicGetJSON(ctx context.Context, u string, out any) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", "Tesea/0.10 (https://github.com/cpx8906115/Tesee) music-scrape")
+	req.Header.Set("User-Agent", musicUserAgent(ctx))
 	req.Header.Set("Accept", "application/json")
 	// Domestic sources gate on browser UA + Referer.
 	switch req.URL.Host {
@@ -310,7 +331,7 @@ func musicBrainzCoverRaw(ctx context.Context, term string) (*musicHit, error) {
 		if err != nil {
 			continue
 		}
-		req.Header.Set("User-Agent", "Tesea/0.10 (https://github.com/cpx8906115/Tesee) music-scrape")
+		req.Header.Set("User-Agent", musicUserAgent(ctx))
 		resp, err := musicHTTP.Do(req)
 		if err != nil {
 			continue
@@ -521,6 +542,7 @@ type musicRow struct {
 // to show only the total, hiding that album covers were stuck
 // while lyrics/avatars kept hitting.
 func (s *Service) MusicScrapeBatch(ctx context.Context, limit int) (int, int, error) {
+	ctx = s.withMusicVersion(ctx)
 	// Skip (not queue) when a manual run holds the semaphore:
 	// the next minute tick catches up.
 	select {
@@ -658,11 +680,16 @@ func (s *Service) scrapeAlbums(ctx context.Context, limit int, cfg MusicSettings
 		} else if res.Genre != "" && overview != "" {
 			overview += " · " + res.Genre
 		}
+		// Genre lands in items.genres (Subsonic/Navidrome
+		// genre lists read it; overview keeps the display
+		// copy). Only fill when empty — never overwrite.
 		s.execLog(ctx, `UPDATE items SET poster_path=$2,
 			year=CASE WHEN year=0 THEN $3 ELSE year END,
 			overview=CASE WHEN overview='' OR $5 THEN $4 ELSE overview END,
+			genres=CASE WHEN $6<>'' AND (genres IS NULL OR genres='[]'::jsonb)
+				THEN jsonb_build_array($6) ELSE genres END,
 			scrape_status='music_done',updated_at=now() WHERE id=$1`,
-			a.id, res.Artwork, res.Year, overview, compilation)
+			a.id, res.Artwork, res.Year, overview, compilation, res.Genre)
 		return true
 	})
 	return hit, nil

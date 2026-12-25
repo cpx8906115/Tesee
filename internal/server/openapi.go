@@ -15,9 +15,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/pinyin"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
 )
@@ -104,10 +107,15 @@ func (d Deps) openSearch(w http.ResponseWriter, r *http.Request) {
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 200 {
 		limit = n
 	}
+	// Escaped ILIKE + name_chars pre-filter:
+	// raw ILIKE made q=% return the whole library page and
+	// CJK substrings seq-scanned (same guards as 8360 search).
+	cond, condArgs := mediaserver.SearchCond(q, 1)
+	args := append(condArgs, limit)
 	rows, err := d.Store.Pool().Query(r.Context(), `
-SELECT id,name,type,year,tmdb_id FROM items
-WHERE missing_rounds=0 AND name ILIKE '%' || $1 || '%'
-ORDER BY type, year DESC, name LIMIT $2`, q, limit)
+SELECT i.id,i.name,i.type,i.year,i.tmdb_id FROM items i
+WHERE i.missing_rounds=0`+cond+`
+ORDER BY i.type, i.year DESC, i.name LIMIT $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 		return
@@ -129,7 +137,89 @@ ORDER BY type, year DESC, name LIMIT $2`, q, limit)
 		}
 		out = append(out, h)
 	}
+	if isASCIIletters(q) && len(out) < limit {
+		// Pinyin initials (zjl -> 周杰伦): sort_name is a name
+		// copy, not pinyin, so SQL cannot match; scan the
+		// cached top-level title initials like 8320 search.
+		seen := map[int64]bool{}
+		for _, h := range out {
+			seen[h.ID] = true
+		}
+		for _, h := range d.openPinyinHits(r, strings.ToLower(q), limit) {
+			if !seen[h.ID] && len(out) < limit {
+				out = append(out, hit(h))
+			}
+		}
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"q": q, "items": out})
+}
+
+type openHit struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Year   int    `json:"year"`
+	TMDBID int64  `json:"tmdb_id"`
+}
+
+func isASCIIletters(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+var openPinyinCache struct {
+	sync.Mutex
+	at   time.Time
+	hits []openHit
+	pos  [][]string
+}
+
+func (d Deps) openPinyinHits(r *http.Request, q string, limit int) []openHit {
+	openPinyinCache.Lock()
+	if openPinyinCache.hits == nil || time.Since(openPinyinCache.at) > 5*time.Minute {
+		rows, err := d.Store.Pool().Query(r.Context(), `
+			SELECT id,name,type,year,tmdb_id FROM items
+			WHERE missing_rounds=0 AND parent_id IS NULL
+			  AND type IN ('movie','series','video','album','audiobook')`)
+		if err == nil {
+			openPinyinCache.hits, openPinyinCache.pos = nil, nil
+			for rows.Next() {
+				var h openHit
+				if rows.Scan(&h.ID, &h.Name, &h.Type, &h.Year, &h.TMDBID) == nil {
+					openPinyinCache.hits = append(openPinyinCache.hits, h)
+					openPinyinCache.pos = append(openPinyinCache.pos, pinyin.Positions(h.Name))
+				}
+			}
+			rows.Close()
+			openPinyinCache.at = time.Now()
+		}
+	}
+	hits, pos := openPinyinCache.hits, openPinyinCache.pos
+	openPinyinCache.Unlock()
+	var prefix, substr []openHit
+	for i, p := range pos {
+		switch pinyin.MatchPositions(p, q) {
+		case 2:
+			prefix = append(prefix, hits[i])
+		case 1:
+			substr = append(substr, hits[i])
+		}
+		if len(prefix) >= limit {
+			break
+		}
+	}
+	out := append(prefix, substr...)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // openFeed feeds one link/text into the same gated transfer

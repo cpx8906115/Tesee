@@ -235,7 +235,7 @@ func (c *HDHaven) request(ctx context.Context, method, path string,
 	}
 	headers := http.Header{
 		"Accept":            {"application/json"},
-		"User-Agent":        {"Tesea/0.1 (personal NAS client)"},
+		"User-Agent":        {"Tesea (personal NAS client)"},
 		"X-HDHaven-App-Key": {c.AppKey},
 		"Authorization":     {"Bearer " + c.AccessToken},
 	}

@@ -31,7 +31,7 @@ async function renderSubsCalendar(body){
  const today=new Date();today.setHours(0,0,0,0);
  let selected=new Date(today),view='day',type='all';
  const WEEK=['周日','周一','周二','周三','周四','周五','周六'];
- const md=d=>(d.getMonth()+1)+'.'+String(d.getDate()).padStart(2,'0');
+ const md=d=>String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
  const titleOf=d=>(dayKey(d)===dayKey(today)?'今天':WEEK[d.getDay()])+' · '+md(d);
  const visible=()=>items.filter(x=>type==='all'||x.media_type===type);
  const onDay=d=>visible().filter(x=>x.day===dayKey(d));
@@ -362,7 +362,7 @@ async function subsPage(){
  const filtRows=[chipRow('类型',[['all','全部'],['tv','电视剧'],['movie','电影']],'type'),
   chipRow('状态',[['all','全部'],['following','未完成'],['paused','已暂停'],['done','已完成']],'status'),
   chipRow('更新',[['all','全部'],['today','今日'],['3d','三日'],['week','本周']],'upd')];
- /* 合并搜索（2026-12-23 Davide：两个搜索框重复）：一个框
+ /* 合并搜索（2026-12-23 用户：两个搜索框重复）：一个框
     输入即筛选已有订阅，回车/点搜索查 TMDB+豆瓣海报卡添加；
     来源可切换全部/TMDB/豆瓣，类型全部/剧集/电影。 */
  const toolRow=el('div','toolbar sy-tools');
@@ -458,7 +458,7 @@ async function subsPage(){
     ${pct!==null?`<span class="sub-progress" role="img" aria-label="已入库 ${pct}%"><i style="width:${pct}%"></i></span>`:''}</span>
    <span class="media-card-body"><span class="media-card-title" title="${esc(s.title)}">${esc(s.title)}</span>
    <span class="media-card-meta">${s.media_type==='tv'?`S${s.season} · ${s.have_count||0}/${s.total_episodes||'?'} 集`:'电影'+(s.year?' · '+s.year:'')}</span>
-   <span class="media-card-meta sub-next">${s.status==='done'?'已完成':s.status==='paused'?'已暂停':'下次 '+fmtTime(s.next_check_at).replace(/:\d\d$/,'')}${s.media_type==='tv'&&(s.episode_from||s.episode_to)?' · '+(s.episode_from?'E'+s.episode_from+' 起':'')+(s.episode_to?'至 E'+s.episode_to:''):''}</span></span>`;
+   <span class="media-card-meta sub-next">${s.status==='done'?'已完成':s.status==='paused'?'已暂停':'下次 '+fmtTime(s.next_check_at)}${s.media_type==='tv'&&(s.episode_from||s.episode_to)?' · '+(s.episode_from?'E'+s.episode_from+' 起':'')+(s.episode_to?'至 E'+s.episode_to:''):''}</span></span>`;
   const row=el('div','ops sub-ops');
   /* done rows get 恢复 too: before, a completed subscription
      could not be resumed anywhere (search card blocked the

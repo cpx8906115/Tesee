@@ -51,7 +51,7 @@ var SecretKeys = []string{
 // as present when any of its credential keys holds a value.
 // Presence only: no secret is decrypted or returned.
 func (s *Service) LoginStatePresent(ctx context.Context) map[string]bool {
-	raw, _ := s.settings.PresentMany(ctx, SecretKeys)
+	raw, _ := s.settings.PresentMany(ctx, append(append([]string{}, SecretKeys...), "ai_base_url", "ai_model"))
 	anyOf := func(keys ...string) bool {
 		for _, k := range keys {
 			if raw[k] {
@@ -70,7 +70,7 @@ func (s *Service) LoginStatePresent(ctx context.Context) map[string]bool {
 		"tg":            raw["tg_bot_token"],
 		"tmdb":          raw["tmdb_api_key"],
 		"opensubtitles": raw["opensubtitles_api_key"],
-		"ai":            raw["ai_api_key"],
+		"ai":            raw["ai_base_url"] && raw["ai_model"], // key optional (local Ollama)
 	}
 }
 
