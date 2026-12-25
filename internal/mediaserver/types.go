@@ -315,6 +315,16 @@ type Service struct {
 	// point at cloud mounts that are not present locally.
 	subMu     sync.Mutex
 	subExists map[string]subExistEntry
+	// coverMu guards coverCache (library mosaic picks, 45s
+	// TTL like the stats cache) and doubles as its
+	// singleflight gate; facetMu/facetCache do the same for
+	// the Emby Genres/Years/Artists aggregations, whose
+	// grouped scans over the whole library otherwise rerun
+	// on every player library-screen open (B组 2026-12-25).
+	coverMu    sync.Mutex
+	coverCache map[int64]coverCacheEntry
+	facetMu    sync.Mutex
+	facetCache map[string]facetCacheEntry
 }
 
 type subExistEntry struct {
@@ -785,7 +795,12 @@ type ItemFilter struct {
 	SeasonNo  int
 	SeasonSet bool
 	Types     []string
-	Search    string
+	// ExcludeTypes / ExcludeLibraryTypes drop item types /
+	// owning-library types (8320 favorites hide the music
+	// family, same口径 as watch history; 8360 unaffected).
+	ExcludeTypes        []string
+	ExcludeLibraryTypes []string
+	Search              string
 	// SearchTokenized （通用配置「启用分词搜索」): split Search
 	// on whitespace; every token must match name/sort_name.
 	// ListItems fills it from the search_tokenized setting.
@@ -845,6 +860,13 @@ type ItemFilter struct {
 	// Compilation, when non-nil, filters music albums to
 	// 合辑 (true) or non-合辑 (false); see CompilationSQL.
 	Compilation *bool
+	// SamplePct, when in (0,100) and Sort="random", renders a
+	// TABLESAMPLE SYSTEM clause on the inner page query so a
+	// shuffle pick does not ORDER BY random() over the whole
+	// filtered set (B组 2026-12-25; same口径 as the music
+	// TABLESAMPLE picks). ListItems sets and widens it; other
+	// callers leave it 0.
+	SamplePct float64
 }
 
 // listOrder maps a sort name to its ORDER BY. Every order ends in
@@ -961,6 +983,9 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		if len(f.Types) > 0 && !containsString(f.Types, t) {
 			return false
 		}
+		if containsString(f.ExcludeTypes, t) {
+			return false
+		}
 		if f.Rule != nil && !containsString(f.Rule.effectiveTypes(), t) {
 			return false
 		}
@@ -1061,6 +1086,13 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	}
 	if len(f.Types) > 0 {
 		add("i.type = ANY($%d)", f.Types)
+	}
+	if len(f.ExcludeTypes) > 0 {
+		add("i.type <> ALL($%d)", f.ExcludeTypes)
+	}
+	if len(f.ExcludeLibraryTypes) > 0 {
+		add("i.library_id NOT IN (SELECT id FROM libraries"+
+			" WHERE type = ANY($%d))", f.ExcludeLibraryTypes)
 	}
 	if f.Search != "" {
 		// Escape LIKE wildcards so %/_ in titles search literally;
@@ -1359,12 +1391,17 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	outerJoins := strings.ReplaceAll(
 		strings.TrimPrefix(itemJoins(), "\nFROM items i"),
 		"$USER", "$1")
+	sample := ""
+	if f.Sort == "random" && f.SamplePct > 0 && f.SamplePct < 100 {
+		// Server-computed float, never user input.
+		sample = fmt.Sprintf(" TABLESAMPLE SYSTEM (%.4f)", f.SamplePct)
+	}
 	pageSQL = fmt.Sprintf(
-		"SELECT %s FROM (SELECT i.id FROM items i%s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d) pg"+
+		"SELECT %s FROM (SELECT i.id FROM items i%s%s WHERE %s ORDER BY %s LIMIT $%d OFFSET $%d) pg"+
 			" JOIN items i ON i.id=pg.id%s"+
 			" ORDER BY %s",
 		strings.ReplaceAll(itemCols(), "$USER", "$1"),
-		innerJoin, pageWhere, order, len(args)-1, len(args),
+		sample, innerJoin, pageWhere, order, len(args)-1, len(args),
 		outerJoins, order)
 	return countSQL, pageSQL, countArgs, args, nil
 }
@@ -1384,7 +1421,7 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 	if f.Offset < 0 {
 		f.Offset = 0
 	}
-	countSQL, pageSQL, countArgs, pageArgs, err := buildListQueries(f)
+	countSQL, _, countArgs, _, err := buildListQueries(f)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1394,27 +1431,80 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 			return nil, 0, err
 		}
 	}
-	rows, err := s.pool.Query(ctx, pageSQL, pageArgs...)
-	if err != nil {
-		return nil, 0, err
+	// Random picks sample pages instead of sorting the whole
+	// filtered set by random() (B组 2026-12-25): the sample
+	// percentage targets ~30x the wanted rows after filtering
+	// (page sampling clusters by library/scan order, so
+	// over-sample), widening x4 and finally falling back to
+	// the full shuffle when a sample cannot fill the page.
+	// Only for a first page of a large set; deep OFFSET pages
+	// of a shuffle are meaningless anyway and keep the old
+	// full-sort path, as do small sets.
+	want := f.Limit + f.Offset
+	samplePct := 100.0
+	if f.Sort == "random" && f.Cursor == "" && f.Offset == 0 &&
+		!f.SkipTotal && total > 5000 && want*10 < total {
+		samplePct = randomSamplePct(total, want)
 	}
-	defer rows.Close()
-	items := []Item{}
-	for rows.Next() {
-		it, err := scanItem(rows)
+	var items []Item
+	for {
+		f.SamplePct = samplePct
+		_, pageSQL, _, pageArgs, err := buildListQueries(f)
 		if err != nil {
 			return nil, 0, err
 		}
-		items = append(items, *it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		items, err = s.queryItems(ctx, pageSQL, pageArgs)
+		if err != nil {
+			return nil, 0, err
+		}
+		if samplePct >= 100 || len(items) >= min(f.Limit, total) {
+			break
+		}
+		samplePct = min(samplePct*4, 100)
 	}
 	if f.SkipTotal {
 		total = len(items)
 	}
 	s.canonicalizePresentation(ctx, items)
 	return items, total, nil
+}
+
+// randomSamplePct picks a TABLESAMPLE SYSTEM percentage
+// expected to yield ~30x the wanted rows after filtering,
+// clamped to [0.05, 100] (same口径 as mediaweb.samplePct).
+func randomSamplePct(count, want int) float64 {
+	if count <= 0 || want <= 0 {
+		return 100
+	}
+	pct := float64(want*30) / float64(count) * 100
+	if pct < 0.05 {
+		pct = 0.05
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct
+}
+
+// queryItems runs one page query and scans every row.
+func (s *Service) queryItems(ctx context.Context, pageSQL string, pageArgs []any) ([]Item, error) {
+	rows, err := s.pool.Query(ctx, pageSQL, pageArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Item{}
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // CountItems runs only the COUNT half of ListItems. Callers

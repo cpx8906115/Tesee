@@ -159,6 +159,7 @@ func (c *P115) phoneSubmit(ctx context.Context, sess *P115PhoneSession, smsCode 
 	}
 	ts := time.Now().Unix()
 	plain := sha1hex(sess.Password) + "_" + strconv.FormatInt(ts, 10)
+	//lint:ignore SA1019 115 登录协议要求 PKCS#1 v1.5，服务端不接受 OAEP
 	cipher, cerr := rsa.EncryptPKCS1v15(rand.Reader, pub, []byte(plain))
 	if cerr != nil {
 		return "", newError("115", KindUnknown, "115 密码加密失败")
@@ -168,24 +169,24 @@ func (c *P115) phoneSubmit(ctx context.Context, sess *P115PhoneSession, smsCode 
 	ssoext := hex.EncodeToString(ssoextRaw)
 	ssopw := sha1hex(sha1hex(sha1hex(sess.Password)+sha1hex(sess.Account)) + strings.ToUpper(ssoext))
 	form := url.Values{
-		"account":          {sess.Account},
-		"passwd":           {base64.StdEncoding.EncodeToString(cipher)},
-		"cipher_ver":       {"2"},
-		"login[ssoent]":    {"A1"},
-		"login[version]":   {"2.0"},
-		"login[ssoln]":     {sess.Account},
-		"login[ssoext]":    {ssoext},
-		"login[ssovcode]":  {ssoext},
-		"login[ssopw]":     {ssopw},
-		"login[pwd_level]": {strconv.Itoa(p115PwdLevel(sess.Password))},
-		"login[safe]":      {"1"},
+		"account":           {sess.Account},
+		"passwd":            {base64.StdEncoding.EncodeToString(cipher)},
+		"cipher_ver":        {"2"},
+		"login[ssoent]":     {"A1"},
+		"login[version]":    {"2.0"},
+		"login[ssoln]":      {sess.Account},
+		"login[ssoext]":     {ssoext},
+		"login[ssovcode]":   {ssoext},
+		"login[ssopw]":      {ssopw},
+		"login[pwd_level]":  {strconv.Itoa(p115PwdLevel(sess.Password))},
+		"login[safe]":       {"1"},
 		"login[safe_login]": {"0"},
-		"login[time]":      {"1"},
-		"login[country]":   {""},
-		"country":          {""},
-		"from_browser":     {"1"},
-		"goto":             {"https://115.com"},
-		"time":             {strconv.FormatInt(ts, 10)},
+		"login[time]":       {"1"},
+		"login[country]":    {""},
+		"country":           {""},
+		"from_browser":      {"1"},
+		"goto":              {"https://115.com"},
+		"time":              {strconv.FormatInt(ts, 10)},
 	}
 	if smsCode != "" {
 		form.Set("login[scode]", smsCode)

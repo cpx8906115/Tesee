@@ -78,7 +78,7 @@ func TestCreatePreviewMergeRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(ent.Generator, "builtin") && ent.Generator != "pg_dump" {
+	if !strings.HasPrefix(ent.Generator, "builtin") && !strings.HasPrefix(ent.Generator, "pg_dump") {
 		t.Fatalf("generator = %q", ent.Generator)
 	}
 	if ent.Tables["items"] != 3 || ent.Tables["subscriptions"] != 1 {

@@ -49,6 +49,17 @@ func OpenPoolWithHook(ctx context.Context, envPrefix, dsn string, maxConns int,
 		poolCfg.MaxConns = 2
 	}
 	poolCfg.MinConns = 1
+	// Lock waits and idle-in-transaction sessions are bounded
+	// (B9, 2026-12-25): a wedged writer must surface as an
+	// error in seconds, not hang playback reads behind it,
+	// and a leaked transaction must not pin vacuum forever.
+	// statement_timeout is deliberately NOT set globally:
+	// scans, backups and migrations legitimately run long.
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "10s"
+	poolCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "60s"
 	poolCfg.MaxConnLifetime = 30 * time.Minute
 	poolCfg.MaxConnLifetimeJitter = 5 * time.Minute
 	poolCfg.MaxConnIdleTime = 5 * time.Minute

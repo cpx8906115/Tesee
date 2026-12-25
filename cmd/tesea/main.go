@@ -409,8 +409,16 @@ func run() error {
 	authSvc := auth.New(st, cfg.CookieSecure)
 	// is_guest on /api/auth/me (guest settings live app-side).
 	authSvc.SetGuestChecker(auth.GuestChecker(settings))
-	// One failed-login budget across web + Emby login surfaces.
+	// One failed-login budget across web + Emby + music
+	// (Navidrome/Subsonic password) login surfaces.
 	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
+	// A组：删除令牌化之前存的账号密码 secret（subsonic_pw_*，
+	// 可逆加密落库）；音乐客户端需重新登录一次拿令牌。
+	if n, err := mediaweb.CleanupLegacySubsonicPasswords(context.Background(), settings); err != nil {
+		log.Warn("cleanup legacy subsonic passwords", "err", err)
+	} else if n > 0 {
+		log.Info("已删除旧版音乐明文密码 secret，音乐客户端需重新登录一次", "count", n)
+	}
 	deps := server.Deps{
 		Store:     st,
 		Settings:  settings,
@@ -432,7 +440,7 @@ func run() error {
 	}
 	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
 	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
-	webDeps := mediaweb.Deps{Version: server.Version, Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log}
+	webDeps := mediaweb.Deps{Version: server.Version, Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log, LoginLimiter: authSvc.LoginLimiter()}
 	web := server.NewHTTPServer(cfg.WebAddr, mediaweb.WebHandler(webDeps))
 	music := server.NewHTTPServer(cfg.MusicAddr, mediaweb.MusicHandler(webDeps))
 

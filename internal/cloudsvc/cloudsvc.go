@@ -9,6 +9,7 @@ package cloudsvc
 import (
 	"context"
 	"encoding/json"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"net/http"
 	"strconv"
 	"sync"
@@ -184,6 +185,7 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 		} {
 			wg.Add(1)
 			go func(drive, presentKey string) {
+				defer logx.Recover(nil, "drive-health-probe")
 				defer wg.Done()
 				pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 				defer cancel()
@@ -218,7 +220,7 @@ func (s *Service) handleTest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Drive string `json:"drive"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	var st drives.AccountStatus
@@ -239,8 +241,6 @@ func (s *Service) handleTest(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"ok": st.OK, "configured": st.Configured, "message": st.Message,
 		"needs_login": st.NeedsLogin, "needs_manual": st.NeedsManual}
-	if health != nil {
-		resp["drive_health"] = *health
-	}
+	resp["drive_health"] = *health
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }

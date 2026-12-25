@@ -270,8 +270,9 @@ body[data-route="collection"] #view{padding-top:0}
 .badge-tr{top:9px;right:9px;display:inline-flex;align-items:center;gap:4px}
 .badge-tr svg{width:12px;height:12px;color:#ff8fab}
 .badge-ep{background:linear-gradient(120deg,var(--accent2),var(--accent));color:var(--on-accent);font-variant-numeric:tabular-nums}
+/* played ✓ pill, shared poster-card component so every shelf matches */
 .badge-check{color:#86efac!important}
-.badge-check svg{color:#86efac}
+.badge-check svg{color:#86efac;width:12px;height:12px}
 .progress{position:absolute;left:0;right:0;bottom:0;height:5px;background:rgba(255,255,255,.22);z-index:4}
 .progress>i{display:block;height:100%;background:linear-gradient(90deg,var(--accent2),var(--accent));
   box-shadow:0 0 12px rgba(var(--accent-rgb),.8)}

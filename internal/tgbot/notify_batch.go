@@ -43,6 +43,7 @@ package tgbot
 import (
 	"context"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"strconv"
 	"strings"
 	"sync"
@@ -203,6 +204,7 @@ func (nb *notifyBatcher) add(item notifyItem) {
 		nb.timerGen++
 		gen := nb.timerGen
 		nb.timerStop = nb.afterFunc(nb.windowDur(), func() {
+			defer logx.Recover(nil, "notify-batch-timer")
 			nb.mu.Lock()
 			if gen != nb.timerGen {
 				nb.mu.Unlock()
@@ -222,6 +224,7 @@ func (nb *notifyBatcher) add(item notifyItem) {
 		// Bound memory during bursts: flush now, still async so
 		// the caller never waits on Telegram.
 		go func() {
+			defer logx.Recover(nil, "notify-batch-flush")
 			ctx, cancel := context.WithTimeout(context.Background(), notifyFlushTimeout)
 			defer cancel()
 			if err := nb.bot.FlushNotifications(ctx); err != nil {

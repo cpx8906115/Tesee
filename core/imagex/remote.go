@@ -58,6 +58,7 @@ func ServeRemote(w http.ResponseWriter, r *http.Request, rawURL string, log *slo
 	}
 	cachePath := filepath.Join(dir, "remote-"+keyHex+ext)
 	if _, err := os.Stat(cachePath); err == nil {
+		touchCacheFile(cachePath)
 		ServeFile(w, r, cachePath, log)
 		return true
 	}

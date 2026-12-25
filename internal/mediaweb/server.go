@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/imagex"
+	"github.com/cpx8906115/Tesee/core/loginlimit"
 	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/accountadmin"
 	"github.com/cpx8906115/Tesee/internal/auth"
@@ -37,6 +39,9 @@ type Deps struct {
 	Auth     *auth.Service
 	Media    *mediaserver.Service
 	Log      *slog.Logger
+	// LoginLimiter is the shared failed-login budget (same
+	// instance as web + Emby) for the music password paths.
+	LoginLimiter *loginlimit.Limiter
 	// subKVOverride is a test seam for Subsonic playlist/queue
 	// storage; nil in production (Settings is used).
 	subKVOverride subKV
@@ -234,7 +239,7 @@ func WebHandler(d Deps) http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write([]byte(page))
 	})
-	return httpx.Chain(d.Log, mux)
+	return httpx.Chain(d.Log, httpx.CSRFGuard(auth.CookieName, mux))
 }
 
 // MediaHandler builds the Emby-compatible mux.
@@ -265,25 +270,138 @@ func nonNilItems(items []mediaserver.Item) []mediaserver.Item {
 	return items
 }
 
+// homeCacheEntry is the cacheable part of the 8320 home
+// payload: library cards, hero, recent and shelves. These
+// only move when a scan/archive lands, but building them
+// costs ~15 list queries (~1s wall on the 0.95-core cap,
+// B组 2026-12-25), so they are cached per user for 30s.
+// Resume is never cached: continue-watching must reflect a
+// just-stopped playback immediately. Played badges inside
+// cached shelves may lag one TTL, same口径 as the 45s
+// library-stats cache.
+type homeCacheEntry struct {
+	cards   []libraryCard
+	hero    []mediaserver.Item
+	recent  []mediaserver.Item
+	shelves []homeShelf
+	stats   homeStats
+	at      time.Time
+}
+
+var homeCache = struct {
+	sync.Mutex
+	byKey map[string]*homeCacheEntry
+}{byKey: map[string]*homeCacheEntry{}}
+
+const homeCacheTTL = 30 * time.Second
+
+func cloneItems(in []mediaserver.Item) []mediaserver.Item {
+	if in == nil {
+		return nil
+	}
+	return append([]mediaserver.Item(nil), in...)
+}
+
+func (e *homeCacheEntry) clone() *homeCacheEntry {
+	out := *e
+	out.cards = append([]libraryCard(nil), e.cards...)
+	out.hero = cloneItems(e.hero)
+	out.recent = cloneItems(e.recent)
+	out.shelves = make([]homeShelf, len(e.shelves))
+	for i, sh := range e.shelves {
+		sh.Items = cloneItems(sh.Items)
+		out.shelves[i] = sh
+	}
+	return &out
+}
+
 func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userID := uid(r)
+	viewer := d.viewerOf(r)
+
+	// Resume runs fresh on every load, concurrently with a
+	// possible cold cache build.
+	var resume []mediaserver.Item
+	resumeDone := make(chan struct{})
+	go func() {
+		defer logx.Recover(d.Log, "home-resume")
+		defer close(resumeDone)
+		resume, _, _ = d.Media.ListItems(ctx, mediaserver.ItemFilter{
+			Resume: true, Types: []string{mediaserver.ItemMovie, mediaserver.ItemEpisode, mediaserver.ItemVideo},
+			Sort: "played_desc", Limit: 24, UserID: userID, SkipTotal: true,
+		})
+	}()
+
+	// The cache key carries the store identity (never serve
+	// one database's home from another's cache) plus a
+	// library signature: ListLibraries is itself cached and
+	// invalidated on library edits/scans, so hiding a library
+	// or landing new items changes the signature and rebuilds
+	// immediately instead of lagging the full 30s TTL.
+	libs, err := d.Media.ListLibraries(ctx)
+	if err != nil {
+		<-resumeDone
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	var sig strings.Builder
+	for _, lib := range libs {
+		fmt.Fprintf(&sig, "%d:%s:%s:%v:%d:%d:%d;",
+			lib.ID, lib.Name, lib.Type, lib.HomeHidden,
+			lib.SortOrder, lib.ItemCount, lib.UpdatedAt.UnixNano())
+	}
+	key := fmt.Sprintf("%p|%d|%v|%v|%s",
+		d.Store, userID, viewer.IsAdmin, viewer.IsGuest, sig.String())
+
+	homeCache.Lock()
+	entry, ok := homeCache.byKey[key]
+	if ok && time.Since(entry.at) < homeCacheTTL {
+		entry = entry.clone()
+		homeCache.Unlock()
+	} else {
+		// Cold build under the lock (singleflight, like
+		// libsMu): concurrent home loads queue once, then
+		// hit the fresh cache instead of stampeding PG.
+		built, err := d.buildHomeCache(ctx, userID, viewer, libs)
+		if err != nil {
+			homeCache.Unlock()
+			<-resumeDone
+			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+			return
+		}
+		if len(homeCache.byKey) >= 32 {
+			homeCache.byKey = map[string]*homeCacheEntry{}
+		}
+		homeCache.byKey[key] = built
+		entry = built.clone()
+		homeCache.Unlock()
+	}
+	<-resumeDone
+	fillURLs(resume)
+	d.Media.AttachQualityBadges(ctx, resume)
+	mediaserver.SlimListItems(resume, false)
+	httpx.WriteJSON(w, 200, map[string]any{
+		"libraries": entry.cards, "hero": nonNilItems(entry.hero),
+		"resume": nonNilItems(resume), "recent": nonNilItems(entry.recent),
+		"recent_audio": []mediaserver.Item{},
+		"shelves":      entry.shelves,
+		"stats":        entry.stats,
+	})
+}
+
+// buildHomeCache builds the cacheable home sections. Cards,
+// hero, recent and shelves query concurrently (shelves used
+// to run as a second serial phase after the sections).
+func (d Deps) buildHomeCache(ctx context.Context, userID int64, viewer mediaserver.RuleViewer, libs []mediaserver.Library) (*homeCacheEntry, error) {
 	zero := int64(0)
 	top := []string{mediaserver.ItemMovie, mediaserver.ItemSeries, mediaserver.ItemVideo}
 	// 8320 home is film/TV only (用户 2026-12-22): music and
 	// audiobooks live on the 8360 music end, so no audio types
 	// in any home shelf (resume/recent/covers).
-
-	libs, err := d.Media.ListLibraries(ctx)
-	if err != nil {
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
-	}
-	// The sections below are independent indexed queries; run them
-	// concurrently (pool is 8) instead of serially stacking their
-	// latencies on every home load.
 	cards := make([]libraryCard, len(libs))
-	var hero, resume, recent, recentAudio []mediaserver.Item
+	var hero, recent []mediaserver.Item
+	var shelves []homeShelf
 	var wg sync.WaitGroup
 	for i, lib := range libs {
 		wg.Add(1)
@@ -317,16 +435,15 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 	section(&hero, mediaserver.ItemFilter{
 		ParentID: &zero, Types: top, Sort: "rating_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
-	// Resume is film/TV only: audio positions belong to 8360.
-	section(&resume, mediaserver.ItemFilter{
-		Resume: true, Types: []string{mediaserver.ItemMovie, mediaserver.ItemEpisode, mediaserver.ItemVideo},
-		Sort: "played_desc", Limit: 24, UserID: userID, SkipTotal: true,
-	})
 	section(&recent, mediaserver.ItemFilter{
 		ParentID: &zero, Types: top, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
 	})
-	// No favorites/audio shelves on home; recent_audio stays in
-	// the payload as [] for older cached frontends.
+	wg.Add(1)
+	go func() {
+		defer logx.Recover(d.Log, "home-shelves")
+		defer wg.Done()
+		shelves = d.homeShelves(ctx, libs, viewer)
+	}()
 	wg.Wait()
 	// Hero needs a backdrop + overview; keep the best few.
 	heroOut := hero[:0]
@@ -338,12 +455,12 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	for _, list := range [][]mediaserver.Item{
-		heroOut, resume, recent, recentAudio,
-	} {
+	// Poster prewarm (B4): hero backdrops + recent posters
+	// into the image cache in the background, so the poster
+	// wall does not pay thumbnail generation on first paint.
+	d.warmHomeImages(heroOut, recent)
+	for _, list := range [][]mediaserver.Item{heroOut, recent} {
 		fillURLs(list)
-		// Poster quality badges (quality_badges), same as the
-		// :8220 list; SlimListItems does not clear the field.
 		d.Media.AttachQualityBadges(ctx, list)
 	}
 	// Hero backdrop at w1280 (FillImageURLs gives the w780
@@ -357,24 +474,66 @@ func (d Deps) home(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	mediaserver.SlimListItems(heroOut, true)
-	mediaserver.SlimListItems(resume, false)
 	mediaserver.SlimListItems(recent, false)
-	mediaserver.SlimListItems(recentAudio, false)
-	// FBZ home: one shelf per visible library + show_home
-	// rule library, plus the library stats block (same shape
-	// as GET /api/stats). Original fields above are retained.
-	shelves := d.homeShelves(ctx, libs, d.viewerOf(r))
-	httpx.WriteJSON(w, 200, map[string]any{
-		"libraries": cards, "hero": nonNilItems(heroOut),
-		"resume": nonNilItems(resume), "recent": nonNilItems(recent),
-		"recent_audio": nonNilItems(recentAudio),
-		"shelves":      shelves,
-		"stats":        statsFromLibraries(libs),
+	return &homeCacheEntry{
+		cards: cards, hero: heroOut, recent: recent,
+		shelves: shelves, stats: statsFromLibraries(libs),
+		at: time.Now(),
+	}, nil
+}
+
+// warmHomeImages prewarms the image cache for the home
+// hero backdrops (w1280) and recent posters (w342) in the
+// background at bounded concurrency (thumbnail decode on the
+// 0.95-core cap must not starve playback): the first poster
+// wall paint then serves from cache instead of generating
+// ~20 thumbnails inline (B4, 2026-12-25). Already-cached
+// variants are a stat inside imagex.Warm.
+func (d Deps) warmHomeImages(hero, recent []mediaserver.Item) {
+	type job struct {
+		path string
+		w    int
+	}
+	var jobs []job
+	for _, it := range hero {
+		if it.BackdropPath != "" {
+			jobs = append(jobs, job{it.BackdropPath, 1280})
+		}
+	}
+	for _, it := range recent {
+		if it.PosterPath != "" && len(jobs) < 24 {
+			jobs = append(jobs, job{it.PosterPath, 342})
+		}
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	logx.Go(d.Log, "home-image-warm", func() {
+		sem := make(chan struct{}, 2)
+		var wg sync.WaitGroup
+		for _, j := range jobs {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(j job) {
+				defer logx.Recover(d.Log, "home-image-warm-one")
+				defer wg.Done()
+				defer func() { <-sem }()
+				ctx, cancel := context.WithTimeout(
+					context.Background(), 30*time.Second)
+				defer cancel()
+				imagex.Warm(ctx, j.path,
+					imagex.SizeReq{W: j.w, Quality: 82, Format: "jpg"}, d.Log)
+			}(j)
+		}
+		wg.Wait()
 	})
 }
 
 // favorites pages the user's favorites (the home favorites
 // shelf was dropped in B组）: limit/offset with real total.
+// Film/TV only, same口径 as watch history (0.10.52/0.10.53):
+// music favorited on 8360 stays on 8360. Display filter
+// only, favorite rows are untouched.
 func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
 	limit, offset := 60, 0
 	if v := r.URL.Query().Get("limit"); v != "" {
@@ -389,8 +548,10 @@ func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
 	}
 	items, total, err := d.Media.ListItems(r.Context(), mediaserver.ItemFilter{
 		Favorite: true, Sort: "added_desc", Limit: limit, Offset: offset,
-		Cursor: r.URL.Query().Get("cursor"),
-		UserID: uid(r),
+		Cursor:              r.URL.Query().Get("cursor"),
+		UserID:              uid(r),
+		ExcludeTypes:        []string{"audio", "album", "audiobook"},
+		ExcludeLibraryTypes: []string{"music", "audiobooks"},
 	})
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})

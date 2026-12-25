@@ -2,6 +2,7 @@ package imagex
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeJPEG creates a blocky-noise w×h JPEG (keeps the original
@@ -331,5 +333,77 @@ func TestResolvePathRelative(t *testing.T) {
 	}
 	if got := ResolvePath("/abs/poster.jpg"); got != "/abs/poster.jpg" {
 		t.Fatalf("abs passthrough: %q", got)
+	}
+}
+
+// B4 (2026-12-25): cache prune is true LRU by last access
+// (touchCacheFile refreshes mtime), enforces the size cap and
+// the 90-day TTL, and Warm pre-generates local thumbnails
+// while skipping arbitrary remote URLs.
+func TestPruneThumbCacheLRUAndTTL(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	write := func(name string, size int, mod time.Time) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	old := write("old.jpg", 100, now.Add(-2*time.Hour))
+	recent := write("recent.jpg", 100, now.Add(-time.Hour))
+	expired := write("expired.jpg", 100, now.Add(-91*24*time.Hour))
+
+	// Accessing the older file makes it most-recently-used;
+	// prune to 100 bytes must then evict the other live file,
+	// and the 91-day file goes by TTL regardless.
+	touchCacheFile(old)
+	if fi, err := os.Stat(old); err != nil ||
+		time.Since(fi.ModTime()) > time.Minute {
+		t.Fatalf("touchCacheFile did not refresh mtime: %v %v", fi, err)
+	}
+	pruneThumbCache(dir, 100)
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("recently-accessed file evicted: %v", err)
+	}
+	if _, err := os.Stat(recent); !os.IsNotExist(err) {
+		t.Fatalf("LRU file survived cap prune: %v", err)
+	}
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expired file survived TTL prune: %v", err)
+	}
+	if got := thumbCacheMaxBytes(); got != 512<<20 {
+		t.Fatalf("default cache cap = %d, want 512MB", got)
+	}
+	if pruneInterval != time.Hour {
+		t.Fatalf("prune interval = %v, want 1h", pruneInterval)
+	}
+}
+
+func TestWarmLocalThumbnailAndRemoteSkip(t *testing.T) {
+	testImageCache(t)
+	src := filepath.Join(t.TempDir(), "poster.jpg")
+	writeJPEG(t, src, 800, 1200)
+	Warm(context.Background(), src, SizeReq{W: 342, Quality: 82, Format: "jpg"}, nil)
+	entries, err := os.ReadDir(imageCacheDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("warm cache entries = %d, want 1 thumbnail", len(entries))
+	}
+	// Warming again is a stat-only no-op (same single entry).
+	Warm(context.Background(), src, SizeReq{W: 342, Quality: 82, Format: "jpg"}, nil)
+	// Arbitrary remote URLs are never fetched by Warm.
+	Warm(context.Background(), "https://example.com/x.jpg",
+		SizeReq{W: 342, Quality: 82, Format: "jpg"}, nil)
+	Warm(context.Background(), "", SizeReq{W: 342}, nil)
+	entries, err = os.ReadDir(imageCacheDir())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("cache entries after re-warm/remote = %d err %v", len(entries), err)
 	}
 }

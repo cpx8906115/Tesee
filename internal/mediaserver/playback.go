@@ -325,9 +325,17 @@ ids AS (
             (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
             OR (par.tmdb_id=0 AND g.id=par.id))))
   ))
-INSERT INTO play_states(user_id,item_id,favorite,updated_at)
-SELECT $1, id, $3, now() FROM ids
+INSERT INTO play_states(user_id,item_id,favorite,favorite_at,updated_at)
+SELECT $1, id, $3, CASE WHEN $3 THEN now() END, now() FROM ids
 ON CONFLICT(user_id,item_id) DO UPDATE SET favorite=EXCLUDED.favorite,
+  -- Real starred time (schema v45): stamp on the
+  -- false->true transition (re-starring an already-favorite
+  -- copy keeps the original time), clear on unstar.
+  favorite_at=CASE
+    WHEN NOT EXCLUDED.favorite THEN NULL
+    WHEN play_states.favorite AND play_states.favorite_at IS NOT NULL
+      THEN play_states.favorite_at
+    ELSE now() END,
   updated_at=now()`, userID, itemID, fav)
 	return err
 }
@@ -677,6 +685,16 @@ func audioContentType(source string) string {
 // StreamItemProxy serves audio bytes with Range forwarding for
 // Subsonic clients (DS One) that fail on 302 to cloud direct
 // links / wrong suffix. No play record (scrobble signals it).
+// streamProxyClient is the Subsonic/Navidrome audio proxy
+// client: shared transport (web-settings proxy applies, B5
+// 2026-12-25) with no total timeout — a long track streams
+// for minutes; dial/TLS timeouts still come from the shared
+// transport, and the request context bounds a hung upstream
+// when the client disconnects. The 302 direct-link semantics
+// of serveStream are untouched; this proxy exists only for
+// clients that drop redirects (DS One).
+var streamProxyClient = httpx.NewClient(0)
+
 func (s *Service) StreamItemProxy(w http.ResponseWriter, r *http.Request, id int64) {
 	it, err := s.streamItem(r.Context(), id)
 	if err != nil || !it.Playable() {
@@ -702,16 +720,16 @@ func (s *Service) StreamItemProxy(w http.ResponseWriter, r *http.Request, id int
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, url, nil)
 	if err != nil {
-		http.Error(w, "bad upstream", 502)
+		http.Error(w, "bad upstream", http.StatusBadGateway)
 		return
 	}
 	if v := r.Header.Get("Range"); v != "" {
 		req.Header.Set("Range", v)
 	}
 	req.Header.Set("User-Agent", r.UserAgent())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := streamProxyClient.Do(req)
 	if err != nil {
-		http.Error(w, "upstream failed", 502)
+		http.Error(w, "upstream failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -730,4 +748,71 @@ func (s *Service) StreamItemProxy(w http.ResponseWriter, r *http.Request, id int
 	if r.Method != http.MethodHead {
 		_, _ = io.Copy(w, resp.Body)
 	}
+}
+
+// UserDataUpdate is one Emby POST /Users/{id}/Items/{id}/
+// UserData sync payload (B7, 2026-12-25): clients that track
+// watched/favorite/resume state locally push it here; the
+// route previously 404'd, so cross-client sync silently
+// failed. Pointer fields distinguish "absent" (leave alone)
+// from an explicit zero/false.
+type UserDataUpdate struct {
+	Played         *bool
+	Favorite       *bool
+	PositionTicks  *int64
+	PlayCount      *int
+	LastPlayedDate *time.Time
+}
+
+// ApplyUserData applies a UserData sync to the item (merge
+// group included via SetPlayedAt/SetFavorite). Played is
+// applied before position so an explicit resume position in
+// the same payload wins over the played-clear; favorite_at
+// stamping rides SetFavorite.
+func (s *Service) ApplyUserData(ctx context.Context, userID, itemID int64, upd UserDataUpdate) error {
+	if ok, err := s.itemExistsLive(ctx, itemID); err != nil {
+		return err
+	} else if !ok {
+		return ErrNotFound
+	}
+	if upd.Played != nil {
+		if err := s.SetPlayedAt(ctx, userID, itemID, *upd.Played,
+			upd.LastPlayedDate); err != nil {
+			return err
+		}
+	}
+	if upd.PositionTicks != nil || upd.PlayCount != nil ||
+		(upd.LastPlayedDate != nil && upd.Played == nil) {
+		pos := int64(-1)
+		if upd.PositionTicks != nil {
+			pos = max(*upd.PositionTicks, 0)
+		}
+		playCount := -1
+		if upd.PlayCount != nil {
+			playCount = max(*upd.PlayCount, 0)
+		}
+		var lastPlayed any
+		if upd.LastPlayedDate != nil && upd.Played == nil {
+			lastPlayed = *upd.LastPlayedDate
+		}
+		_, err := s.pool.Exec(ctx, `
+INSERT INTO play_states(user_id,item_id,position_ticks,play_count,last_played_at,updated_at)
+VALUES($1,$2,GREATEST($3,0),GREATEST($4,0),$5,now())
+ON CONFLICT(user_id,item_id) DO UPDATE SET
+  position_ticks=CASE WHEN $3>=0 THEN $3
+                      ELSE play_states.position_ticks END,
+  play_count=CASE WHEN $4>=0 THEN $4
+                  ELSE play_states.play_count END,
+  last_played_at=COALESCE($5, play_states.last_played_at),
+  updated_at=now()`, userID, itemID, pos, playCount, lastPlayed)
+		if err != nil {
+			return err
+		}
+	}
+	if upd.Favorite != nil {
+		if err := s.SetFavorite(ctx, userID, itemID, *upd.Favorite); err != nil {
+			return err
+		}
+	}
+	return nil
 }

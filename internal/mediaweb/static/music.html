@@ -91,7 +91,7 @@ input.num{width:84px;font-size:16px;padding:8px;border-radius:10px;border:1px so
 <audio id="audio" preload="metadata"></audio>
 <script>
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(p,opt){let r;try{r=await fetch(p,opt)}catch(e){if(e.name==='AbortError')throw e;throw new Error('网络连接失败，请检查网络后重试')}
+async function api(p,opt){opt=opt||{};opt.headers=Object.assign({},opt.headers,{'X-Tesea-Request':'1'});let r;try{r=await fetch(p,opt)}catch(e){if(e.name==='AbortError')throw e;throw new Error('网络连接失败，请检查网络后重试')}
  if(r.status===401){renderLogin();throw new Error('401')}
  if(!r.ok){let msg='';try{msg=(await r.json()).error||''}catch(e){}
   throw new Error(msg&&msg!=='internal'?msg:'加载失败（HTTP '+r.status+'），请重试')}

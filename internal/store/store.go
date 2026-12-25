@@ -1439,6 +1439,66 @@ SELECT k,'1' FROM unnest(ARRAY['pt_enabled','checkin_enabled','p115_checkin_enab
 WHERE EXISTS (SELECT 1 FROM users)
   AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key=k);
 `,
+	// v45 (2026-12-25 B组 B2/B6/B7):
+	//   - play_states.favorite_at: real starred time for
+	//     Subsonic getStarred2 (was always "now" for artists,
+	//     added_at for albums/songs). Stock favorites backfill
+	//     from updated_at, the last state change on record.
+	//   - subsonic_state: per-user Subsonic playlists / play
+	//     queue / ratings / bookmarks / starred artists move
+	//     from settings-KV JSON blobs to a real table (atomic
+	//     upsert per user+kind, JSONB-validated). Backfilled
+	//     from the settings keys, which stay as the rollback
+	//     copy (the code dual-writes them).
+	//   - idx_people_name_trgm dropped: idx_scan=0 over the
+	//     never-reset stats window; the only people query
+	//     (Persons list/search, ORDER BY lower(name)) is served
+	//     by idx_people_name, planner-verified. Rebuild SQL is
+	//     saved on the host before deploy.
+	//   - idx_items_top_added_live: cross-library newest-first
+	//     lists (8320 home recent / Emby Latest) scanned the
+	//     whole top-level set via idx_items_top_type_rating
+	//     + top-N sort (57ms); the partial added_at index
+	//     walks in order and stops at the page (29ms,
+	//     EXPLAIN ANALYZE on production 2026-12-25).
+	`
+ALTER TABLE play_states ADD COLUMN IF NOT EXISTS favorite_at TIMESTAMPTZ;
+UPDATE play_states SET favorite_at = updated_at
+ WHERE favorite AND favorite_at IS NULL;
+CREATE TABLE IF NOT EXISTS subsonic_state (
+    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    payload    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, kind)
+);
+DO $$
+DECLARE r RECORD;
+BEGIN
+  FOR r IN
+    SELECT key, value FROM settings
+    WHERE key ~ '^subsonic_(playlists|playqueue|ratings|bookmarks|star_artists)_[0-9]+$'
+  LOOP
+    BEGIN
+      INSERT INTO subsonic_state (user_id, kind, payload)
+      SELECT (regexp_match(r.key, '([0-9]+)$'))[1]::bigint,
+             regexp_replace(r.key, '^subsonic_(.*)_[0-9]+$', '\1'),
+             r.value::jsonb
+      WHERE EXISTS (SELECT 1 FROM users u
+                    WHERE u.id = (regexp_match(r.key, '([0-9]+)$'))[1]::bigint)
+      ON CONFLICT (user_id, kind) DO NOTHING;
+    EXCEPTION WHEN others THEN
+      -- A malformed legacy blob must not block the upgrade;
+      -- the settings copy remains for manual recovery.
+      NULL;
+    END;
+  END LOOP;
+END $$;
+DROP INDEX IF EXISTS idx_people_name_trgm;
+CREATE INDEX IF NOT EXISTS idx_items_top_added_live
+    ON items(added_at DESC, id DESC)
+    WHERE parent_id IS NULL AND missing_rounds=0;
+`,
 }
 
 // migrationLockKey serializes migrations across instances

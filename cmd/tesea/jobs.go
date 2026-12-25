@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"github.com/cpx8906115/Tesee/internal/archiveexec"
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pt"
 	"github.com/cpx8906115/Tesee/internal/radar"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
+	"github.com/cpx8906115/Tesee/internal/store"
 )
 
 // registerJobs registers every scheduler job on a.sched.
@@ -193,6 +195,7 @@ func (a *app) registerJobs() {
 			trigTimer.Stop()
 		}
 		trigTimer = time.AfterFunc(delay, func() {
+			defer logx.Recover(a.log, "archive-trigger")
 			for attempt := 0; attempt < 12; attempt++ {
 				err := a.sched.Trigger(context.Background(), jobArchivePoll)
 				if err == nil {
@@ -300,6 +303,19 @@ DELETE FROM job_runs WHERE started_at < $1
   AND status IN ('success','skipped')`,
 		time.Now().AddDate(0, 0, -7)); err != nil {
 		fail("job_runs routine", err)
+	}
+	// Append-only tables with no prior retention (C组):
+	// audit_log / search_terms / subtitle_completion_records
+	// keep 90 days. Counts logged only when something went.
+	if counts, err := store.PruneRetentionTables(ctx, a.st.Pool(),
+		time.Now().AddDate(0, 0, -90)); err != nil {
+		fail("retention tables", err)
+	} else {
+		for table, n := range counts {
+			if n > 0 {
+				a.log.Info("housekeeping: 保留清理", "table", table, "rows", n)
+			}
+		}
 	}
 	// Routine run logs only: play_records / check-in /
 	// ledger history is never retention-deleted here.

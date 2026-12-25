@@ -13,6 +13,5 @@ var (
 	isVideoFile    = mediaparse.IsVideoFile
 	isAudioFile    = mediaparse.IsAudioFile
 	isStrmFile     = mediaparse.IsStrmFile
-	containerOf    = mediaparse.ContainerOf
 	parseAudioName = mediaparse.ParseAudioName
 )

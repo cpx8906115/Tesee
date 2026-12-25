@@ -124,6 +124,21 @@ func cronExpr(v string) error {
 	return err
 }
 
+// minLenOrEmpty: empty clears the value; a set value must be
+// at least n characters (Open API key brute-force floor).
+func minLenOrEmpty(n int) func(string) error {
+	return func(v string) error {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return nil
+		}
+		if len(v) < n {
+			return fmt.Errorf("至少 %d 个字符（留空表示关闭）", n)
+		}
+		return nil
+	}
+}
+
 func maxLen(n int) func(string) error {
 	return func(v string) error {
 		if len([]rune(v)) > n {
@@ -289,7 +304,7 @@ var whitelist = map[string]spec{
 	"notify_batch_enabled":       {validate: bool01},
 	"notify_template":            {validate: maxLen(1024)},
 	"archive_subtitle_only":      {validate: bool01},
-	"open_api_key":               {secret: true},
+	"open_api_key":               {secret: true, validate: minLenOrEmpty(32)},
 	// System.
 	"backup_keep":        {validate: intRange(0, 1000)},
 	"log_retention_days": {validate: intRange(0, 3650)},

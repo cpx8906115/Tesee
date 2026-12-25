@@ -390,7 +390,7 @@ func MusicHandler(d Deps) http.Handler {
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(page)
 	})
-	return httpx.Chain(d.Log, mux)
+	return httpx.Chain(d.Log, httpx.CSRFGuard(auth.CookieName, mux))
 }
 
 // musicLyrics: 同目录 .lrc 优先，其次缓存表，缺失查 LRCLIB

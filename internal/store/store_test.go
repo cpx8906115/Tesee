@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 44 {
-		t.Fatalf("schema version = %d, %v; want 44", v, err)
+	if err != nil || v != 45 {
+		t.Fatalf("schema version = %d, %v; want 45", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,7 +36,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 44 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 45 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	// v22 dropped direct_url_cache / sso_used_tokens; v43
@@ -73,7 +73,7 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 44 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 45 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
@@ -223,6 +223,10 @@ func TestIndexSlimmingV15(t *testing.T) {
 		"idx_rapid_states_status", "idx_archive_stability_updated",
 		"idx_subtitle_completion_created",
 		"idx_pt_download_ledger_created", "idx_unlock_pending",
+		// v45 (B组 B2): people trgm index had idx_scan=0 over
+		// the never-reset stats window and no query path
+		// (Persons list/search uses idx_people_name).
+		"idx_people_name_trgm",
 	} {
 		if have[dropped] {
 			t.Errorf("index %s should have been dropped", dropped)
@@ -248,7 +252,8 @@ func TestIndexSlimmingV15(t *testing.T) {
 		"idx_pt_download_ledger_site_torrent",
 		"idx_pt_download_ledger_sub", "idx_pt_download_ledger_failed",
 		"idx_items_genres", "idx_items_sort_name_trgm",
-		"idx_items_type_name_year", "idx_people_name_trgm",
+		"idx_items_type_name_year", "idx_people_name",
+		"idx_items_top_added_live",
 		"idx_play_records_event_created", "idx_play_records_item",
 		"idx_play_records_user", "idx_items_episode_group_cover",
 	} {

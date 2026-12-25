@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"net/http"
 	"net/url"
 	"os"
@@ -64,7 +66,11 @@ type musicHit struct {
 	Source  string
 }
 
-var musicHTTP = &http.Client{Timeout: 20 * time.Second}
+// musicHTTP rides the shared transport so the web-settings
+// proxy (http_proxy_url) applies to scrape sources too; a
+// bare http.Client only honoured env proxies (B5,
+// 2026-12-25).
+var musicHTTP = httpx.NewClient(20 * time.Second)
 
 // Per-source pacing (2026-12-22 提速）: workers run 4-6 wide,
 // but each upstream keeps a minimum request interval so the
@@ -423,7 +429,10 @@ func scrapeAlbumCover(ctx context.Context, term string, firstTracks []string, cf
 	}
 	// Fall back to a track's artwork (compilation packs and
 	// obscure albums rarely match as albums anywhere).
-	for _, tr := range firstTracks {
+	// Only the first track is tried (one track is enough
+	// signal; keep pacing cheap).
+	if len(firstTracks) > 0 {
+		tr := firstTracks[0]
 		trackDomestic := func() *musicHit {
 			if !cfg.domesticOn() {
 				return nil
@@ -470,7 +479,6 @@ func scrapeAlbumCover(ctx context.Context, term string, firstTracks []string, cf
 		if h := ts(); h != nil {
 			return h, false
 		}
-		break // one track is enough signal; keep pacing cheap
 	}
 	// Transient only when no source gave a clean answer.
 	// One busy source (MusicBrainz 503, iTunes rate limit)
@@ -502,13 +510,21 @@ func runMusicWorkers[T any](ctx context.Context, items []T, n int, fn func(T) bo
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
+			defer logx.Recover(nil, "music-scrape-worker")
 			defer wg.Done()
 			for it := range jobs {
-				hits <- fn(it)
+				// Per-item recover: one bad row must not kill
+				// the worker (the producer would block on a
+				// full jobs channel with no workers left).
+				hits <- func() (hit bool) {
+					defer logx.Recover(nil, "music-scrape-item")
+					return fn(it)
+				}()
 			}
 		}()
 	}
 	go func() {
+		defer logx.Recover(nil, "music-scrape-producer")
 		defer close(jobs)
 		for _, it := range items {
 			select {
@@ -575,15 +591,25 @@ func (s *Service) musicScrapeBatchLocked(ctx context.Context, limit int, cfg Mus
 	hits := make([]int, 4)
 	errs := make([]error, 4)
 	wg.Add(4)
-	go func() { defer wg.Done(); hits[0], errs[0] = s.scrapeAlbums(ctx, limit, cfg) }()
-	go func() { defer wg.Done(); hits[1], errs[1] = s.scrapeTracks(ctx, limit, cfg) }()
 	go func() {
+		defer logx.Recover(s.log, "music-scrape-albums")
+		defer wg.Done()
+		hits[0], errs[0] = s.scrapeAlbums(ctx, limit, cfg)
+	}()
+	go func() {
+		defer logx.Recover(s.log, "music-scrape-tracks")
+		defer wg.Done()
+		hits[1], errs[1] = s.scrapeTracks(ctx, limit, cfg)
+	}()
+	go func() {
+		defer logx.Recover(s.log, "music-scrape-lyrics")
 		defer wg.Done()
 		if cfg.LyricsPrefetch {
 			hits[2] = s.prefetchLyrics(ctx, limit, cfg)
 		}
 	}()
 	go func() {
+		defer logx.Recover(s.log, "music-scrape-avatars")
 		defer wg.Done()
 		if cfg.AvatarEnabled {
 			hits[3] = s.scrapeArtistAvatars(ctx, limit, cfg)

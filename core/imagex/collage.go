@@ -212,7 +212,7 @@ func loadStoredImage(ctx context.Context, storedPath string) (image.Image, error
 		if _, err := os.Stat(path); err != nil {
 			lock := &thumbLocks[key[0]%64]
 			lock.Lock()
-			if _, err := os.Stat(path); err != nil {
+			if _, serr := os.Stat(path); serr != nil {
 				err = fetchTMDB(ctx,
 					tmdbImagePrefix()+segment+storedPath, path)
 			}

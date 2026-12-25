@@ -162,8 +162,15 @@ async function dashboard(){
   if(heroTouchX!==null){const dx=e.changedTouches[0].clientX-heroTouchX;
    if(Math.abs(dx)>48){heroGo(heroIdx+(dx<0?1:-1));heroTouchX=null;return}}
   heroTouchX=null;heroStart()},{passive:true});
- document.addEventListener('visibilitychange',()=>{
-  if(document.hidden)heroStop();else heroStart()});
+ /* Named + self-removing: every dashboard mount used to add
+    another permanent visibilitychange listener (and the
+    status interval below never cleared), so navigating
+    away and back stacked duplicate refreshers forever
+    (B8, 2026-12-25). */
+ const heroVis=()=>{
+  if(!hero.isConnected){document.removeEventListener('visibilitychange',heroVis);heroStop();return}
+  if(document.hidden)heroStop();else heroStart()};
+ document.addEventListener('visibilitychange',heroVis);
  let offset=0,loading=false,done=false,cursor='';const seen=new Set();
  const setWallStatus=(text,retry)=>{wallStatus.innerHTML='';
   if(text)wallStatus.append(el('span','',esc(text)));
@@ -194,13 +201,21 @@ async function dashboard(){
  wall.addEventListener('wheel',e=>{if(e.ctrlKey||Math.abs(e.deltaX)>Math.abs(e.deltaY))return;
   if(wall.scrollWidth<=wall.clientWidth)return;
   wall.scrollLeft+=e.deltaY;e.preventDefault()},{passive:false});
- let firstRefresh=true;
- const refresh=async()=>{if(document.hidden)return;
+ let firstRefresh=true,refreshTimer=null;
+ const stopRefresh=()=>{if(refreshTimer){clearInterval(refreshTimer);refreshTimer=null}
+  document.removeEventListener('visibilitychange',refreshVis)};
+ const refresh=async()=>{
+  if(!sys.isConnected){stopRefresh();return}
+  if(document.hidden)return;
   if(firstRefresh)firstRefresh=false;else statusPromise=null;
   const s=await loadStatus();
+  if(!sys.isConnected){stopRefresh();return}
   if(s)renderStatus(s);
   else if(!lastStatus){sys.innerHTML='<div class="system-unavailable">不可用</div>'}};
- refresh();setInterval(refresh,10000);
- document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+ const refreshVis=()=>{
+  if(!sys.isConnected){stopRefresh();return}
+  if(!document.hidden)refresh()};
+ refresh();refreshTimer=setInterval(refresh,10000);
+ document.addEventListener('visibilitychange',refreshVis);
  await loadMore();
 }

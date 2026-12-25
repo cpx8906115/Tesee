@@ -33,6 +33,7 @@ func TestP115PhoneLoginFlow(t *testing.T) {
 				r.Form.Get("passwd") == "" || r.Form.Get("login[ssoent]") != "A1" {
 				t.Errorf("login form = %v", r.Form)
 			}
+			//lint:ignore SA1019 测试替身模拟 115 服务端 PKCS#1 v1.5 解密
 			plain, derr := rsa.DecryptPKCS1v15(rand.Reader, key,
 				mustB64(t, r.Form.Get("passwd")))
 			if derr != nil || !strings.HasPrefix(string(plain), sha1hex("secret1")+"_") {

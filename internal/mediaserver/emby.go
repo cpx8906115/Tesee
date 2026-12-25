@@ -80,6 +80,7 @@ func (s *Service) registerEmby(mux *http.ServeMux, prefix string) {
 	reg("POST", "/Users/{userId}/PlayedItems/{itemId}", s.embyAuth(s.embyMarkPlayed(true)))
 	reg("DELETE", "/Users/{userId}/PlayedItems/{itemId}", s.embyAuth(s.embyMarkPlayed(false)))
 	reg("POST", "/Users/{userId}/FavoriteItems/{itemId}", s.embyAuth(s.embyMarkFavorite(true)))
+	reg("POST", "/Users/{userId}/Items/{itemId}/UserData", s.embyAuth(s.embyUpdateUserData))
 	reg("DELETE", "/Users/{userId}/FavoriteItems/{itemId}", s.embyAuth(s.embyMarkFavorite(false)))
 	reg("GET", "/Items", s.embyAuth(s.embyItems))
 	reg("GET", "/Items/Counts", s.embyAuth(s.embyCounts))
@@ -1924,7 +1925,7 @@ func (s *Service) embyCreateAuthKey(w http.ResponseWriter, r *http.Request, u *s
 	app := r.URL.Query().Get("App")
 	if app == "" {
 		var body struct{ AppName string }
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
 		app = body.AppName
 	}
 	if app == "" {

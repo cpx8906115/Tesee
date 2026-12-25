@@ -42,8 +42,9 @@ func TestDTOAndTag(t *testing.T) {
 	if Tag("/a.jpg", time.Unix(0, 255)) == Tag("/b.jpg", time.Unix(0, 255)) {
 		t.Fatal("same-length different paths must differ")
 	}
-	if Tag("/a.jpg", time.Unix(0, 255)) != Tag("/a.jpg", time.Unix(0, 255)) {
-		t.Fatalf("Tag = %q", Tag("/a.jpg", time.Unix(0, 255)))
+	tag1 := Tag("/a.jpg", time.Unix(0, 255))
+	if tag2 := Tag("/a.jpg", time.Unix(0, 255)); tag1 != tag2 {
+		t.Fatalf("Tag unstable: %q vs %q", tag1, tag2)
 	}
 }
 

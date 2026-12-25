@@ -184,14 +184,14 @@ func classifyHTTP(status int, msg string) Kind {
 
 // Entry is a normalized drive directory entry.
 type Entry struct {
-	ID        string
-	Name      string
-	Size      int64
-	IsDir     bool
-	ParentID  string
-	Pickcode  string // 115
-	SHA1      string // 115, uppercase hex
-	Modified  int64  // unix seconds, 0 if unknown
+	ID       string
+	Name     string
+	Size     int64
+	IsDir    bool
+	ParentID string
+	Pickcode string // 115
+	SHA1     string // 115, uppercase hex
+	Modified int64  // unix seconds, 0 if unknown
 }
 
 // FileRef is the minimal reference needed to fetch a direct URL.
@@ -292,12 +292,6 @@ func (c *baseClient) sleep(ctx context.Context, d time.Duration) error {
 		return nil
 	}
 }
-
-// sharedTransport is the process-wide outbound transport
-// (core/httpx): environment proxy with NO_PROXY defaults for
-// loopback + the Docker gateway, 16 idle conns/host so
-// Guangya wave paging + direct-url fetches stay warm.
-var sharedTransport = httpx.Transport()
 
 func (c *baseClient) httpClient() *http.Client {
 	if c.cfg.HTTPClient != nil {

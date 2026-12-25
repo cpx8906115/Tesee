@@ -61,6 +61,3 @@ type guangyaCreateTaskRequest struct {
 }
 
 type guangyaEmptyRequest struct{}
-
-
-

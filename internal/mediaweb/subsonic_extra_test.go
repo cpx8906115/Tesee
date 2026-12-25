@@ -250,9 +250,10 @@ func TestSubMiscEndpointsAndUnknown(t *testing.T) {
 		t.Fatalf("artistInfo2 = %v", resp)
 	}
 	// Unknown endpoint still unhandled -> caller errors.
-	r := httptest.NewRequest("GET", "/rest/getPodcasts?f=json", nil)
+	// (getPodcasts is handled since B7; use a truly unknown name.)
+	r := httptest.NewRequest("GET", "/rest/getNoSuchThing?f=json", nil)
 	w := httptest.NewRecorder()
-	if d.subsonicExtra(w, r, sc, false, "getPodcasts") {
+	if d.subsonicExtra(w, r, sc, false, "getNoSuchThing") {
 		t.Fatal("unknown endpoint claimed handled")
 	}
 	// XML path must not break for a new endpoint.

@@ -46,7 +46,7 @@ RUN addgroup -g 70 -S postgres && adduser -u 70 -S -D -G postgres -H -s /bin/sh 
 COPY --from=build /out/tesea /tesea
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
-# GOMAXPROCS=1: single container quota is 1.2 cores; Go
+# GOMAXPROCS=1: single container quota is 0.95 cores; Go
 # defaulting to host CPUs (6) only adds scheduler/GC
 # contention. PG shares the quota.
 ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app \

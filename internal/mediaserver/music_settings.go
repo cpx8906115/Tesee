@@ -3,6 +3,7 @@ package mediaserver
 import (
 	"context"
 	"errors"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"strconv"
 	"sync"
 	"time"
@@ -237,7 +238,7 @@ func (s *Service) StartMusicScrape(section string, rounds int) (MusicScrapeRun, 
 	}
 	st := musicRunState
 	musicRunMu.Unlock()
-	go s.runManualMusicScrape(ctx, section, rounds)
+	logx.Go(s.log, "music-scrape-manual", func() { s.runManualMusicScrape(ctx, section, rounds) })
 	return st, true
 }
 
@@ -313,8 +314,16 @@ func (s *Service) musicScrapeSection(ctx context.Context, section string, limit 
 		hits := make([]int, 2)
 		errs := make([]error, 2)
 		wg.Add(2)
-		go func() { defer wg.Done(); hits[0], errs[0] = s.scrapeAlbums(ctx, limit, cfg) }()
-		go func() { defer wg.Done(); hits[1], errs[1] = s.scrapeTracks(ctx, limit, cfg) }()
+		go func() {
+			defer logx.Recover(s.log, "music-scrape-albums")
+			defer wg.Done()
+			hits[0], errs[0] = s.scrapeAlbums(ctx, limit, cfg)
+		}()
+		go func() {
+			defer logx.Recover(s.log, "music-scrape-tracks")
+			defer wg.Done()
+			hits[1], errs[1] = s.scrapeTracks(ctx, limit, cfg)
+		}()
 		wg.Wait()
 		for _, err := range errs {
 			if err != nil {

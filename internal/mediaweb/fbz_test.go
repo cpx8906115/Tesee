@@ -145,6 +145,42 @@ VALUES($1,$2,TRUE,1,now())`, viewerID, movieID); err != nil {
 		!strings.Contains(string(body), "目标片") {
 		t.Fatalf("history = %d %s", code, body)
 	}
+	// History is film/TV only (0.10.52): audio-family items
+	// and anything in a music/audiobooks library stay out of
+	// both the page and the total, even when played more
+	// recently. Play rows themselves are not deleted.
+	for _, typ := range []string{"audio", "album", "audiobook"} {
+		id := env.insertItem(t, typ, "历史音乐"+typ, 2024, 0, `[]`, 0)
+		if _, err := env.store.Pool().Exec(ctx, `
+INSERT INTO play_states(user_id, item_id, played, play_count, last_played_at)
+VALUES($1,$2,TRUE,1,now()+interval '1 hour')`, viewerID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var musicLibID, musicItemID int64
+	if err := env.store.Pool().QueryRow(ctx, `
+INSERT INTO libraries(name, type) VALUES('音乐','music') RETURNING id`).
+		Scan(&musicLibID); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.Pool().QueryRow(ctx, `
+INSERT INTO items(library_id, type, name, sort_name, path)
+VALUES($1,'movie','音乐库里的片','音乐库里的片','/music/x.mkv')
+RETURNING id`, musicLibID).Scan(&musicItemID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.Pool().Exec(ctx, `
+INSERT INTO play_states(user_id, item_id, played, play_count, last_played_at)
+VALUES($1,$2,TRUE,1,now()+interval '2 hours')`, viewerID, musicItemID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = viewer.do(t, "GET", "/api/history?limit=10", nil)
+	if code != 200 || !strings.Contains(string(body), `"total":1`) ||
+		!strings.Contains(string(body), "目标片") ||
+		strings.Contains(string(body), "历史音乐") ||
+		strings.Contains(string(body), "音乐库里的片") {
+		t.Fatalf("history with music plays = %d %s, want film/TV only total 1", code, body)
+	}
 
 	// Missing: 缺集剧 S1 missing E3.
 	code, body = viewer.do(t, "GET", "/api/missing", nil)
@@ -173,6 +209,89 @@ VALUES($1,$2,TRUE,1,now())`, viewerID, movieID); err != nil {
 		t.Errorf("unplayed total = %d, want 2", n)
 	}
 	_ = otherID
+
+	// History dedupe (0.10.53): one card per media, latest
+	// play wins. 缺集剧 E1/E2/E4 all played -> only E4 (the
+	// most recent); a second version of 目标片 (same TMDB)
+	// played later replaces the first. Total counts media,
+	// not plays. Favorites hide the music family the same
+	// way history does.
+	epRows, err := env.store.Pool().Query(ctx, `
+SELECT id, episode_no FROM items
+WHERE series_id=$1 AND type='episode' ORDER BY episode_no`, seriesID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	epIDs := map[int]int64{}
+	for epRows.Next() {
+		var id int64
+		var no int
+		if err := epRows.Scan(&id, &no); err != nil {
+			t.Fatal(err)
+		}
+		epIDs[no] = id
+	}
+	epRows.Close()
+	for i, no := range []int{1, 2, 4} {
+		if _, err := env.store.Pool().Exec(ctx, fmt.Sprintf(`
+INSERT INTO play_states(user_id, item_id, played, play_count, last_played_at)
+VALUES($1,$2,TRUE,1,now()+interval '%d hours')`, 3+i),
+			viewerID, epIDs[no]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dupMovieID := env.insertItem(t, "movie", "目标片4K版", 2024, 555, `["剧情"]`, 9.0)
+	if _, err := env.store.Pool().Exec(ctx, `
+INSERT INTO play_states(user_id, item_id, played, play_count, last_played_at)
+VALUES($1,$2,TRUE,1,now()+interval '6 hours')`, viewerID, dupMovieID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = viewer.do(t, "GET", "/api/history?limit=10", nil)
+	var hist struct {
+		Total int `json:"total"`
+		Items []struct {
+			ID        int64  `json:"id"`
+			Name      string `json:"name"`
+			Type      string `json:"type"`
+			EpisodeNo int    `json:"episode_no"`
+		} `json:"items"`
+	}
+	if code != 200 || json.Unmarshal(body, &hist) != nil {
+		t.Fatalf("history dedupe = %d %s", code, body)
+	}
+	if hist.Total != 2 || len(hist.Items) != 2 ||
+		hist.Items[0].ID != dupMovieID ||
+		hist.Items[1].ID != epIDs[4] || hist.Items[1].EpisodeNo != 4 {
+		t.Fatalf("history dedupe = %+v, want [目标片4K版 E4] total 2", hist)
+	}
+	// Page 2 of size 1 is the episode, no repeats/holes.
+	code, body = viewer.do(t, "GET", "/api/history?limit=1&offset=1", nil)
+	if code != 200 || json.Unmarshal(body, &hist) != nil ||
+		hist.Total != 2 || len(hist.Items) != 1 ||
+		hist.Items[0].ID != epIDs[4] {
+		t.Fatalf("history page2 = %d %s", code, body)
+	}
+	// Favorites: movie + audio-family + music-library item
+	// all favorited, only the movie surfaces on 8320.
+	if _, err := env.store.Pool().Exec(ctx, `
+UPDATE play_states SET favorite=TRUE
+WHERE user_id=$1 AND item_id IN ($2,$3)`,
+		viewerID, movieID, musicItemID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.Pool().Exec(ctx, `
+UPDATE play_states ps SET favorite=TRUE FROM items i
+WHERE ps.item_id=i.id AND ps.user_id=$1
+  AND i.type IN ('audio','album','audiobook')`, viewerID); err != nil {
+		t.Fatal(err)
+	}
+	code, body = viewer.do(t, "GET", "/api/favorites?limit=10", nil)
+	if code != 200 || !strings.Contains(string(body), `"total":1`) ||
+		!strings.Contains(string(body), "目标片") ||
+		strings.Contains(string(body), "历史音乐") ||
+		strings.Contains(string(body), "音乐库里的片") {
+		t.Fatalf("favorites with music = %d %s, want film/TV only total 1", code, body)
+	}
 
 	// Search records the term; hot/recent surface it (async
 	// write: poll briefly).

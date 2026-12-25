@@ -3,7 +3,8 @@ package backup
 // Pre-migration permanent backup wiring (Symedia parity,
 // 2026-12-20): before schema migrations upgrade an existing
 // database, a verified permanent backup must exist under
-// <dataDir>/backups/permanent/. It is never pruned by the
+// <dataDir>/backups/permanent/ (gzip-compressed, newest
+// PermanentKeep sets retained). It is never pruned by the
 // backup retention setting and never listed/deleted through
 // the backup admin API. If the backup cannot be created or
 // verified, store.Open aborts and the schema stays untouched

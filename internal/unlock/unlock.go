@@ -315,6 +315,14 @@ type rateLimiter struct {
 	next time.Time
 }
 
+// reset clears the schedule (tests: the process-wide Jying
+// limiter must not leak pacing state between test cases).
+func (l *rateLimiter) reset() {
+	l.mu.Lock()
+	l.next = time.Time{}
+	l.mu.Unlock()
+}
+
 func (l *rateLimiter) wait(ctx context.Context, interval time.Duration) error {
 	if l == nil || interval <= 0 {
 		return nil

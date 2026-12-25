@@ -220,6 +220,7 @@ const friendlyErr = (m) => {
 };
 async function api(path, opts) {
   const o = Object.assign({ credentials: 'same-origin', headers: {} }, opts || {});
+  o.headers = Object.assign({}, o.headers, { 'X-Tesea-Request': '1' });
   if (o.body != null && typeof o.body !== 'string') {
     o.headers['Content-Type'] = 'application/json';
     o.body = JSON.stringify(o.body);
@@ -2201,7 +2202,7 @@ function postPlayed(it) {
   if (!it || isGuest()) return;
   fetch(`/api/media/items/${encodeURIComponent(it.id)}/played`, {
     method: 'POST', credentials: 'same-origin', keepalive: true,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Tesea-Request': '1' },
     body: JSON.stringify({ played: true }),
   }).catch(() => {});
 }
@@ -2214,7 +2215,7 @@ function reportAudio(event, keepalive) {
   it.position_ticks = Math.round(secs * TICKS);
   fetch(`/api/media/items/${encodeURIComponent(it.id)}/progress`, {
     method: 'POST', credentials: 'same-origin', keepalive: !!keepalive,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Tesea-Request': '1' },
     body: JSON.stringify({
       position_ticks: Math.round(secs * TICKS),
       duration_ticks: Number.isFinite(audioEl.duration) ? Math.round(audioEl.duration * TICKS) : 0,
@@ -2423,7 +2424,7 @@ function reportProgress(event, keepalive) {
   if (playing) playing.position_ticks = Math.round(secs * TICKS);
   fetch(`/api/media/items/${encodeURIComponent(playing.id)}/progress`, {
     method: 'POST', credentials: 'same-origin', keepalive: !!keepalive,
-    headers: { 'Content-Type': 'application/json' }, body,
+    headers: { 'Content-Type': 'application/json', 'X-Tesea-Request': '1' }, body,
   }).catch(() => {});
 }
 function closePlayer() {

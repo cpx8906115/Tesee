@@ -141,6 +141,7 @@ func (c *batch2Client) do(t *testing.T, method, path string, body any) (int, []b
 		rd = bytes.NewReader(raw)
 	}
 	req, _ := http.NewRequest(method, c.env.web.URL+path, rd)
+	req.Header.Set("X-Tesea-Request", "1")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -634,6 +635,9 @@ UPDATE items SET tmdb_collection_id=9001, tmdb_collection_name='测试系列',
 		}
 	}
 	code, body = admin.do(t, "GET", fmt.Sprintf("/api/collections/%d", autoID), nil)
+	if code != 200 {
+		t.Fatalf("GET code = %d body %s", code, body)
+	}
 	items := batch2Decode(t, body)["items"].([]any)
 	var memberOrder []int64
 	for _, it := range items {
@@ -644,6 +648,9 @@ UPDATE items SET tmdb_collection_id=9001, tmdb_collection_name='测试系列',
 	}
 	// Manual collection still has its member.
 	code, body = admin.do(t, "GET", fmt.Sprintf("/api/collections/%d", manualID), nil)
+	if code != 200 {
+		t.Fatalf("GET code = %d body %s", code, body)
+	}
 	if batch2Decode(t, body)["item_count"] != float64(1) {
 		t.Fatalf("manual collection disturbed: %s", body)
 	}
@@ -672,6 +679,9 @@ UPDATE items SET tmdb_collection_id=9001, tmdb_collection_name='测试系列',
 	}
 	// Item detail exposes collection membership.
 	code, body = admin.do(t, "GET", fmt.Sprintf("/api/media/items/%d", m101), nil)
+	if code != 200 {
+		t.Fatalf("GET code = %d body %s", code, body)
+	}
 	detail := batch2Decode(t, body)
 	if detail["tmdb_collection_id"] != float64(9001) ||
 		detail["tmdb_collection_name"] != "测试系列" {

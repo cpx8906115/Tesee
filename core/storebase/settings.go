@@ -155,6 +155,16 @@ func (st *Settings) cachePut(key, value string, found bool, gen uint64) {
 		expires: time.Now().Add(settingsCacheTTL)}
 }
 
+// Invalidate drops the cached read for key. Callers that
+// write the settings table directly (atomic INSERT ... ON
+// CONFLICT DO NOTHING create-if-absent) must call this or a
+// cached not-found keeps shadowing the new row for the TTL.
+func (st *Settings) Invalidate(key string) {
+	if st != nil {
+		st.cacheDrop(key)
+	}
+}
+
 func (st *Settings) cacheDrop(key string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()

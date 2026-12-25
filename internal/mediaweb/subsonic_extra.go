@@ -4,7 +4,7 @@ package mediaweb
 // deployed): endpoints DS One / Navidrome-class clients call
 // after login that previously fell to "不支持的接口".
 // Playlists, play queue and ratings are per-user JSON in the
-// settings KV (same pattern as subStarredArtists); genres come
+// settings KV (same pattern as starred artists); genres come
 // from items.genres JSONB and stay empty when unpopulated —
 // nothing is fabricated. Guest writes are rejected (50).
 import (
@@ -32,10 +32,29 @@ func (d Deps) subKV() subKV {
 	if d.subKVOverride != nil {
 		return d.subKVOverride
 	}
+	if d.Store != nil {
+		// Table-backed state (schema v45, B6); the settings
+		// key is dual-written as the rollback copy.
+		return subStateKV{d: d}
+	}
 	if d.Settings == nil {
 		return nil
 	}
 	return d.Settings
+}
+
+// subSaveErr reports a state-save failure to the client
+// instead of the old fake success (B6: eight save sites
+// swallowed errors with `_ =`).
+func (d Deps) subSaveErr(w http.ResponseWriter, r *http.Request, err error) bool {
+	if err == nil {
+		return false
+	}
+	if d.Log != nil {
+		d.Log.Warn("subsonic state save failed", "err", err)
+	}
+	d.subError(w, r, 0, "保存失败，请重试")
+	return true
 }
 
 func subUserKey(prefix string, uid int64) string {
@@ -327,6 +346,13 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 	ctx := r.Context()
 	q := subParams(r)
 	kv := d.subKV()
+	// Serialize per-user load-modify-save cycles (B6).
+	switch ep {
+	case "createPlaylist", "updatePlaylist", "deletePlaylist",
+		"createBookmark", "deleteBookmark", "savePlayQueue",
+		"setRating":
+		defer lockSubUser(sc.user.ID)()
+	}
 	now := func() string { return time.Now().UTC().Format(time.RFC3339) }
 	guestWrite := func() bool {
 		if guest {
@@ -368,7 +394,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			}
 			pls[i].SongIDs = songIDs
 			pls[i].Changed = now()
-			_ = savePlaylists(ctx, kv, sc.user.ID, pls)
+			if d.subSaveErr(w, r, savePlaylists(ctx, kv, sc.user.ID, pls)) {
+				return true
+			}
 			d.subWrite(w, r, map[string]any{"playlist": playlistDTO(pls[i], d.subSongsByIDs(ctx, sc, songIDs), true)})
 			return true
 		}
@@ -383,7 +411,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			Created: now(), Changed: now(),
 		}
 		pls = append(pls, p)
-		_ = savePlaylists(ctx, kv, sc.user.ID, pls)
+		if d.subSaveErr(w, r, savePlaylists(ctx, kv, sc.user.ID, pls)) {
+			return true
+		}
 		d.subWrite(w, r, map[string]any{"playlist": playlistDTO(p, d.subSongsByIDs(ctx, sc, songIDs), true)})
 	case "updatePlaylist":
 		if guestWrite() {
@@ -419,7 +449,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		}
 		p.SongIDs = append(p.SongIDs, parseSongIDs(q["songIdToAdd"])...)
 		p.Changed = now()
-		_ = savePlaylists(ctx, kv, sc.user.ID, pls)
+		if d.subSaveErr(w, r, savePlaylists(ctx, kv, sc.user.ID, pls)) {
+			return true
+		}
 		d.subWrite(w, r, nil)
 	case "deletePlaylist":
 		if guestWrite() {
@@ -432,7 +464,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			return true
 		}
 		pls = append(pls[:i], pls[i+1:]...)
-		_ = savePlaylists(ctx, kv, sc.user.ID, pls)
+		if d.subSaveErr(w, r, savePlaylists(ctx, kv, sc.user.ID, pls)) {
+			return true
+		}
 		d.subWrite(w, r, nil)
 	case "getGenres":
 		out := []any{}
@@ -476,12 +510,7 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 			_ = d.Store.Pool().QueryRow(ctx,
 				`SELECT avatar_url FROM music_artists WHERE name=$1`, name).Scan(&avatar)
 		}
-		similar := []any{}
-		for _, a := range d.subArtists(ctx, sc, "", count+1, 0) {
-			if a["name"] != name && len(similar) < count {
-				similar = append(similar, a)
-			}
-		}
+		similar := d.subSimilarArtists(ctx, sc, name, count)
 		info := map[string]any{
 			"biography": "", "musicBrainzId": "",
 			"lastFmUrl": "", "similarArtist": similar,
@@ -577,7 +606,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 				Comment: q.Get("comment"), Created: now(), Changed: now(),
 			})
 		}
-		_ = saveBookmarks(ctx, kv, sc.user.ID, bms)
+		if d.subSaveErr(w, r, saveBookmarks(ctx, kv, sc.user.ID, bms)) {
+			return true
+		}
 		d.subWrite(w, r, nil)
 	case "deleteBookmark":
 		if guestWrite() {
@@ -595,7 +626,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 				kept = append(kept, bm)
 			}
 		}
-		_ = saveBookmarks(ctx, kv, sc.user.ID, kept)
+		if d.subSaveErr(w, r, saveBookmarks(ctx, kv, sc.user.ID, kept)) {
+			return true
+		}
 		d.subWrite(w, r, nil)
 	case "getUser":
 		username := q.Get("username")
@@ -653,7 +686,9 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		if cur, ok := parsePrefixed(q.Get("current"), "so-"); ok {
 			pq.Current = cur
 		}
-		_ = savePlayQueueKV(ctx, kv, sc.user.ID, pq)
+		if d.subSaveErr(w, r, savePlayQueueKV(ctx, kv, sc.user.ID, pq)) {
+			return true
+		}
 		d.subWrite(w, r, nil)
 	case "getPlayQueue":
 		pq := loadPlayQueue(ctx, kv, sc.user.ID)
@@ -684,13 +719,108 @@ func (d Deps) subsonicExtra(w http.ResponseWriter, r *http.Request, sc *subCtx, 
 		}
 		if kv != nil {
 			b, _ := json.Marshal(ratings)
-			_ = kv.Set(ctx, subUserKey("subsonic_ratings_", sc.user.ID), string(b))
+			if d.subSaveErr(w, r, kv.Set(ctx,
+				subUserKey("subsonic_ratings_", sc.user.ID), string(b))) {
+				return true
+			}
 		}
 		d.subWrite(w, r, nil)
+	case "getInternetRadioStations":
+		// No radio stations are configured anywhere; answer
+		// the honest empty list instead of error code 0,
+		// which clients surface as a server failure (B7).
+		d.subWrite(w, r, map[string]any{
+			"internetRadioStations": map[string]any{
+				"internetRadioStation": []any{}}})
+	case "getShares":
+		// Sharing is not implemented (shareRole=false in
+		// getUser); empty list, not an error.
+		d.subWrite(w, r, map[string]any{
+			"shares": map[string]any{"share": []any{}}})
+	case "getPodcasts":
+		// No podcast subscriptions exist; empty channel
+		// list (includeEpisodes has nothing to include).
+		d.subWrite(w, r, map[string]any{
+			"podcasts": map[string]any{"channel": []any{}}})
 	default:
 		return false
 	}
 	return true
+}
+
+// subSimilarArtists returns artists sharing album genres
+// with the named artist, ranked by shared-genre count, then
+// era proximity (mean album year), then album count. The
+// old implementation returned the first N artists in the
+// library regardless of any relation — fabricated data a
+// client renders as recommendations (B7, 2026-12-25). No
+// genre data for the artist means an honest empty list.
+func (d Deps) subSimilarArtists(ctx context.Context, sc *subCtx, name string, count int) []any {
+	out := []any{}
+	if d.Store == nil || count <= 0 {
+		return out
+	}
+	rows, err := d.Store.Pool().Query(ctx, `
+		WITH mine AS (
+		  SELECT DISTINCT g
+		  FROM items i
+		  JOIN items p ON p.id = i.parent_id
+		       CROSS JOIN LATERAL jsonb_array_elements_text(p.genres) AS g
+		  WHERE i.type='audio' AND i.missing_rounds=0
+		    AND i.library_id=$1
+		    AND split_part(i.name,' - ',1)=$2
+		    AND jsonb_typeof(p.genres)='array' AND btrim(g) <> ''
+		), my_year AS (
+		  SELECT avg(NULLIF(p.year,0)) AS y
+		  FROM items i JOIN items p ON p.id = i.parent_id
+		  WHERE i.type='audio' AND i.missing_rounds=0
+		    AND i.library_id=$1
+		    AND split_part(i.name,' - ',1)=$2
+		)
+		SELECT split_part(i.name,' - ',1) AS artist,
+		       count(DISTINCT i.parent_id) AS albums,
+		       coalesce(max(ma.avatar_url),'') AS avatar,
+		       count(DISTINCT g) AS shared,
+		       avg(NULLIF(p.year,0)) AS avg_year
+		FROM items i
+		JOIN items p ON p.id = i.parent_id
+		     CROSS JOIN LATERAL jsonb_array_elements_text(p.genres) AS g
+		LEFT JOIN music_artists ma
+		       ON ma.name = split_part(i.name,' - ',1)
+		WHERE i.type='audio' AND i.missing_rounds=0
+		  AND i.library_id=$1 AND i.name LIKE '% - %'
+		  AND split_part(i.name,' - ',1) <> $2
+		  AND split_part(i.name,' - ',1) NOT IN
+		      ('群星','合辑','合集','Various Artists')
+		  AND g IN (SELECT g FROM mine)
+		GROUP BY 1
+		ORDER BY shared DESC,
+		         abs(coalesce(avg(NULLIF(p.year,0)), (SELECT y FROM my_year))
+		             - coalesce((SELECT y FROM my_year), avg(NULLIF(p.year,0)))) ASC NULLS LAST,
+		         albums DESC, artist ASC
+		LIMIT $3`, sc.lib, name, count)
+	if err != nil {
+		if d.Log != nil {
+			d.Log.Warn("subsonic similar artists failed", "err", err)
+		}
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var artist, avatar string
+		var albums, shared int
+		var avgYear *float64
+		if rows.Scan(&artist, &albums, &avatar, &shared, &avgYear) == nil &&
+			artist != "" {
+			m := map[string]any{"id": artistID(artist), "name": artist,
+				"albumCount": albums, "coverArt": artistID(artist)}
+			if avatar != "" {
+				m["artistImageUrl"] = avatar
+			}
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // subSimilarSongs: same artist first, then same album, then

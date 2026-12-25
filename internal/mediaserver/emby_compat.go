@@ -1,10 +1,14 @@
 package mediaserver
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -102,6 +106,125 @@ func likePattern(search string) string {
 	return "%" + esc + "%"
 }
 
+// facetEntry is one aggregated facet row: name + primary count
+// (ChildCount) + extra (Artists SongCount / Years year value).
+type facetEntry struct {
+	name  string
+	cnt   int
+	extra int
+}
+
+type facetCacheEntry struct {
+	rows  []facetEntry
+	total int
+	at    time.Time
+}
+
+// facetQuery runs one grouped facet aggregation in a single
+// pass (count(*) OVER() carries the full facet total on the
+// page rows; the old shape ran the whole grouping twice, once
+// for the count and once for the page — MusicGenres exploded
+// ~150k JSONB rows twice per request, B组 2026-12-25) and
+// caches the page for the stats TTL (45s), since players
+// re-ask on every library-screen open and facet counts only
+// move when a scan lands. grouped must select
+// (name, cnt, extra). Limit=0 and an offset past the end
+// return no page rows for OVER() to ride on, so those fall
+// back to a plain count of the grouped set.
+// The aggregation runs with a session-level work_mem bump:
+// the grouped hash aggregate over the music library spilled
+// to temp files at the 4MB default (temp files 1805/4.4GB
+// cumulative); 16MB on the one connection serving a facet
+// request is bounded and reset before the conn returns.
+func (s *Service) facetQuery(ctx context.Context, cacheKey, grouped string,
+	args []any, order string, limit, offset int) ([]facetEntry, int, error) {
+	s.facetMu.Lock()
+	if e, ok := s.facetCache[cacheKey]; ok &&
+		time.Since(e.at) < libStatsCacheTTL {
+		rows := append([]facetEntry(nil), e.rows...)
+		total := e.total
+		s.facetMu.Unlock()
+		return rows, total, nil
+	}
+	s.facetMu.Unlock()
+
+	rows, total, err := s.facetQueryFresh(ctx, grouped, args, order, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.facetMu.Lock()
+	if s.facetCache == nil || len(s.facetCache) >= 64 {
+		// Bounded: search terms make keys unbounded; a full
+		// reset beats an ever-growing map (45s TTL anyway).
+		s.facetCache = map[string]facetCacheEntry{}
+	}
+	s.facetCache[cacheKey] = facetCacheEntry{
+		rows: append([]facetEntry(nil), rows...), total: total, at: time.Now()}
+	s.facetMu.Unlock()
+	return rows, total, nil
+}
+
+func (s *Service) facetQueryFresh(ctx context.Context, grouped string,
+	args []any, order string, limit, offset int) ([]facetEntry, int, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SET work_mem = '16MB'`); err != nil {
+		return nil, 0, err
+	}
+	defer conn.Exec(context.Background(), `RESET work_mem`)
+
+	countOnly := func() (int, error) {
+		var total int
+		err := conn.QueryRow(ctx,
+			`SELECT count(*) FROM (`+grouped+`) facets`, args...).Scan(&total)
+		return total, err
+	}
+	if limit == 0 {
+		total, err := countOnly()
+		return []facetEntry{}, total, err
+	}
+	rows, err := conn.Query(ctx,
+		`SELECT name, cnt, extra, count(*) OVER() AS total FROM (`+grouped+`) facets
+		 ORDER BY `+order+fmt.Sprintf(` LIMIT $%d OFFSET $%d`,
+			len(args)+1, len(args)+2),
+		append(append([]any{}, args...), limit, offset)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []facetEntry{}
+	total := -1
+	for rows.Next() {
+		var e facetEntry
+		if err := rows.Scan(&e.name, &e.cnt, &e.extra, &total); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if total < 0 {
+		// Empty page (offset past the end): no OVER() row.
+		total, err = countOnly()
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return out, total, nil
+}
+
+// facetCacheKey scopes a cached facet page to everything that
+// changes its rows.
+func facetCacheKey(kind string, sc facetScope, sortOrder string) string {
+	return fmt.Sprintf("%s|%s|%d|%s|%s|%d|%d", kind,
+		strings.Join(sc.types, ","), sc.libraryID, sc.search,
+		sortOrder, sc.limit, sc.offset)
+}
+
 // embyGenres serves GET /Genres (and /MusicGenres with
 // music=true): real genre aggregation over items.genres.
 // Default scope is top-level film/TV (movie/series/video) for
@@ -124,11 +247,10 @@ func (s *Service) embyGenres(music bool) embyHandlerFunc {
 			return
 		}
 		// $1 types, $2 library (0 = all), $3 search pattern
-		// ('' = all). The grouped subquery is shared by the
-		// count and the page so TotalRecordCount is the full
-		// facet count, not the page size.
+		// ('' = all). One grouped pass carries the total
+		// (facetQuery), cached 45s.
 		grouped := `
-SELECT g AS name, count(*) AS cnt
+SELECT g AS name, count(*) AS cnt, 0 AS extra
 FROM items i, jsonb_array_elements_text(i.genres) AS g
 WHERE i.missing_rounds=0 AND i.type = ANY($1)
   AND jsonb_typeof(i.genres)='array' AND btrim(g) <> ''
@@ -140,42 +262,21 @@ GROUP BY g`
 		if sc.search != "" {
 			args[2] = likePattern(sc.search)
 		}
-		var total int
-		if err := s.pool.QueryRow(r.Context(),
-			`SELECT count(*) FROM (`+grouped+`) facets`, args...).Scan(&total); err != nil {
-			s.log.Warn("emby genres count failed", "err", err)
-			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-			return
-		}
 		order := "lower(name) ASC, name ASC"
 		if strings.EqualFold(qget(r, "SortOrder"), "Descending") {
 			order = "lower(name) DESC, name DESC"
 		}
-		rows, err := s.pool.Query(r.Context(),
-			`SELECT name, cnt FROM (`+grouped+`) facets ORDER BY `+order+`
-			 LIMIT $4 OFFSET $5`,
-			append(args, sc.limit, sc.offset)...)
+		entries, total, err := s.facetQuery(r.Context(),
+			facetCacheKey(typ, sc, order), grouped, args, order, sc.limit, sc.offset)
 		if err != nil {
 			s.log.Warn("emby genres failed", "err", err)
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return
 		}
-		defer s.logRowsClose("emby genres", rows)
 		sid := s.ServerID(r.Context())
 		out := []any{}
-		for rows.Next() {
-			var name string
-			var cnt int
-			if err := rows.Scan(&name, &cnt); err != nil {
-				s.log.Warn("emby genres scan failed", "err", err)
-				break
-			}
-			out = append(out, facetDTO(sid, name, typ, cnt))
-		}
-		if err := rows.Err(); err != nil {
-			s.log.Warn("emby genres rows failed", "err", err)
-			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-			return
+		for _, e := range entries {
+			out = append(out, facetDTO(sid, e.name, typ, e.cnt))
 		}
 		facetResponse(w, out, total, sc.offset)
 	}
@@ -192,7 +293,7 @@ func (s *Service) embyYears(w http.ResponseWriter, r *http.Request, u *store.Use
 		return
 	}
 	grouped := `
-SELECT i.year AS yr, count(*) AS cnt
+SELECT i.year::text AS name, count(*) AS cnt, i.year AS extra
 FROM items i
 WHERE i.missing_rounds=0 AND i.type = ANY($1) AND i.year > 0
   AND ($2 = 0 OR i.library_id = $2)
@@ -203,43 +304,23 @@ GROUP BY i.year`
 	if sc.search != "" {
 		args[2] = likePattern(sc.search)
 	}
-	var total int
-	if err := s.pool.QueryRow(r.Context(),
-		`SELECT count(*) FROM (`+grouped+`) facets`, args...).Scan(&total); err != nil {
-		s.log.Warn("emby years count failed", "err", err)
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
-	}
-	order := "yr DESC"
+	order := "extra DESC"
 	if strings.EqualFold(qget(r, "SortOrder"), "Ascending") {
-		order = "yr ASC"
+		order = "extra ASC"
 	}
-	rows, err := s.pool.Query(r.Context(),
-		`SELECT yr, cnt FROM (`+grouped+`) facets ORDER BY `+order+`
-		 LIMIT $4 OFFSET $5`,
-		append(args, sc.limit, sc.offset)...)
+	entries, total, err := s.facetQuery(r.Context(),
+		facetCacheKey("Year", sc, order), grouped, args, order, sc.limit, sc.offset)
 	if err != nil {
 		s.log.Warn("emby years failed", "err", err)
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
-	defer s.logRowsClose("emby years", rows)
 	sid := s.ServerID(r.Context())
 	out := []any{}
-	for rows.Next() {
-		var yr, cnt int
-		if err := rows.Scan(&yr, &cnt); err != nil {
-			s.log.Warn("emby years scan failed", "err", err)
-			break
-		}
-		dto := facetDTO(sid, strconv.Itoa(yr), "Year", cnt)
-		dto["ProductionYear"] = yr
+	for _, e := range entries {
+		dto := facetDTO(sid, e.name, "Year", e.cnt)
+		dto["ProductionYear"] = e.extra
 		out = append(out, dto)
-	}
-	if err := rows.Err(); err != nil {
-		s.log.Warn("emby years rows failed", "err", err)
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
 	}
 	facetResponse(w, out, total, sc.offset)
 }
@@ -280,7 +361,7 @@ func (s *Service) embyArtists(w http.ResponseWriter, r *http.Request, u *store.U
 	}
 	grouped := `
 SELECT split_part(i.name, ' - ', 1) AS name,
-       count(DISTINCT i.parent_id) AS albums, count(*) AS songs
+       count(DISTINCT i.parent_id) AS cnt, count(*) AS extra
 FROM items i
 WHERE i.type='audio' AND i.missing_rounds=0 AND i.name LIKE '% - %'
   AND btrim(split_part(i.name, ' - ', 1)) <> ''
@@ -292,45 +373,24 @@ GROUP BY split_part(i.name, ' - ', 1)`
 	if sc.search != "" {
 		args[1] = likePattern(sc.search)
 	}
-	var total int
-	if err := s.pool.QueryRow(r.Context(),
-		`SELECT count(*) FROM (`+grouped+`) facets`, args...).Scan(&total); err != nil {
-		s.log.Warn("emby artists count failed", "err", err)
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
-	}
 	order := "lower(name) ASC, name ASC"
 	if strings.EqualFold(qget(r, "SortOrder"), "Descending") {
 		order = "lower(name) DESC, name DESC"
 	}
-	rows, err := s.pool.Query(r.Context(),
-		`SELECT name, albums, songs FROM (`+grouped+`) facets ORDER BY `+order+`
-		 LIMIT $3 OFFSET $4`,
-		append(args, sc.limit, sc.offset)...)
+	entries, total, err := s.facetQuery(r.Context(),
+		facetCacheKey("MusicArtist", sc, order), grouped, args, order, sc.limit, sc.offset)
 	if err != nil {
 		s.log.Warn("emby artists failed", "err", err)
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
-	defer s.logRowsClose("emby artists", rows)
 	sid := s.ServerID(r.Context())
 	out := []any{}
-	for rows.Next() {
-		var name string
-		var albums, songs int
-		if err := rows.Scan(&name, &albums, &songs); err != nil {
-			s.log.Warn("emby artists scan failed", "err", err)
-			break
-		}
-		dto := facetDTO(sid, name, "MusicArtist", albums)
-		dto["AlbumCount"] = albums
-		dto["SongCount"] = songs
+	for _, e := range entries {
+		dto := facetDTO(sid, e.name, "MusicArtist", e.cnt)
+		dto["AlbumCount"] = e.cnt
+		dto["SongCount"] = e.extra
 		out = append(out, dto)
-	}
-	if err := rows.Err(); err != nil {
-		s.log.Warn("emby artists rows failed", "err", err)
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
 	}
 	facetResponse(w, out, total, sc.offset)
 }
@@ -434,4 +494,61 @@ func parseFacetFilterNames(r *http.Request, names ...string) []string {
 		}
 	}
 	return out
+}
+
+// embyUpdateUserData serves POST
+// /Users/{userId}/Items/{itemId}/UserData: the watched /
+// favorite / resume sync endpoint clients push local state
+// to (B7, 2026-12-25; previously 404). Absent fields leave
+// state untouched; the response is the item's fresh
+// UserData, matching the PlayedItems/FavoriteItems shape.
+// The token's user is authoritative (same口径 as the other
+// /Users/{userId} routes).
+func (s *Service) embyUpdateUserData(w http.ResponseWriter, r *http.Request, u *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("itemId"), 10, 64)
+	if err != nil || id <= 0 {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+		return
+	}
+	var body struct {
+		Played                *bool   `json:"Played"`
+		IsFavorite            *bool   `json:"IsFavorite"`
+		PlaybackPositionTicks *int64  `json:"PlaybackPositionTicks"`
+		PlayCount             *int    `json:"PlayCount"`
+		LastPlayedDate        *string `json:"LastPlayedDate"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).
+		Decode(&body); err != nil {
+		httpx.WriteJSON(w, 400, map[string]string{"error": "invalid json"})
+		return
+	}
+	upd := UserDataUpdate{
+		Played: body.Played, Favorite: body.IsFavorite,
+		PositionTicks: body.PlaybackPositionTicks,
+		PlayCount:     body.PlayCount,
+	}
+	if body.LastPlayedDate != nil && *body.LastPlayedDate != "" {
+		t, err := time.Parse(time.RFC3339, *body.LastPlayedDate)
+		if err != nil {
+			httpx.WriteJSON(w, 400,
+				map[string]string{"error": "invalid LastPlayedDate"})
+			return
+		}
+		upd.LastPlayedDate = &t
+	}
+	if err := s.ApplyUserData(r.Context(), u.ID, id, upd); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+			return
+		}
+		s.log.Warn("emby user data update failed", "err", err)
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	it, err := s.GetItem(r.Context(), id, u.ID)
+	if err != nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	httpx.WriteJSON(w, 200, userDataDTO(it))
 }

@@ -55,11 +55,11 @@ type Deps struct {
 	Log     *slog.Logger
 	// DataDir + listen addresses feed the environment check
 	// (disk headroom, four port roles). Empty = defaults.
-	DataDir    string
-	AdminAddr  string
-	MediaAddr  string
-	WebAddr    string
-	MusicAddr  string
+	DataDir   string
+	AdminAddr string
+	MediaAddr string
+	WebAddr   string
+	MusicAddr string
 }
 
 // AdminHandler builds the admin/web mux.
@@ -163,7 +163,10 @@ func AdminHandler(d Deps) http.Handler {
 		Version: Version, Started: startedAt,
 	})
 
-	return httpx.Chain(d.Log, mux)
+	// CSRF: cookie-session writes need X-Tesea-Request: 1
+	// (Open API key calls carry no session cookie / carry
+	// X-API-Key and pass through).
+	return httpx.Chain(d.Log, httpx.CSRFGuard(auth.CookieName, mux))
 }
 
 // MediaHandler builds the Emby-compatible media mux (

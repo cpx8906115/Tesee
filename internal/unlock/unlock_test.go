@@ -723,6 +723,10 @@ func TestJyingSearchPacingAndExpansionCap(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	// The limiter is process-wide: reset so other tests'
+	// pacing state cannot leak in (and clean up after).
+	jyingRequestLimiter.reset()
+	defer jyingRequestLimiter.reset()
 	c := &Jying{BaseURL: srv.URL, APIKey: "pk", SearchInterval: 100 * time.Millisecond}
 	if _, err := c.Search(context.Background(),
 		SearchQuery{Title: "片", MediaType: "movie"}); err != nil {
@@ -733,9 +737,14 @@ func TestJyingSearchPacingAndExpansionCap(t *testing.T) {
 	if len(starts) != 5 {
 		t.Fatalf("requests=%d want 5 (1 search + 2 movies × 2 pages)", len(starts))
 	}
-	for i := 1; i < len(starts); i++ {
-		if gap := starts[i].Sub(starts[i-1]); gap < 80*time.Millisecond {
-			t.Fatalf("request %d gap %v, want paced >= ~100ms", i, gap)
-		}
+	// Assert the total span only, never per-gap: handler-side
+	// timestamps jitter by scheduler delays under load, so
+	// even a >=50ms per-gap assertion flaked in the full
+	// suite (C组; scheduled starts are 0/100/200/300/400ms,
+	// a delayed handler timestamp compresses the next gap).
+	// The span must still cover ~4 intervals: without pacing
+	// all 5 requests land within a few ms.
+	if span := starts[len(starts)-1].Sub(starts[0]); span < 350*time.Millisecond {
+		t.Fatalf("total span %v, want >= ~400ms (4 paced gaps)", span)
 	}
 }

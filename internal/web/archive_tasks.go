@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -653,6 +654,7 @@ func (d Deps) runArchiveTask(w http.ResponseWriter, r *http.Request) {
 UPDATE archive_tasks SET last_trigger_at=now(),
 	last_trigger_source='manual' WHERE id=$1`, id)
 	go func() {
+		defer logx.Recover(nil, "manual-archive-poll")
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 		defer cancel()
 		if err := d.Scheduler.Trigger(ctx, "archive-poll"); err != nil &&

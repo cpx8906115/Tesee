@@ -25,4 +25,3 @@ type guangyaListRequest struct {
 type guangyaFileIDRequest struct {
 	FileID string `json:"fileId"`
 }
-

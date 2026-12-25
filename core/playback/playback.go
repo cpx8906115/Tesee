@@ -37,6 +37,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"log/slog"
 	"sort"
 	"strings"
@@ -539,6 +540,7 @@ func (r *Resolver) Prefetch(ctx context.Context, source, clientUA string) {
 		return
 	}
 	go func() {
+		defer logx.Recover(r.log, "playback-prefetch")
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*defaultFetchTimeout)
 		defer cancel()
 		d := r.resolve(bg, source, clientUA, originPrefetchNext)
@@ -682,7 +684,34 @@ func (r *Resolver) resolve(ctx context.Context, source, clientUA string, origin 
 // entry is still valid keeps the old URL and records the retry
 // backoff on it, so a transient drive failure can never evict a
 // working link or turn into a refresh storm.
+// fetch runs fetchInner under a panic guard: a panic in a
+// drive client must still publish a failure to every waiter
+// (close call.done, drop the inflight entry) instead of
+// hanging plays and leaking the single-flight slot forever.
 func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool, call *inflightCall) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.log.Error("playback fetch panic", "drive", mapped.Drive,
+				"path", mapped.CloudPath, "panic", rec)
+			r.mu.Lock()
+			if call.err == nil && call.url == "" {
+				call.err = fmt.Errorf("直链解析异常中断")
+			}
+			if r.inflight[key] == call {
+				delete(r.inflight, key)
+			}
+			select {
+			case <-call.done: // already published
+			default:
+				close(call.done)
+			}
+			r.mu.Unlock()
+		}
+	}()
+	r.fetchInner(key, mapped, ua, prefetch, call)
+}
+
+func (r *Resolver) fetchInner(key string, mapped MappedPath, ua string, prefetch bool, call *inflightCall) {
 	r.stats.upstreamFetch.Add(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*defaultFetchTimeout)
 	defer cancel()
@@ -699,6 +728,7 @@ func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool
 	}
 
 	r.mu.Lock()
+	defer r.mu.Unlock() // panic-safe: the fetch guard re-locks to publish
 	now := r.now()
 	// oldLive: a still-valid positive entry survives this fetch
 	// (the SWR case). It is only consulted when this fetch was
@@ -770,7 +800,6 @@ func (r *Resolver) fetch(key string, mapped MappedPath, ua string, prefetch bool
 		delete(r.inflight, key)
 	}
 	close(call.done)
-	r.mu.Unlock()
 }
 
 func (r *Resolver) expireCapVal(raw string) time.Duration {

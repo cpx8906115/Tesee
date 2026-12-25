@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"hash/fnv"
 	"os"
 	"path/filepath"
@@ -54,6 +55,19 @@ const (
 	// seedFingerprint marks manifest rows seeded from the
 	// local STRM tree and not yet verified against the cloud.
 	seedFingerprint = "seed"
+	// linkSyncRotationFresh bounds the rotation safety net:
+	// while every manifest directory was re-verified within
+	// this window and the watch root listing is unchanged, a
+	// run skips the rotation slice entirely (B3, 2026-12-25).
+	// Before this, every 15-minute run re-listed 250 rotation
+	// directories (~2min, dirs_listed=251, changed=0) even
+	// when nothing had moved for days. New top-level packs
+	// still land within one interval (the root is listed
+	// every run and any change runs the full slice); a deep
+	// change whose ancestors' modified stamps do not bubble
+	// up is caught by the rotation cycle that starts once
+	// the oldest verification ages past this window.
+	linkSyncRotationFresh = 24 * time.Hour
 )
 
 type audioSyncCheckpoint struct {
@@ -277,6 +291,38 @@ func (s *taskSource) syncAudio(ctx context.Context) ([]archive.FileObs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("定位 watch 目录失败（%s）: %w", s.task.WatchDir, err)
 	}
+	// Fast skip (B3): no checkpoint frontier, root listing
+	// fingerprint unchanged, and the rotation safety net is
+	// still fresh -> one listing and done. Any root change
+	// (new pack, bubbled modified stamp) falls through to
+	// the full incremental slice below, rotation included.
+	if len(cp.Queue) == 0 {
+		if listed, lerr := drv.ListDir(ctx, rootID); lerr == nil {
+			fp := listingFingerprint(listed)
+			row := manifest.rows[watchLogical]
+			var oldest time.Time
+			for _, r := range manifest.rows {
+				if r.dirID != "" && (oldest.IsZero() ||
+					r.checkedAt.Before(oldest)) {
+					oldest = r.checkedAt
+				}
+			}
+			if row != nil && row.fingerprint == fp &&
+				!oldest.IsZero() &&
+				time.Since(oldest) < linkSyncRotationFresh {
+				row.dirID = rootID
+				row.checkedAt = time.Now()
+				manifest.dirty[watchLogical] = true
+				s.saveManifest(ctx, manifest)
+				s.cfg.log().Info("link-sync skipped (root unchanged)",
+					"task", s.task.label(), "dirs_listed", 1,
+					"manifest_dirs", len(manifest.rows),
+					"oldest_verified_age",
+					time.Since(oldest).Round(time.Minute).String())
+				return nil, nil
+			}
+		}
+	}
 	if !queued[watchLogical] {
 		seed = append(seed, audioSyncDir{ID: rootID, Logical: watchLogical})
 		queued[watchLogical] = true
@@ -353,6 +399,7 @@ func (s *taskSource) syncAudio(ctx context.Context) ([]archive.FileObs, error) {
 		for i, item := range batch {
 			wg.Add(1)
 			go func(i int, item audioSyncDir) {
+				defer logx.Recover(nil, "audio-sync-list")
 				defer wg.Done()
 				listed, err := drv.ListDir(ctx, item.ID)
 				results[i] = result{item: item, listed: listed, err: err}

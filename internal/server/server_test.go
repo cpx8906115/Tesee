@@ -18,6 +18,20 @@ import (
 	"github.com/cpx8906115/Tesee/internal/store"
 )
 
+// csrfTransport adds the frontend CSRF header like the real
+// UI api() wrapper (cookie-session writes require it).
+type csrfTransport struct{ next http.RoundTripper }
+
+func (c csrfTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r2 := r.Clone(r.Context())
+	r2.Header.Set("X-Tesea-Request", "1")
+	next := c.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return next.RoundTrip(r2)
+}
+
 func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *store.Settings) {
 	t.Helper()
 	dir := t.TempDir()
@@ -57,7 +71,7 @@ func TestHealthAndVersion(t *testing.T) {
 func TestSetupLoginMeFlow(t *testing.T) {
 	srv, st, settings := newTestServer(t)
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
+	client := &http.Client{Jar: jar, Transport: csrfTransport{}}
 
 	// Fresh install requires setup; me is unauthorized.
 	resp, _ := client.Get(srv.URL + "/api/auth/status")
@@ -186,7 +200,7 @@ func TestSetupLoginMeFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	guestJar, _ := cookiejar.New(nil)
-	guest := &http.Client{Jar: guestJar}
+	guest := &http.Client{Jar: guestJar, Transport: csrfTransport{}}
 	resp, _ = guest.Post(srv.URL+"/api/auth/login", "application/json",
 		strings.NewReader(`{"username":"guest","password":"guest password"}`))
 	resp.Body.Close()

@@ -33,7 +33,7 @@ func (s *Service) handleGuangyaSMSSend(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Phone string `json:"phone"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
 	// One SMS per minute server-wide: the upstream rate-limits
 	// per number and repeated sends burn the account's quota.
 	s.qrMu.Lock()
@@ -81,7 +81,7 @@ func (s *Service) handleGuangyaSMSVerify(w http.ResponseWriter, r *http.Request)
 		Token string `json:"token"`
 		Code  string `json:"code"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
 	s.qrMu.Lock()
 	sess := s.guangyaSMSSessions[req.Token]
 	if sess != nil && time.Now().After(sess.expires) {

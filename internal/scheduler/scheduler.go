@@ -375,8 +375,8 @@ func (s *Scheduler) Stop() {
 	}
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		s.wg.Wait()
-		close(done)
 	}()
 	select {
 	case <-done:
@@ -419,6 +419,7 @@ func (s *Scheduler) launchDue(ctx context.Context, wait bool) {
 		done := make(chan struct{})
 		s.wg.Add(1)
 		go func(st *jobState) {
+			defer logx.Recover(s.log, "scheduler-job")
 			defer s.wg.Done()
 			defer close(done)
 			// ErrAlreadyRunning/ErrDisabled are expected races here;
@@ -835,6 +836,7 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 	}
 	s.wg.Add(1)
 	go func() {
+		defer logx.Recover(s.log, "scheduler-job-run")
 		defer s.wg.Done()
 		defer release()
 		err := runSafely(jobCtx, st.job.Run)

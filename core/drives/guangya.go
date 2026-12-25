@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"net"
 	"net/http"
 	"runtime"
@@ -799,6 +800,7 @@ func (c *Guangya) findEntry(ctx context.Context, parentID, name string, p Priori
 		for i := waveStart; i < waveEnd; i++ {
 			wg.Add(1)
 			go func(idx, page int) {
+				defer logx.Recover(nil, "guangya-list-page")
 				defer wg.Done()
 				pages[idx], _, errs[idx] = c.ListDirPage(ctx, parentID, page, guangyaListPageMax, p)
 			}(i-waveStart, i)

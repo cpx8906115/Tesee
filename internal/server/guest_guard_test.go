@@ -56,6 +56,7 @@ func TestGuestGuardsAdminPort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		req.Header.Set("X-Tesea-Request", "1")
 		if token != "" {
 			req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: token})
 		}

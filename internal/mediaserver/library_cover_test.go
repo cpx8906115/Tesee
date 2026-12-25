@@ -25,8 +25,9 @@ func TestItemDTOThumbTagAndCoverTag(t *testing.T) {
 	}
 	picks := []libraryCoverPick{{ID: 1, Backdrop: "/a.jpg"},
 		{ID: 2, Poster: "/b.jpg"}}
-	if libraryCoverTag(3, picks) != libraryCoverTag(3, picks) ||
-		libraryCoverTag(3, picks) == libraryCoverTag(4, picks) {
+	tag3 := libraryCoverTag(3, picks)
+	if tag3 != libraryCoverTag(3, picks) ||
+		tag3 == libraryCoverTag(4, picks) {
 		t.Fatal("library cover tag unstable or not per-library")
 	}
 }

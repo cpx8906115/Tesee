@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"io"
 	"math"
 	"net/http"
@@ -1078,6 +1079,7 @@ func (s *Service) RuleTemplates(ctx context.Context, userID int64) ([]RuleTempla
 	for i := range templates {
 		wg.Add(1)
 		go func(i int) {
+			defer logx.Recover(s.log, "rule-template-count")
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()

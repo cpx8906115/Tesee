@@ -76,6 +76,7 @@ VALUES($1,'movie','失败片','失败片',2022,104,'/movies/失败片.mkv')`, li
 		req, _ := http.NewRequest("POST", srv.URL+"/api/collections/auto-generate",
 			strings.NewReader(`{"limit":200}`))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Tesea-Request", "1")
 		if token != "" {
 			req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: token})
 		}

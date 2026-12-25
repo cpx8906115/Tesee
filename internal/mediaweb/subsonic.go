@@ -4,15 +4,13 @@ package mediaweb
 // (2026-12-22 用户: DS One 音乐页只认 AudioStation/Navidrome,
 // Emby 音乐进不去). Core endpoints for DS One-class clients.
 // Auth: Tesea account via u/p (plain or enc:<hex>) or t/s
-// token+salt. bcrypt cannot verify md5(password+salt), so a
-// successful p login stores the password AES-GCM-encrypted in
-// settings (same secret store as cloud tokens) to enable t/s
-// afterwards; token-first clients need one p login first.
+// token+salt. t/s is verified against a per-user random music
+// token issued at password login (music_auth.go), never the
+// stored account password; clients holding a pre-tokenization
+// subsonicToken must log in once more.
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -29,8 +27,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -41,15 +37,14 @@ type subCtx struct {
 	lib  int64
 }
 
+// subsonicAuth: password attempts share the web/Emby login
+// limiter and refuse TOTP accounts; t/s verifies against the
+// music token. Returns (ctx, subsonicErrorCode, message).
 func (d Deps) subsonicAuth(r *http.Request) (*subCtx, int, string) {
 	q := subParams(r)
 	username := q.Get("u")
 	if username == "" {
 		return nil, 10, "缺少用户名"
-	}
-	u, err := d.Store.UserByName(r.Context(), username)
-	if err != nil {
-		return nil, 40, "用户名或密码错误"
 	}
 	pw := q.Get("p")
 	if strings.HasPrefix(pw, "enc:") {
@@ -58,25 +53,25 @@ func (d Deps) subsonicAuth(r *http.Request) (*subCtx, int, string) {
 		}
 	}
 	if pw != "" {
-		if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(pw)) != nil {
+		u, res, _ := d.verifyMusicPassword(r, username, pw)
+		switch res {
+		case musicAuthOK:
+			// Issue/refresh the music token so a following
+			// t/s (from a Navidrome login) verifies.
+			_, _ = d.musicToken(r.Context(), u)
+			return &subCtx{user: u, lib: d.musicLibraryID(r)}, 0, ""
+		case musicAuthLocked:
+			return nil, 40, "尝试过多，请稍后再试"
+		case musicAuthTOTP:
+			return nil, 40, "该账号已开启二次验证，音乐客户端不支持验证码登录，请改用未开启二次验证的账号"
+		default:
 			return nil, 40, "用户名或密码错误"
 		}
-		// Enable later t/s token auth (encrypted at rest).
-		if d.Settings != nil {
-			_ = d.Settings.SetSecret(r.Context(),
-				"subsonic_pw_"+strconv.FormatInt(u.ID, 10), pw)
-		}
-		return &subCtx{user: u, lib: d.musicLibraryID(r)}, 0, ""
 	}
-	if t, s := q.Get("t"), q.Get("s"); t != "" && s != "" && d.Settings != nil {
-		plain, e := d.Settings.Get(r.Context(),
-			"subsonic_pw_"+strconv.FormatInt(u.ID, 10), "")
-		if e == nil && plain != "" {
-			sum := md5.Sum([]byte(plain + s))
-			want := hex.EncodeToString(sum[:])
-			if subtle.ConstantTimeCompare([]byte(strings.ToLower(t)), []byte(want)) == 1 {
-				return &subCtx{user: u, lib: d.musicLibraryID(r)}, 0, ""
-			}
+	if t, s := q.Get("t"), q.Get("s"); t != "" && s != "" {
+		u, err := d.Store.UserByName(r.Context(), username)
+		if err == nil && d.verifyMusicTokenTS(r.Context(), u, t, s) {
+			return &subCtx{user: u, lib: d.musicLibraryID(r)}, 0, ""
 		}
 		return nil, 40, "用户名或密码错误（token 认证需先用密码登录一次）"
 	}
@@ -203,6 +198,9 @@ type subAlbum struct {
 	Duration  int64
 	AddedAt   time.Time
 	Favorite  bool
+	// FavoriteAt is the real starred time (play_states
+	// .favorite_at, schema v45); nil falls back to AddedAt.
+	FavoriteAt *time.Time
 }
 
 func (a subAlbum) dto() map[string]any {
@@ -217,24 +215,34 @@ func (a subAlbum) dto() map[string]any {
 		m["year"] = a.Year
 	}
 	if a.Favorite {
-		m["starred"] = a.AddedAt.UTC().Format(time.RFC3339)
+		m["starred"] = starredTime(a.FavoriteAt, a.AddedAt)
 	}
 	return m
 }
 
 type subSong struct {
-	Source   string
-	ID       int64
-	Name     string
-	Path     string
-	AlbumID  int64
-	Album    string
-	Size     int64
-	Duration int64
-	Year     int
-	AddedAt  time.Time
-	Favorite bool
-	PlayCnt  int
+	Source     string
+	ID         int64
+	Name       string
+	Path       string
+	AlbumID    int64
+	Album      string
+	Size       int64
+	Duration   int64
+	Year       int
+	AddedAt    time.Time
+	Favorite   bool
+	FavoriteAt *time.Time
+	PlayCnt    int
+}
+
+// starredTime renders the real favorite time, falling back
+// to the item's added time for rows predating favorite_at.
+func starredTime(favAt *time.Time, added time.Time) string {
+	if favAt != nil && !favAt.IsZero() {
+		return favAt.UTC().Format(time.RFC3339)
+	}
+	return added.UTC().Format(time.RFC3339)
 }
 
 func (s subSong) dto() map[string]any {
@@ -273,7 +281,7 @@ func (s subSong) dto() map[string]any {
 		m["year"] = s.Year
 	}
 	if s.Favorite {
-		m["starred"] = s.AddedAt.UTC().Format(time.RFC3339)
+		m["starred"] = starredTime(s.FavoriteAt, s.AddedAt)
 	}
 	return m
 }
@@ -303,7 +311,7 @@ func (d Deps) subAlbumsSample(ctx context.Context, sc *subCtx, where string, arg
 	if order == "3, i.name" {
 		query = `
 		SELECT i.id,i.name,coalesce(agg.artist,'群星'),i.year,
-		       coalesce(agg.cnt,0),coalesce(agg.dur,0),i.added_at,coalesce(ps.favorite,false)
+		       coalesce(agg.cnt,0),coalesce(agg.dur,0),i.added_at,coalesce(ps.favorite,false),ps.favorite_at
 		FROM items i` + sampleClause(sample) + `
 		LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$2
 		` + agg + `
@@ -312,8 +320,8 @@ func (d Deps) subAlbumsSample(ctx context.Context, sc *subCtx, where string, arg
 	} else {
 		query = `
 		SELECT i.id,i.name,coalesce(agg.artist,'群星'),i.year,
-		       coalesce(agg.cnt,0),coalesce(agg.dur,0),i.added_at,i.favorite
-		FROM (SELECT i.id,i.name,i.year,i.added_at,coalesce(ps.favorite,false) AS favorite,
+		       coalesce(agg.cnt,0),coalesce(agg.dur,0),i.added_at,i.favorite,i.favorite_at
+		FROM (SELECT i.id,i.name,i.year,i.added_at,coalesce(ps.favorite,false) AS favorite,ps.favorite_at AS favorite_at,
 		             row_number() OVER (ORDER BY ` + order + `) AS seq
 		      FROM items i` + sampleClause(sample) + `
 		      LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$2
@@ -331,7 +339,7 @@ func (d Deps) subAlbumsSample(ctx context.Context, sc *subCtx, where string, arg
 	for rows.Next() {
 		var a subAlbum
 		if rows.Scan(&a.ID, &a.Name, &a.Artist, &a.Year, &a.SongCount,
-			&a.Duration, &a.AddedAt, &a.Favorite) == nil {
+			&a.Duration, &a.AddedAt, &a.Favorite, &a.FavoriteAt) == nil {
 			out = append(out, a)
 		}
 	}
@@ -379,7 +387,7 @@ func (d Deps) subCount(ctx context.Context, sc *subCtx, typ string) int {
 
 const subSongCols = `i.id,i.name,i.path,coalesce(i.source_path,''),coalesce(i.parent_id,0),coalesce(p.name,''),
 	i.file_size,(i.runtime_ticks/10000000)::bigint,i.year,i.added_at,
-	coalesce(ps.favorite,false),coalesce(ps.play_count,0)`
+	coalesce(ps.favorite,false),coalesce(ps.play_count,0),ps.favorite_at`
 
 func (d Deps) subSongs(ctx context.Context, sc *subCtx, where string, args []any, order string, limit, offset int) []subSong {
 	return d.subSongsSample(ctx, sc, where, args, order, limit, offset, 100)
@@ -405,7 +413,7 @@ func (d Deps) subSongsSample(ctx context.Context, sc *subCtx, where string, args
 	for rows.Next() {
 		var s subSong
 		if rows.Scan(&s.ID, &s.Name, &s.Path, &s.Source, &s.AlbumID, &s.Album, &s.Size,
-			&s.Duration, &s.Year, &s.AddedAt, &s.Favorite, &s.PlayCnt) == nil {
+			&s.Duration, &s.Year, &s.AddedAt, &s.Favorite, &s.PlayCnt, &s.FavoriteAt) == nil {
 			out = append(out, s)
 		}
 	}
@@ -777,36 +785,58 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 			d.subError(w, r, 50, "访客只读")
 			return
 		}
+		// Serialize with the other per-user state writes and
+		// surface save failures instead of fake success (B6).
+		unlock := lockSubUser(sc.user.ID)
 		fav := ep == "star"
+		var saveErr error
 		for _, id := range q["id"] {
 			if sid, ok := parsePrefixed(id, "so-"); ok {
-				_ = d.Media.SetFavorite(ctx, sc.user.ID, sid, fav)
+				if err := d.Media.SetFavorite(ctx, sc.user.ID, sid, fav); err != nil {
+					saveErr = err
+				}
 			} else if aid, ok := parsePrefixed(id, "al-"); ok {
-				_ = d.Media.SetFavorite(ctx, sc.user.ID, aid, fav)
+				if err := d.Media.SetFavorite(ctx, sc.user.ID, aid, fav); err != nil {
+					saveErr = err
+				}
 			} else if name, ok := parseArtistID(id); ok {
-				d.subStarArtist(ctx, sc, name, fav)
+				if err := d.subStarArtist(ctx, sc, name, fav); err != nil {
+					saveErr = err
+				}
 			}
 		}
 		for _, id := range q["albumId"] {
 			if aid, ok := parsePrefixed(id, "al-"); ok {
-				_ = d.Media.SetFavorite(ctx, sc.user.ID, aid, fav)
+				if err := d.Media.SetFavorite(ctx, sc.user.ID, aid, fav); err != nil {
+					saveErr = err
+				}
 			}
 		}
 		for _, id := range q["artistId"] {
 			if name, ok := parseArtistID(id); ok {
-				d.subStarArtist(ctx, sc, name, fav)
+				if err := d.subStarArtist(ctx, sc, name, fav); err != nil {
+					saveErr = err
+				}
 			}
+		}
+		unlock()
+		if d.subSaveErr(w, r, saveErr) {
+			return
 		}
 		d.subWrite(w, r, nil)
 	case "getStarred2", "getStarred":
 		albums := d.subAlbums(ctx, sc, `AND ps.favorite`, nil, "i.name", 500, 0)
 		songs := d.subSongs(ctx, sc, `AND ps.favorite`, nil, "i.name", 1000, 0)
 		artistDTOs := []any{}
-		for _, name := range d.subStarredArtists(ctx, sc) {
+		for name, at := range d.subStarredArtistTimes(ctx, sc) {
 			artistDTOs = append(artistDTOs, map[string]any{
 				"id": artistID(name), "name": name, "coverArt": artistID(name),
-				"starred": time.Now().UTC().Format(time.RFC3339)})
+				"starred": at})
 		}
+		sort.Slice(artistDTOs, func(i, j int) bool {
+			return artistDTOs[i].(map[string]any)["name"].(string) <
+				artistDTOs[j].(map[string]any)["name"].(string)
+		})
 		d.subWrite(w, r, map[string]any{"starred": map[string]any{"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}, "starred2": map[string]any{
 			"artist": artistDTOs, "album": albumDTOs(albums), "song": songDTOs(songs)}})
 	case "scrobble":
@@ -836,32 +866,85 @@ func (d Deps) subsonic(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (d Deps) subStarredArtists(ctx context.Context, sc *subCtx) []string {
-	if d.Settings == nil {
-		return nil
+// loadStarredArtistTimes reads the starred-artist map.
+// legacy=true when storage still holds the old bare name
+// array (times synthesized as now; the caller persists the
+// migration when it holds the per-user lock).
+func (d Deps) loadStarredArtistTimes(ctx context.Context, sc *subCtx) (map[string]string, bool) {
+	out := map[string]string{}
+	kv := d.subKV()
+	if kv == nil {
+		return out, false
 	}
-	v, _ := d.Settings.Get(ctx, "subsonic_star_artists_"+strconv.FormatInt(sc.user.ID, 10), "[]")
-	var out []string
-	_ = json.Unmarshal([]byte(v), &out)
+	v, err := kv.Get(ctx,
+		subUserKey("subsonic_star_artists_", sc.user.ID), "{}")
+	if err != nil {
+		return out, false
+	}
+	if json.Unmarshal([]byte(v), &out) == nil && out != nil {
+		return out, false
+	}
+	var legacy []string
+	if json.Unmarshal([]byte(v), &legacy) != nil {
+		return map[string]string{}, false
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, name := range legacy {
+		out[name] = now
+	}
+	return out, len(legacy) > 0
+}
+
+// subStarredArtistTimes returns starred artist -> starred
+// time (RFC3339). Storage is a JSON object in subsonic_state
+// (kind=star_artists, dual-written to the settings key). The
+// legacy format was a bare name array with no times, so
+// getStarred2 reported "now" on every call; a legacy array
+// is migrated once with the current time as its starred
+// time and persisted, after which the time is stable
+// (B7, 2026-12-25).
+func (d Deps) subStarredArtistTimes(ctx context.Context, sc *subCtx) map[string]string {
+	out, legacy := d.loadStarredArtistTimes(ctx, sc)
+	if legacy {
+		unlock := lockSubUser(sc.user.ID)
+		// Re-read under the lock: a concurrent star may
+		// have migrated/written already.
+		out, legacy = d.loadStarredArtistTimes(ctx, sc)
+		if legacy {
+			if kv := d.subKV(); kv != nil {
+				if b, err := json.Marshal(out); err == nil {
+					_ = kv.Set(ctx, subUserKey(
+						"subsonic_star_artists_", sc.user.ID), string(b))
+				}
+			}
+		}
+		unlock()
+	}
 	return out
 }
 
-func (d Deps) subStarArtist(ctx context.Context, sc *subCtx, name string, fav bool) {
-	if d.Settings == nil {
-		return
+// subStarArtist stars/unstars one artist, stamping the real
+// starred time on the false->true transition. Caller holds
+// lockSubUser (star/unstar dispatch); the write itself
+// migrates any legacy array to the map format.
+func (d Deps) subStarArtist(ctx context.Context, sc *subCtx, name string, fav bool) error {
+	kv := d.subKV()
+	if kv == nil {
+		return nil
 	}
-	cur := d.subStarredArtists(ctx, sc)
-	next := cur[:0]
-	for _, n := range cur {
-		if n != name {
-			next = append(next, n)
-		}
-	}
+	cur, _ := d.loadStarredArtistTimes(ctx, sc)
 	if fav {
-		next = append(next, name)
+		if _, ok := cur[name]; !ok {
+			cur[name] = time.Now().UTC().Format(time.RFC3339)
+		}
+	} else {
+		delete(cur, name)
 	}
-	b, _ := json.Marshal(next)
-	_ = d.Settings.Set(ctx, "subsonic_star_artists_"+strconv.FormatInt(sc.user.ID, 10), string(b))
+	b, err := json.Marshal(cur)
+	if err != nil {
+		return err
+	}
+	return kv.Set(ctx, subUserKey("subsonic_star_artists_", sc.user.ID), string(b))
 }
 
 var lrcTimeRe = regexp.MustCompile(`\[[0-9:.]+\]`)

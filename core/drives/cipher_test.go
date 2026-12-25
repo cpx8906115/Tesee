@@ -56,7 +56,7 @@ func TestM115XorChunking(t *testing.T) {
 	}
 	// Explicit remainder semantics: first len&3=1 bytes use key
 	// head, then chunks restart at key head (pos1 -> key[0]).
-	want := []byte{0 ^ 1, 1 ^ 1, 2 ^ 2, 3 ^ 3, 4 ^ 4}
+	want := []byte{0 ^ key[0], 1 ^ key[0], 2 ^ key[1], 3 ^ key[2], 4 ^ key[3]}
 	if !bytes.Equal(out21[:5], want) {
 		t.Fatalf("xor head = %v want %v", out21[:5], want)
 	}
@@ -266,4 +266,3 @@ func TestInitUploadSigningVectors(t *testing.T) {
 		t.Fatalf("init plaintext = %s", plain)
 	}
 }
-

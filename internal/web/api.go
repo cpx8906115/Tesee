@@ -1647,7 +1647,7 @@ func (d Deps) discoverFavorite(w http.ResponseWriter, r *http.Request) {
 		MediaType string `json:"media_type"`
 		Poster    string `json:"poster"`
 	}
-	if json.NewDecoder(r.Body).Decode(&in) != nil || in.Title == "" ||
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in) != nil || in.Title == "" ||
 		(in.MediaType != "movie" && in.MediaType != "tv") ||
 		(in.TMDBID <= 0 && in.DoubanID == "") {
 		httpx.WriteJSON(w, 400, map[string]string{"error": "收藏参数不完整"})

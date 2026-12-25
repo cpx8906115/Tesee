@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"io"
 	"net/http"
 	"net/url"
@@ -199,6 +200,7 @@ func (n *Notifier) Send(ctx context.Context, event, title, text string) error {
 	if weChatOn {
 		wg.Add(1)
 		go func() {
+			defer logx.Recover(nil, "notify-wechat")
 			defer wg.Done()
 			errs[0] = n.sendWeChat(ctx, title, text)
 		}()
@@ -206,6 +208,7 @@ func (n *Notifier) Send(ctx context.Context, event, title, text string) error {
 	if onePushOn {
 		wg.Add(1)
 		go func() {
+			defer logx.Recover(nil, "notify-onepush")
 			defer wg.Done()
 			errs[1] = n.sendOnePush(ctx, title, text)
 		}()

@@ -85,3 +85,34 @@ func TestBeforeMigrateHook(t *testing.T) {
 		t.Fatalf("hook calls = %d, want 2 (abort + success; up-to-date open skipped)", calls)
 	}
 }
+
+// B9 (2026-12-25): pool connections carry lock_timeout and
+// idle-in-transaction bounds; statement_timeout stays unset so
+// scans/backups/migrations may legitimately run long.
+func TestPoolLockTimeouts(t *testing.T) {
+	dsn := testdb.DSN(t)
+	ctx := context.Background()
+	pool, _, err := storebase.OpenPool(ctx, "TESEA", dsn, 2,
+		testMigrations[:1], 424243)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var lockTimeout, idleTimeout, stmtTimeout string
+	if err := pool.QueryRow(ctx, `
+SELECT current_setting('lock_timeout'),
+       current_setting('idle_in_transaction_session_timeout'),
+       current_setting('statement_timeout')`).
+		Scan(&lockTimeout, &idleTimeout, &stmtTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if lockTimeout != "10s" {
+		t.Fatalf("lock_timeout = %q, want 10s", lockTimeout)
+	}
+	if idleTimeout != "1min" && idleTimeout != "60s" {
+		t.Fatalf("idle_in_transaction_session_timeout = %q, want 60s", idleTimeout)
+	}
+	if stmtTimeout != "0" {
+		t.Fatalf("statement_timeout = %q, want 0 (unset globally)", stmtTimeout)
+	}
+}

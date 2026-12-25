@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/loginlimit"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pinyin"
 	"github.com/cpx8906115/Tesee/internal/subs"
@@ -38,6 +39,11 @@ func (d Deps) registerOpenAPI(mux *http.ServeMux) {
 	reg("GET /api/open/v1/diagnose", d.openDiagnose)
 }
 
+// openAPILimiter throttles wrong-key guessing per source IP
+// (same 10-failures/15min policy as login, separate budget so
+// API probing cannot lock out web login and vice versa).
+var openAPILimiter = loginlimit.New()
+
 func (d Deps) openAPIKey(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := ""
@@ -56,11 +62,20 @@ func (d Deps) openAPIKey(next http.HandlerFunc) http.Handler {
 				got = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 			}
 		}
+		key := "openapi|" + loginlimit.ClientIP(r)
+		if locked, retryAfter := openAPILimiter.Locked(key); locked {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+			httpx.WriteJSON(w, http.StatusTooManyRequests,
+				map[string]string{"error": "尝试过多，请稍后再试"})
+			return
+		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			openAPILimiter.RecordFailure(key)
 			httpx.WriteJSON(w, http.StatusUnauthorized,
 				map[string]string{"error": "API 密钥无效"})
 			return
 		}
+		openAPILimiter.Clear(key)
 		next(w, r)
 	})
 }

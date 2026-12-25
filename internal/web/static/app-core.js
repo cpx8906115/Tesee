@@ -39,7 +39,7 @@ async function api(path,opt={}){
  const timer=timeout>0?setTimeout(()=>{timedOut=true;ctl.abort()},timeout):null;
  if(outerSignal){if(outerSignal.aborted)ctl.abort();
   else outerSignal.addEventListener('abort',()=>ctl.abort(),{once:true})}
- let r;try{r=await fetch(path,{headers:{'Content-Type':'application/json'},...rest,signal:ctl.signal})}
+ let r;try{r=await fetch(path,{headers:{'Content-Type':'application/json','X-Tesea-Request':'1'},...rest,headers:{'Content-Type':'application/json','X-Tesea-Request':'1',...(rest.headers||{})},signal:ctl.signal})}
  catch(e){
   /* Network failure is NOT "not logged in": tag it so shell()
      renders an error state instead of bouncing to /login

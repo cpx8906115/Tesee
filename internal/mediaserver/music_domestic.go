@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"net/url"
 	"strings"
 	"sync"
@@ -61,12 +62,13 @@ func raceMusicHit(ctx context.Context, fns ...musicSourceFn) (*musicHit, int, in
 	for _, fn := range fns {
 		wg.Add(1)
 		go func(fn musicSourceFn) {
+			defer logx.Recover(nil, "music-domestic-source")
 			defer wg.Done()
 			h, err := fn(rctx)
 			ch <- res{h, err}
 		}(fn)
 	}
-	go func() { wg.Wait(); close(ch) }()
+	go func() { defer close(ch); wg.Wait() }()
 	clean, errs := 0, 0
 	for r := range ch {
 		if r.err != nil {
@@ -560,7 +562,13 @@ func domesticLyrics(ctx context.Context, artist, title string, cfg MusicSettings
 	ch := make(chan res, len(fns))
 	for _, fn := range fns {
 		go func(fn func(context.Context, string, string) (string, error)) {
-			t, err := fn(rctx, artist, title)
+			// The receiver counts len(fns) results: always
+			// send, even on panic.
+			defer logx.Recover(nil, "music-domestic-lyrics")
+			t, err := func() (t string, err error) {
+				defer logx.Recover(nil, "music-domestic-lyrics-source")
+				return fn(rctx, artist, title)
+			}()
 			ch <- res{t, err}
 		}(fn)
 	}
@@ -601,7 +609,11 @@ func domesticAvatar(ctx context.Context, artist string, cfg MusicSettings) (stri
 	ch := make(chan res, len(fns))
 	for _, fn := range fns {
 		go func(fn func(context.Context, string) (string, string)) {
-			u, s := fn(rctx, artist)
+			defer logx.Recover(nil, "music-domestic-avatar")
+			u, s := func() (u, s string) {
+				defer logx.Recover(nil, "music-domestic-avatar-source")
+				return fn(rctx, artist)
+			}()
 			ch <- res{u, s}
 		}(fn)
 	}

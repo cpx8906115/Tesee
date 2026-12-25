@@ -52,7 +52,7 @@ func (s *Service) handleP115PhoneLogin(w http.ResponseWriter, r *http.Request) {
 		Account  string `json:"account"`
 		Password string `json:"password"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	sess, st, err := s.p115QRClient().PhoneLogin(ctx, req.Account, req.Password)
@@ -93,7 +93,7 @@ func (s *Service) handleP115PhoneVerify(w http.ResponseWriter, r *http.Request) 
 		Token string `json:"token"`
 		Code  string `json:"code"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
 	s.qrMu.Lock()
 	sess := s.p115PhoneSessions[req.Token]
 	if sess != nil && time.Now().After(sess.expires) {

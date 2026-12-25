@@ -171,16 +171,11 @@ func (c *P115) requireCookie() error {
 // after the server applied the write (mkdir / move / delete /
 // share-receive / offline-add / rapid-init) would otherwise
 // duplicate it. The caller reconciles (landed checks, re-list)
-// before any deliberate retry. Read-only POSTs (downurl) opt in
-// via doIdempotent. 429 -> throttle, 401 -> auth, never retried.
+// before any deliberate retry. 429 -> throttle, 401 -> auth,
+// never retried.
 func (c *P115) do(ctx context.Context, p Priority, method, url string, headers map[string]string, body []byte) (*rawResponse, error) {
 	return c.doRetry(ctx, p, method, url, headers, body,
 		method == http.MethodGet || method == http.MethodHead)
-}
-
-// doIdempotent is do for read-only POSTs whose repetition is safe.
-func (c *P115) doIdempotent(ctx context.Context, p Priority, method, url string, headers map[string]string, body []byte) (*rawResponse, error) {
-	return c.doRetry(ctx, p, method, url, headers, body, true)
 }
 
 func (c *P115) doRetry(ctx context.Context, p Priority, method, url string, headers map[string]string, body []byte, idempotent bool) (*rawResponse, error) {
@@ -227,7 +222,6 @@ func (c *P115) doRetry(ctx context.Context, p Priority, method, url string, head
 			e.StatusCode = 401
 			return nil, e
 		case resp.Status >= 500:
-			lastErr = fmt.Errorf("http %d", resp.Status)
 			if attempt < len(backoffs) {
 				continue
 			}

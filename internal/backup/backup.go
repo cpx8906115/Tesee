@@ -1,11 +1,14 @@
 // Package backup is Tesea's logical backup / restore (batch 6).
 //
-// A backup is a plain-SQL logical dump: pg_dump when the binary is
-// available (it is, inside the single-container image, which is based
-// on postgres:17-alpine), otherwise a built-in exporter that emits
-// the same COPY-block subset. Either way the file can be inspected
-// with a text editor and, for a full disaster recovery into an empty
-// database, fed to psql manually.
+// A backup is a gzip-compressed plain-SQL logical dump
+// (.sql.gz; legacy plain .sql backups remain restorable):
+// pg_dump when the binary is available (it is, inside the
+// single-container image, which is based on
+// postgres:17-alpine), otherwise a built-in exporter that emits
+// the same COPY-block subset. Either way the decompressed file
+// can be inspected with a text editor and, for a full disaster
+// recovery into an empty database, fed to psql manually
+// (gunzip -c backup.sql.gz | psql).
 //
 // In-app restore never blindly replays the file. It first produces a
 // diff preview against the live database (per table: rows to insert,
@@ -27,6 +30,7 @@
 package backup
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -163,7 +167,7 @@ type Entry struct {
 	HasManifest bool `json:"has_manifest"`
 }
 
-var nameRE = regexp.MustCompile(`^tesea-(prerestore-)?\d{8}-\d{6}(-\d+)?\.sql$`)
+var nameRE = regexp.MustCompile(`^tesea-(prerestore-)?\d{8}-\d{6}(-\d+)?\.sql(\.gz)?$`)
 
 // ValidName reports whether name is a backup file name we manage.
 // Anything else (paths, other files) is refused everywhere.
@@ -177,7 +181,7 @@ func (s *Service) path(name string) (string, error) {
 }
 
 func manifestName(sqlName string) string {
-	return strings.TrimSuffix(sqlName, ".sql") + ".json"
+	return strings.TrimSuffix(strings.TrimSuffix(sqlName, ".gz"), ".sql") + ".json"
 }
 
 // List returns backups newest first.
@@ -281,12 +285,20 @@ func (s *Service) createLocked(ctx context.Context, kind, fixedName string) (Ent
 	}
 	name := fixedName
 	if name == "" {
-		name = prefix + now.Format("20060102-150405") + ".sql"
+		// Regular backups are gzip-compressed (C组, same as
+		// permanent ones since A10): a plain dump of this
+		// database is ~366MB. Legacy plain .sql backups stay
+		// listable/restorable.
+		name = prefix + now.Format("20060102-150405") + ".sql.gz"
 		for i := 2; ; i++ {
-			if _, err := os.Stat(filepath.Join(s.dir, name)); errors.Is(err, os.ErrNotExist) {
+			_, errGz := os.Stat(filepath.Join(s.dir, name))
+			_, errPlain := os.Stat(filepath.Join(s.dir,
+				strings.TrimSuffix(name, ".gz")))
+			if errors.Is(errGz, os.ErrNotExist) &&
+				errors.Is(errPlain, os.ErrNotExist) {
 				break
 			}
-			name = fmt.Sprintf("%s%s-%d.sql", prefix, now.Format("20060102-150405"), i)
+			name = fmt.Sprintf("%s%s-%d.sql.gz", prefix, now.Format("20060102-150405"), i)
 		}
 	}
 	tmp := filepath.Join(s.dir, "."+name+".tmp")
@@ -327,6 +339,27 @@ func (s *Service) createLocked(ctx context.Context, kind, fixedName string) (Ent
 	if err != nil {
 		return Entry{}, err
 	}
+	finalTmp := tmp
+	if fixedName == "" {
+		// Gzip the verified plain dump; the manifest then
+		// describes the .gz bytes. Round-trip hash check
+		// before the plain tmp is dropped (same gate as
+		// permanent backups).
+		gzTmp := tmp + ".gz"
+		defer os.Remove(gzTmp)
+		if err := gzipFile(tmp, gzTmp); err != nil {
+			return Entry{}, err
+		}
+		if err := verifyGzipRoundTrip(gzTmp, sum); err != nil {
+			return Entry{}, err
+		}
+		sum, size, err = hashFile(gzTmp)
+		if err != nil {
+			return Entry{}, err
+		}
+		generator += " +gzip"
+		finalTmp = gzTmp
+	}
 	schema := s.schemaVersion(ctx)
 	man := Manifest{
 		Name: name, CreatedAt: now, Size: size, SHA256: sum,
@@ -353,7 +386,7 @@ func (s *Service) createLocked(ctx context.Context, kind, fixedName string) (Ent
 		}
 	}
 	final := filepath.Join(s.dir, name)
-	if err := os.Rename(tmp, final); err != nil {
+	if err := os.Rename(finalTmp, final); err != nil {
 		return Entry{}, err
 	}
 	cleanup := func(err error) (Entry, error) {
@@ -381,16 +414,26 @@ func PreMigrationName(from, to int) string {
 	return fmt.Sprintf("tesea-pre-migration-v%d-to-v%d.sql", from, to)
 }
 
+// PermanentKeep is how many permanent pre-migration backups
+// are retained (newest first). Older sets are pruned after a
+// new one is verified; the just-created set is never pruned.
+// (A组 2026-12-25: 7 plain ~366MB dumps had piled up to 2.3G
+// with no retention; new backups are gzip-compressed.)
+const PermanentKeep = 5
+
 // CreatePermanentPreMigration writes the permanent backup that
 // must exist before schema migrations from->to run, into
-// s.dir (data/backups/permanent in production; never pruned,
-// not listed/deletable via the backup admin API). If a backup
-// for this exact upgrade already exists and its SHA256
-// sidecar verifies, it is kept as-is (created=false) —
-// restarts and retries do not pile up copies. An existing
-// file whose checksum is missing or mismatched is an error,
-// never silently overwritten: the caller aborts the
-// migration and the operator inspects it.
+// s.dir (data/backups/permanent in production; not listed or
+// deletable via the backup admin API, pruned only by the
+// PermanentKeep retention above). New backups land as
+// <name>.sql.gz with a SHA256 sidecar over the .gz; a legacy
+// plain <name>.sql from an older version is verified and kept
+// as-is. If a backup for this exact upgrade already exists
+// and verifies, it is kept (created=false) — restarts and
+// retries do not pile up copies. An existing file whose
+// checksum is missing or mismatched is an error, never
+// silently overwritten: the caller aborts the migration and
+// the operator inspects it.
 func (s *Service) CreatePermanentPreMigration(ctx context.Context, from, to int) (ent Entry, created bool, err error) {
 	if from <= 0 || to <= from {
 		return Entry{}, false, fmt.Errorf("pre-migration backup: invalid upgrade v%d -> v%d", from, to)
@@ -403,26 +446,180 @@ func (s *Service) CreatePermanentPreMigration(ctx context.Context, from, to int)
 	}
 	defer s.mu.Unlock()
 	name := PreMigrationName(from, to)
-	final := filepath.Join(s.dir, name)
-	if _, statErr := os.Stat(final); statErr == nil {
-		existing, verr := s.verifyPermanent(name)
-		if verr != nil {
-			return Entry{}, false, verr
+	for _, cand := range []string{name + ".gz", name} {
+		if _, statErr := os.Stat(filepath.Join(s.dir, cand)); statErr == nil {
+			existing, verr := s.verifyPermanent(cand)
+			if verr != nil {
+				return Entry{}, false, verr
+			}
+			return existing, false, nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return Entry{}, false, statErr
 		}
-		return existing, false, nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return Entry{}, false, statErr
 	}
 	ent, err = s.createLocked(ctx, "pre-migration", name)
 	if err != nil {
 		return Entry{}, false, err
 	}
-	// Re-verify what landed on disk before the migration is
-	// allowed to proceed.
-	if _, verr := s.verifyPermanent(name); verr != nil {
+	// Compress to .sql.gz (verified by decompressing and
+	// comparing against the plain dump's SHA256) and drop the
+	// plain file; then re-verify what landed before the
+	// migration is allowed to proceed.
+	gzEnt, err := s.compressPermanent(ent)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	if _, verr := s.verifyPermanent(gzEnt.Name); verr != nil {
 		return Entry{}, false, verr
 	}
-	return ent, true, nil
+	s.prunePermanent(gzEnt.Name)
+	return gzEnt, true, nil
+}
+
+// compressPermanent gzips a just-created plain permanent
+// backup, writes the .gz SHA256 sidecar + updated manifest,
+// verifies the gzip stream round-trips to the plain dump's
+// hash, and only then removes the plain file and its sidecar.
+func (s *Service) compressPermanent(ent Entry) (Entry, error) {
+	plainPath := filepath.Join(s.dir, ent.Name)
+	gzName := ent.Name + ".gz"
+	gzPath := filepath.Join(s.dir, gzName)
+	tmp := filepath.Join(s.dir, "."+gzName+".tmp")
+	defer os.Remove(tmp)
+	in, err := os.Open(plainPath)
+	if err != nil {
+		return Entry{}, err
+	}
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		in.Close()
+		return Entry{}, err
+	}
+	gw, _ := gzip.NewWriterLevel(out, gzip.DefaultCompression)
+	_, copyErr := io.Copy(gw, in)
+	closeErr := gw.Close()
+	in.Close()
+	if cerr := out.Close(); copyErr == nil {
+		copyErr = cerr
+	}
+	if copyErr != nil || closeErr != nil {
+		return Entry{}, fmt.Errorf("compress permanent backup: %v %v", copyErr, closeErr)
+	}
+	// Round-trip check: decompressed bytes must hash to the
+	// plain dump's SHA256 before the plain file is removed.
+	if err := verifyGzipRoundTrip(tmp, ent.SHA256); err != nil {
+		return Entry{}, err
+	}
+	if err := os.Rename(tmp, gzPath); err != nil {
+		return Entry{}, err
+	}
+	sum, size, err := hashFile(gzPath)
+	if err != nil {
+		return Entry{}, err
+	}
+	man := ent.Manifest
+	man.Name = gzName
+	man.Size = size
+	man.SHA256 = sum
+	man.Generator += " +gzip"
+	raw, _ := json.MarshalIndent(man, "", "  ")
+	if err := os.WriteFile(filepath.Join(s.dir, manifestName(gzName)), raw, 0o600); err != nil {
+		return Entry{}, err
+	}
+	if err := os.WriteFile(gzPath+".sha256",
+		[]byte(sum+"  "+gzName+"\n"), 0o600); err != nil {
+		return Entry{}, err
+	}
+	_ = os.Remove(plainPath)
+	_ = os.Remove(plainPath + ".sha256")
+	return Entry{Manifest: man, HasManifest: true}, nil
+}
+
+// gzipFile compresses src to dst (0600).
+func gzipFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	gw, _ := gzip.NewWriterLevel(out, gzip.DefaultCompression)
+	_, copyErr := io.Copy(gw, in)
+	closeErr := gw.Close()
+	if cerr := out.Close(); copyErr == nil {
+		copyErr = cerr
+	}
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
+// verifyGzipRoundTrip decompresses path fully and checks the
+// plaintext SHA256 equals wantPlainSHA.
+func verifyGzipRoundTrip(path, wantPlainSHA string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("gzip verify: %w", err)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, gr); err != nil {
+		return fmt.Errorf("gzip verify: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != wantPlainSHA {
+		return fmt.Errorf("gzip verify: 解压后 SHA256 %s 与明文 %s 不一致", got, wantPlainSHA)
+	}
+	return nil
+}
+
+// prunePermanent deletes permanent backup sets beyond the
+// newest PermanentKeep (by mtime). Best-effort: failures are
+// ignored here (the verified new backup already landed; a
+// later create retries the prune).
+func (s *Service) prunePermanent(keepName string) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	type set struct {
+		name string
+		mod  time.Time
+	}
+	var sets []set
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasPrefix(n, "tesea-pre-migration-") ||
+			!(strings.HasSuffix(n, ".sql") || strings.HasSuffix(n, ".sql.gz")) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		sets = append(sets, set{n, info.ModTime()})
+	}
+	sort.Slice(sets, func(i, j int) bool {
+		if !sets[i].mod.Equal(sets[j].mod) {
+			return sets[i].mod.After(sets[j].mod)
+		}
+		return sets[i].name > sets[j].name
+	})
+	for i, st := range sets {
+		if i < PermanentKeep || st.name == keepName {
+			continue
+		}
+		_ = os.Remove(filepath.Join(s.dir, st.name))
+		_ = os.Remove(filepath.Join(s.dir, st.name+".sha256"))
+		_ = os.Remove(filepath.Join(s.dir, manifestName(st.name)))
+	}
 }
 
 // verifyPermanent checks a permanent backup's .sha256 sidecar
@@ -444,6 +641,22 @@ func (s *Service) verifyPermanent(name string) (Entry, error) {
 	}
 	if sum != want {
 		return Entry{}, fmt.Errorf("迁移前永久备份 %s SHA256 不一致（文件 %s，校验文件 %s），已中止迁移，请人工检查", name, sum, want)
+	}
+	if strings.HasSuffix(name, ".gz") {
+		// The sidecar proves the .gz bytes; also prove the
+		// stream actually decompresses end to end.
+		f, err := os.Open(final)
+		if err != nil {
+			return Entry{}, err
+		}
+		gr, err := gzip.NewReader(f)
+		if err == nil {
+			_, err = io.Copy(io.Discard, gr)
+		}
+		f.Close()
+		if err != nil {
+			return Entry{}, fmt.Errorf("迁移前永久备份 %s gzip 解压校验失败，已中止迁移，请人工检查: %w", name, err)
+		}
 	}
 	ent := Entry{HasManifest: false}
 	ent.Name = name

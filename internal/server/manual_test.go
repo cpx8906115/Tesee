@@ -154,7 +154,7 @@ func TestManualEndpointsGateAuthAndFlows(t *testing.T) {
 	}
 
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
+	client := &http.Client{Jar: jar, Transport: csrfTransport{}}
 	code, _ := postJSON(t, client, srv.URL+"/api/auth/setup",
 		`{"username":"admin","password":"correct horse","remember":true}`)
 	if code != http.StatusOK && code != http.StatusCreated {
@@ -245,6 +245,9 @@ func TestManualEndpointsGateAuthAndFlows(t *testing.T) {
 	}
 	code, out = postJSON(t, client, srv.URL+"/api/checkin/run",
 		`{"scope":"cloud","force":true}`)
+	if code != 200 {
+		t.Fatalf("checkin run code = %d", code)
+	}
 	cloudOut, _ = out["cloud"].(map[string]any)
 	for _, raw := range cloudOut["outcomes"].([]any) {
 		o := raw.(map[string]any)

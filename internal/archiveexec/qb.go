@@ -3,7 +3,6 @@ package archiveexec
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -186,77 +185,6 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 			time.Since(start)))
 	}
 	return res
-}
-
-// archiveQBLocal archives a staged copy (hardlink when possible)
-// so the qB source stays in place seeding.
-func archiveQBLocal(ctx context.Context, cfg *config, task Task,
-	file string, out Outcome) archive.Result {
-	plan := task.planner().PlanTarget(task.archiveTask(),
-		filepath.Base(file), out.Recognition)
-	res := archive.Result{Status: plan.Status, SourcePath: file,
-		Plan: plan, TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
-		Error: plan.Error}
-	if plan.Status != archive.StatusPlanned {
-		return res
-	}
-	if task.DryRun {
-		res.Status, res.Error = archive.StatusDryRun, ""
-		return res
-	}
-	staged, err := stageFile(file)
-	if err != nil {
-		res.Status, res.Error = archive.StatusFailed, "暂存下载文件失败："+err.Error()
-		return res
-	}
-	engine := archive.Engine{Enabled: true, Planner: task.planner(),
-		Orphans: cfg.orphanSink(), Drive: DriveLocal, TaskID: task.ID}
-	got := engine.ArchiveLocal(ctx, task.archiveTask(), staged, out.Recognition)
-	got.SourcePath = file
-	// Remove the staged copy in every outcome: on a move it is
-	// already gone (no-op), but the same-name+size success path
-	// leaves it behind in .tesee-staging forever.
-	_ = os.Remove(staged)
-	return got
-}
-
-// stageFile hardlinks (or copies) source into a .tesee-staging
-// dir beside it; DiscoverLocal skips that dir so staged copies
-// never re-enter the poll pipeline.
-func stageFile(source string) (string, error) {
-	dir := filepath.Join(filepath.Dir(source), ".tesee-staging")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	staged := filepath.Join(dir, filepath.Base(source))
-	_ = os.Remove(staged)
-	if err := os.Link(source, staged); err == nil {
-		return staged, nil
-	}
-	info, err := os.Stat(source)
-	if err != nil {
-		return "", err
-	}
-	in, err := os.Open(source)
-	if err != nil {
-		return "", err
-	}
-	defer in.Close()
-	outFile, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return "", err
-	}
-	if _, err := io.Copy(outFile, in); err != nil {
-		outFile.Close()
-		_ = os.Remove(staged)
-		return "", err
-	}
-	if err := outFile.Close(); err != nil {
-		_ = os.Remove(staged)
-		return "", err
-	}
-	_ = os.Chtimes(staged, info.ModTime(), info.ModTime())
-	return staged, nil
 }
 
 // cloudTarget adapts a cloudDrive to CloudFirst's

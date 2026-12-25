@@ -301,25 +301,69 @@ func readLimitedBody(w http.ResponseWriter, r *http.Request, max int64) ([]byte,
 
 // --- history -----------------------------------------------------------
 
-// GET /api/history?limit&offset — items the user has played,
-// most recent first (play_states.last_played_at).
+// historyFilmTV is the 8320 watch-history scope: film/TV
+// only. Music/audiobook plays belong to the 8360 music end
+// （用户 2026-12-24「音乐库显示，播放器端不显示」; history
+// leaked them until 0.10.52). Excluded by item type
+// (audio/album/audiobook) or owning library type
+// (music/audiobooks), whichever marks it — display filter
+// only, play_states rows are untouched.
+const historyFilmTV = `
+JOIN items i ON i.id=ps.item_id AND i.missing_rounds=0
+JOIN libraries l ON l.id=i.library_id
+LEFT JOIN items sr ON sr.id=i.series_id
+LEFT JOIN items par ON par.id=i.parent_id
+WHERE ps.user_id=$1 AND ps.last_played_at IS NOT NULL
+  AND i.type NOT IN ('audio','album','audiobook')
+  AND l.type NOT IN ('music','audiobooks')`
+
+// historyKey folds plays of the same media into one history
+// card (用户 2026-12-25「历史记录同一个媒体显示最后一个
+// 记录」): episodes/seasons/the series shell share the
+// series key (TMDB-scoped when scraped, so merge shells of
+// one show fold too), movie versions share the movie key,
+// everything else is its own key. The surviving row is the
+// most recently played one, so the card shows that episode /
+// version with its own progress and played state.
+const historyKey = `CASE
+  WHEN i.type='episode' AND sr.tmdb_id > 0
+    THEN 'st:' || i.library_id || ':' || sr.tmdb_id
+  WHEN i.type='episode' AND i.series_id IS NOT NULL
+    THEN 's:' || i.series_id
+  WHEN i.type='series' AND i.tmdb_id > 0
+    THEN 'st:' || i.library_id || ':' || i.tmdb_id
+  WHEN i.type='season' AND par.tmdb_id > 0
+    THEN 'st:' || i.library_id || ':' || par.tmdb_id
+  WHEN i.type='season' AND i.parent_id IS NOT NULL
+    THEN 's:' || i.parent_id
+  WHEN i.type='movie' AND i.tmdb_id > 0
+    THEN 'm:' || i.library_id || ':' || i.tmdb_id
+  ELSE 'i:' || i.id END`
+
+// GET /api/history?limit&offset — film/TV media the user has
+// played, one card per media (latest play wins), most recent
+// first. Count and page share the dedupe so total matches.
+// Display only: play_states rows are untouched.
 func (d Deps) history(w http.ResponseWriter, r *http.Request) {
 	limit, offset := pageParams(r, 60, 200)
 	ctx := r.Context()
 	var total int
-	if err := d.Store.Pool().QueryRow(ctx, `
-SELECT count(*) FROM play_states ps
-JOIN items i ON i.id=ps.item_id AND i.missing_rounds=0
-WHERE ps.user_id=$1 AND ps.last_played_at IS NOT NULL`,
+	if err := d.Store.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM (
+		   SELECT DISTINCT `+historyKey+` AS k
+		   FROM play_states ps`+historyFilmTV+`) d`,
 		uid(r)).Scan(&total); err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
-	rows, err := d.Store.Pool().Query(ctx, `
-SELECT ps.item_id FROM play_states ps
-JOIN items i ON i.id=ps.item_id AND i.missing_rounds=0
-WHERE ps.user_id=$1 AND ps.last_played_at IS NOT NULL
-ORDER BY ps.last_played_at DESC, ps.item_id DESC
+	rows, err := d.Store.Pool().Query(ctx,
+		`SELECT item_id FROM (
+		   SELECT DISTINCT ON (`+historyKey+`)
+		     ps.item_id, ps.last_played_at
+		   FROM play_states ps`+historyFilmTV+`
+		   ORDER BY `+historyKey+`,
+		     ps.last_played_at DESC, ps.item_id DESC) d
+ORDER BY last_played_at DESC, item_id DESC
 LIMIT $2 OFFSET $3`, uid(r), limit, offset)
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})

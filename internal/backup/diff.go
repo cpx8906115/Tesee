@@ -8,6 +8,7 @@ package backup
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -224,7 +225,24 @@ func parseCopy(path string, fn func(block copyBlock, row []*string) error) error
 		return err
 	}
 	defer f.Close()
-	return parseCopyReader(f, fn)
+	// Transparent gzip: new backups are .sql.gz, legacy ones
+	// plain .sql — sniff the magic bytes, not the name, so a
+	// renamed file still restores.
+	br := bufio.NewReader(f)
+	if magic, err := br.Peek(2); err == nil &&
+		magic[0] == 0x1f && magic[1] == 0x8b {
+		gr, err := gzip.NewReader(br)
+		if err != nil {
+			return fmt.Errorf("gzip backup: %w", err)
+		}
+		defer gr.Close()
+		// Single stream only: trailing bytes are the SHA
+		// check's business (tamper detection in Restore),
+		// not a parse error — same as plain .sql comments.
+		gr.Multistream(false)
+		return parseCopyReader(gr, fn)
+	}
+	return parseCopyReader(br, fn)
 }
 
 var copyRE = regexp.MustCompile(

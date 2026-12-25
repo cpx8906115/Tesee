@@ -64,7 +64,7 @@ function audioPlayer(parent){
   if(event==='progress'&&secs<=0)return;
   it.position_ticks=Math.floor(secs*1e7);
   fetch(`/api/media/items/${it.id}/progress`,{method:'POST',keepalive:!!keepalive,
-   headers:{'Content-Type':'application/json'},
+   headers:{'Content-Type':'application/json','X-Tesea-Request':'1'},
    body:JSON.stringify({position_ticks:Math.floor(secs*1e7),
     duration_ticks:Number.isFinite(audio.duration)?Math.floor(audio.duration*1e7):0,event})})
    .catch(()=>{})};

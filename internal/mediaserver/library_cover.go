@@ -49,17 +49,55 @@ func (p libraryCoverPick) art() string {
 	return p.Poster
 }
 
+type coverCacheEntry struct {
+	picks []libraryCoverPick
+	at    time.Time
+}
+
+// libraryCoverPicks is cached per library for the stats TTL
+// (45s): Views asks for every library's picks on each player
+// home open, and the DISTINCT ON scan over the whole library
+// reran each time (B组 2026-12-25). The mutex doubles as a
+// singleflight gate, like libsMu/statsMu. A scan landing new
+// art may lag one TTL, same as library counts.
 func (s *Service) libraryCoverPicks(ctx context.Context,
 	libID int64) []libraryCoverPick {
+	s.coverMu.Lock()
+	defer s.coverMu.Unlock()
+	if e, ok := s.coverCache[libID]; ok &&
+		time.Since(e.at) < libStatsCacheTTL {
+		return e.picks
+	}
+	picks := s.libraryCoverPicksFresh(ctx, libID)
+	if s.coverCache == nil {
+		s.coverCache = map[int64]coverCacheEntry{}
+	}
+	s.coverCache[libID] = coverCacheEntry{picks: picks, at: time.Now()}
+	return picks
+}
+
+func (s *Service) libraryCoverPicksFresh(ctx context.Context,
+	libID int64) []libraryCoverPick {
+	// Newest-400 prefilter before the DISTINCT ON fold: the
+	// mosaic pool is the newest 24 distinct titles, so
+	// folding the whole library (music: ~9k albums) to find
+	// them was pure waste. 400 newest rows hold >=48 distinct
+	// titles unless duplicates are extreme, in which case a
+	// smaller pool still renders a mosaic.
 	rows, err := s.pool.Query(ctx, `
 SELECT id, poster_path, backdrop_path FROM (
-  SELECT DISTINCT ON (COALESCE(NULLIF(tmdb_id,0), -id))
-         id, tmdb_id, poster_path, backdrop_path, added_at
-  FROM items
-  WHERE library_id=$1 AND parent_id IS NULL AND missing_rounds=0
-    AND type IN ('movie','series','video','folder','album','audiobook','audio')
-    AND (poster_path <> '' OR backdrop_path <> '')
-  ORDER BY COALESCE(NULLIF(tmdb_id,0), -id), added_at DESC, id DESC
+  SELECT DISTINCT ON (k)
+         id, poster_path, backdrop_path, added_at
+  FROM (
+    SELECT id, poster_path, backdrop_path, added_at,
+           COALESCE(NULLIF(tmdb_id,0), -id) AS k
+    FROM items
+    WHERE library_id=$1 AND parent_id IS NULL AND missing_rounds=0
+      AND type IN ('movie','series','video','folder','album','audiobook','audio')
+      AND (poster_path <> '' OR backdrop_path <> '')
+    ORDER BY added_at DESC, id DESC LIMIT 400
+  ) recent
+  ORDER BY k, added_at DESC, id DESC
 ) d ORDER BY added_at DESC, id DESC LIMIT 48`, libID)
 	if err != nil {
 		return nil

@@ -22,8 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
@@ -38,22 +36,24 @@ func subParams(r *http.Request) url.Values {
 	return r.URL.Query()
 }
 
-func (d Deps) navidromeKey(r *http.Request) []byte {
-	if d.Settings != nil {
-		if v, err := d.Settings.Get(r.Context(), "navidrome_jwt_key", ""); err == nil && v != "" {
-			return []byte(v)
-		}
-		b := make([]byte, 32)
-		if _, err := rand.Read(b); err == nil {
-			key := hex.EncodeToString(b)
-			_ = d.Settings.SetSecret(r.Context(), "navidrome_jwt_key", key)
-			return []byte(key)
-		}
+// navidromeKey returns the JWT signing key, atomically
+// creating it on first use (INSERT ON CONFLICT DO NOTHING +
+// read back, so concurrent first logins cannot mint two keys
+// and invalidate each other's tokens). No hardcoded fallback:
+// a settings failure is an error, never a known key.
+func (d Deps) navidromeKey(r *http.Request) ([]byte, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
 	}
-	return []byte("tesea-navidrome-fallback-key")
+	v, err := d.getOrCreateSecret(r.Context(), "navidrome_jwt_key", hex.EncodeToString(b))
+	if err != nil {
+		return nil, err
+	}
+	return []byte(v), nil
 }
 
-func (d Deps) navidromeJWT(r *http.Request, u *store.User) string {
+func (d Deps) navidromeJWT(r *http.Request, u *store.User) (string, error) {
 	enc := func(v any) string {
 		b, _ := json.Marshal(v)
 		return base64.RawURLEncoding.EncodeToString(b)
@@ -64,10 +64,14 @@ func (d Deps) navidromeJWT(r *http.Request, u *store.User) string {
 		"sub": u.Username, "uid": strconv.FormatInt(u.ID, 10),
 		"adm": u.IsAdmin, "iat": now, "exp": now + 30*24*3600,
 	})
-	mac := hmac.New(sha256.New, d.navidromeKey(r))
+	key, err := d.navidromeKey(r)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(head + "." + body))
 	return head + "." + body + "." +
-		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 func (d Deps) navidromeAuth(r *http.Request) *subCtx {
@@ -80,7 +84,11 @@ func (d Deps) navidromeAuth(r *http.Request) *subCtx {
 	if len(parts) != 3 {
 		return nil
 	}
-	mac := hmac.New(sha256.New, d.navidromeKey(r))
+	key, err := d.navidromeKey(r)
+	if err != nil {
+		return nil
+	}
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(parts[0] + "." + parts[1]))
 	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(parts[2]), []byte(want)) != 1 {
@@ -114,7 +122,10 @@ func ndWriteJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// navidromeLogin: POST /auth/login {username,password}
+// navidromeLogin: POST /auth/login {username,password}.
+// Shares the web/Emby login limiter, refuses TOTP accounts,
+// and issues a token-based subsonicToken (md5(musicToken+salt))
+// — the account password is never stored (A组 2026-12-25).
 func (d Deps) navidromeLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Username string `json:"username"`
@@ -126,22 +137,39 @@ func (d Deps) navidromeLogin(w http.ResponseWriter, r *http.Request) {
 		body.Username = r.FormValue("username")
 		body.Password = r.FormValue("password")
 	}
-	u, err := d.Store.UserByName(r.Context(), body.Username)
-	if err != nil || bcrypt.CompareHashAndPassword(
-		[]byte(u.PasswordHash), []byte(body.Password)) != nil {
+	u, res, retryAfter := d.verifyMusicPassword(r, body.Username, body.Password)
+	switch res {
+	case musicAuthLocked:
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+		ndWriteJSON(w, http.StatusTooManyRequests,
+			map[string]string{"error": "尝试过多，请稍后再试"})
+		return
+	case musicAuthTOTP:
+		ndWriteJSON(w, http.StatusUnauthorized,
+			map[string]string{"error": "该账号已开启二次验证，音乐客户端不支持验证码登录，请改用未开启二次验证的账号"})
+		return
+	case musicAuthOK:
+	default:
 		ndWriteJSON(w, http.StatusUnauthorized,
 			map[string]string{"error": "Invalid username or password"})
 		return
 	}
-	if d.Settings != nil {
-		_ = d.Settings.SetSecret(r.Context(),
-			"subsonic_pw_"+strconv.FormatInt(u.ID, 10), body.Password)
+	musicTok, err := d.musicToken(r.Context(), u)
+	if err != nil {
+		ndWriteJSON(w, http.StatusInternalServerError,
+			map[string]string{"error": "internal"})
+		return
 	}
 	saltBytes := make([]byte, 8)
 	_, _ = rand.Read(saltBytes)
 	salt := hex.EncodeToString(saltBytes)
-	sum := md5.Sum([]byte(body.Password + salt))
-	token := d.navidromeJWT(r, u)
+	sum := md5.Sum([]byte(musicTok + salt))
+	token, err := d.navidromeJWT(r, u)
+	if err != nil {
+		ndWriteJSON(w, http.StatusInternalServerError,
+			map[string]string{"error": "internal"})
+		return
+	}
 	w.Header().Set("x-nd-authorization", "Bearer "+token)
 	now := time.Now().UTC().Format(time.RFC3339)
 	ndWriteJSON(w, 200, map[string]any{
@@ -233,7 +261,6 @@ func (d Deps) navidromeAPI(w http.ResponseWriter, r *http.Request) {
 			m := s.dto()
 			m["id"] = songID(s.ID)
 			m["albumId"] = albumID(s.AlbumID)
-			m["artistId"] = m["artistId"]
 			m["createdAt"] = s.AddedAt.UTC().Format(time.RFC3339)
 			m["updatedAt"] = m["createdAt"]
 			items = append(items, m)

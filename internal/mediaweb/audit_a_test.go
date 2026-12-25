@@ -222,6 +222,7 @@ func (f *auditFixture) do(t *testing.T, method, path, token, body string) (int, 
 		rdr = strings.NewReader("")
 	}
 	req := httptest.NewRequest(method, path, rdr)
+	req.Header.Set("X-Tesea-Request", "1")
 	if token != "" {
 		req.AddCookie(&http.Cookie{Name: auth.CookieName, Value: token})
 	}
@@ -312,8 +313,9 @@ func TestAuditProgressAudioVideoAndHomeShelves(t *testing.T) {
 		t.Fatalf("album progress = %d, want 400", code)
 	}
 
-	// Favorite the album, then home resume carries audio+video
-	// and the favorites page carries the album.
+	// Favorite the album, then home resume carries video only
+	// and the favorites page filters music out (0.10.54:
+	// 8320 收藏不显示音乐).
 	code, body = f.do(t, "POST",
 		fmt.Sprintf("/api/media/items/%d/favorite", f.albumID), f.userTok,
 		`{"favorite":true}`)
@@ -339,12 +341,10 @@ func TestAuditProgressAudioVideoAndHomeShelves(t *testing.T) {
 	if err := json.Unmarshal(body, &favs); err != nil {
 		t.Fatalf("favorites JSON: %v (%s)", err, body)
 	}
-	foundAlbum := false
 	for _, it := range favs.Items {
-		foundAlbum = foundAlbum || it.ID == f.albumID
-	}
-	if !foundAlbum {
-		t.Fatalf("favorites = %s, want album %d", body, f.albumID)
+		if it.ID == f.albumID {
+			t.Fatalf("favorites = %s, album %d must be filtered out", body, f.albumID)
+		}
 	}
 }
 

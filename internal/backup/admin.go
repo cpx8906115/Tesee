@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // RegisterAdmin mounts /api/backups* on mux behind requireAdmin.
@@ -47,7 +48,11 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handl
 			writeErr(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/sql; charset=utf-8")
+		ctype := "application/sql; charset=utf-8"
+		if strings.HasSuffix(name, ".gz") {
+			ctype = "application/gzip"
+		}
+		w.Header().Set("Content-Type", ctype)
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 		_, _ = io.Copy(w, f)

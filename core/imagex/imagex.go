@@ -61,6 +61,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/core/logx"
 	"image"
 	"image/color"
 	"image/draw"
@@ -400,10 +401,26 @@ func fetchTMDB(ctx context.Context, url, dst string) error {
 	return os.Rename(tmpName, dst)
 }
 
+// touchCacheFile refreshes a cache file's mtime at most
+// hourly so pruneThumbCache evicts by last access (true LRU),
+// not by generation time: a poster served daily must not be
+// evicted as "old" while one-hit wonders stay (B组
+// 2026-12-25). The stat+chtimes pair is throttled by the
+// mtime itself.
+func touchCacheFile(path string) {
+	if fi, err := os.Stat(path); err == nil &&
+		time.Since(fi.ModTime()) > time.Hour {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+	}
+}
+
 // serveCachedImage serves a disk-cached image with the
 // thumbnail cache headers (7d + ETag revalidation).
 func serveCachedImage(w http.ResponseWriter, r *http.Request,
 	path, etag string) {
+	touchCacheFile(path)
+	maybePruneThumbCache(filepath.Dir(path))
 	f, err := os.Open(path)
 	if err != nil {
 		http.Error(w, "no image", http.StatusNotFound)
@@ -562,12 +579,15 @@ func thumbnail(srcPath string, fi os.FileInfo, req SizeReq, log *slog.Logger) (s
 	}
 	thumbPath := filepath.Join(dir, keyHex+ext)
 	if _, err := os.Stat(thumbPath); err == nil {
+		touchCacheFile(thumbPath)
+		maybePruneThumbCache(dir)
 		return thumbPath, etag, true
 	}
 	lock := &thumbLocks[key[0]%64]
 	lock.Lock()
 	defer lock.Unlock()
 	if _, err := os.Stat(thumbPath); err == nil {
+		touchCacheFile(thumbPath)
 		return thumbPath, etag, true
 	}
 	if err := generateThumb(srcPath, thumbPath, tw, th, req); err != nil {
@@ -643,15 +663,19 @@ var pruneState struct {
 	last time.Time
 }
 
-// maybePruneThumbCache bounds the thumbnail cache in the
-// background, at most once per pruneInterval: thumbnails
-// untouched for 90 days go first (cache keys embed the source
-// mtime, so replaced posters orphan their old thumbnails), then
-// oldest-first until the cache fits the size cap
-// (TESEA_IMAGE_CACHE_MAX_MB, default 512, 0 = no cap).
-// Was sync.Once per process: a months-long container generated
-// thumbnails unboundedly between restarts.
-const pruneInterval = 24 * time.Hour
+// maybePruneThumbCache bounds the image cache in the
+// background, at most once per pruneInterval: files untouched
+// (last access, see touchCacheFile) for 90 days go first
+// (cache keys embed the source mtime, so replaced posters
+// orphan their old thumbnails), then least-recently-used
+// first until the cache fits the size cap
+// (TESEA_IMAGE_CACHE_MAX_MB, default 512MB — the production cache
+// sat at 156MB/1014 files with 55GB disk free, so 512MB
+// bounds growth without thrashing the poster wall; 0 = no
+// cap). Triggered from cache hits as well as generations
+// (B组 2026-12-25: write-only triggering at 24h intervals
+// let a read-mostly cache drift unbounded between writes).
+const pruneInterval = time.Hour
 
 func maybePruneThumbCache(dir string) {
 	pruneState.Lock()
@@ -661,7 +685,7 @@ func maybePruneThumbCache(dir string) {
 	}
 	pruneState.last = time.Now()
 	pruneState.Unlock()
-	go pruneThumbCache(dir, thumbCacheMaxBytes())
+	logx.Go(nil, "thumb-cache-prune", func() { pruneThumbCache(dir, thumbCacheMaxBytes()) })
 }
 
 func thumbCacheMaxBytes() int64 {
@@ -821,6 +845,65 @@ func flattenOnWhite(src *image.NRGBA) image.Image {
 		}
 	}
 	return dst
+}
+
+// Warm pre-generates the cached variant ServeFile would
+// serve for storedPath at req size, without a request: TMDB
+// paths fetch into the disk cache, local files generate the
+// thumbnail. Absolute http(s) URLs are skipped (arbitrary
+// remote bytes are never fetched here; ServeRemote owns
+// those). Already-cached variants are a stat, so callers may
+// warm speculatively (8320 home poster prewarm, B组
+// 2026-12-25). Best-effort: failures are silent, the real
+// request retries through the normal path.
+func Warm(ctx context.Context, storedPath string, req SizeReq, log *slog.Logger) {
+	if storedPath == "" || strings.HasPrefix(storedPath, "http://") ||
+		strings.HasPrefix(storedPath, "https://") {
+		return
+	}
+	if isTMDBPath(storedPath) {
+		segment := tmdbSizeSegment(req)
+		key := sha256.Sum256([]byte(segment + storedPath))
+		dir := imageCacheDir()
+		if dir == "" {
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(storedPath))
+		cachePath := filepath.Join(dir,
+			"tmdb-"+hex.EncodeToString(key[:])+ext)
+		if _, err := os.Stat(cachePath); err == nil {
+			return
+		}
+		lock := &thumbLocks[key[0]%64]
+		lock.Lock()
+		defer lock.Unlock()
+		if _, err := os.Stat(cachePath); err == nil {
+			return
+		}
+		if err := fetchTMDB(ctx, tmdbImagePrefix()+segment+storedPath,
+			cachePath); err == nil {
+			maybePruneThumbCache(dir)
+		}
+		return
+	}
+	if !filepath.IsAbs(storedPath) {
+		clean := filepath.Clean(storedPath)
+		if clean == ".." ||
+			strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return
+		}
+	}
+	path := ResolvePath(storedPath)
+	if !imageExts[strings.ToLower(filepath.Ext(path))] {
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() || fi.Size() > maxImageBytes {
+		return
+	}
+	if req.Active() {
+		_, _, _ = thumbnail(path, fi, req, log)
+	}
 }
 
 // envFirst reads TESEA_<suffix>.
