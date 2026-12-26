@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 // ListEnriched is List plus poster-wall enrichment （海报墙 +
@@ -26,9 +27,6 @@ func (e *Engine) ListEnriched(ctx context.Context, status string) ([]Subscriptio
 			seen[s.TmdbID] = true
 			ids = append(ids, s.TmdbID)
 		}
-	}
-	if len(ids) == 0 {
-		return subs, nil
 	}
 
 	// Posters: first non-empty poster_path per (type, tmdb_id).
@@ -89,8 +87,36 @@ WHERE tmdb_id = ANY($1) AND type='movie' AND missing_rounds=0`, ids)
 		rows.Close()
 	}
 
+	// Accepted range0 packs: wall shows 已接受整包·等待入库对账
+	// with the reconcile time instead of looking idle.
+	subIDs := make([]int64, 0, len(subs))
+	for _, s := range subs {
+		subIDs = append(subIDs, s.ID)
+	}
+	acceptedPack := map[int64]time.Time{}
+	rows, err = e.pool.Query(ctx, `
+SELECT sub_id, MIN(updated_at) FROM sub_candidates
+WHERE sub_id = ANY($1) AND status='accepted' AND episode_from<=0
+GROUP BY sub_id`, subIDs)
+	if err == nil {
+		for rows.Next() {
+			var subID int64
+			var at time.Time
+			if rows.Scan(&subID, &at) == nil {
+				acceptedPack[subID] = at
+			}
+		}
+		rows.Close()
+	}
+
+	epLists, epSums, epNext := e.episodeStatesForWall(ctx, subIDs)
 	for i := range subs {
 		s := &subs[i]
+		if sum, ok := epSums[s.ID]; ok && sum.Total > 0 {
+			s.EpisodeSummary = &sum
+			s.Episodes = epLists[s.ID]
+			s.NextReconcileAt = epNext[s.ID]
+		}
 		typ := "series"
 		if s.MediaType == MediaMovie {
 			typ = "movie"
@@ -107,13 +133,37 @@ WHERE tmdb_id = ANY($1) AND type='movie' AND missing_rounds=0`, ids)
 			continue
 		}
 		have := haveTV[[2]int64{s.TmdbID, int64(s.Season)}]
-		s.HaveCount = len(have)
+		// HaveCount is range-scoped like MissingCount: with a
+		// followed range, episodes outside it are neither
+		// have nor missing on the card.
+		if s.EpisodeFrom > 0 || s.EpisodeTo > 0 {
+			lo := s.EpisodeFrom
+			if lo <= 0 {
+				lo = 1
+			}
+			hi := s.EpisodeTo
+			if hi <= 0 {
+				hi = s.TotalEpisodes
+			}
+			for ep := range have {
+				if ep >= lo && (hi <= 0 || ep <= hi) {
+					s.HaveCount++
+				}
+			}
+		} else {
+			s.HaveCount = len(have)
+		}
 		eps := make([]int, 0, len(have))
 		for ep := range have {
 			eps = append(eps, ep)
 		}
 		if m := MissingEpisodes(*s, eps); m != nil {
 			s.MissingCount = len(m)
+		}
+		if at, ok := acceptedPack[s.ID]; ok && s.MediaType != MediaMovie {
+			s.AcceptedPack = true
+			reconcileAt := at.Add(range0ReconcileAfter)
+			s.ReconcileAt = &reconcileAt
 		}
 	}
 	return subs, nil

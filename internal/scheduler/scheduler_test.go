@@ -783,3 +783,47 @@ func TestDailyLateSuccessAfterTimeoutMarksDay(t *testing.T) {
 		t.Fatalf("daily job re-ran after late success: calls=%d", calls.Load())
 	}
 }
+
+// Shutdown/deploy cancellation is routine: INFO log, never WARN
+// (link-sync interrupted by a deploy used to surface as a
+// WARNING 误报 in the global log every release).
+func TestCancelledJobLogsInfoNotWarn(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 26, 0, 21, 0, 0, shanghai)}
+	var logBuf strings.Builder
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, b: &logBuf}, nil))
+	s := scheduler.New(scheduler.Options{
+		Settings: newMemSettings(), Location: shanghai,
+		Now: clock.now, Logger: logger,
+	})
+	if err := s.Add(scheduler.Job{
+		Name: "link-sync", Interval: 15 * time.Minute,
+		Run: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Trigger(ctx, "link-sync") }()
+	time.Sleep(50 * time.Millisecond)
+	cancel() // deploy shutdown
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Trigger = %v, want context.Canceled", err)
+	}
+	if st := s.Status(); len(st) != 1 || st[0].LastStatus != scheduler.StatusCancelled {
+		t.Fatalf("status = %+v", st)
+	}
+	logMu.Lock()
+	logged := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(logged, "level=WARN") {
+		t.Fatalf("cancelled job logged WARN:\n%s", logged)
+	}
+	if !strings.Contains(logged, "level=INFO") ||
+		!strings.Contains(logged, "job cancelled (shutdown)") {
+		t.Fatalf("cancelled job missing INFO line:\n%s", logged)
+	}
+}

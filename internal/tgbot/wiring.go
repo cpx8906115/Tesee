@@ -224,6 +224,9 @@ func (w *linkWiring) handleLink(ctx context.Context, link Link, opts handleOptio
 	case KindJying:
 		return LinkResult{Status: StatusUnsupported, Kind: link.Kind,
 			Message: "已识别聚影链接，但聚影暂不支持发链接直接解锁（无详情接口）；聚影资源经订阅搜索解锁。"}, nil
+	case KindRe0:
+		return LinkResult{Status: StatusUnsupported, Kind: link.Kind,
+			Message: "已识别影巢链接，但影巢已移除，不解锁（未扣分）；订阅资源经 HDHaven/聚影搜索补齐。"}, nil
 	case Kind115, KindGuangya:
 		if !subs.WriteEnabled(ctx, w.settings) {
 			return w.gateClosed(link.Kind), nil

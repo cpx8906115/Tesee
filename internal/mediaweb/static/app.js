@@ -83,8 +83,12 @@ function esc(v) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
-const TYPE_LABEL = { movie: '电影', series: '剧集', season: '季', episode: '单集', video: '视频', folder: '文件夹', album: '专辑', audiobook: '有声书', audio: '音频' };
+const TYPE_LABEL = { movie: '电影', series: '剧集', season: '季', episode: '单集', video: '视频', folder: '文件夹', album: '专辑', audiobook: '有声书', audio: '音频', boxset: '合集' };
 const typeLabel = (t) => TYPE_LABEL[t] || (t ? '其他' : '');
+/* Collapsed two-part set card (type=boxset): opens the
+   collection page listing both parts, not an item detail. */
+const isBoxSet = (it) => !!it && it.type === 'boxset' && it.collection_id;
+const itemHref = (it) => isBoxSet(it) ? `#/collection/${it.collection_id}` : `#/item/${it.id}`;
 const isPlayable = (it) => it && (it.type === 'movie' || it.type === 'episode' || it.type === 'video');
 /* Music / audiobooks: album+audiobook are parents, audio is the
    playable leaf (track / chapter, ordered by episode_no). */
@@ -123,6 +127,9 @@ function epCount(it) {
   return 0;
 }
 function epBadgeHTML(it, cls) {
+  if (isBoxSet(it) && it.child_count) {
+    return `<span class="badge badge-ep ${cls || 'badge-tl'}" title="共 ${it.child_count} 部">${it.child_count}部</span>`;
+  }
   const n = epCount(it);
   if (!n) return '';
   if (isAudioParent(it)) {
@@ -613,6 +620,7 @@ searchInput.addEventListener('input', () => {
 function searchRowMeta(it) {
   return [it.year || '', typeLabel(it.type), epLabel(it),
     isAudioParent(it) && it.child_count ? `${it.child_count} ${audioUnit(it)}` : '',
+    isBoxSet(it) && it.child_count ? `${it.child_count} 部` : '',
     isAudioLeaf(it) ? clockText(it.runtime_ticks) : '',
     it.series_name && it.type === 'episode' ? it.series_name : '',
   ].filter(Boolean).join(' · ');
@@ -649,7 +657,7 @@ async function runSearchDrop(q) {
       `<button class="search-all" type="button">查看全部结果</button>`;
     $$('.search-row', searchDrop).forEach((row) => row.addEventListener('click', () => {
       const it = searchResults[Number(row.dataset.idx)];
-      closeSearch(); if (it) location.hash = `#/item/${it.id}`;
+      closeSearch(); if (it) location.hash = itemHref(it);
     }));
     $('.search-all', searchDrop).addEventListener('click', () => goSearchPage(q));
   } catch (ex) {
@@ -666,7 +674,7 @@ searchInput.addEventListener('keydown', (e) => {
     const q = searchInput.value.trim();
     if (!q) return;
     if (searchSel >= 0 && searchResults[searchSel]) {
-      closeSearch(); location.hash = `#/item/${searchResults[searchSel].id}`;
+      closeSearch(); location.hash = itemHref(searchResults[searchSel]);
     } else goSearchPage(q);
   } else if (e.key === 'Escape') { closeSearch(); searchInput.blur(); }
   else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !searchDrop.hidden && searchResults.length) {
@@ -698,11 +706,12 @@ function cardHTML(it, opts) {
   const pct = progressPct(it);
   const meta = [it.year || '', typeLabel(it.type),
     isAudioParent(it) && it.child_count ? `${it.child_count} ${audioUnit(it)}` : '',
+    isBoxSet(it) && it.child_count ? `${it.child_count} 部` : '',
     isAudioLeaf(it) ? clockText(it.runtime_ticks) : ''].filter(Boolean).join(' · ');
   const label = o.resume
     ? `继续播放 ${it.series_name && it.type === 'episode' ? it.series_name : it.name}`
     : [it.name, typeLabel(it.type), it.year || ''].filter(Boolean).join('，');
-  return `<article class="card ${o.cls || ''}" data-item="${esc(it.id)}"${o.resume ? ' data-resume="1"' : ''} tabindex="0" role="link" aria-label="${esc(label)}">
+  return `<article class="card ${o.cls || ''}" data-item="${esc(it.id)}"${isBoxSet(it) ? ` data-col="${esc(it.collection_id)}"` : ''}${o.resume ? ' data-resume="1"' : ''} tabindex="0" role="link" aria-label="${esc(label)}">
     <div class="thumb${(o.wide && it.backdrop_url) || it.poster_url ? ' is-loading' : ''}${hasQuality(it) ? ' has-quality' : ''}">${phHTML(it.name, it.type)}
       ${o.wide && it.backdrop_url ? posterImg(it.backdrop_url)
         : it.poster_url ? posterImg(it.poster_url) : ''}
@@ -734,8 +743,9 @@ function compactCardHTML(it) {
   const pct = progressPct(it);
   const meta = [it.year || '', typeLabel(it.type), ratingHTML(it) ? '' : '',
     isAudioParent(it) && it.child_count ? `${it.child_count} ${audioUnit(it)}` : '',
+    isBoxSet(it) && it.child_count ? `${it.child_count} 部` : '',
     epLabel(it)].filter(Boolean).join(' · ');
-  return `<article class="compact-card" data-item="${esc(it.id)}" tabindex="0" role="link"
+  return `<article class="compact-card" data-item="${esc(it.id)}"${isBoxSet(it) ? ` data-col="${esc(it.collection_id)}"` : ''} tabindex="0" role="link"
       aria-label="${esc(it.name)}">
     ${thumbHTML(it.backdrop_url || it.poster_url, it.name, 'compact-thumb', it.type)}
     <div class="compact-main">
@@ -812,6 +822,8 @@ function goBack(fallback) {
 const backLinkHTML = (fallback) =>
   `<button class="back-link" type="button" data-back="${esc(fallback)}">${icon('back')}返回</button>`;
 function openCard(card) {
+  /* Collapsed set card opens the collection page (both parts). */
+  if (card.dataset.col) { location.hash = `#/collection/${card.dataset.col}`; return; }
   /* Continue-watching cards resume playback directly; every
      other card opens the detail page. */
   if (card.dataset.resume) {
@@ -987,6 +999,7 @@ async function pageHome(alive) {
             ${it.year ? `<span class="chip">${esc(it.year)}</span>` : ''}
             ${it.episode_count ? `<span class="chip">${esc(it.episode_count)} 集</span>` : ''}
             ${isAudioParent(it) && it.child_count ? `<span class="chip">${esc(it.child_count)} ${audioUnit(it)}</span>` : ''}
+            ${isBoxSet(it) && it.child_count ? `<span class="chip">${esc(it.child_count)} 部</span>` : ''}
             ${runtimeText(it.runtime_ticks) ? `<span class="chip">${esc(runtimeText(it.runtime_ticks))}</span>` : ''}
             ${(Array.isArray(it.quality_badges) ? it.quality_badges.filter(Boolean).slice(0, 3) : [])
               .map((b) => `<span class="chip chip-quality">${esc(b)}</span>`).join('')}
@@ -994,8 +1007,10 @@ async function pageHome(alive) {
           </div>
           ${it.overview ? `<p class="hero-overview">${esc(it.overview)}</p>` : ''}
           <div class="hero-actions">
-            <button class="btn btn-primary" data-hero-play="${esc(it.id)}"${i === 0 ? '' : ' tabindex="-1" data-inert-tab=""'}>${icon('play')}立即播放</button>
-            <a class="btn btn-ghost" href="#/item/${esc(it.id)}"${i === 0 ? '' : ' tabindex="-1" data-inert-tab=""'}>查看详情</a>
+            ${isBoxSet(it)
+              ? `<a class="btn btn-primary" href="${esc(itemHref(it))}"${i === 0 ? '' : ' tabindex="-1" data-inert-tab=""'}>${icon('detail')}查看合集</a>`
+              : `<button class="btn btn-primary" data-hero-play="${esc(it.id)}"${i === 0 ? '' : ' tabindex="-1" data-inert-tab=""'}>${icon('play')}立即播放</button>
+            <a class="btn btn-ghost" href="#/item/${esc(it.id)}"${i === 0 ? '' : ' tabindex="-1" data-inert-tab=""'}>查看详情</a>`}
           </div>
         </div>
         ${it.poster_url ? `<div class="hero-poster-wrap">${thumbHTML(it.poster_url, it.name, 'hero-poster', it.type)}${epBadgeHTML(it)}</div>` : ''}
@@ -1018,7 +1033,7 @@ async function pageHome(alive) {
       `<div class="row-scroll">${cols.map((c) => collectionCardHTML(c)).join('')}</div>`, '#/collections');
   }
   const unplayed = remember((unplayedData && unplayedData.items) || [])
-    .filter((it) => it && !it.played && ['movie','series','episode','video'].includes(it.type));
+    .filter((it) => it && !it.played && ['movie','series','episode','video','boxset'].includes(it.type));
   if (unplayed.length) {
     shelves += sectionHTML('未看精选',
       `<div class="row-scroll">${unplayed.map((it) => cardHTML(it)).join('')}</div>`, '#/history');
@@ -1138,8 +1153,9 @@ function listRowHTML(it) {
   const pct = progressPct(it);
   const meta = [it.year || '', typeLabel(it.type),
     isAudioParent(it) && it.child_count ? `${it.child_count} ${audioUnit(it)}` : '',
+    isBoxSet(it) && it.child_count ? `${it.child_count} 部` : '',
     epLabel(it), (it.genres || []).slice(0, 2).join(' / ')].filter(Boolean).join(' · ');
-  return `<article class="list-row" data-item="${esc(it.id)}" tabindex="0" role="link"
+  return `<article class="list-row" data-item="${esc(it.id)}"${isBoxSet(it) ? ` data-col="${esc(it.collection_id)}"` : ''} tabindex="0" role="link"
       aria-label="${esc(it.name)}">
     ${thumbHTML(it.poster_url, it.name, 'list-thumb', it.type)}
     <div class="list-main">

@@ -135,6 +135,14 @@ func (s *Service) attachPeople(ctx context.Context, items []Item) {
 }
 
 func (s *Service) attachStreams(ctx context.Context, items []Item) {
+	s.attachStreamsOnly(ctx, items)
+	s.attachMovieVersions(ctx, items)
+}
+
+// attachStreamsOnly loads probed streams/subtitles onto items
+// without the movie-version expansion (attachMovieVersions
+// uses it for the sibling copies, which must not recurse).
+func (s *Service) attachStreamsOnly(ctx context.Context, items []Item) {
 	infos, subs := people.StreamsForItems(ctx, s.pool, itemRefs(items))
 	for i := range items {
 		if infos[i] != nil {
@@ -154,6 +162,87 @@ func (s *Service) attachStreams(ctx context.Context, items []Item) {
 			}
 			items[i].Subtitles = kept
 		}
+	}
+}
+
+// attachMovieVersions loads, for each movie item, every
+// playable copy of its identity group in the same library
+// (canonical-rank order, empty-source STRMs excluded) onto
+// it.versions, so the folded shelf card's detail/PlaybackInfo
+// MediaSources offer 115 and 光鸭 as selectable versions
+// instead of silently dropping the non-canonical copy. One
+// batched sibling query + one batched stream load; identity-
+// less movies and non-movies are untouched. Errors degrade to
+// the single-source presentation (logged), never a 500.
+func (s *Service) attachMovieVersions(ctx context.Context, items []Item) {
+	var refIDs []int64
+	for i := range items {
+		if items[i].Type == ItemMovie {
+			refIDs = append(refIDs, items[i].ID)
+		}
+	}
+	if len(refIDs) == 0 {
+		return
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT ref.id, g.id, g.library_id, g.name, g.path,
+       COALESCE(g.source_path,''), g.is_strm, g.file_size, g.runtime_ticks
+FROM items ref
+JOIN items g ON g.type='movie' AND g.missing_rounds=0
+  AND `+identityGroupMatch("ref", "g")+`
+WHERE ref.id = ANY($1) AND ref.type='movie'
+  AND ref.identity_key<>''
+  AND NOT (g.is_strm AND COALESCE(g.source_path,'')='')
+ORDER BY ref.id, `+canonicalRankOrder("g", "ve"), refIDs)
+	if err != nil {
+		s.log.Warn("movie versions lookup failed", "err", err)
+		return
+	}
+	defer rows.Close()
+	byRef := map[int64][]Item{}
+	var siblings []Item
+	siblingIdx := map[int64]int{} // item id -> index in siblings
+	for rows.Next() {
+		var refID int64
+		var v Item
+		v.Type = ItemMovie
+		if err := rows.Scan(&refID, &v.ID, &v.LibraryID, &v.Name, &v.Path,
+			&v.SourcePath, &v.IsStrm, &v.FileSize, &v.RuntimeTicks); err != nil {
+			s.log.Warn("movie versions scan failed", "err", err)
+			return
+		}
+		byRef[refID] = append(byRef[refID], v)
+		if _, ok := siblingIdx[v.ID]; !ok {
+			siblingIdx[v.ID] = len(siblings)
+			siblings = append(siblings, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		s.log.Warn("movie versions lookup incomplete", "err", err)
+		return
+	}
+	if len(siblings) == 0 {
+		return
+	}
+	s.attachStreamsOnly(ctx, siblings)
+	for i := range items {
+		vs, ok := byRef[items[i].ID]
+		if !ok || len(vs) == 0 {
+			continue
+		}
+		for j := range vs {
+			if vs[j].ID == items[i].ID {
+				// Self keeps the already-attached streams and
+				// the caller's richer row (runtime/name).
+				self := items[i]
+				self.versions = nil
+				vs[j] = self
+			} else if k, ok := siblingIdx[vs[j].ID]; ok {
+				vs[j].StreamInfo = siblings[k].StreamInfo
+				vs[j].Subtitles = siblings[k].Subtitles
+			}
+		}
+		items[i].versions = vs
 	}
 }
 

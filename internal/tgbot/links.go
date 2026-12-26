@@ -12,6 +12,13 @@ const (
 	KindJying   = "jying"
 	Kind115     = "115"
 	KindGuangya = "guangya"
+	// KindRe0 is a 影巢 (re0.me) resource page. The 影巢 unlock
+	// integration was removed 2026-12-20 and stays removed: the
+	// kind exists so radar/TG can recognize the link (channel
+	// posts' 直达链接 points here) and report/match it honestly
+	// instead of treating the post as link-less. Handling it
+	// never unlocks or spends.
+	KindRe0 = "re0"
 )
 
 // Link is one detected resource/share link. ID is the resource
@@ -28,7 +35,7 @@ type Link struct {
 var (
 	httpTokenRe = regexp.MustCompile(`(?i)https?://[^\s<>"'` + "`" + `]+`)
 	// Schemeless share links admins paste without https://.
-	schemelessRe = regexp.MustCompile(`(?i)(?:[a-z0-9\-]+\.)*(?:115\.com|115cdn\.com|anxia\.com|guangyapan\.com|hdhaven\.com|jying\.top)/[^\s<>"'` + "`" + `]+`)
+	schemelessRe = regexp.MustCompile(`(?i)(?:[a-z0-9\-]+\.)*(?:115\.com|115cdn\.com|anxia\.com|guangyapan\.com|hdhaven\.com|jying\.top|re0\.me)/[^\s<>"'` + "`" + `]+`)
 	slugUUIDRe   = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 	slugImpRe    = regexp.MustCompile(`imp-[0-9a-fA-F]{16,64}`)
 	slugHex32Re  = regexp.MustCompile(`[0-9a-fA-F]{32}`)
@@ -85,6 +92,8 @@ func classify(host string) string {
 		return Kind115
 	case hostIs(host, "guangyapan.com"):
 		return KindGuangya
+	case hostIs(host, "re0.me"):
+		return KindRe0
 	}
 	return ""
 }
@@ -96,7 +105,7 @@ func extractID(kind, rawURL string) string {
 		path = u.Path
 	}
 	switch kind {
-	case KindHDHaven, KindJying:
+	case KindHDHaven, KindJying, KindRe0:
 		for _, re := range []*regexp.Regexp{slugImpRe, slugUUIDRe, slugHex32Re} {
 			if m := re.FindString(path); m != "" {
 				return m
@@ -344,6 +353,8 @@ func kindLabel(kind string) string {
 		return "聚影"
 	case KindGuangya:
 		return "光鸭"
+	case KindRe0:
+		return "影巢"
 	default:
 		return kind
 	}

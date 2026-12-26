@@ -83,7 +83,9 @@ func decodeCursor(raw, sort string) (*listCursor, error) {
 		return nil, fmt.Errorf("invalid cursor")
 	}
 	var c listCursor
-	if err := json.Unmarshal(data, &c); err != nil || c.ID <= 0 {
+	// ID is negative for a collapsed BoxSet shelf card
+	// (-collection id, collapse.go); zero is never valid.
+	if err := json.Unmarshal(data, &c); err != nil || c.ID == 0 {
 		return nil, fmt.Errorf("invalid cursor")
 	}
 	if c.Sort != normalizeSort(sort) {

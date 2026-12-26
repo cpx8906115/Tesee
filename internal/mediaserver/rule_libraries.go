@@ -403,7 +403,11 @@ func scanRuleLibrary(row interface{ Scan(...any) error }) (*RuleLibrary, error) 
 // merge-duplicate shells.
 func (s *Service) ruleItemCount(ctx context.Context, rl *RuleLibrary, userID int64) (int, error) {
 	spec := rl.Rules
-	return s.CountItems(ctx, ItemFilter{Rule: &spec, UserID: userID})
+	// Shelf口径: marked two-part sets count once, matching
+	// the card count the rule shelf presents.
+	return s.CountItems(ctx, ItemFilter{Rule: &spec, UserID: userID,
+		ExcludeBoxSetMembers: CollapseMarked,
+		InjectBoxSets:        CollapseMarked})
 }
 
 func (s *Service) fillRuleCounts(ctx context.Context, libs []RuleLibrary, userID int64) error {
@@ -764,7 +768,7 @@ func (s *Service) loadRuleForEdit(w http.ResponseWriter, r *http.Request, v Rule
 	return rl, true
 }
 
-func (s *Service) registerRuleLibraryRoutes(reg, regAdmin routeReg) {
+func (s *Service) registerRuleLibraryRoutes(reg, regAdmin routeReg, collapse bool) {
 	reg("GET /api/media/rule-libraries", func(w http.ResponseWriter, r *http.Request) {
 		v, ok := s.viewerOr403(w, r)
 		if !ok {
@@ -869,13 +873,21 @@ func (s *Service) registerRuleLibraryRoutes(reg, regAdmin routeReg) {
 		if f.Sort == "" {
 			f.Sort = "added_desc"
 		}
+		if collapse {
+			// Rule shelves fold marked sets like library
+			// shelves (:8320 only; :8220 preview/counts and
+			// management lists stay unfolded).
+			f.ExcludeBoxSetMembers = CollapseMarked
+			f.InjectBoxSets = CollapseMarked
+		}
 		items, total, err := s.ListItems(r.Context(), f)
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 			return
 		}
 		for i := range items {
-			if items[i].PosterPath != "" || items[i].SeriesID > 0 {
+			if items[i].Type != ItemBoxSet &&
+				(items[i].PosterPath != "" || items[i].SeriesID > 0) {
 				items[i].PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=342", items[i].ID)
 			}
 		}

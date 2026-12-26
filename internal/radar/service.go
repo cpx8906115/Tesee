@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +34,12 @@ const (
 	// recorded and posts marked done, so retrying the text can
 	// neither duplicate candidates nor re-notify successes).
 	KeyPendingNotify = "radar_pending_notify"
+	// KeyAliasCache caches TMDB alternative titles per
+	// subscription TMDB id (JSON map id -> {titles, fetched_at,
+	// try_at}) so alias matching costs one TMDB call per
+	// subscription per month, not one per poll. Internal state,
+	// hidden from the settings UI (not in its whitelist).
+	KeyAliasCache = "radar_alias_cache"
 
 	// Legacy Tesee keys, unified into the canonical keys above by
 	// CleanupLegacyKeys and then deleted: radar_channel_names
@@ -158,17 +165,24 @@ type Options struct {
 	Notify   func(ctx context.Context, text string) error
 	Logger   *slog.Logger
 	Now      func() time.Time
+	// AliasFetcher returns a work's TMDB alternative titles
+	// (English/original/regional names) for alias matching.
+	// Nil disables alias matching; title/TMDB-id matching is
+	// unaffected. Results are cached in settings
+	// (KeyAliasCache), so this is called rarely.
+	AliasFetcher func(ctx context.Context, mediaType string, tmdbID int64) ([]string, error)
 }
 
 // Service is the radar engine. Safe for concurrent use; RunOnce
 // is mutually exclusive with itself.
 type Service struct {
-	settings *store.Settings
-	subs     *subs.Engine
-	client   *Client
-	notify   func(ctx context.Context, text string) error
-	log      *slog.Logger
-	nowFn    func() time.Time
+	settings     *store.Settings
+	subs         *subs.Engine
+	client       *Client
+	notify       func(ctx context.Context, text string) error
+	log          *slog.Logger
+	nowFn        func() time.Time
+	aliasFetcher func(ctx context.Context, mediaType string, tmdbID int64) ([]string, error)
 
 	runMu  sync.Mutex
 	logMu  sync.Mutex
@@ -179,7 +193,8 @@ func New(opts Options) *Service {
 	s := &Service{
 		settings: opts.Settings, subs: opts.Subs, client: opts.Client,
 		notify: opts.Notify, log: opts.Logger, nowFn: opts.Now,
-		logged: map[string]bool{},
+		aliasFetcher: opts.AliasFetcher,
+		logged:       map[string]bool{},
 	}
 	if s.client == nil {
 		s.client = &Client{}
@@ -720,6 +735,7 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 			return sum, fmt.Errorf("list subscriptions: %w", err)
 		}
 	}
+	aliases := s.loadAliases(ctx, following)
 	state := s.loadState(ctx)
 	today := s.now().In(s.location()).Format("2006-01-02")
 	var matchedPosts []matchedPost
@@ -772,7 +788,7 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 			if done[post.PostID] {
 				continue // processed in an earlier poll
 			}
-			matchedTitles, cands, err := s.processPost(ctx, post, following)
+			matchedTitles, cands, err := s.processPost(ctx, post, following, aliases)
 			matched := len(matchedTitles)
 			if err != nil {
 				failed = true
@@ -783,12 +799,15 @@ func (s *Service) RunOnce(ctx context.Context, force bool) (Summary, error) {
 				continue
 			}
 			done[post.PostID] = true
-			if len(post.Links) == 0 {
-				continue
-			}
+			// A matched post counts even when its only link is
+			// an unexecutable 影巢 page (notify + wake, no
+			// candidate); link-less posts (ads, pinned notes)
+			// are not "unmatched resources".
 			if matched == 0 {
-				res.Unmatched++
-				sum.Unmatched++
+				if len(post.Links) > 0 {
+					res.Unmatched++
+					sum.Unmatched++
+				}
 			} else {
 				res.Matched++
 				sum.Matched++
@@ -886,26 +905,47 @@ type matchedPost struct {
 }
 
 // processPost matches one post against following subscriptions
-// and upserts its links as radar candidates. Returns the matched
-// subscription titles and how many candidate rows were written.
+// and upserts its executable links as radar candidates. Returns
+// the matched subscription titles and how many candidate rows
+// were written.
+//
+// Matching runs regardless of link kind (B6): both followed
+// channels' 直达链接 is a 影巢 page, and the old links-required
+// gate meant matching never ran at all. A match whose links are
+// all unexecutable （影巢-only, or none) still notifies and wakes
+// the subscription so HDHaven/聚影 search fills the gap, but
+// writes no candidate — 影巢 unlock stays removed. A
+// subscription with no missing episodes (missing known-empty)
+// does not match: nothing to fill, no notification spam.
 func (s *Service) processPost(ctx context.Context, post Post,
-	following []subs.Subscription) ([]string, int, error) {
-	if len(post.Links) == 0 || s.subs == nil {
+	following []subs.Subscription,
+	aliases map[int64][]string) ([]string, int, error) {
+	if s.subs == nil {
 		return nil, 0, nil
 	}
 	var matched []string
 	written := 0
 	for _, sub := range following {
-		if !TitlesMatch(sub.Title, post) {
+		match := MatchSubscription(sub, post, aliases[sub.ID])
+		if !match.Matched {
 			continue
 		}
-		matched = append(matched, sub.Title)
 		missing, err := s.subs.Missing(ctx, sub)
 		if err != nil {
 			return matched, written, err
 		}
-		cands, err := s.subs.UpsertCandidates(ctx, sub, missing,
-			PostCandidates(post))
+		if missing != nil && len(missing) == 0 {
+			continue // already complete in the followed range
+		}
+		matched = append(matched, sub.Title)
+		inputs := PostCandidates(post, sub, match, aliases[sub.ID])
+		if len(inputs) == 0 {
+			// Matched but nothing executable: wake so the
+			// gated HDHaven/聚影 search runs promptly.
+			_ = s.subs.WakeSub(ctx, sub.ID)
+			continue
+		}
+		cands, err := s.subs.UpsertCandidates(ctx, sub, missing, inputs)
 		if err != nil {
 			return matched, written, err
 		}
@@ -923,20 +963,84 @@ func (s *Service) processPost(ctx context.Context, post Post,
 	return matched, written, nil
 }
 
-// TitlesMatch is Tesee's titles_match: normalized subscription
-// title contained in the post title candidate (either way) or in
-// the full post text.
+// TitlesMatch is the text-evidence title check (traditional
+// folding included; see match.go). Kept as the exported
+// single-name form of MatchSubscription's title path.
 func TitlesMatch(subTitle string, post Post) bool {
-	subNorm := subs.NormalizeTitle(subTitle)
-	if len([]rune(subNorm)) < 2 {
-		return false
+	return titleMatches(subTitle, post)
+}
+
+// --- TMDB alternative-title aliases -------------------------------------------
+
+type aliasCacheEntry struct {
+	Titles    []string `json:"titles,omitempty"`
+	FetchedAt int64    `json:"fetched_at,omitempty"` // unix, last success
+	TryAt     int64    `json:"try_at,omitempty"`     // unix, last attempt
+}
+
+const (
+	aliasFreshFor  = 30 * 24 * time.Hour // successful fetch
+	aliasRetryWait = 24 * time.Hour      // failed/empty fetch
+)
+
+// loadAliases returns alternative titles per subscription id,
+// from the settings cache, fetching (and caching) stale or
+// missing entries when an AliasFetcher is wired. Fetch failures
+// keep any stale titles and back off a day; alias matching is
+// an enhancement, never a poll blocker.
+func (s *Service) loadAliases(ctx context.Context,
+	following []subs.Subscription) map[int64][]string {
+	out := map[int64][]string{}
+	if len(following) == 0 {
+		return out
 	}
-	titleNorm := subs.NormalizeTitle(post.TitleCandidate)
-	if strings.Contains(titleNorm, subNorm) ||
-		(titleNorm != "" && strings.Contains(subNorm, titleNorm)) {
-		return true
+	cache := map[string]aliasCacheEntry{}
+	if s.settings != nil {
+		if raw, _ := s.settings.Get(ctx, KeyAliasCache, ""); strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &cache)
+		}
 	}
-	return strings.Contains(subs.NormalizeTitle(post.Text), subNorm)
+	now := s.now()
+	dirty := false
+	for _, sub := range following {
+		if sub.TmdbID <= 0 {
+			continue
+		}
+		key := strconv.FormatInt(sub.TmdbID, 10)
+		entry := cache[key]
+		fresh := len(entry.Titles) > 0 &&
+			now.Sub(time.Unix(entry.FetchedAt, 0)) < aliasFreshFor
+		recentTry := entry.TryAt > 0 &&
+			now.Sub(time.Unix(entry.TryAt, 0)) < aliasRetryWait
+		if !fresh && !recentTry && s.aliasFetcher != nil {
+			mediaType := sub.MediaType
+			if mediaType != "movie" {
+				mediaType = "tv"
+			}
+			titles, err := s.aliasFetcher(ctx, mediaType, sub.TmdbID)
+			entry.TryAt = now.Unix()
+			dirty = true
+			if err != nil {
+				s.log.Warn("radar alias fetch failed",
+					"sub", sub.ID, "tmdb_id", sub.TmdbID, "err", err)
+			} else {
+				entry.Titles = titles
+				entry.FetchedAt = now.Unix()
+			}
+			cache[key] = entry
+		}
+		if len(entry.Titles) > 0 {
+			out[sub.ID] = entry.Titles
+		}
+	}
+	if dirty && s.settings != nil {
+		if b, err := json.Marshal(cache); err == nil {
+			if err := s.settings.Set(ctx, KeyAliasCache, string(b)); err != nil {
+				s.log.Warn("radar alias cache save failed", "err", err)
+			}
+		}
+	}
+	return out
 }
 
 // candidateDetail mirrors subs' persisted detail shape so the
@@ -955,9 +1059,24 @@ type candidateDetail struct {
 	PostURL      string `json:"post_url,omitempty"`
 }
 
-// PostCandidates converts a post's links to subscription
-// candidate inputs (source "radar", 0 points, direct link).
-func PostCandidates(post Post) []subs.CandidateInput {
+// executableLinkKind reports whether the gated hand-off can
+// execute this link kind. 影巢 (re0) is deliberately absent:
+// matched 影巢 posts notify/wake only, never become candidates.
+func executableLinkKind(kind string) bool {
+	switch kind {
+	case "115", "guangya", "hdhaven", "jying":
+		return true
+	}
+	return false
+}
+
+// PostCandidates converts a post's executable links to
+// subscription candidate inputs (source "radar", 0 points,
+// direct link). The post year rides along so the year veto can
+// reject same-name wrong-year packs; identity/alias evidence
+// rides along for scoring (vetoes still apply).
+func PostCandidates(post Post, sub subs.Subscription,
+	match MatchResult, aliases []string) []subs.CandidateInput {
 	title := post.TitleCandidate
 	if title == "" {
 		title = firstLine(post.Text, 80)
@@ -971,8 +1090,11 @@ func PostCandidates(post Post) []subs.CandidateInput {
 			epText = fmt.Sprintf("第%d集", from)
 		}
 	}
-	out := make([]subs.CandidateInput, 0, len(post.Links))
+	var out []subs.CandidateInput
 	for i, link := range post.Links {
+		if !executableLinkKind(link.Kind) {
+			continue
+		}
 		key := fmt.Sprintf("radar:%s:%d:%d", post.Channel, post.PostID, i)
 		detail, _ := json.Marshal(candidateDetail{
 			Slug: key, PanType: link.Kind, Link: link.URL,
@@ -982,8 +1104,11 @@ func PostCandidates(post Post) []subs.CandidateInput {
 		})
 		out = append(out, subs.CandidateInput{
 			Source: "radar", ResourceKey: key, Title: title,
-			Season: season, EpisodeFrom: from, EpisodeTo: to,
+			Year: post.Year, Season: season,
+			EpisodeFrom: from, EpisodeTo: to,
 			Points: 0, Detail: detail,
+			IdentityConfirmed: match.IdentityConfirmed,
+			Aliases:           aliases,
 		})
 	}
 	return out
@@ -998,17 +1123,43 @@ func firstLine(text string, maxRunes int) string {
 }
 
 // Season/episode patterns: core/episodemark (radar口径
-// variants preserved there).
+// variants preserved there), plus radar-local forms seen in
+// channel posts (B6): EP/E-only markers, 更新至N集， 第N话/期，
+// Chinese-numeral episodes, N集全， multi-season packs.
 var (
 	seasonCNRe   = episodemark.SeasonCN
 	seasonSRe    = episodemark.RadarSeason
 	epCNRangeRe  = episodemark.CNRangePlain
 	epAllRe      = episodemark.All
 	epCNSingleRe = episodemark.CNSingle
+
+	// S01-S02 multi-season pack: no single season claim.
+	multiSeasonRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z])S[0-9]{1,2}\s*[-~至]\s*S[0-9]{1,2}\b`)
+	// EP01-EP12 / E01-E12 / EP01-12 (not glued to a latin word,
+	// so WEB-DL / HEVC never read as episode markers).
+	epRangeRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])EP?\s*([0-9]{1,3})\s*[-~至]\s*(?:EP?\s*)?([0-9]{1,3})(?:[^0-9]|$)`)
+	// EP05 / E05 single.
+	epSingleRe = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])EP\s*([0-9]{1,3})(?:[^0-9]|$)|(?:^|[^A-Za-z0-9])E([0-9]{1,3})(?:[^0-9A-Za-z]|$)`)
+	// 更新至12集 / 更新至第12集 / 连载至12集 / 更新到12集: a pack
+	// updated through episode N (claims 1..N).
+	epUpdatedToRe = regexp.MustCompile(`(?:更新至|更新到|连载至|连载到)\s*(?:第\s*)?([0-9]{1,3})\s*集`)
+	// 第5话 / 第5期 / 第1-12话.
+	epCNAltRangeRe  = regexp.MustCompile(`第\s*([0-9]{1,3})\s*[-~至]\s*([0-9]{1,3})\s*[话期]`)
+	epCNAltSingleRe = regexp.MustCompile(`第\s*([0-9]{1,3})\s*[话期]`)
+	// 第五集 / 第十二话 (Chinese numerals).
+	epCNCnSingleRe = regexp.MustCompile(`第\s*([一二三四五六七八九十百]+)\s*[集话期]`)
+	// 12集全.
+	epAllSuffixRe = regexp.MustCompile(`([0-9]{1,3})\s*集全`)
+	// Bare 1-12集 (no 第）.
+	epBareRangeRe = regexp.MustCompile(`(?:^|[^0-9])([0-9]{1,3})\s*[-~至]\s*([0-9]{1,3})\s*集`)
 )
 
 // parseSeasonEpisodes extracts (season, epFrom, epTo) claims from
-// post text; zeros mean unknown (scoring treats them as such).
+// post text; zeros mean unknown (scoring treats them as such:
+// unknown range never vetoes, known range outside the followed
+// range does). A whole-season pack with no episode claim
+// (S01 / S01全） leaves the range unknown rather than claiming
+// E1 only, which would veto it for from-N subscriptions.
 func parseSeasonEpisodes(text string) (season, from, to int) {
 	if m := seasonSRe.FindStringSubmatch(text); m != nil {
 		season = atoi(m[1])
@@ -1020,7 +1171,10 @@ func parseSeasonEpisodes(text string) (season, from, to int) {
 			}
 		}
 	}
-	if season == 0 {
+	if multiSeasonRe.MatchString(text) && from == 0 {
+		season = 0 // S01-S02 pack: season field stays unset
+	}
+	if season == 0 && !multiSeasonRe.MatchString(text) {
 		if m := seasonCNRe.FindStringSubmatch(text); m != nil {
 			season = parseCNNumber(m[1])
 		}
@@ -1030,11 +1184,38 @@ func parseSeasonEpisodes(text string) (season, from, to int) {
 		case epCNRangeRe.MatchString(text):
 			m := epCNRangeRe.FindStringSubmatch(text)
 			from, to = atoi(m[1]), atoi(m[2])
+		case epCNAltRangeRe.MatchString(text):
+			m := epCNAltRangeRe.FindStringSubmatch(text)
+			from, to = atoi(m[1]), atoi(m[2])
+		case epRangeRe.MatchString(text):
+			m := epRangeRe.FindStringSubmatch(text)
+			from, to = atoi(m[1]), atoi(m[2])
+		case epUpdatedToRe.MatchString(text):
+			from, to = 1, atoi(epUpdatedToRe.FindStringSubmatch(text)[1])
 		case epAllRe.MatchString(text):
 			from, to = 1, atoi(epAllRe.FindStringSubmatch(text)[1])
+		case epAllSuffixRe.MatchString(text):
+			from, to = 1, atoi(epAllSuffixRe.FindStringSubmatch(text)[1])
+		case epBareRangeRe.MatchString(text):
+			m := epBareRangeRe.FindStringSubmatch(text)
+			from, to = atoi(m[1]), atoi(m[2])
 		case epCNSingleRe.MatchString(text):
 			from = atoi(epCNSingleRe.FindStringSubmatch(text)[1])
 			to = from
+		case epCNAltSingleRe.MatchString(text):
+			from = atoi(epCNAltSingleRe.FindStringSubmatch(text)[1])
+			to = from
+		case epCNCnSingleRe.MatchString(text):
+			from = parseCNNumber(epCNCnSingleRe.FindStringSubmatch(text)[1])
+			to = from
+		default:
+			if m := epSingleRe.FindStringSubmatch(text); m != nil {
+				n := m[1]
+				if n == "" {
+					n = m[2]
+				}
+				from, to = atoi(n), atoi(n)
+			}
 		}
 	}
 	if to < from {
@@ -1056,14 +1237,23 @@ func parseCNNumber(s string) int {
 		'五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
 	total, current := 0, 0
 	for _, r := range s {
-		if r == '十' {
+		switch {
+		case r == '百':
+			if current == 0 {
+				current = 1
+			}
+			total += current * 100
+			current = 0
+		case r == '十':
 			if current == 0 {
 				current = 1
 			}
 			total += current * 10
 			current = 0
-		} else if d, ok := digits[r]; ok {
-			current = d
+		default:
+			if d, ok := digits[r]; ok {
+				current = d
+			}
 		}
 	}
 	return total + current

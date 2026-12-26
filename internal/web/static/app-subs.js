@@ -445,20 +445,143 @@ async function subsPage(){
   try{const r=await api('/api/subs',{method:'DELETE'});
    toast(`已删除 ${r.deleted||0} 条订阅`);load()}
   catch(e){toastError(e.message)}finally{btn.disabled=false}};
+ /* 集级可观测（后端 episode_summary/episodes/next_reconcile_at，
+    可能缺失、episodes 可能截断或为空）：计数以 episode_summary
+    为准，episodes 只做来源/原因聚合与详情列表；字段全缺失时
+    回落旧 have_count/missing_count/accepted_pack 显示。 */
+ const epNum=v=>{const n=Number(v);return Number.isFinite(n)&&n>0?Math.floor(n):0};
+ const epSummary=s=>{
+  const raw=s.episode_summary;
+  if(raw&&typeof raw==='object'){
+   const sum={missing:epNum(raw.missing),inflight:epNum(raw.inflight),
+    have:epNum(raw.have),abandoned:epNum(raw.abandoned),total:epNum(raw.total)};
+   if(!sum.total)sum.total=sum.missing+sum.inflight+sum.have+sum.abandoned;
+   if(sum.total)return sum;
+  }
+  const eps=Array.isArray(s.episodes)?s.episodes:[];
+  if(!eps.length)return null;
+  const sum={missing:0,inflight:0,have:0,abandoned:0,total:0};
+  eps.forEach(e=>{if(e&&sum[e.state]!==undefined)sum[e.state]++});
+  sum.total=sum.missing+sum.inflight+sum.have+sum.abandoned;
+  return sum.total?sum:null};
+ const epAgg=(s,states,key)=>{
+  const m=new Map();
+  (Array.isArray(s.episodes)?s.episodes:[]).forEach(e=>{
+   if(!e||!states.includes(e.state))return;
+   const v=String(e[key]||'').trim();if(!v)return;
+   m.set(v,(m.get(v)||0)+1)});
+  return [...m.entries()].sort((a,b)=>b[1]-a[1])};
+ const epAggText=(pairs,limit)=>pairs.slice(0,limit)
+  .map(([v,n])=>v+(n>1?'×'+n:'')).join(' · ')+
+  (pairs.length>limit?' · 等'+pairs.length+'类':'');
+ const epRanges=a=>{const out=[];let s=a[0],p=a[0];
+  for(let i=1;i<=a.length;i++){if(a[i]===p+1){p=a[i];continue}
+   out.push(s===p?'E'+s:'E'+s+'–E'+p);s=p=a[i]}return out.join('、')};
+ const fmtShort=s=>{const t=fmtTime(s);return t==='—'?'':t.slice(0,11)};
+ /* 订阅卡海报/标题点击进订阅详情（此前整卡无点击绑定，
+    点海报没反应）。详情拉 TMDB 简介+订阅进度；无 tmdb_id
+    只显订阅信息。图标按钮区不触发（绑定只挂海报与标题）。 */
+ const openSubDetail=async s=>{
+  const lines=[s.media_type==='tv'
+    ?`电视剧 · 第 ${s.season||1} 季 · 已入库 ${s.have_count||0}/${s.total_episodes||'?'} 集${s.missing_count?' · 缺 '+s.missing_count+' 集':''}`
+    :'电影'+(s.year?' · '+s.year:''),
+   s.status==='done'?'状态：已完成':s.status==='paused'?'状态：已暂停'
+    :'状态：追更中 · 下次检查 '+fmtTime(s.next_check_at)];
+  if(s.media_type==='tv'&&(s.episode_from||s.episode_to))
+   lines.push('集数范围：'+(s.episode_from?'E'+s.episode_from+' 起':'第1集起')+
+    (s.episode_to?' 至 E'+s.episode_to:''));
+  const sum=epSummary(s);
+  if(sum){
+   lines.push(`集级进度：已有 ${sum.have} · 在途 ${sum.inflight} · 缺 ${sum.missing}`+
+    (sum.abandoned?` · 已放弃 ${sum.abandoned}`:'')+`（共 ${sum.total} 集）`);
+   const src=epAgg(s,['inflight'],'source');
+   if(sum.inflight)lines.push('在途来源：'+(src.length?epAggText(src,src.length):'未标注'));
+   const reasons=epAgg(s,['missing','inflight','abandoned'],'reason');
+   if(reasons.length)lines.push('卡住原因：'+epAggText(reasons,reasons.length));
+   /* 集级列表：在途/缺/已放弃优先逐集列（上限 30），已有只计数
+      （episodes 含已有集时压缩成区间）；列表截断时明示。 */
+   const eps=(Array.isArray(s.episodes)?s.episodes:[])
+    .filter(e=>e&&e.episode!=null&&e.state);
+   const prio={inflight:0,missing:1,abandoned:2};
+   const label={missing:'缺',inflight:'在途',abandoned:'已放弃'};
+   const pending=eps.filter(e=>e.state!=='have')
+    .sort((a,b)=>(prio[a.state]??3)-(prio[b.state]??3)||a.episode-b.episode);
+   pending.slice(0,30).forEach(e=>lines.push(
+    `E${e.episode} ${label[e.state]||e.state}`+
+    (e.source?' · '+e.source:'')+
+    (fmtShort(e.deadline)?' · 截止 '+fmtShort(e.deadline):'')+
+    (e.reason?' · '+e.reason:'')));
+   if(pending.length>30)lines.push(`…另有 ${pending.length-30} 集待处理未列出`);
+   const haveEps=eps.filter(e=>e.state==='have').map(e=>+e.episode)
+    .filter(Number.isFinite).sort((a,b)=>a-b);
+   if(sum.have)lines.push('已有集：'+(haveEps.length?epRanges(haveEps):'共 '+sum.have+' 集'));
+   if(eps.length&&eps.length<sum.total)
+    lines.push('（集级列表未含全部集，计数以集级进度为准）');
+  }
+  if(fmtShort(s.next_reconcile_at))
+   lines.push((s.accepted_pack?'已接受整包 · ':'')+'下次对账：'+fmtTime(s.next_reconcile_at));
+  else if(s.accepted_pack)
+   lines.push('已接受整包 · 等待入库对账'+(s.reconcile_at?'（'+fmtTime(s.reconcile_at)+'）':''));
+  if(s.tmdb_id){
+   try{const d=await api(`/api/discover/detail?type=${s.media_type}&id=${s.tmdb_id}`);
+    if(d&&d.configured){
+     const meta=[d.rating?'★ '+Number(d.rating).toFixed(1):'',
+      (d.genres||[]).join(' / '),
+      d.runtime_min?d.runtime_min+' 分钟':''].filter(Boolean).join(' · ');
+     if(meta)lines.push(meta);
+     if(d.overview)lines.push(d.overview);
+    }}catch(_){/* 详情拉不到只显订阅信息，不报错打扰 */}
+  }
+  await showModal({title:s.title||'订阅详情',message:lines.join('\n'),
+   okLabel:'知道了',cancelLabel:'关闭'});
+ };
  const subPosterCard=s=>{
   const c=el('div','rec sub-card is-'+s.status);
+  /* 范围内口径：have/missing 都只算订阅范围内，分母同理 */
+  const rangeTotal=s.media_type==='tv'&&(s.episode_from||s.episode_to)
+   ?Math.max(0,(s.episode_to||s.total_episodes||0)-(s.episode_from||1)+1)
+   :s.total_episodes;
+  const sum=epSummary(s);
+  const have=sum?sum.have:(s.have_count||0);
+  const missing=sum?sum.missing:(s.missing_count||0);
+  const inflight=sum?sum.inflight:0;
+  const epTotal=sum&&sum.total?sum.total:rangeTotal;
   const badge=s.media_type==='movie'
-   ?(s.have_count?'已入库':'未入库')
-   :(s.total_episodes?(s.missing_count?'缺 '+s.missing_count+' 集':'已入库 '+s.have_count+'/'+s.total_episodes):'待补');
-  const pct=s.media_type==='tv'&&s.total_episodes?Math.min(100,Math.round((s.have_count||0)/s.total_episodes*100)):null;
+   ?(have?'已入库':inflight?'在途':'未入库')
+   :(epTotal?(missing?'缺 '+missing+' 集':inflight?'在途 '+inflight+' 集':'已入库 '+have+'/'+epTotal):'待补');
+  const pct=(s.media_type==='tv'||sum)&&epTotal?Math.min(100,Math.round(have/epTotal*100)):null;
+  /* 集级分段进度：已有（实色）+ 在途（斜纹）+ 已放弃（红），
+     缺集为剩余轨道；无 summary 时保留旧单段进度条。 */
+  const segW=n=>Math.min(100,n/epTotal*100).toFixed(1);
+  const progress=sum&&epTotal
+   ?`<span class="sub-progress is-seg" role="img" aria-label="已有 ${sum.have} 集，在途 ${sum.inflight} 集，缺 ${sum.missing} 集${sum.abandoned?'，已放弃 '+sum.abandoned+' 集':''}，共 ${epTotal} 集"><i class="seg-have" style="width:${segW(sum.have)}%"></i><i class="seg-inflight" style="width:${segW(sum.inflight)}%"></i><i class="seg-abandoned" style="width:${segW(sum.abandoned)}%"></i></span>`
+   :pct!==null?`<span class="sub-progress" role="img" aria-label="已入库 ${pct}%"><i style="width:${pct}%"></i></span>`:'';
+  const srcPairs=inflight?epAgg(s,['inflight'],'source'):[];
+  const reasonPairs=sum?epAgg(s,['missing','inflight','abandoned'],'reason'):[];
+  const recAt=fmtShort(s.next_reconcile_at);
+  const packLine=s.accepted_pack
+   ?(recAt?'已接受整包 · 下次对账 '+recAt
+     :'已接受整包 · 等待入库对账'+(s.reconcile_at?'（'+fmtTime(s.reconcile_at)+'）':''))
+   :(recAt?'下次对账 '+recAt:'');
   c.innerHTML=`<span class="media-poster-wrap">
     <span class="media-poster-fallback" aria-hidden="true">${esc((s.title||'?').slice(0,1))}</span>
     ${s.poster?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(s.poster)}" alt="${esc(s.title)} 海报" onerror="this.classList.add('is-broken')">`:''}
-    <span class="badge ${s.missing_count?'badge-warn':'badge-ok'} media-played-badge">${badge}</span>
-    ${pct!==null?`<span class="sub-progress" role="img" aria-label="已入库 ${pct}%"><i style="width:${pct}%"></i></span>`:''}</span>
+    <span class="badge ${missing||inflight?'badge-warn':'badge-ok'} media-played-badge">${badge}</span>
+    ${progress}</span>
    <span class="media-card-body"><span class="media-card-title" title="${esc(s.title)}">${esc(s.title)}</span>
-   <span class="media-card-meta">${s.media_type==='tv'?`S${s.season} · ${s.have_count||0}/${s.total_episodes||'?'} 集`:'电影'+(s.year?' · '+s.year:'')}</span>
+   <span class="media-card-meta">${s.media_type==='tv'?`S${s.season} · ${have}/${epTotal||'?'} 集`:'电影'+(s.year?' · '+s.year:'')}</span>
+   ${sum?`<span class="media-card-meta sub-eps">已有${sum.have} · 在途${sum.inflight} · 缺${sum.missing}${sum.abandoned?' · 放弃'+sum.abandoned:''}</span>`:''}
+   ${srcPairs.length?`<span class="media-card-meta sub-inflight" title="${esc('在途来源：'+epAggText(srcPairs,srcPairs.length))}">在途 ${esc(epAggText(srcPairs,2))}</span>`:''}
+   ${reasonPairs.length?`<span class="media-card-meta sub-stuck" title="${esc('卡住原因：'+epAggText(reasonPairs,reasonPairs.length))}">${esc(epAggText(reasonPairs,2))}</span>`:''}
+   ${packLine?`<span class="media-card-meta sub-pack">${esc(packLine)}</span>`:''}
    <span class="media-card-meta sub-next">${s.status==='done'?'已完成':s.status==='paused'?'已暂停':'下次 '+fmtTime(s.next_check_at)}${s.media_type==='tv'&&(s.episode_from||s.episode_to)?' · '+(s.episode_from?'E'+s.episode_from+' 起':'')+(s.episode_to?'至 E'+s.episode_to:''):''}</span></span>`;
+  const posterWrap=c.querySelector('.media-poster-wrap');
+  posterWrap.setAttribute('role','button');posterWrap.tabIndex=0;
+  posterWrap.setAttribute('aria-label',(s.title||'')+' 订阅详情');
+  posterWrap.onclick=()=>openSubDetail(s);
+  posterWrap.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){
+   e.preventDefault();openSubDetail(s)}};
+  c.querySelector('.media-card-title').onclick=()=>openSubDetail(s);
   const row=el('div','ops sub-ops');
   /* done rows get 恢复 too: before, a completed subscription
      could not be resumed anywhere (search card blocked the

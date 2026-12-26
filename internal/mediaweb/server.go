@@ -432,11 +432,17 @@ func (d Deps) buildHomeCache(ctx context.Context, userID int64, viewer mediaserv
 			*dst, _, _ = d.Media.ListItems(ctx, f)
 		}()
 	}
+	// Shelf collapse: marked two-part sets are one card on
+	// hero/recent/shelves, same口径 as Emby/8320 library.
 	section(&hero, mediaserver.ItemFilter{
 		ParentID: &zero, Types: top, Sort: "rating_desc", Limit: 24, UserID: userID, SkipTotal: true,
+		ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+		InjectBoxSets:        mediaserver.CollapseMarked,
 	})
 	section(&recent, mediaserver.ItemFilter{
 		ParentID: &zero, Types: top, Sort: "added_desc", Limit: 24, UserID: userID, SkipTotal: true,
+		ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+		InjectBoxSets:        mediaserver.CollapseMarked,
 	})
 	wg.Add(1)
 	go func() {
@@ -445,6 +451,11 @@ func (d Deps) buildHomeCache(ctx context.Context, userID int64, viewer mediaserv
 		shelves = d.homeShelves(ctx, libs, viewer)
 	}()
 	wg.Wait()
+	// Identity invariant: one card per TMDB identity across
+	// libraries, canonical shell wins — a same-identity small
+	// wrong-art shell never fronts hero/recent.
+	hero = d.Media.DedupeIdentityCards(ctx, hero)
+	recent = d.Media.DedupeIdentityCards(ctx, recent)
 	// Hero needs a backdrop + overview; keep the best few.
 	heroOut := hero[:0]
 	for _, it := range hero {
@@ -469,8 +480,12 @@ func (d Deps) buildHomeCache(ctx context.Context, userID int64, viewer mediaserv
 	// The frontend srcset upgrades further via w=1920.
 	for i := range heroOut {
 		if heroOut[i].BackdropURL != "" {
+			artID := heroOut[i].ID
+			if heroOut[i].Type == mediaserver.ItemBoxSet {
+				artID = heroOut[i].CoverItemID
+			}
 			heroOut[i].BackdropURL = fmt.Sprintf(
-				"/api/media/items/%d/backdrop?w=1280", heroOut[i].ID)
+				"/api/media/items/%d/backdrop?w=1280", artID)
 		}
 	}
 	mediaserver.SlimListItems(heroOut, true)
@@ -552,6 +567,9 @@ func (d Deps) favorites(w http.ResponseWriter, r *http.Request) {
 		UserID:              uid(r),
 		ExcludeTypes:        []string{"audio", "album", "audiobook"},
 		ExcludeLibraryTypes: []string{"music", "audiobooks"},
+		// A favorited part presents its set as one card.
+		ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+		InjectBoxSets:        mediaserver.CollapseMarked,
 	})
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -629,9 +647,14 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 		limit = 8
 	}
 	zero := int64(0)
+	// Shelf collapse: marked two-part sets search as one
+	// BoxSet card (display/member names match), same口径 as
+	// Emby search.
 	items, total, err := d.Media.ListItems(r.Context(), mediaserver.ItemFilter{
 		ParentID: &zero, Search: q, Sort: "added_desc", Limit: limit, Offset: offset, UserID: uid(r),
 		Types: searchTypes, SkipTotal: quick,
+		ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+		InjectBoxSets:        mediaserver.CollapseMarked,
 	})
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -658,21 +681,24 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 	// so limit/offset pages the whole set and results past the
 	// first page stay reachable. Only the slice this page
 	// needs is materialised.
-	var extra []int64
-	appendExtra := func(ids []int64) {
-		for _, id := range ids {
-			if !seen[id] {
-				seen[id] = true
-				extra = append(extra, id)
+	// Tails carry items, not just ids: a marked set's card is
+	// a pseudo item (negative id) in the actor/pinyin tails
+	// too, deduped against the name set by that id.
+	var extra []mediaserver.Item
+	appendExtra := func(tail []mediaserver.Item) {
+		for _, it := range tail {
+			if !seen[it.ID] {
+				seen[it.ID] = true
+				extra = append(extra, it)
 			}
 		}
 	}
-	appendExtra(d.actorSearchIDs(r.Context(), q, uid(r)))
+	appendExtra(d.actorSearchItems(r.Context(), q, uid(r)))
 	if isASCIIletters(q) {
 		// Cap the pinyin tail well past any real library's
 		// initials collisions; the index scan itself is the
 		// same either way.
-		appendExtra(d.pinyinSearch(r.Context(), strings.ToLower(q), 10000))
+		appendExtra(d.pinyinSearchItems(r.Context(), strings.ToLower(q), 10000, uid(r)))
 	}
 	total = nameTotal + len(extra)
 	if len(items) < limit && len(extra) > 0 {
@@ -682,10 +708,7 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 		}
 		if start < len(extra) {
 			end := min(start+limit-len(items), len(extra))
-			more, err := d.Media.GetItemsByIDs(r.Context(), extra[start:end], uid(r))
-			if err == nil {
-				items = append(items, more...)
-			}
+			items = append(items, extra[start:end]...)
 		}
 	}
 	if len(items) > limit {
@@ -706,7 +729,7 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// actorSearchIDs returns top-level works credited to a person
+// actorSearchItems returns top-level works credited to a person
 // whose name/sort_name contains q (演员名 search). Person
 // lookup is a direct people-table query (name trigram index);
 // the works query reuses ListItems' PersonIDs predicate, which
@@ -715,7 +738,7 @@ func (d Deps) search(w http.ResponseWriter, r *http.Request) {
 // (name/pinyin results still serve) and log at Warn. The works
 // list caps at ListItems' 1000-row page limit — past any real
 // person's credited top-level works in this library.
-func (d Deps) actorSearchIDs(ctx context.Context, q string, userID int64) []int64 {
+func (d Deps) actorSearchItems(ctx context.Context, q string, userID int64) []mediaserver.Item {
 	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
 	rows, err := d.Store.Pool().Query(ctx, `
 SELECT id FROM people
@@ -736,7 +759,7 @@ ORDER BY lower(name), id LIMIT 50`, esc)
 		}
 		personIDs = append(personIDs, id)
 	}
-	logRowsClose("actorSearchIDs people", rows)
+	logRowsClose("actorSearchItems people", rows)
 	if len(personIDs) == 0 {
 		return nil
 	}
@@ -744,16 +767,49 @@ ORDER BY lower(name), id LIMIT 50`, esc)
 	works, _, err := d.Media.ListItems(ctx, mediaserver.ItemFilter{
 		ParentID: &zero, PersonIDs: personIDs, Types: searchTypes,
 		Sort: "added_desc", Limit: 1000, UserID: userID, SkipTotal: true,
+		ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+		InjectBoxSets:        mediaserver.CollapseMarked,
 	})
 	if err != nil {
 		slog.Default().Warn("actor search works query failed", "err", err)
 		return nil
 	}
-	ids := make([]int64, 0, len(works))
-	for _, it := range works {
-		ids = append(ids, it.ID)
+	return works
+}
+
+// pinyinSearchItems materialises pinyin tail ids (negative =
+// collapsed BoxSet card) in match order.
+func (d Deps) pinyinSearchItems(ctx context.Context, q string, limit int, userID int64) []mediaserver.Item {
+	ids := d.pinyinSearch(ctx, q, limit)
+	if len(ids) == 0 {
+		return nil
 	}
-	return ids
+	var itemIDs, collIDs []int64
+	for _, id := range ids {
+		if id < 0 {
+			collIDs = append(collIDs, -id)
+		} else {
+			itemIDs = append(itemIDs, id)
+		}
+	}
+	byID := map[int64]mediaserver.Item{}
+	if items, err := d.Media.GetItemsByIDs(ctx, itemIDs, userID); err == nil {
+		for _, it := range items {
+			byID[it.ID] = it
+		}
+	}
+	if cards, err := d.Media.BoxSetPseudoItems(ctx, collIDs, userID); err == nil {
+		for _, it := range cards {
+			byID[it.ID] = it
+		}
+	}
+	out := make([]mediaserver.Item, 0, len(ids))
+	for _, id := range ids {
+		if it, ok := byID[id]; ok {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 func isASCIIletters(s string) bool {
@@ -780,10 +836,20 @@ func (d Deps) pinyinSearch(ctx context.Context, q string, limit int) []int64 {
 		idx, stale = pinyinIndex, time.Since(pinyinAt) > 5*time.Minute
 		pinyinMu.RUnlock()
 		if idx == nil || stale {
+			// Shelf collapse: marked set members leave the
+			// index; the set itself enters under its display
+			// name with a negative pseudo id.
 			rows, err := d.Store.Pool().Query(ctx,
 				`SELECT id, name FROM items i WHERE i.parent_id IS NULL AND i.missing_rounds=0 AND i.type IN ('movie','series','video','album','audiobook','audio')
 AND (i.type<>'series' OR EXISTS (SELECT 1 FROM items e WHERE e.series_id=i.id AND e.type='episode' AND e.missing_rounds=0)) AND `+
-					mediaserver.CanonicalSeriesSQL("i"))
+					mediaserver.CanonicalShellSQL("i")+
+					` AND `+mediaserver.CollapseMemberExclusionSQL(mediaserver.CollapseMarked)+`
+UNION ALL
+SELECT -c.id, COALESCE(NULLIF(c.display_name,''), c.name)
+FROM collections c WHERE c.collapse_shelf
+  AND EXISTS (SELECT 1 FROM collection_items ci
+    JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
+    WHERE ci.collection_id=c.id)`)
 			if err != nil {
 				slog.Default().Warn("pinyin index query failed", "err", err)
 			} else {
@@ -913,10 +979,11 @@ func (d Deps) played(w http.ResponseWriter, r *http.Request) {
 
 type collection struct {
 	ID               int64     `json:"id"`
-	Name             string    `json:"name"`
+	Name             string    `json:"name"` // effective display name
 	Overview         string    `json:"overview,omitempty"`
 	Source           string    `json:"source"`
 	TmdbCollectionID int64     `json:"tmdb_collection_id,omitempty"`
+	CollapseShelf    bool      `json:"collapse_shelf,omitempty"`
 	ItemCount        int       `json:"item_count"`
 	CoverURL         string    `json:"cover_url,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
@@ -956,15 +1023,19 @@ func (d Deps) listCollections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := d.Store.Pool().Query(r.Context(), `
-SELECT c.id, c.name, c.overview, c.source, c.tmdb_collection_id, c.created_at,
-       count(i.id),
+SELECT c.id, COALESCE(NULLIF(c.display_name,''), c.name), c.overview, c.source, c.tmdb_collection_id, c.collapse_shelf, c.created_at,
+       count(DISTINCT CASE
+         WHEN i.type IN ('series','movie')
+           AND i.identity_key<>''
+         THEN i.type || ':g:' || i.library_id || ':' || i.identity_key
+         WHEN i.id IS NOT NULL THEN i.type || ':id:' || i.id END),
        COALESCE((SELECT ci2.item_id FROM collection_items ci2
                  JOIN items i2 ON i2.id=ci2.item_id AND i2.missing_rounds=0
                  WHERE ci2.collection_id=c.id ORDER BY ci2.sort, ci2.added_at LIMIT 1), 0)
 FROM collections c
 LEFT JOIN collection_items ci ON ci.collection_id=c.id
 LEFT JOIN items i ON i.id=ci.item_id AND i.missing_rounds=0
-GROUP BY c.id ORDER BY c.name, c.id LIMIT $1 OFFSET $2`, limit, offset)
+GROUP BY c.id ORDER BY COALESCE(NULLIF(c.display_name,''), c.name), c.id LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
@@ -974,7 +1045,7 @@ GROUP BY c.id ORDER BY c.name, c.id LIMIT $1 OFFSET $2`, limit, offset)
 	for rows.Next() {
 		var c collection
 		var coverID int64
-		if err := rows.Scan(&c.ID, &c.Name, &c.Overview, &c.Source, &c.TmdbCollectionID, &c.CreatedAt, &c.ItemCount, &coverID); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Overview, &c.Source, &c.TmdbCollectionID, &c.CollapseShelf, &c.CreatedAt, &c.ItemCount, &coverID); err != nil {
 			slog.Default().Warn("collection scan failed", "err", err)
 			continue
 		}
@@ -1013,9 +1084,9 @@ func (d Deps) getCollection(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	var c collection
 	err := d.Store.Pool().QueryRow(r.Context(),
-		`SELECT id, name, overview, source, tmdb_collection_id, created_at
+		`SELECT id, COALESCE(NULLIF(display_name,''), name), overview, source, tmdb_collection_id, collapse_shelf, created_at
 		 FROM collections WHERE id=$1`, id).
-		Scan(&c.ID, &c.Name, &c.Overview, &c.Source, &c.TmdbCollectionID, &c.CreatedAt)
+		Scan(&c.ID, &c.Name, &c.Overview, &c.Source, &c.TmdbCollectionID, &c.CollapseShelf, &c.CreatedAt)
 	if err != nil {
 		httpx.WriteJSON(w, 404, map[string]string{"error": "collection not found"})
 		return
@@ -1038,6 +1109,7 @@ func (d Deps) getCollection(w http.ResponseWriter, r *http.Request) {
 	logRowsClose("getCollection items", rows)
 	items := []mediaserver.Item{}
 	if len(ids) > 0 {
+		ids = d.Media.CanonicalShellIDs(r.Context(), ids)
 		items, _ = d.Media.GetItemsByIDs(r.Context(), ids, uid(r))
 		fillURLs(items)
 		d.Media.AttachQualityBadges(r.Context(), items)
@@ -1047,6 +1119,7 @@ func (d Deps) getCollection(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, map[string]any{
 		"id": c.ID, "name": c.Name, "overview": c.Overview,
 		"source": c.Source, "tmdb_collection_id": c.TmdbCollectionID,
-		"item_count": c.ItemCount, "items": items,
+		"collapse_shelf": c.CollapseShelf,
+		"item_count":     c.ItemCount, "items": items,
 	})
 }

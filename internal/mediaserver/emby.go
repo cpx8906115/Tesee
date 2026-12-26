@@ -679,7 +679,7 @@ func (s *Service) itemDTODetail(r *http.Request, it *Item, sid string, detail bo
 			// (was twice: here and inside mediaSource).
 			token := extractToken(r)
 			streams, _ := combinedStreams(it, token)
-			dto["MediaSources"] = []any{s.mediaSourceWith(it, token, streams)}
+			dto["MediaSources"] = s.mediaSources(it, token, streams)
 			dto["MediaStreams"] = streams
 		}
 	}
@@ -734,10 +734,33 @@ func userDataDTO(it *Item) map[string]any {
 	return d
 }
 
-func (s *Service) mediaSource(r *http.Request, it *Item) map[string]any {
-	token := extractToken(r)
-	streams, _ := combinedStreams(it, token)
-	return s.mediaSourceWith(it, token, streams)
+// mediaSources renders one MediaSource per playable copy:
+// a dual-root movie's versions (attachMovieVersions, canonical
+// first) each carry their own Id/DirectStreamUrl/size/streams,
+// so the player's version picker can choose 115 vs 光鸭 even
+// though the shelf folded them to one card. Multi-version
+// sources are named by file basename (the title alone cannot
+// tell copies apart in the picker); a single source keeps the
+// historical title name. streams is the already-computed
+// combinedStreams for it itself.
+func (s *Service) mediaSources(it *Item, token string, streams []any) []any {
+	if len(it.versions) <= 1 {
+		return []any{s.mediaSourceWith(it, token, streams)}
+	}
+	out := make([]any, 0, len(it.versions))
+	for i := range it.versions {
+		v := &it.versions[i]
+		vStreams := streams
+		if v.ID != it.ID {
+			vStreams, _ = combinedStreams(v, token)
+		}
+		src := s.mediaSourceWith(v, token, vStreams)
+		if name := displayPath(v.Path); name != "" {
+			src["Name"] = name
+		}
+		out = append(out, src)
+	}
+	return out
 }
 
 // containerFromSource derives the container from a source
@@ -883,12 +906,21 @@ func qbool(r *http.Request, names ...string) bool {
 	return boolx.Parse(v, false)
 }
 
+// shelfDTO renders one shelf row: a collapsed BoxSet card as
+// a BoxSet DTO, anything else as an item DTO.
+func (s *Service) shelfDTO(r *http.Request, it *Item, sid string) map[string]any {
+	if it.Type == ItemBoxSet {
+		return s.boxSetDTO(it.boxSetRow(), sid)
+	}
+	return s.itemDTO(r, it, sid)
+}
+
 func (s *Service) itemsResponse(w http.ResponseWriter, r *http.Request, items []Item, total, start int) {
 	s.attachForRequest(r, items)
 	sid := s.ServerID(r.Context())
 	out := make([]any, 0, len(items))
 	for i := range items {
-		out = append(out, s.itemDTO(r, &items[i], sid))
+		out = append(out, s.shelfDTO(r, &items[i], sid))
 	}
 	httpx.WriteJSON(w, 200, map[string]any{
 		"Items": out, "TotalRecordCount": total, "StartIndex": start,
@@ -1080,6 +1112,38 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 				break
 			}
 		}
+		// Ids naming folded shells present the canonical card
+		// once, like detail (GetItem) does.
+		canonOf := s.canonicalShellIDMap(r.Context(), idList)
+		if len(canonOf) > 0 {
+			kept := refs[:0]
+			seenItem := map[int64]bool{}
+			for _, ref := range refs {
+				if ref.kind == "item" {
+					if canon, ok := canonOf[ref.id]; ok {
+						ref.id = canon
+					}
+					if seenItem[ref.id] {
+						continue
+					}
+					seenItem[ref.id] = true
+				}
+				kept = append(kept, ref)
+			}
+			refs = kept
+			seenID := map[int64]bool{}
+			uniq := idList[:0]
+			for _, id := range idList {
+				if canon, ok := canonOf[id]; ok {
+					id = canon
+				}
+				if !seenID[id] {
+					seenID[id] = true
+					uniq = append(uniq, id)
+				}
+			}
+			idList = uniq
+		}
 		items, _ := s.GetItemsByIDs(r.Context(), idList, u.ID)
 		s.attachForRequest(r, items)
 		byID := map[int64]*Item{}
@@ -1114,8 +1178,8 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 				if typesPresent && !wantBoxSet {
 					continue
 				}
-				if dto, err := s.boxSetDTOByID(r.Context(), ref.id, sid); err == nil {
-					if f.Search == "" || strings.Contains(strings.ToLower(fmt.Sprint(dto["Name"])), strings.ToLower(f.Search)) {
+				if dto, err := s.boxSetDTOByID(r.Context(), ref.id, u.ID, sid); err == nil {
+					if f.Search == "" || s.boxSetMatchesSearch(r.Context(), ref.id, f.Search) {
 						out = append(out, dto)
 					}
 				}
@@ -1263,68 +1327,26 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 		return
 	}
 	if wantBoxSet && len(f.Types) == 0 {
-		s.embyCollectionsPage(w, r, f.Search, f.Limit, f.Offset)
+		// BoxSet-only listing, scoped to the parent library
+		// when one was named; search hits display/member names.
+		s.embyCollectionsPage(w, r, u, f.Search, f.LibraryID, f.Limit, f.Offset)
 		return
 	}
-	if wantBoxSet && !ruleParent {
-		// Mixed IncludeItemTypes (e.g. Movie,BoxSet): one merged
-		// sequence (items in sort order, then box sets by name),
-		// paged as a whole. Fetch offset+limit from each side,
-		// merge, slice — previously a full item page PLUS all
-		// box sets repeated on every page and exceeded Limit.
-		// Totals first, then fetch only the ranges this page
-		// needs from each side (correct at any offset).
-		mf := f
-		mf.Limit, mf.Offset = 1, 0
-		_, itemTotal, err := s.listPage(r, mf)
-		if err != nil {
-			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-			return
-		}
-		sid := s.ServerID(r.Context())
-		_, boxTotal, berr := s.boxSetDTOs(r.Context(), sid, f.Search, 0, 0)
-		if berr != nil {
-			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-			return
-		}
-		total := itemTotal + boxTotal
-		var out []any
-		if f.Limit > 0 && f.Offset < itemTotal {
-			n := f.Limit
-			if f.Offset+n > itemTotal {
-				n = itemTotal - f.Offset
-			}
-			mf.Limit, mf.Offset = n, f.Offset
-			items, _, err := s.listPage(r, mf)
-			if err != nil {
-				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-				return
-			}
-			s.attachForRequest(r, items)
-			for i := range items {
-				out = append(out, s.itemDTO(r, &items[i], sid))
-			}
-		}
-		if remain := f.Limit - len(out); remain > 0 {
-			boxOffset := f.Offset - itemTotal
-			if boxOffset < 0 {
-				boxOffset = 0
-			}
-			boxes, _, berr := s.boxSetDTOs(r.Context(), sid, f.Search, remain, boxOffset)
-			if berr != nil {
-				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-				return
-			}
-			out = append(out, boxes...)
-		}
-		page := out
-		if page == nil {
-			page = []any{}
-		}
-		httpx.WriteJSON(w, 200, map[string]any{
-			"Items": page, "TotalRecordCount": total, "StartIndex": f.Offset,
-		})
-		return
+	// Shelf collapse (collapse.go): marked two-part sets fold
+	// into one BoxSet card whether or not the client asks;
+	// CollapseBoxSetItems=true folds every collection
+	// (standard Emby parameter); explicitly listing BoxSet
+	// among the types injects every set without hiding
+	// unmarked members. Resume listings keep the playable
+	// member (collapseEligible also guards children/types).
+	collapseMode := CollapseMarked
+	if qbool(r, "CollapseBoxSetItems") {
+		collapseMode = CollapseAll
+	}
+	f.ExcludeBoxSetMembers = collapseMode
+	f.InjectBoxSets = collapseMode
+	if wantBoxSet {
+		f.InjectBoxSets = CollapseAll
 	}
 	items, total, err := s.listPage(r, f)
 	if err != nil {
@@ -1335,6 +1357,18 @@ func (s *Service) embyItems(w http.ResponseWriter, r *http.Request, u *store.Use
 }
 
 func (s *Service) embyItemDetail(w http.ResponseWriter, r *http.Request, u *store.User) {
+	if collID, ok := parseCollectionViewID(r.PathValue("itemId")); ok {
+		// A collapsed shelf card opens here: the BoxSet DTO
+		// (members ride ParentId=collection-{id}). This route
+		// 404'd before, so players could not open the card.
+		dto, err := s.boxSetDTOByID(r.Context(), collID, u.ID, s.ServerID(r.Context()))
+		if err != nil {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "collection not found"})
+			return
+		}
+		httpx.WriteJSON(w, 200, dto)
+		return
+	}
 	if ruleID, ok := parseRuleViewID(r.PathValue("itemId")); ok {
 		rl, err := s.ruleLibraryForEmby(r.Context(), ruleID, u.ID, true)
 		if err != nil {
@@ -1448,12 +1482,24 @@ func (s *Service) embyLatest(w http.ResponseWriter, r *http.Request, u *store.Us
 		Types: []string{ItemMovie, ItemSeries, ItemVideo,
 			ItemAlbum, ItemAudiobook, ItemAudio},
 	}
-	if types, _, present, ok := parseIncludeTypes(r); present {
-		if !ok || len(types) == 0 {
+	types, wantBoxSet, typesPresent, typesOK := parseIncludeTypes(r)
+	boxSetOnly := false
+	if typesPresent {
+		if !typesOK {
 			httpx.WriteJSON(w, 200, []any{})
 			return
 		}
-		f.Types = types
+		if len(types) == 0 {
+			// Latest BoxSets only: merge every set into a
+			// movie/series/video sequence, then keep the
+			// cards. Fetch wide enough that limit cards
+			// survive the filter in the common case.
+			boxSetOnly = true
+			f.Types = []string{ItemMovie, ItemSeries, ItemVideo}
+			f.Limit = min(limit+200, 1000)
+		} else {
+			f.Types = types
+		}
 		// Episodes/seasons are not top-level rows: keeping the
 		// parent_id IS NULL restriction would empty the list.
 		for _, t := range types {
@@ -1481,17 +1527,41 @@ func (s *Service) embyLatest(w http.ResponseWriter, r *http.Request, u *store.Us
 			return
 		}
 	}
+	// Shelf collapse, same口径 as Items: marked sets fold,
+	// CollapseBoxSetItems=true folds all, an explicit BoxSet
+	// type injects every set.
+	collapseMode := CollapseMarked
+	if qbool(r, "CollapseBoxSetItems") {
+		collapseMode = CollapseAll
+	}
+	f.ExcludeBoxSetMembers = collapseMode
+	f.InjectBoxSets = collapseMode
+	if wantBoxSet {
+		f.InjectBoxSets = CollapseAll
+	}
 	items, _, err := s.listPage(r, f)
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
+	}
+	if boxSetOnly {
+		cards := items[:0]
+		for _, it := range items {
+			if it.Type == ItemBoxSet {
+				cards = append(cards, it)
+			}
+		}
+		if len(cards) > limit {
+			cards = cards[:limit]
+		}
+		items = cards
 	}
 	// Latest returns a bare array in Emby.
 	s.attachForRequest(r, items)
 	sid := s.ServerID(r.Context())
 	out := make([]any, 0, len(items))
 	for i := range items {
-		out = append(out, s.itemDTO(r, &items[i], sid))
+		out = append(out, s.shelfDTO(r, &items[i], sid))
 	}
 	httpx.WriteJSON(w, 200, out)
 }
@@ -1651,9 +1721,8 @@ func (s *Service) embyEpisodes(w http.ResponseWriter, r *http.Request, u *store.
 				   SELECT g.id FROM items g
 				   WHERE g.type='series' AND (
 				     (o.type='series' AND g.id=o.id)
-				     OR (o.tmdb_id>0 AND g.tmdb_id=o.tmdb_id
-				         AND g.library_id=o.library_id))
-				   ORDER BY g.id LIMIT 1),
+				     OR `+identityGroupMatch("o", "g")+`)
+				   ORDER BY `+canonicalRankOrder("g", "oe")+` LIMIT 1),
 				  (SELECT e.series_id FROM items e
 				   JOIN items es ON es.id=e.series_id AND es.type='series'
 				   WHERE e.parent_id=sn.id AND e.type='episode'
@@ -1699,7 +1768,7 @@ func (s *Service) sameSeriesGroup(ctx context.Context, a, b int64) bool {
 SELECT EXISTS (
   SELECT 1 FROM items x JOIN items y ON y.id=$2
   WHERE x.id=$1 AND x.type='series' AND y.type='series'
-    AND x.tmdb_id>0 AND x.library_id=y.library_id AND x.tmdb_id=y.tmdb_id)`,
+    AND `+identityGroupMatch("x", "y")+`)`,
 		a, b).Scan(&ok)
 	return err == nil && ok
 }
@@ -1764,8 +1833,14 @@ func (s *Service) embyPlaybackInfo(w http.ResponseWriter, r *http.Request, u *st
 	s.warmPlaybackInfo(r, it)
 	items := []Item{*it}
 	s.attachPeopleStreams(r.Context(), items, false, true)
+	// Every copy of a dual-root movie is a selectable source
+	// here too, not just the requested/canonical one: the
+	// player version picker reads PlaybackInfo, and dropping
+	// the sibling silently removed the 115/光鸭 choice.
+	token := extractToken(r)
+	streams, _ := combinedStreams(&items[0], token)
 	httpx.WriteJSON(w, 200, map[string]any{
-		"MediaSources":  []any{s.mediaSource(r, &items[0])},
+		"MediaSources":  s.mediaSources(&items[0], token, streams),
 		"PlaySessionId": fmt.Sprintf("tesea-%d-%d", it.ID, time.Now().UnixNano()),
 	})
 }

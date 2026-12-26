@@ -40,10 +40,13 @@ const aiConfidenceFloor = 0.8
 const aiCandidateCap = 12
 
 // directTitleFloor is the title-similarity floor a {tmdb-…}
-// hint candidate must clear against the parsed title before the
-// hint may direct-match at confidence 1.0. Exact / original-
-// title / bilingual-tail matches clear it easily; a same-id
-// entry from the wrong namespace (unrelated title) does not.
+// hint candidate must clear when the path carries no usable
+// year. With a compatible year the hint direct-matches
+// regardless of title (identity invariant): translated/alias
+// release titles ("Perfect World {tmdb-124003}" = 《完美世界》,
+// "Liao Zhai {tmdb-48774}" = 《新聊斋》) are exactly the packs
+// that carry hints, and similarity vetoing them re-matched
+// 完美世界 to the 2000 British namesake (2026-12-26).
 const directTitleFloor = 0.6
 
 // tmdbSearcher is the recognizer's TMDB surface
@@ -317,6 +320,16 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 		case vetoReason != "":
 			rejectNotes = append(rejectNotes, fmt.Sprintf(
 				"路径 TMDB 标记 {tmdb-%d} 未直达：%s", hint.id, vetoReason))
+		case parsed.Year > 0 && cand.Year > 0:
+			// Explicit identity + compatible year (candidateVeto
+			// above already refused a >1 clash / type mismatch;
+			// TV season years pass): direct-match. Title
+			// similarity never vetoes an explicit hint.
+			if hint.season > 0 {
+				season = hint.season
+			}
+			return finish(matchOf(*cand), 1.0,
+				"路径 TMDB 标记直达（显式身份+年份吻合，标题不否决）")
 		case titleSim < directTitleFloor:
 			rejectNotes = append(rejectNotes, fmt.Sprintf(
 				"路径 TMDB 标记 {tmdb-%d} 未直达：标题《%s》与候选《%s》相似度 %.2f 过低",
@@ -778,6 +791,22 @@ func pickBest(candidates []mediaserver.TMDBCandidate, parsed mediaserver.Parsed,
 		res.ambiguous = r.score >= threshold &&
 			res.score-r.score <= ambiguityMargin+1e-9 &&
 			math.Abs(ranked[0].titleSim-r.titleSim) <= ambiguityMargin+1e-9
+		if res.ambiguous && hasCJK(parsed.Title) {
+			// Triple validation, country leg: same title/year/
+			// type candidates under a CJK title are decided by
+			// origin country when exactly one side is CN/TW/HK
+			// （黑盒子 CN vs GB namesake). Both or neither stays
+			// ambiguous -> unmatched （待处理）, never guessed.
+			bestCN := originIsCJK(res.best.OriginCountry)
+			runnerCN := originIsCJK(r.cand.OriginCountry)
+			if bestCN != runnerCN {
+				if runnerCN {
+					res.runnerUp, res.best = res.best, r.cand
+					res.score, res.titleSim = r.score, r.titleSim
+				}
+				res.ambiguous = false
+			}
+		}
 		break
 	}
 	return res
@@ -845,6 +874,26 @@ func directTitleSimilarity(parsedTitle string, c mediaserver.TMDBCandidate) floa
 		}
 	}
 	return best
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if r >= 0x4e00 && r <= 0x9fff {
+			return true
+		}
+	}
+	return false
+}
+
+// originIsCJK reports whether an origin-country list is
+// CN/TW/HK (country leg of triple validation).
+func originIsCJK(countries []string) bool {
+	for _, c := range countries {
+		if c == "CN" || c == "TW" || c == "HK" {
+			return true
+		}
+	}
+	return false
 }
 
 // leadingCJKRun returns the title's leading CJK run when it is

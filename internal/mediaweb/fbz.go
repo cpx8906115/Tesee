@@ -126,6 +126,8 @@ func (d Deps) homeShelves(ctx context.Context, libs []mediaserver.Library, v med
 		filters = append(filters, mediaserver.ItemFilter{
 			LibraryID: lib.ID, ParentID: &zero, Types: top,
 			Sort: "added_desc", Limit: 14, UserID: v.UserID, SkipTotal: true,
+			ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+			InjectBoxSets:        mediaserver.CollapseMarked,
 		})
 	}
 	if rules, err := d.Media.ListRuleLibrariesVisible(ctx, v, true); err == nil {
@@ -139,6 +141,8 @@ func (d Deps) homeShelves(ctx context.Context, libs []mediaserver.Library, v med
 			filters = append(filters, mediaserver.ItemFilter{
 				Rule: &spec, Sort: "added_desc", Limit: 14,
 				UserID: v.UserID, SkipTotal: true,
+				ExcludeBoxSetMembers: mediaserver.CollapseMarked,
+				InjectBoxSets:        mediaserver.CollapseMarked,
 			})
 		}
 	} else {
@@ -336,6 +340,8 @@ const historyKey = `CASE
     THEN 'st:' || i.library_id || ':' || par.tmdb_id
   WHEN i.type='season' AND i.parent_id IS NOT NULL
     THEN 's:' || i.parent_id
+  WHEN i.type='movie' AND i.identity_key <> ''
+    THEN 'g:' || i.library_id || ':' || i.identity_key
   WHEN i.type='movie' AND i.tmdb_id > 0
     THEN 'm:' || i.library_id || ':' || i.tmdb_id
   ELSE 'i:' || i.id END`
@@ -379,6 +385,9 @@ LIMIT $2 OFFSET $3`, uid(r), limit, offset)
 	logRowsClose("history ids", rows)
 	items := []mediaserver.Item{}
 	if len(ids) > 0 {
+		// History deliberately surfaces the most recently
+		// played copy (its own progress/state), not the
+		// canonical shell; opening it canonicalizes detail.
 		items, err = d.Media.GetItemsByIDs(ctx, ids, uid(r))
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})

@@ -90,7 +90,7 @@ SELECT COUNT(DISTINCT i.id)
 FROM item_people l JOIN items i ON i.id = l.item_id
 WHERE l.person_id = $1 AND i.type IN ('movie','series','video')
   AND i.missing_rounds=0
-  AND `+canonicalSeriesPred("i"), id).Scan(&total); err != nil {
+  AND `+canonicalShellPred("i"), id).Scan(&total); err != nil {
 		return nil, nil, 0, err
 	}
 	rows, err := s.pool.Query(ctx, `
@@ -100,7 +100,7 @@ SELECT item_id, role, kind FROM (
   FROM item_people l JOIN items i ON i.id = l.item_id
   WHERE l.person_id = $1 AND i.type IN ('movie','series','video')
     AND i.missing_rounds=0
-    AND `+canonicalSeriesPred("i")+`
+    AND `+canonicalShellPred("i")+`
   ORDER BY i.id, l.sort_order, l.kind, l.role
 ) w
 ORDER BY year DESC, community_rating DESC, name
@@ -225,7 +225,7 @@ WITH target_people AS (
   LEFT JOIN shared sh ON sh.item_id = i.id
   WHERE i.type = $2 AND i.parent_id IS NULL AND i.id <> $1 AND i.missing_rounds=0
     AND ($5 = 0 OR i.tmdb_id <> $5)
-    AND `+canonicalSeriesPred("i")+`
+    AND `+canonicalShellPred("i")+`
 )
 SELECT id FROM ranked
 ORDER BY score DESC, community_rating DESC, added_at DESC

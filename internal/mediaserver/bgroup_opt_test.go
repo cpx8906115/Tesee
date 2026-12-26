@@ -128,9 +128,11 @@ VALUES($1,'movie',$2,$3,$4,$5) RETURNING id`,
 		return id
 	}
 	base := time.Now().Add(-time.Hour)
+	var seedIDs []int64
 	for i := 0; i < 6; i++ {
-		insert(fmt.Sprintf("片%d", i), fmt.Sprintf("/p%d.jpg", i),
-			base.Add(time.Duration(i)*time.Minute))
+		seedIDs = append(seedIDs, insert(fmt.Sprintf("片%d", i),
+			fmt.Sprintf("/p%d.jpg", i),
+			base.Add(time.Duration(i)*time.Minute)))
 	}
 	first := svc.libraryCoverPicks(ctx, libID)
 	if len(first) != 4 {
@@ -142,6 +144,13 @@ VALUES($1,'movie',$2,$3,$4,$5) RETURNING id`,
 	second := svc.libraryCoverPicks(ctx, libID)
 	if fmt.Sprint(first) != fmt.Sprint(second) {
 		t.Fatalf("cached picks changed inside TTL: %+v -> %+v", first, second)
+	}
+	// Shrink the pool to <=4 before expiring: with a larger
+	// pool the daily-rotation window legitimately may not
+	// include the newest item on a given day (date-flaky).
+	if _, err := svc.pool.Exec(ctx,
+		`DELETE FROM items WHERE id = ANY($1)`, seedIDs[:4]); err != nil {
+		t.Fatal(err)
 	}
 	svc.coverMu.Lock()
 	e := svc.coverCache[libID]

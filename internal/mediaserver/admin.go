@@ -51,8 +51,10 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux, auth, adminAuth func(http.Ha
 	}
 	s.registerLibraryRead(reg)
 	s.registerLibraryAdmin(regAdmin)
-	s.registerRuleLibraryRoutes(reg, regAdmin)
-	s.registerItemRead(reg)
+	// :8220 is the management surface: shelf collapse stays
+	// off so every part remains individually manageable.
+	s.registerRuleLibraryRoutes(reg, regAdmin, false)
+	s.registerItemRead(reg, false)
 	s.registerItemAdmin(regAdmin)
 	s.registerRuntimeBackfillAdmin(regAdmin)
 	s.registerPeopleBackfillAdmin(regAdmin)
@@ -75,8 +77,10 @@ func (s *Service) RegisterWeb(mux *http.ServeMux, auth, adminAuth func(http.Hand
 	}
 	s.registerLibraryRead(reg)
 	s.registerLibraryAdmin(regAdmin)
-	s.registerRuleLibraryRoutes(reg, regAdmin)
-	s.registerItemRead(reg)
+	// :8320 is the watch surface: marked two-part sets fold
+	// into one BoxSet card, same口径 as Emby.
+	s.registerRuleLibraryRoutes(reg, regAdmin, true)
+	s.registerItemRead(reg, true)
 	s.registerItemAdmin(regAdmin)
 	s.registerRuntimeBackfillAdmin(regAdmin)
 	s.registerPeopleBackfillAdmin(regAdmin)
@@ -280,14 +284,14 @@ func (s *Service) runAsyncScan(libID int64, scrape bool) {
 
 // registerItemRead is the shared read half: poster wall /
 // item browsing, detail, similar, people, poster/backdrop.
-func (s *Service) registerItemRead(reg routeReg) {
+func (s *Service) registerItemRead(reg routeReg, collapse bool) {
 	// Poster wall / item browsing.
 	reg("GET /api/media/items", func(w http.ResponseWriter, r *http.Request) {
 		// Typeahead (topbar / search page): lightweight path, no
 		// total count / badges / wide DTO (search_quick.go).
 		if qbool(r, "quick") {
 			limit := qint(r, 8, "limit")
-			items, err := s.QuickSearch(r.Context(), qget(r, "search", "q"), limit)
+			items, err := s.QuickSearch(r.Context(), qget(r, "search", "q"), limit, collapse)
 			if err != nil {
 				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 				return
@@ -343,6 +347,10 @@ func (s *Service) registerItemRead(reg routeReg) {
 		if f.Sort == "" {
 			f.Sort = "added_desc"
 		}
+		if collapse && qget(r, "parent_id") == "" {
+			f.ExcludeBoxSetMembers = CollapseMarked
+			f.InjectBoxSets = CollapseMarked
+		}
 		items, total, err := s.ListItems(r.Context(), f)
 		if err != nil {
 			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
@@ -352,7 +360,9 @@ func (s *Service) registerItemRead(reg routeReg) {
 			// No URL for a poster-less item (UI placeholder
 			// instead of a 404); series members keep theirs —
 			// serveImage falls back to the series poster.
-			if items[i].PosterPath != "" || items[i].SeriesID > 0 {
+			// BoxSet cards carry preset cover URLs.
+			if items[i].Type != ItemBoxSet &&
+				(items[i].PosterPath != "" || items[i].SeriesID > 0) {
 				items[i].PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=342", items[i].ID)
 			}
 		}

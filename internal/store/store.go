@@ -1499,6 +1499,153 @@ CREATE INDEX IF NOT EXISTS idx_items_top_added_live
     ON items(added_at DESC, id DESC)
     WHERE parent_id IS NULL AND missing_rounds=0;
 `,
+	// v46 (2026-12-26): accepted range0 whole-pack reconcile.
+	// Snapshot at accept time (missing count when known, library
+	// have count when total unknown) so a pack that landed
+	// nothing can expire after 12h instead of blocking the
+	// subscription for 7 days; cooldown_until keeps an expired
+	// pack from being re-picked immediately and re-blocking.
+	`
+ALTER TABLE sub_candidates
+  ADD COLUMN IF NOT EXISTS accepted_missing_count INTEGER NOT NULL DEFAULT -1,
+  ADD COLUMN IF NOT EXISTS accepted_have_count INTEGER NOT NULL DEFAULT -1,
+  ADD COLUMN IF NOT EXISTS cooldown_until TIMESTAMPTZ;
+`,
+	// v47 (2026-12-26 缺集中心订阅引擎): episode-level state
+	// machine. sub_episodes is the per-episode progress record
+	// (missing/inflight/have/abandoned + inflight source and
+	// deadline + stuck reason); the engine re-judges and
+	// upserts it every check/reconcile round, initialized from
+	// the library + missing snapshot, so in-flight accepted
+	// packs keep their state across the migration. Candidate
+	// fail_count/blacklisted drive inflight-timeout recycling
+	// (3 fails = blacklist). Rollback: the table/columns are
+	// additive; the previous binary ignores them, and the
+	// pre-migration permanent backup covers full restore.
+	`
+CREATE TABLE IF NOT EXISTS sub_episodes (
+    sub_id       BIGINT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    episode      INTEGER NOT NULL,
+    state        TEXT NOT NULL DEFAULT 'missing',
+    source       TEXT NOT NULL DEFAULT '',
+    candidate_id BIGINT,
+    deadline     TIMESTAMPTZ,
+    reason       TEXT NOT NULL DEFAULT '',
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (sub_id, episode)
+);
+CREATE INDEX IF NOT EXISTS idx_sub_episodes_state
+  ON sub_episodes(sub_id, state);
+ALTER TABLE sub_candidates
+  ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS blacklisted BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tmdb_tv_totals
+  ADD COLUMN IF NOT EXISTS next_air_date TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS next_season_no INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS next_episode_no INTEGER NOT NULL DEFAULT 0;
+`,
+	// v48 (2026-12-26 刮削误配身份不变式): items.identity_key
+	// materializes the work identity — 'tmdb:tv:<id>' /
+	// 'tmdb:movie:<id>' for hinted/confirmed works,
+	// 'local:<type>:<md5(normalized title|year)>' for TMDB-less
+	// shells (year required), '' for leaves. Ingest resolves an
+	// existing same-identity shell before minting a new one,
+	// scrape merges metadata across the group, presentation
+	// folds to the canonical shell (locked > episodes >
+	// completeness). Backfill mirrors identity.go key derivation
+	// (CJK+latin normalization); rows the backfill cannot key
+	// stay '' and keep single-shell presentation. Additive:
+	// the previous binary ignores the column/index.
+	`
+ALTER TABLE items ADD COLUMN IF NOT EXISTS identity_key TEXT NOT NULL DEFAULT '';
+UPDATE items SET identity_key =
+  'tmdb:' || CASE WHEN type='series' THEN 'tv' ELSE 'movie' END
+  || ':' || tmdb_id
+WHERE type IN ('series','movie') AND tmdb_id > 0 AND identity_key = '';
+UPDATE items SET identity_key =
+  'tmdb:' || CASE WHEN type='series' THEN 'tv' ELSE 'movie' END
+  || ':' || tmdb_hint
+WHERE type IN ('series','movie') AND tmdb_id = 0 AND tmdb_hint > 0
+  AND identity_key = '';
+UPDATE items SET identity_key =
+  'local:' || type || ':' || md5(
+    regexp_replace(lower(name), '[^a-z0-9\u3400-\u9fff\uf900-\ufaff]', '', 'g')
+    || '|' || year)
+WHERE type IN ('series','movie') AND tmdb_id = 0 AND tmdb_hint = 0
+  AND identity_key = '' AND year > 0
+  AND length(regexp_replace(lower(name),
+    '[^a-z0-9\u3400-\u9fff\uf900-\ufaff]', '', 'g')) >= 2
+  AND name !~ '^Season [0-9]+$';
+CREATE INDEX IF NOT EXISTS idx_items_identity
+  ON items(library_id, identity_key) WHERE identity_key <> '';
+`,
+	// v49 (2026-12-26 0.10.64 性能回归修复): identity_key is
+	// the ONLY query-time identity (identityGroupMatch dropped
+	// its tmdb_id OR branch — the OR defeated idx_items_identity
+	// and the dashboard list count bitmap-scanned every
+	// same-library same-type shell per row, >110s on a capped NAS).
+	// Normalize stock so the single key is always materialized:
+	// a confirmed tmdb_id overwrites any stale/local/empty key
+	// with its tmdb key (confirmed identity outranks local),
+	// then hint/local backfill repeats for keyless shells
+	// (direct imports since v48). No new index: the sibling
+	// probe is (library_id, identity_key) equality, exactly
+	// idx_items_identity. Additive/idempotent; the previous
+	// binary reads the same keys.
+	`
+UPDATE items SET identity_key =
+  'tmdb:' || CASE WHEN type='series' THEN 'tv' ELSE 'movie' END
+  || ':' || tmdb_id
+WHERE type IN ('series','movie') AND tmdb_id > 0
+  AND identity_key <>
+    'tmdb:' || CASE WHEN type='series' THEN 'tv' ELSE 'movie' END
+    || ':' || tmdb_id;
+UPDATE items SET identity_key =
+  'tmdb:' || CASE WHEN type='series' THEN 'tv' ELSE 'movie' END
+  || ':' || tmdb_hint
+WHERE type IN ('series','movie') AND tmdb_id = 0 AND tmdb_hint > 0
+  AND identity_key = '';
+UPDATE items SET identity_key =
+  'local:' || type || ':' || md5(
+    regexp_replace(lower(name), '[^a-z0-9\u3400-\u9fff\uf900-\ufaff]', '', 'g')
+    || '|' || year)
+WHERE type IN ('series','movie') AND tmdb_id = 0 AND tmdb_hint = 0
+  AND identity_key = '' AND year > 0
+  AND length(regexp_replace(lower(name),
+    '[^a-z0-9\u3400-\u9fff\uf900-\ufaff]', '', 'g')) >= 2
+  AND name !~ '^Season [0-9]+$';
+`,
+	// v50 (2026-12-26 0.10.66 BoxSet 货架折叠): a work split
+	// into 上/下 (or 前/后） parts is one shelf card, not two.
+	// collections.collapse_shelf marks the sets whose members
+	// fold into a single BoxSet card on shelf/search/Latest
+	// lists (Emby + 8320; the collection detail still lists
+	// every part); display_name overrides the TMDB collection
+	// name for presentation (天使在美国's TMDB name is the
+	// English "National Theatre Live: … Collection", which
+	// Chinese search could never hit). syncTMDBCollections
+	// never rewrites either column, so the marks survive
+	// re-syncs. The five marked sets are exactly the
+	// two-part works verified on a live library 2026-12-26, keyed by
+	// TMDB collection id (portable across installs, unlike
+	// the local row id); sets with a third part or a
+	// whole-film duplicate （小圆/赛德克/饥饿游戏） stay
+	// unmarked. Additive: the previous binary ignores both
+	// columns.
+	`
+ALTER TABLE collections
+  ADD COLUMN IF NOT EXISTS collapse_shelf BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT '';
+UPDATE collections SET collapse_shelf = TRUE,
+  display_name = CASE tmdb_collection_id
+    WHEN 1485296 THEN '天使在美国'
+    WHEN 968880  THEN '美少女战士Cosmos 剧场版'
+    WHEN 248534  THEN '蝙蝠侠：黑暗骑士归来'
+    WHEN 96677   THEN '赤壁'
+    WHEN 1273939 THEN '败犬'
+  END
+WHERE tmdb_collection_id IN (1485296, 968880, 248534, 96677, 1273939);
+`,
 }
 
 // migrationLockKey serializes migrations across instances

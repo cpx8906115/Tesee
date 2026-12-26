@@ -117,6 +117,18 @@ type Subscription struct {
 	Poster       string `json:"poster,omitempty"`
 	HaveCount    int    `json:"have_count"`
 	MissingCount int    `json:"missing_count"`
+	// AcceptedPack (ListEnriched only): an accepted range0
+	// whole pack is waiting for the 在途对账； ReconcileAt
+	// is when that judgement happens, so the wall can say
+	// 「已接受整包、等待入库对账」 instead of looking idle.
+	AcceptedPack bool       `json:"accepted_pack,omitempty"`
+	ReconcileAt  *time.Time `json:"reconcile_at,omitempty"`
+	// Episode-level state (ListEnriched only, schema v47):
+	// missing/inflight episodes with stuck reasons, the full
+	// summary counts, and the earliest inflight deadline.
+	Episodes        []EpisodeState  `json:"episodes,omitempty"`
+	EpisodeSummary  *EpisodeSummary `json:"episode_summary,omitempty"`
+	NextReconcileAt *time.Time      `json:"next_reconcile_at,omitempty"`
 }
 
 // Candidate is one scored resource found for a subscription. Vetoed
@@ -140,6 +152,17 @@ type Candidate struct {
 	Detail      json.RawMessage `json:"detail,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
+	// Accept-time snapshot for range0 reconcile (schema v46):
+	// missing count when the total is known, library have
+	// count when it is not; -1 = no snapshot (legacy rows).
+	AcceptedMissingCount int        `json:"-"`
+	AcceptedHaveCount    int        `json:"-"`
+	CooldownUntil        *time.Time `json:"cooldown_until,omitempty"`
+	// Inflight-timeout recycling (schema v47): each expiry
+	// bumps FailCount; at 3 the candidate is blacklisted and
+	// never offered again.
+	FailCount   int  `json:"fail_count,omitempty"`
+	Blacklisted bool `json:"blacklisted,omitempty"`
 }
 
 // CandidateInput is what a CandidateSource returns: the raw resource,
@@ -157,6 +180,17 @@ type CandidateInput struct {
 	EpisodeTo   int             `json:"episode_to"`
 	Points      int             `json:"points"`
 	Detail      json.RawMessage `json:"detail,omitempty"`
+	// IdentityConfirmed: the source verified this resource is
+	// the subscribed work by TMDB id (radar post carrying the
+	// same TMDB id), so title similarity scores as exact even
+	// when the post title is an English/regional alias. Year /
+	// season / episode-range / regex vetoes still apply.
+	IdentityConfirmed bool `json:"-"`
+	// Aliases are the subscription's known alternative titles
+	// (TMDB alternative titles); scoring takes the best title
+	// similarity over Title vs the subscription title and each
+	// alias, so an alias-titled candidate is not buried.
+	Aliases []string `json:"-"`
 }
 
 // TMDBResult is one TMDB search hit, normalized by the injected
@@ -657,12 +691,17 @@ func (e *Engine) cacheTVTotals(ctx context.Context, tmdbID int64, meta *tmdb.Met
 	}
 	raw, _ := json.Marshal(seasons)
 	if _, err := e.pool.Exec(ctx, `
-INSERT INTO tmdb_tv_totals(tmdb_id,title,status,total_episodes,seasons,fetched_at)
-VALUES($1,$2,$3,$4,$5,now())
+INSERT INTO tmdb_tv_totals(tmdb_id,title,status,total_episodes,seasons,fetched_at,
+  next_air_date,next_season_no,next_episode_no)
+VALUES($1,$2,$3,$4,$5,now(),$6,$7,$8)
 ON CONFLICT(tmdb_id) DO UPDATE SET title=EXCLUDED.title,
   status=EXCLUDED.status,total_episodes=EXCLUDED.total_episodes,
-  seasons=EXCLUDED.seasons,fetched_at=now()`,
-		tmdbID, meta.Title, meta.Status, meta.TotalEpisodes, raw); err != nil {
+  seasons=EXCLUDED.seasons,fetched_at=now(),
+  next_air_date=EXCLUDED.next_air_date,
+  next_season_no=EXCLUDED.next_season_no,
+  next_episode_no=EXCLUDED.next_episode_no`,
+		tmdbID, meta.Title, meta.Status, meta.TotalEpisodes, raw,
+		meta.NextEpisodeAirDate, meta.NextEpisodeSeason, meta.NextEpisodeNumber); err != nil {
 		slog.Default().Warn("subs: 缓存 TMDB 总集数失败", "tmdb", tmdbID, "err", err)
 	}
 }
@@ -910,7 +949,8 @@ func (e *Engine) DeleteAll(ctx context.Context) (int64, error) {
 
 const candCols = `id, sub_id, source, resource_key, title, year, season,
 	episode_from, episode_to, score, vetoed, veto_reason, status, points,
-	detail, created_at, updated_at`
+	detail, created_at, updated_at, accepted_missing_count,
+	accepted_have_count, cooldown_until, fail_count, blacklisted`
 
 func scanCand(row pgx.Row) (Candidate, error) {
 	var c Candidate
@@ -918,7 +958,8 @@ func scanCand(row pgx.Row) (Candidate, error) {
 	err := row.Scan(&c.ID, &c.SubID, &c.Source, &c.ResourceKey, &c.Title,
 		&c.Year, &c.Season, &c.EpisodeFrom, &c.EpisodeTo, &c.Score,
 		&c.Vetoed, &c.VetoReason, &c.Status, &c.Points, &detail,
-		&c.CreatedAt, &c.UpdatedAt)
+		&c.CreatedAt, &c.UpdatedAt, &c.AcceptedMissingCount,
+		&c.AcceptedHaveCount, &c.CooldownUntil, &c.FailCount, &c.Blacklisted)
 	if len(detail) > 0 {
 		c.Detail = json.RawMessage(detail)
 	}
@@ -1147,15 +1188,39 @@ func parkReturning(sub Subscription) bool {
 // returns the missing episodes. Without a lookup the library counts
 // as empty.
 func (e *Engine) Missing(ctx context.Context, sub Subscription) ([]int, error) {
+	missing, _, err := e.missingAndHave(ctx, sub)
+	return missing, err
+}
+
+// missingAndHave also returns the distinct in-library episode
+// count, the progress signal for unknown-total subscriptions
+// (missing=nil there, so a landed pack shows as have growth).
+func (e *Engine) missingAndHave(ctx context.Context, sub Subscription) ([]int, int, error) {
+	missing, have, err := e.missingHaveLists(ctx, sub)
+	return missing, len(have), err
+}
+
+// missingHaveLists also returns the distinct in-library episode
+// list (episode state machine input).
+func (e *Engine) missingHaveLists(ctx context.Context, sub Subscription) ([]int, []int, error) {
 	var have []int
 	if e.opts.LibraryEpisodes != nil {
 		var err error
 		have, err = e.opts.LibraryEpisodes(ctx, sub.TmdbID, sub.Season)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return MissingEpisodes(sub, have), nil
+	distinct := map[int]bool{}
+	uniq := []int{}
+	for _, ep := range have {
+		if ep > 0 && !distinct[ep] {
+			distinct[ep] = true
+			uniq = append(uniq, ep)
+		}
+	}
+	sort.Ints(uniq)
+	return MissingEpisodes(sub, have), uniq, nil
 }
 
 // --- run --------------------------------------------------------------------
@@ -1328,18 +1393,21 @@ const (
 // effort) and the error is returned for the caller's summary.
 func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, error) {
 	now := e.now()
-	missing, err := e.Missing(ctx, sub)
+	missing, have, err := e.missingHaveLists(ctx, sub)
+	haveCount := len(have)
 	if err != nil {
 		e.recordFailure(ctx, sub, now)
 		return outcomeChecked, 0, fmt.Errorf("library episodes: %w", err)
 	}
 	e.reconcileAccepted(ctx, sub, missing)
+	e.expireAccepted(ctx, sub, missing, haveCount)
+	e.syncEpisodeStates(ctx, sub, have, missing)
 	if complete(sub, missing) {
 		// A still-returning show at today's total is not done:
 		// next season/episode growth must reopen it. Park it
 		// on a long recheck instead of closing forever.
 		if parkReturning(sub) && e.tmdbReturning(ctx, sub.TmdbID) {
-			next := now.Add(7 * 24 * time.Hour)
+			next := e.capNextCheckByAirDate(ctx, sub, now.Add(7*24*time.Hour))
 			err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
 			return outcomeChecked, 0, err
 		}
@@ -1370,7 +1438,7 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	// candidates can land out-of-band (radar) while every search
 	// source returns nothing usable, and they must still be
 	// offered instead of the subscription waiting forever.
-	e.expireAccepted(ctx, sub.ID)
+	e.expireAccepted(ctx, sub, missing, haveCount)
 	best, offerable, err := e.bestOfferable(ctx, sub, missing)
 	if err != nil {
 		return outcomeChecked, len(cands), err
@@ -1382,8 +1450,9 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		return outcomeWaiting, len(cands), e.recordWaiting(ctx, sub, now)
 	}
 
-	// Successful check: clear streak, schedule the normal recheck.
-	next := now.Add(e.checkInterval())
+	// Successful check: clear streak, schedule the normal
+	// recheck, capped by the next air date when known.
+	next := e.capNextCheckByAirDate(ctx, sub, now.Add(e.checkInterval()))
 	if err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing); err != nil {
 		return outcomeChecked, len(cands), err
 	}
@@ -1420,10 +1489,11 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		tried[best.ID] = true
 		err := e.opts.OnCandidate(ctx, sub, best)
 		if err == nil {
-			if _, err := e.SetCandidateStatus(ctx, best.ID, CandidateAccepted); err != nil {
+			if err := e.markAccepted(ctx, best.ID, missing, haveCount); err != nil {
 				return outcomeChecked, len(cands), err
 			}
 			offered++
+			e.syncEpisodeStates(ctx, sub, have, missing)
 			continue
 		}
 		if errors.Is(err, ErrCandidateDeferredPreSpend) {
@@ -1541,11 +1611,14 @@ ORDER BY s.id LIMIT 200`)
 	}
 	done := 0
 	for _, sub := range subs {
-		missing, err := e.Missing(ctx, sub)
+		missing, have, err := e.missingHaveLists(ctx, sub)
 		if err != nil {
 			continue
 		}
+		haveCount := len(have)
 		e.reconcileAccepted(ctx, sub, missing)
+		e.expireAccepted(ctx, sub, missing, haveCount)
+		e.syncEpisodeStates(ctx, sub, have, missing)
 		if complete(sub, missing) &&
 			!(parkReturning(sub) && e.tmdbReturning(ctx, sub.TmdbID)) {
 			if err := e.advance(ctx, sub.ID, e.now(), nil, 0, StatusDone); err == nil {
@@ -1556,20 +1629,120 @@ ORDER BY s.id LIMIT 200`)
 	return done
 }
 
-// expireAccepted returns stale accepted candidates to pending:
-// an accepted pack that never landed (transfer/archive chain
-// died silently) otherwise blocks its whole coverage forever,
-// since bestOfferable treats accepted coverage as handled.
-// Re-offering the same candidate is safe: the unlock ledger
-// reuses the recorded link instead of spending again.
-func (e *Engine) expireAccepted(ctx context.Context, subID int64) {
-	tag, err := e.pool.Exec(ctx, `
-UPDATE sub_candidates SET status='pending', updated_at=now()
-WHERE sub_id=$1 AND status='accepted'
-  AND updated_at < now() - interval '7 days'`, subID)
-	if err == nil && tag.RowsAffected() > 0 {
-		slog.Default().Warn("subs: accepted 候选过期未入库，已回 pending 对账重试",
-			"sub", subID, "count", tag.RowsAffected())
+// range0ReconcileAfter is how long an accepted range0 whole
+// pack gets to land before the入库对账 judges it; cooldownAfter
+// is how long an expired pack stays out of the offer pool so the
+// same pack is not immediately re-picked and re-blocking.
+const (
+	range0ReconcileAfter = inflightTimeout
+	acceptedCooldown     = 24 * time.Hour
+)
+
+// markAccepted records the accept-time snapshot the range0
+// reconcile compares against (missing count, or have count for
+// unknown totals) and clears any cooldown.
+func (e *Engine) markAccepted(ctx context.Context, id int64, missing []int, haveCount int) error {
+	missSnap := -1
+	if missing != nil {
+		missSnap = len(missing)
+	}
+	_, err := e.pool.Exec(ctx, `
+UPDATE sub_candidates SET status='accepted', updated_at=$2,
+	accepted_missing_count=$3, accepted_have_count=$4,
+	cooldown_until=NULL
+WHERE id=$1`, id, e.now(), missSnap, haveCount)
+	return err
+}
+
+// expireAccepted unblocks stale accepted candidates:
+//
+//   - range0 whole pack (TV) older than range0ReconcileAfter:
+//     compare against the accept-time snapshot. Progress
+//     (missing shrank / library grew) marks it done — the pack
+//     landed what it could and the tail is offerable again.
+//     No progress (or a legacy row with no snapshot) returns
+//     it to pending with a cooldown, so other packs get their
+//     turn instead of this one re-blocking for 7 days.
+//   - anything else accepted for 7+ days (ranged pack, movie):
+//     back to pending with cooldown, as before — the transfer
+//     chain died silently and its coverage must not block
+//     forever. Re-offering is safe: the unlock ledger reuses
+//     the recorded link instead of spending again.
+func (e *Engine) expireAccepted(ctx context.Context, sub Subscription, missing []int, haveCount int) {
+	now := e.now()
+	all, err := e.ListCandidates(ctx, sub.ID, false)
+	if err != nil {
+		return
+	}
+	for _, c := range all {
+		if c.Status != CandidateAccepted {
+			continue
+		}
+		age := now.Sub(c.UpdatedAt)
+		if sub.MediaType != MediaMovie && c.EpisodeFrom <= 0 {
+			if age < range0ReconcileAfter {
+				continue
+			}
+			progressed := false
+			if missing != nil && c.AcceptedMissingCount >= 0 {
+				progressed = len(missing) < c.AcceptedMissingCount
+			} else if missing == nil && c.AcceptedHaveCount >= 0 {
+				progressed = haveCount > c.AcceptedHaveCount
+			}
+			if progressed {
+				if _, err := e.SetCandidateStatus(ctx, c.ID, CandidateDone); err == nil {
+					slog.Default().Info("subs: 整包已部分入库，对账标 done 释放尾巴",
+						"sub", sub.ID, "cand", c.ID)
+				}
+				continue
+			}
+			e.expireToPending(ctx, sub.ID, c.ID, now,
+				"整包在途超时无进展")
+			continue
+		}
+		if age >= inflightTimeout {
+			// Episode-level recycling: partial landing marks
+			// the candidate done and releases the tail; no
+			// landing at all recycles it with a fail count.
+			if c.EpisodeFrom > 0 && missing != nil {
+				miss := map[int]bool{}
+				for _, ep := range missing {
+					miss[ep] = true
+				}
+				landed, still := 0, 0
+				for ep := c.EpisodeFrom; ep <= c.EpisodeTo; ep++ {
+					if miss[ep] {
+						still++
+					} else {
+						landed++
+					}
+				}
+				if landed > 0 && still > 0 {
+					if _, err := e.SetCandidateStatus(ctx, c.ID, CandidateDone); err == nil {
+						slog.Default().Info("subs: 在途候选部分入库，标 done 释放尾巴",
+							"sub", sub.ID, "cand", c.ID, "landed", landed, "still", still)
+					}
+					continue
+				}
+			}
+			e.expireToPending(ctx, sub.ID, c.ID, now, "在途超时未入库")
+		}
+	}
+}
+
+func (e *Engine) expireToPending(ctx context.Context, subID, candID int64, now time.Time, why string) {
+	// Fail count + blacklist: a candidate whose packs never
+	// land three times is never offered again.
+	if _, err := e.pool.Exec(ctx, `
+UPDATE sub_candidates SET
+	status=CASE WHEN fail_count+1>=3 THEN 'rejected' ELSE 'pending' END,
+	blacklisted=(fail_count+1>=3),
+	fail_count=fail_count+1,
+	updated_at=$2, cooldown_until=$3
+WHERE id=$1 AND status='accepted'`,
+		candID, now, now.Add(acceptedCooldown)); err == nil {
+		slog.Default().Warn("subs: accepted 候选在途超时回收（冷却+失败计数）",
+			"sub", subID, "cand", candID, "why", why)
 	}
 }
 
@@ -1587,7 +1760,7 @@ func (e *Engine) bestOfferableExcluding(ctx context.Context, sub Subscription, m
 	if err != nil {
 		return Candidate{}, false, err
 	}
-	_, pick, _ := pickOfferable(sub, missing, all, e.minScore(), exclude)
+	_, pick, _ := pickOfferableWeighted(sub, missing, all, e.minScore(), exclude, e.now(), e.sourceHealthWeights(ctx))
 	if pick < 0 {
 		return Candidate{}, false, nil
 	}
@@ -1611,6 +1784,14 @@ func (e *Engine) bestOfferableExcluding(ctx context.Context, sub Subscription, m
 // without waiting for a re-search to re-score them. An invalid
 // pattern never excludes (see evalRegexRules).
 func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore float64, exclude map[int64]bool) (eligible []bool, pick int, uncovered map[int]bool) {
+	return pickOfferableAt(sub, missing, all, minScore, exclude, time.Now())
+}
+
+func pickOfferableAt(sub Subscription, missing []int, all []Candidate, minScore float64, exclude map[int64]bool, now time.Time) (eligible []bool, pick int, uncovered map[int]bool) {
+	return pickOfferableWeighted(sub, missing, all, minScore, exclude, now, nil)
+}
+
+func pickOfferableWeighted(sub Subscription, missing []int, all []Candidate, minScore float64, exclude map[int64]bool, now time.Time, health map[string]float64) (eligible []bool, pick int, uncovered map[int]bool) {
 	eligible = make([]bool, len(all))
 	pick = -1
 	uncovered = map[int]bool{}
@@ -1619,6 +1800,7 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 	}
 	hasAccepted := false
 	acceptedBlocksAll := false
+	acceptedRange0 := false
 	for _, c := range all {
 		if c.Status == CandidateAccepted || c.Status == CandidateDone {
 			hasAccepted = true
@@ -1628,9 +1810,15 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 			}
 			if c.EpisodeFrom <= 0 {
 				// Accepted whole pack (unknown range): it
-				// covers the season — offering another
-				// candidate would double-unlock it.
-				acceptedBlocksAll = true
+				// must not block ranged candidates that
+				// provably cover missing episodes (the
+				// pack may never land its tail), but a
+				// second whole pack would double-unlock
+				// the season, so range0 stays blocked
+				// until the inflight reconcile expires it.
+				if c.Status == CandidateAccepted {
+					acceptedRange0 = true
+				}
 				continue
 			}
 			for ep := c.EpisodeFrom; ep >= 1 && ep <= c.EpisodeTo; ep++ {
@@ -1648,10 +1836,13 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 			// re-offer a duplicate unlock.
 			return eligible, -1, uncovered
 		}
-		if len(missing) == 0 && hasAccepted {
-			// Unknown total with an accepted pack: no basis
-			// to offer another one. (Known total with nothing
-			// missing is complete() above.)
+		if len(missing) == 0 && hasAccepted && !acceptedRange0 {
+			// Unknown total with an accepted ranged pack: no
+			// basis to offer another one. An accepted range0
+			// pack only blocks other range0 packs (loop
+			// below); ranged candidates still offer.
+			// (Known total with nothing missing is
+			// complete() above.)
 			return eligible, -1, uncovered
 		}
 	}
@@ -1664,10 +1855,20 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 	// tiny (<10% of its span, span>20) is likewise deferred
 	// behind range0: it is a duplicate unlock in disguise.
 	range0, lowYield := -1, -1
+	bestVal, range0Val, lowYieldVal := -1.0, -1.0, -1.0
+	// valueOf ranks by new coverage per point (coverageValue),
+	// score as tiebreak — greedy set-cover over episodes, not
+	// first-by-score pack wins.
+	valueOf := func(c *Candidate, newEps int) float64 {
+		return coverageValue(*c, newEps, len(missing), health)*1000 + c.Score
+	}
 	for i := range all { // already score-desc, points-asc
 		c := &all[i]
-		if c.Status != CandidatePending || c.Vetoed || c.Score < minScore || exclude[c.ID] {
+		if c.Status != CandidatePending || c.Vetoed || c.Blacklisted || c.Score < minScore || exclude[c.ID] {
 			continue
+		}
+		if c.CooldownUntil != nil && c.CooldownUntil.After(now) {
+			continue // expired pack cooling down, others first
 		}
 		if veto, _ := evalRegexRules(sub, c.Title); veto != nil {
 			continue
@@ -1680,16 +1881,41 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 			continue
 		}
 		if sub.MediaType == MediaMovie || len(missing) == 0 {
+			if acceptedRange0 && c.EpisodeFrom <= 0 {
+				continue // one whole pack at a time
+			}
 			eligible[i] = true
-			if pick < 0 {
-				pick = i // movie, or unknown total: best wins
+			if sub.MediaType == MediaMovie {
+				if pick < 0 {
+					pick = i // movie: best score wins (single item)
+				}
+				continue
+			}
+			// Unknown total: ranged candidates ranked by
+			// coverage value; range0 packs are the fallback
+			// tier (expected coverage discounted).
+			if c.EpisodeFrom <= 0 {
+				if v := valueOf(c, 0); v > range0Val {
+					range0, range0Val = i, v
+				}
+				continue
+			}
+			span := c.EpisodeTo - c.EpisodeFrom + 1
+			if span < 1 {
+				span = 1
+			}
+			if v := valueOf(c, span); v > bestVal {
+				pick, bestVal = i, v
 			}
 			continue
 		}
 		if c.EpisodeFrom <= 0 {
+			if acceptedRange0 {
+				continue // one whole pack at a time
+			}
 			eligible[i] = true
-			if range0 < 0 {
-				range0 = i
+			if v := valueOf(c, 0); v > range0Val {
+				range0, range0Val = i, v
 			}
 			continue
 		}
@@ -1708,13 +1934,13 @@ func pickOfferable(sub Subscription, missing []int, all []Candidate, minScore fl
 		}
 		eligible[i] = true
 		if span > 20 && newEps*10 < span {
-			if lowYield < 0 {
-				lowYield = i
+			if v := valueOf(c, newEps); v > lowYieldVal {
+				lowYield, lowYieldVal = i, v
 			}
 			continue
 		}
-		if pick < 0 {
-			pick = i
+		if v := valueOf(c, newEps); v > bestVal {
+			pick, bestVal = i, v
 		}
 	}
 	if pick < 0 {
@@ -1772,7 +1998,7 @@ func (e *Engine) recordWaiting(ctx context.Context, sub Subscription, now time.T
 			}
 		}
 	}
-	next := now.Add(e.jitter(delay))
+	next := e.capNextCheckByAirDate(ctx, sub, now.Add(e.jitter(delay)))
 	return e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
 }
 

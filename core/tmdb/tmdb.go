@@ -194,6 +194,12 @@ type Meta struct {
 	// Seasons carries per-season name/overview/poster/episode
 	// count for TV details (empty for movies).
 	Seasons []SeasonMeta
+	// NextEpisodeAirDate / NextEpisodeSeason / NextEpisodeNumber
+	// come from next_episode_to_air (TV details; ""/0 when TMDB
+	// has none — ended shows and many domestic entries).
+	NextEpisodeAirDate string
+	NextEpisodeSeason  int
+	NextEpisodeNumber  int
 	// Credits is populated only by DetailsWithCredits (nil from
 	// plain Details): cast first (billing order), then the
 	// crew kinds the library stores.
@@ -483,6 +489,11 @@ func (c *Client) details(ctx context.Context, mediaType string, id int64, withCr
 			EpisodeCount int    `json:"episode_count"`
 			AirDate      string `json:"air_date"`
 		} `json:"seasons"`
+		NextEpisodeToAir *struct {
+			AirDate       string `json:"air_date"`
+			SeasonNumber  int    `json:"season_number"`
+			EpisodeNumber int    `json:"episode_number"`
+		} `json:"next_episode_to_air"`
 		BelongsToCollection *struct {
 			ID   int64  `json:"id"`
 			Name string `json:"name"`
@@ -547,6 +558,11 @@ func (c *Client) details(ctx context.Context, mediaType string, id int64, withCr
 			Overview: sn.Overview, PosterPath: sn.PosterPath,
 			EpisodeCount: sn.EpisodeCount, AirDate: sn.AirDate,
 		})
+	}
+	if raw.NextEpisodeToAir != nil {
+		m.NextEpisodeAirDate = raw.NextEpisodeToAir.AirDate
+		m.NextEpisodeSeason = raw.NextEpisodeToAir.SeasonNumber
+		m.NextEpisodeNumber = raw.NextEpisodeToAir.EpisodeNumber
 	}
 	if raw.BelongsToCollection != nil {
 		m.CollectionID = raw.BelongsToCollection.ID
@@ -727,6 +743,48 @@ func (c *Client) SeasonEpisodes(ctx context.Context, tvID int64, season int) ([]
 			SeasonNumber: sn, EpisodeNumber: ep.EpisodeNumber,
 			RuntimeMin: ep.Runtime, Name: ep.Name,
 		})
+	}
+	return out, nil
+}
+
+// AlternativeTitles fetches /{tv|movie}/{id}/alternative_titles:
+// the work's other names (English/original/regional spellings),
+// for alias matching where a post or release carries a
+// non-Chinese title. TV answers under "results", movies under
+// "titles"; both are read. Deduped, order preserved, capped.
+func (c *Client) AlternativeTitles(ctx context.Context, mediaType string, id int64) ([]string, error) {
+	if mediaType != "tv" && mediaType != "movie" {
+		return nil, fmt.Errorf("tmdb alternative titles: bad media type %q", mediaType)
+	}
+	var raw struct {
+		Results []struct {
+			Title string `json:"title"`
+		} `json:"results"`
+		Titles []struct {
+			Title string `json:"title"`
+		} `json:"titles"`
+	}
+	if err := c.get(ctx, fmt.Sprintf("/%s/%d/alternative_titles", mediaType, id), nil, &raw); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[strings.ToLower(t)] {
+			return
+		}
+		seen[strings.ToLower(t)] = true
+		out = append(out, t)
+	}
+	for _, r := range raw.Results {
+		add(r.Title)
+	}
+	for _, r := range raw.Titles {
+		add(r.Title)
+	}
+	if len(out) > 30 {
+		out = out[:30]
 	}
 	return out, nil
 }

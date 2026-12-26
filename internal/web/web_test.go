@@ -127,6 +127,25 @@ func TestChannelPageButtons(t *testing.T) {
 	}
 }
 
+// Subscription poster cards must respond to poster/title clicks
+// (2026-12-26: 点海报没反应 — subPosterCard had no click binding
+// at all, only the icon buttons worked).
+func TestSubPosterCardClickOpensDetail(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("static", "app-subs.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	for _, want := range []string{
+		"posterWrap.onclick=()=>openSubDetail(s)",
+		"c.querySelector('.media-card-title').onclick=()=>openSubDetail(s)",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("app-subs.js missing %q", want)
+		}
+	}
+}
+
 // WebKit nulls ev.currentTarget once the click dispatch ends, so
 // an async handler must capture the button synchronously before
 // any await — reading ev.currentTarget after await api() threw

@@ -116,9 +116,8 @@ SELECT e.id FROM items e
 JOIN items s ON s.id=e.series_id
 JOIN items cur ON cur.id=$1
 WHERE e.type='episode' AND e.missing_rounds=0
-  AND ((cur.tmdb_id>0 AND s.type='series'
-		AND s.library_id=cur.library_id AND s.tmdb_id=cur.tmdb_id)
-	OR (cur.tmdb_id=0 AND e.series_id=cur.id))
+  AND ((s.type='series' AND `+identityGroupMatch("cur", "s")+`)
+	OR (cur.identity_key='' AND e.series_id=cur.id))
   AND (e.season_no, e.episode_no) > ($2, $3)
 ORDER BY e.season_no, e.episode_no, `+copyPlayableRank("e")+` DESC,
   `+copySizeExpr("e")+` DESC, e.id LIMIT 1`,

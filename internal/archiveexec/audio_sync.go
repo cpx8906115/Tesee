@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/cpx8906115/Tesee/core/logx"
 	"hash/fnv"
@@ -289,6 +290,10 @@ func (s *taskSource) syncAudio(ctx context.Context) ([]archive.FileObs, error) {
 	watchAPI := s.cfg.apiPath(s.kind, s.prefix, s.task.WatchDir)
 	rootID, err := drv.ResolveDirPath(ctx, watchAPI)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Shutdown/deploy interrupt: not a watch failure.
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("定位 watch 目录失败（%s）: %w", s.task.WatchDir, err)
 	}
 	// Fast skip (B3): no checkpoint frontier, root listing
@@ -415,6 +420,13 @@ func (s *taskSource) syncAudio(ctx context.Context) ([]archive.FileObs, error) {
 				cp.Queue = append(rest, cp.Queue...)
 				s.saveAudioCheckpoint(ctx, cp)
 				s.saveManifest(ctx, manifest)
+				if ctx.Err() != nil {
+					// Shutdown/deploy interrupt: frontier is
+					// checkpointed above and resumes next run;
+					// report cancellation, not a listing failure
+					// (was surfacing as WARNING 误报 every deploy).
+					return nil, ctx.Err()
+				}
 				return nil, fmt.Errorf("列举 watch 目录失败（%s）: %w", r.item.Logical, r.err)
 			}
 			dirs++
@@ -591,7 +603,12 @@ func RunLinkSync(ctx context.Context, st *store.Store, settings *store.Settings)
 		src := &taskSource{cfg: cfg, task: task, kind: kind, prefix: prefix,
 			entries: map[string]drives.Entry{}, dirIndex: map[string]string{}}
 		if _, err := src.syncAudio(ctx); err != nil {
-			cfg.log().Warn("link-sync failed", "task", lt.Name, "err", err)
+			if errors.Is(err, context.Canceled) {
+				cfg.log().Info("link-sync cancelled (shutdown); resumes next run",
+					"task", lt.Name)
+			} else {
+				cfg.log().Warn("link-sync failed", "task", lt.Name, "err", err)
+			}
 			if firstErr == nil {
 				firstErr = err
 			}

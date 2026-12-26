@@ -7,8 +7,11 @@ import (
 )
 
 // 2026-12-17 audit H1: accepted coverage must block duplicate
-// offers (range0 whole pack, fully covered missing set, unknown
-// total with an accepted pack).
+// offers (fully covered missing set, unknown total with an
+// accepted pack). 2026-12-26: an accepted range0 whole pack no
+// longer blocks ranged candidates covering missing episodes
+// (it blocked four subscriptions for a week); it still blocks
+// a second whole pack.
 func TestAcceptedCoverageBlocksDuplicateOffer(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, Options{})
@@ -37,9 +40,13 @@ VALUES($1,'hdhaven',$2,'x',1,$3,$4,100,$5)`,
 		missing []int
 		want    bool
 	}{
-		{"accepted range0 whole pack", mk(10,
+		{"accepted range0, ranged bypasses", mk(10,
 			Candidate{Status: CandidateAccepted},
 			Candidate{Status: CandidatePending, EpisodeFrom: 1, EpisodeTo: 10}),
+			missing, true},
+		{"accepted range0 blocks second pack", mk(10,
+			Candidate{Status: CandidateAccepted},
+			Candidate{Status: CandidatePending}),
 			missing, false},
 		{"accepted covers all, pending range0", mk(10,
 			Candidate{Status: CandidateAccepted, EpisodeFrom: 1, EpisodeTo: 10},

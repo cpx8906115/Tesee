@@ -46,6 +46,10 @@ const (
 
 // Item types.
 const (
+	// ItemBoxSet is not a stored item type: it marks the
+	// collapsed collection shelf card ListItems synthesizes
+	// (collapse.go). Stored rows never carry it.
+	ItemBoxSet  = "boxset"
 	ItemMovie   = "movie"
 	ItemSeries  = "series"
 	ItemSeason  = "season"
@@ -143,6 +147,14 @@ type Item struct {
 	BackdropURL        string `json:"backdrop_url,omitempty"`
 	TmdbCollectionID   int64  `json:"tmdb_collection_id,omitempty"`
 	TmdbCollectionName string `json:"tmdb_collection_name,omitempty"`
+	// CollectionID/CoverItemID mark a collapsed BoxSet shelf
+	// card (Type "boxset", ID = -CollectionID so it can never
+	// collide with a real item id): the card presents a
+	// collection whose members folded into it (collapse.go).
+	// PosterURL/BackdropURL preset to the cover member's art;
+	// CoverItemID is that member (Emby image tag / DTO).
+	CollectionID int64 `json:"collection_id,omitempty"`
+	CoverItemID  int64 `json:"-"`
 	// Compilation marks a 合辑 album (music web; filled by the
 	// music handler, not persisted).
 	Compilation bool `json:"compilation,omitempty"`
@@ -151,6 +163,11 @@ type Item struct {
 	People     []PersonCredit     `json:"people,omitempty"`
 	StreamInfo *MediaStreamInfo   `json:"-"`
 	Subtitles  []ExternalSubtitle `json:"-"`
+	// versions holds every playable copy of a dual-root movie
+	// (canonical first, self included), batch-loaded with the
+	// streams for Emby MediaSources; nil for other types and
+	// when streams were not requested.
+	versions []Item
 }
 
 // VersionInfo is the detail page's 版本信息 block: resolution
@@ -167,6 +184,12 @@ type VersionInfo struct {
 
 func FillImageURLs(items []Item) {
 	for i := range items {
+		if items[i].Type == ItemBoxSet {
+			// Cover art URLs are preset from the cover
+			// member; the pseudo id (-collection) has no
+			// poster endpoint of its own here.
+			continue
+		}
 		if items[i].PosterPath != "" || items[i].SeriesID > 0 {
 			items[i].PosterURL = fmt.Sprintf("/api/media/items/%d/poster?w=342", items[i].ID)
 		}
@@ -183,7 +206,7 @@ func (it *Item) Playable() bool {
 func (it *Item) IsFolder() bool {
 	return it.Type == ItemSeries || it.Type == ItemSeason ||
 		it.Type == ItemFolder || it.Type == ItemAlbum ||
-		it.Type == ItemAudiobook
+		it.Type == ItemAudiobook || it.Type == ItemBoxSet
 }
 
 // IsAudioFamily reports whether the item belongs to the
@@ -548,8 +571,19 @@ SELECT l.id,l.name,l.type,l.created_at,l.updated_at,
        COALESCE(c.n,0)
 FROM libraries l
 LEFT JOIN (SELECT library_id, SUM(n) AS n FROM (
-             SELECT library_id, COUNT(*) AS n FROM items
-              WHERE type IN ('movie','video') AND missing_rounds=0 GROUP BY library_id
+             SELECT d.library_id, COUNT(*) AS n FROM (
+               SELECT DISTINCT library_id, identity_key AS ikey
+                FROM items
+                WHERE type='movie' AND missing_rounds=0
+                  AND identity_key<>'') d
+              GROUP BY d.library_id
+             UNION ALL
+             SELECT library_id, COUNT(*) FROM items
+              WHERE type='movie' AND identity_key=''
+                AND missing_rounds=0 GROUP BY library_id
+             UNION ALL
+             SELECT library_id, COUNT(*) FROM items
+              WHERE type='video' AND missing_rounds=0 GROUP BY library_id
              UNION ALL
              SELECT p.library_id, COUNT(*) FROM items p
               WHERE p.type IN ('album','audiobook') AND p.missing_rounds=0
@@ -563,16 +597,20 @@ LEFT JOIN (SELECT library_id, SUM(n) AS n FROM (
                 AND missing_rounds=0 GROUP BY library_id
              UNION ALL
              SELECT d.library_id, COUNT(*) FROM (
-               SELECT DISTINCT library_id, tmdb_id FROM items
-                WHERE type='series' AND tmdb_id>0 AND missing_rounds=0) d
+               SELECT DISTINCT library_id, identity_key AS ikey
+                FROM items
+                WHERE type='series' AND missing_rounds=0
+                  AND identity_key<>'') d
               WHERE EXISTS (SELECT 1 FROM items e
                 JOIN items g ON g.id=e.series_id
                 WHERE e.type='episode' AND e.missing_rounds=0 AND g.type='series'
-                  AND g.library_id=d.library_id AND g.tmdb_id=d.tmdb_id)
+                  AND g.library_id=d.library_id
+                  AND g.identity_key=d.ikey)
               GROUP BY d.library_id
              UNION ALL
              SELECT s.library_id, COUNT(*) FROM items s
-              WHERE s.type='series' AND s.tmdb_id=0 AND s.missing_rounds=0
+              WHERE s.type='series' AND s.identity_key=''
+                AND s.missing_rounds=0
                 AND EXISTS (SELECT 1 FROM items e
                   WHERE e.series_id=s.id AND e.type='episode' AND e.missing_rounds=0)
               GROUP BY s.library_id
@@ -739,8 +777,15 @@ i.is_strm,i.file_size,i.runtime_ticks,i.community_rating,i.genres,i.countries,
 i.match_confidence,i.locked_fields,
 i.scrape_status,i.missing_rounds,i.added_at,i.updated_at,
 cnt.child_count,cnt.episode_count,cnt.unplayed_count,
-COALESCE(ps.position_ticks,0),COALESCE(ps.played,FALSE),
-COALESCE(ps.play_count,0),` + groupFavorite() + `,ps.last_played_at,
+(CASE WHEN i.type='movie' AND i.identity_key<>''
+  THEN COALESCE(gst.position_ticks,0) ELSE COALESCE(ps.position_ticks,0) END),
+(CASE WHEN i.type='movie' AND i.identity_key<>''
+  THEN COALESCE(gst.played,FALSE) ELSE COALESCE(ps.played,FALSE) END),
+(CASE WHEN i.type='movie' AND i.identity_key<>''
+  THEN COALESCE(gst.play_count,0) ELSE COALESCE(ps.play_count,0) END),
+` + groupFavorite() + `,
+(CASE WHEN i.type='movie' AND i.identity_key<>''
+  THEN gst.last_played_at ELSE ps.last_played_at END),
 COALESCE(sr.name,''),i.tmdb_collection_id,i.tmdb_collection_name`
 
 // itemCols returns the select list; skipEpisodeCounts zeroes
@@ -754,7 +799,7 @@ func itemJoins() string {
 	return `
 FROM items i
 LEFT JOIN play_states ps ON ps.item_id=i.id AND ps.user_id=$USER
-LEFT JOIN items sr ON sr.id=i.series_id` + itemCountsLateral()
+LEFT JOIN items sr ON sr.id=i.series_id` + itemCountsLateral() + groupPlayStateLateral()
 }
 
 func scanItem(rows pgx.Rows) (*Item, error) {
@@ -867,7 +912,32 @@ type ItemFilter struct {
 	// TABLESAMPLE picks). ListItems sets and widens it; other
 	// callers leave it 0.
 	SamplePct float64
+	// BoxSet shelf collapse (collapse.go): ExcludeBoxSetMembers
+	// hides members of collapse collections from the item
+	// sequence; InjectBoxSets merges one BoxSet card per
+	// matching collection into the sequence (count and paging
+	// cover the merged sequence). Shelf surfaces set both to
+	// CollapseMarked (only collections.collapse_shelf sets
+	// fold — the 上/下 two-part works); an Emby client asking
+	// CollapseBoxSetItems=true, or explicitly listing BoxSet
+	// among IncludeItemTypes, raises the respective side to
+	// CollapseAll. Children/resume/explicit-id listings leave
+	// both at CollapseNone so members stay reachable.
+	ExcludeBoxSetMembers CollapseMode
+	InjectBoxSets        CollapseMode
 }
+
+// CollapseMode selects which collections fold on a shelf list.
+type CollapseMode int
+
+const (
+	CollapseNone CollapseMode = iota
+	// CollapseMarked folds only collapse_shelf collections.
+	CollapseMarked
+	// CollapseAll folds every collection with at least two
+	// live members (Emby CollapseBoxSetItems=true semantics).
+	CollapseAll
+)
 
 // listOrder maps a sort name to its ORDER BY. Every order ends in
 // a unique tiebreaker (i.id, direction matching the primary key
@@ -949,7 +1019,31 @@ func sortNeedsPlayState(sort string) bool {
 // StartIndex/OFFSET semantics are unchanged for Emby callers;
 // web sequential paging may pass ItemFilter.Cursor for keyset
 // seeking instead of deep OFFSET (see cursor.go).
+// listQueryParts is buildListQueries plus the pieces the
+// BoxSet-collapse merge reuses: the pre-cursor WHERE (boxset
+// scope matching) and the page WHERE/order with its argument
+// prefix (narrow sort-key fetch, collapse.go).
+type listQueryParts struct {
+	countSQL, pageSQL string
+	countArgs         []any
+	pageArgs          []any
+	whereSQL          string // pre-cursor WHERE, args = countArgs
+	pageWhere         string // WHERE + keyset cursor predicate
+	pageWhereArgs     []any  // pageArgs minus LIMIT/OFFSET
+	order             string
+}
+
 func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageArgs []any, err error) {
+	parts, err := buildListQueryParts(f)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	return parts.countSQL, parts.pageSQL, parts.countArgs, parts.pageArgs, nil
+}
+
+func buildListQueryParts(f ItemFilter) (listQueryParts, error) {
+	var countSQL, pageSQL string
+	var countArgs []any
 	// Empty series shells (dual-root duplicates whose episodes
 	// hang under the sibling series) never surface in lists.
 	where := []string{"i.missing_rounds=0",
@@ -991,8 +1085,8 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		}
 		return true
 	}
-	if mayType(ItemSeries) {
-		where = append(where, canonicalSeriesPred("i"))
+	if mayType(ItemSeries) || mayType(ItemMovie) {
+		where = append(where, canonicalShellPred("i"))
 	}
 	if mayType(ItemSeason) {
 		where = append(where, seasonDedupePred("i"))
@@ -1005,16 +1099,23 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		args = append(args, v)
 		both(fmt.Sprintf(cond, len(args)))
 	}
-	// Series-shell state filters are group-aware: a favorite /
-	// played mark on any shell applies to the canonical one.
+	// Shell state filters are group-aware: a favorite / played
+	// mark on any series/movie shell applies to the canonical
+	// one (the played copy may be the folded sibling).
 	groupState := func(col string) string {
 		return "(EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
 			" AND psf.user_id=$1 AND psf." + col + ")" +
-			" OR (i.type='series' AND i.tmdb_id>0 AND EXISTS (" +
+			" OR (i.type IN ('series','movie') AND i.identity_key<>'' AND EXISTS (" +
 			"SELECT 1 FROM items g JOIN play_states psf ON psf.item_id=g.id" +
 			" AND psf.user_id=$1 AND psf." + col +
-			" WHERE g.type='series' AND g.library_id=i.library_id" +
-			" AND g.tmdb_id=i.tmdb_id)))"
+			" WHERE g.type=i.type AND " + identityGroupMatch("i", "g") + ")))"
+	}
+	if f.ExcludeBoxSetMembers != CollapseNone {
+		// Shelf collapse: members of a folding collection
+		// leave the item sequence; ListItems merges the
+		// BoxSet card back in (collapse.go). Count and page
+		// share the predicate via both().
+		both(collapseMemberExclusionSQL(f.ExcludeBoxSetMembers))
 	}
 	if f.LibraryID > 0 {
 		add("i.library_id=$%d", f.LibraryID)
@@ -1034,8 +1135,8 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			n := len(args) - 1
 			both(fmt.Sprintf(`(i.parent_id IN (
 					SELECT g.id FROM items g JOIN items p ON p.id=$%d
-					WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
-					AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+					WHERE p.type='series' AND g.type='series'
+					AND `+identityGroupMatch("p", "g")+`
 					UNION SELECT $%d)
 				OR (i.type='season' AND EXISTS (
 					-- Orphan season row: its parent is an old
@@ -1053,8 +1154,8 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 					AND e.missing_rounds=0
 					AND e.series_id IN (
 						SELECT g.id FROM items g JOIN items p ON p.id=$%d
-						WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
-						AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+						WHERE p.type='series' AND g.type='series'
+						AND `+identityGroupMatch("p", "g")+`
 						UNION SELECT $%d)))
 				OR (i.type='episode'
 					AND i.season_no = (SELECT season_no FROM items WHERE id=$%d AND type='season')
@@ -1062,12 +1163,12 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 						SELECT g.id FROM items g
 						JOIN items p ON p.id=$%d
 						JOIN items ps ON ps.id=p.parent_id
-						WHERE p.type='season' AND ps.tmdb_id>0 AND g.type='series'
-						AND g.library_id=ps.library_id AND g.tmdb_id=ps.tmdb_id))
+						WHERE p.type='season' AND g.type='series'
+						AND `+identityGroupMatch("ps", "g")+`))
 				OR ($%d AND i.type='episode' AND i.series_id IN (
 					SELECT g.id FROM items g JOIN items p ON p.id=$%d
-					WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
-					AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+					WHERE p.type='series' AND g.type='series'
+					AND `+identityGroupMatch("p", "g")+`
 					UNION SELECT $%d)))`, n, n, n, n, n, n, n+1, n, n))
 		}
 	}
@@ -1077,8 +1178,8 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		n := len(args)
 		both(fmt.Sprintf(`i.series_id IN (
 			SELECT g.id FROM items g JOIN items p ON p.id=$%d
-			WHERE p.type='series' AND p.tmdb_id>0 AND g.type='series'
-			AND g.library_id=p.library_id AND g.tmdb_id=p.tmdb_id
+			WHERE p.type='series' AND g.type='series'
+			AND `+identityGroupMatch("p", "g")+`
 			UNION SELECT $%d)`, n, n))
 	}
 	if f.SeasonSet {
@@ -1263,25 +1364,33 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 			JOIN items o ON o.id=l.item_id
 			WHERE l.person_id = ANY($%d) AND (
 				o.id=i.id OR o.id=i.parent_id OR o.id=i.series_id
-				OR (o.type IN ('series','movie') AND o.tmdb_id>0
+				OR (o.type IN ('series','movie')
+					AND o.identity_key<>''
 					AND o.library_id=i.library_id AND (
-						(i.type=o.type AND i.tmdb_id=o.tmdb_id)
+						(i.type=o.type AND i.identity_key=o.identity_key)
 						OR EXISTS (SELECT 1 FROM items sr
 							WHERE sr.id=i.series_id AND sr.type='series'
-							AND sr.tmdb_id>0 AND o.type='series'
-							AND sr.library_id=o.library_id
-							AND sr.tmdb_id=o.tmdb_id)))))`, n))
+							AND o.type='series'
+							AND `+identityGroupMatch("sr", "o")+`)))))`, n))
 	}
 	// Play-state filters as EXISTS so the partial indexes
 	// (favorite/played/resume) drive the plan; COALESCE(ps.x)
 	// over a LEFT JOIN scanned every item (74-102ms on NAS).
+	// Resume is group-aware for movies: the in-progress copy
+	// may be the folded sibling, and the canonical card (with
+	// the aggregated position, groupPlayStateLateral) is the
+	// one continue-watching must show.
+	resumeCond := "EXISTS (SELECT 1 FROM play_states psf" +
+		" JOIN items g ON g.id=psf.item_id" +
+		" WHERE psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played" +
+		" AND (g.id=i.id OR (i.type='movie'" +
+		" AND i.identity_key<>'' AND g.type='movie' AND " +
+		identityGroupMatch("i", "g") + ")))"
 	if f.Resume {
-		both("EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
-			" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
+		both(resumeCond)
 	}
 	if f.ExcludeResume {
-		both("NOT EXISTS (SELECT 1 FROM play_states psf WHERE psf.item_id=i.id" +
-			" AND psf.user_id=$1 AND psf.position_ticks > 0 AND NOT psf.played)")
+		both("NOT " + resumeCond)
 	}
 	if f.Played != nil {
 		if *f.Played {
@@ -1365,12 +1474,12 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 	offset := f.Offset
 	if f.Cursor != "" {
 		if !cursorSortSupported(f.Sort) {
-			return "", "", nil, nil,
+			return listQueryParts{},
 				fmt.Errorf("cursor not supported for sort %q", f.Sort)
 		}
 		cur, cerr := decodeCursor(f.Cursor, f.Sort)
 		if cerr != nil {
-			return "", "", nil, nil, cerr
+			return listQueryParts{}, cerr
 		}
 		addArg := func(v any) string {
 			args = append(args, v)
@@ -1403,7 +1512,12 @@ func buildListQueries(f ItemFilter) (countSQL, pageSQL string, countArgs, pageAr
 		strings.ReplaceAll(itemCols(), "$USER", "$1"),
 		sample, innerJoin, pageWhere, order, len(args)-1, len(args),
 		outerJoins, order)
-	return countSQL, pageSQL, countArgs, args, nil
+	return listQueryParts{
+		countSQL: countSQL, pageSQL: pageSQL,
+		countArgs: countArgs, pageArgs: args,
+		whereSQL: whereSQL, pageWhere: pageWhere,
+		pageWhereArgs: args[:len(args)-2], order: order,
+	}, nil
 }
 
 func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, error) {
@@ -1420,6 +1534,17 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 	}
 	if f.Offset < 0 {
 		f.Offset = 0
+	}
+	if f.InjectBoxSets != CollapseNone || f.ExcludeBoxSetMembers != CollapseNone {
+		if !collapseEligible(f) {
+			// Children/resume/type-restricted listings keep
+			// members individually reachable; hiding them
+			// without a BoxSet card would lose the works.
+			f.InjectBoxSets = CollapseNone
+			f.ExcludeBoxSetMembers = CollapseNone
+		} else if f.InjectBoxSets != CollapseNone {
+			return s.listItemsCollapsed(ctx, f)
+		}
 	}
 	countSQL, _, countArgs, _, err := buildListQueries(f)
 	if err != nil {
@@ -1516,6 +1641,11 @@ func (s *Service) queryItems(ctx context.Context, pageSQL string, pageArgs []any
 // nearly every item, and for quality rules re-runs the
 // stream/regex probes the count already paid for.
 func (s *Service) CountItems(ctx context.Context, f ItemFilter) (int, error) {
+	if (f.InjectBoxSets != CollapseNone ||
+		f.ExcludeBoxSetMembers != CollapseNone) && !collapseEligible(f) {
+		f.InjectBoxSets = CollapseNone
+		f.ExcludeBoxSetMembers = CollapseNone
+	}
 	countSQL, _, countArgs, _, err := buildListQueries(f)
 	if err != nil {
 		return 0, err
@@ -1524,37 +1654,44 @@ func (s *Service) CountItems(ctx context.Context, f ItemFilter) (int, error) {
 	if err := s.pool.QueryRow(ctx, countSQL, countArgs...).Scan(&total); err != nil {
 		return 0, err
 	}
+	if f.InjectBoxSets != CollapseNone {
+		boxes, err := s.collapsedBoxSets(ctx, f, f.InjectBoxSets)
+		if err != nil {
+			return 0, err
+		}
+		total += len(boxes)
+	}
 	return total, nil
 }
 
 // TopLevelSearchIDs returns every top-level name/sort_name match
 // id for q in list order (8320 search dedupes pinyin matches
 // against the FULL name set, not just the current page, so
-// totals and pages never double-count).
+// totals and pages never double-count). Shelf collapse applies:
+// a marked set's parts fold into its negative pseudo id, so the
+// count is the merged shelf count the search page presents.
 func (s *Service) TopLevelSearchIDs(ctx context.Context, q string, userID int64) ([]int64, error) {
 	zero := int64(0)
 	f := ItemFilter{ParentID: &zero, Search: q, Sort: "added_desc",
 		Limit: 100000, UserID: userID,
 		Types: []string{ItemMovie, ItemSeries, ItemVideo,
-			ItemAlbum, ItemAudiobook, ItemAudio}}
-	_, pageSQL, _, pageArgs, err := buildListQueries(f)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.pool.Query(ctx, pageSQL, pageArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		it, err := scanItem(rows)
-		if err != nil {
-			return nil, err
+			ItemAlbum, ItemAudiobook, ItemAudio},
+		ExcludeBoxSetMembers: CollapseMarked,
+		InjectBoxSets:        CollapseMarked}
+	if f.Search != "" && s.settings != nil {
+		if v, err := s.settings.Get(ctx, "search_tokenized", "0"); err == nil {
+			f.SearchTokenized = boolx.Parse(v, false)
 		}
-		ids = append(ids, it.ID)
 	}
-	return ids, rows.Err()
+	merged, _, err := s.mergedShelfKeys(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(merged))
+	for _, k := range merged {
+		ids = append(ids, k.id)
+	}
+	return ids, nil
 }
 
 // GetItemsByIDs fetches many items in one query, preserving input
@@ -1628,6 +1765,19 @@ func cjkChars(search string) ([]string, bool) {
 // awaiting deletion rounds) is not directly reachable — lists
 // already hide it, and detail/stream must not resurrect it.
 func (s *Service) GetItem(ctx context.Context, id, userID int64) (*Item, error) {
+	// Detail canonicalization (identity invariant): opening a
+	// small same-identity shell （遮天 2集错壳） presents the
+	// canonical shell — same metadata/art/counts as hero and
+	// shelves — instead of the small shell's own wrong art.
+	// Episodes resolve to themselves; a folded movie copy
+	// resolves to the canonical shell (its detail MediaSources
+	// still offer every copy). Internal scrape paths use
+	// getItemAny and are unaffected.
+	if canon := s.canonicalShellID(ctx, id); canon != id {
+		if it, err := s.getItem(ctx, canon, userID, false); err == nil {
+			return it, nil
+		}
+	}
 	return s.getItem(ctx, id, userID, false)
 }
 
@@ -1689,7 +1839,7 @@ func (s *Service) stats(ctx context.Context) (map[string]int, error) {
 	// of scanning everything and filtering.
 	rows, err := s.pool.Query(ctx,
 		`SELECT type, COUNT(*) FROM items
-		 WHERE type IN ('movie','video','folder','album','audiobook','audio')
+		 WHERE type IN ('video','folder','album','audiobook','audio')
 		   AND missing_rounds=0 GROUP BY type`)
 	if err != nil {
 		return nil, err
@@ -1706,28 +1856,48 @@ func (s *Service) stats(ctx context.Context) (map[string]int, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// Series/season/episode totals over the merged presentation
-	// (merge.go): distinct-key counting instead of the dedupe
-	// predicates — those rank every candidate pair and cost
-	// seconds here. Series: distinct (library, tmdb) groups
-	// holding at least one live episode, plus tmdb-less shells
-	// with episodes (empty shells never surface, matching
-	// list presentation).
+	// Movie/series/season/episode totals over the merged
+	// presentation (merge.go): distinct-key counting instead
+	// of the dedupe predicates — those rank every candidate
+	// pair and cost seconds here.
+	// Movie total: distinct
+	// (library, identity) groups plus identity-less copies —
+	// the same口径 the shelf/list presents, so /Items/Counts
+	// MovieCount matches what the player can actually open.
 	var n int
 	if err := s.pool.QueryRow(ctx, `
 SELECT COUNT(*) FROM (
-	SELECT DISTINCT s.library_id, s.tmdb_id
+	SELECT DISTINCT m.library_id, `+identityKeyExpr("m")+` AS ikey
+	FROM items m
+	WHERE m.type='movie' AND m.missing_rounds=0
+	  AND m.identity_key<>''
+	UNION ALL
+	SELECT DISTINCT 0, m.id::text
+	FROM items m
+	WHERE m.type='movie' AND m.identity_key=''
+	  AND m.missing_rounds=0) d`).Scan(&n); err == nil {
+		out[ItemMovie] = n
+	}
+	// Series: distinct (library, identity) groups holding at
+	// least one live episode, plus identity-less shells with
+	// episodes (empty shells never surface, matching list
+	// presentation).
+	if err := s.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM (
+	SELECT DISTINCT s.library_id, `+identityKeyExpr("s")+` AS ikey
 	FROM items s
-	WHERE s.type='series' AND s.tmdb_id>0 AND s.missing_rounds=0
+	WHERE s.type='series' AND s.missing_rounds=0
+	  AND s.identity_key<>''
 	  AND EXISTS (SELECT 1 FROM items e
 	    JOIN items g ON g.id=e.series_id
 	    WHERE e.type='episode' AND e.missing_rounds=0
-	      AND g.type='series' AND g.tmdb_id>0
-	      AND g.library_id=s.library_id AND g.tmdb_id=s.tmdb_id)
+	      AND g.type='series'
+	      AND `+identityGroupMatch("s", "g")+`)
 	UNION ALL
-	SELECT DISTINCT 0, s.id
+	SELECT DISTINCT 0, s.id::text
 	FROM items s
-	WHERE s.type='series' AND s.tmdb_id=0 AND s.missing_rounds=0 AND s.missing_rounds=0
+	WHERE s.type='series' AND s.identity_key=''
+	  AND s.missing_rounds=0
 	  AND EXISTS (SELECT 1 FROM items e
 	    WHERE e.series_id=s.id AND e.type='episode'
 	      AND e.missing_rounds=0)) d`).Scan(&n); err == nil {
@@ -1750,9 +1920,9 @@ WHERE i.type='season' AND i.missing_rounds=0
 	if err := s.pool.QueryRow(ctx, `
 SELECT COUNT(*) FROM (
 	SELECT DISTINCT
-		CASE WHEN COALESCE(s.tmdb_id,0)>0 THEN s.library_id ELSE 0 END,
-		CASE WHEN COALESCE(s.tmdb_id,0)>0 THEN s.tmdb_id
-			ELSE COALESCE(e.series_id,-e.id) END,
+		CASE WHEN `+identityKeyExpr("s")+` <> '' THEN s.library_id ELSE 0 END,
+		CASE WHEN `+identityKeyExpr("s")+` <> '' THEN `+identityKeyExpr("s")+`
+			ELSE COALESCE(e.series_id,-e.id)::text END,
 		e.season_no, e.episode_no,
 		CASE WHEN e.episode_no>0 THEN 0 ELSE e.id END
 	FROM items e LEFT JOIN items s ON s.id=e.series_id

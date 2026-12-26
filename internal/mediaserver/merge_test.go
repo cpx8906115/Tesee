@@ -30,10 +30,17 @@ func insertMergeItem(t *testing.T, f *fixture, libID, rootID, parentID, seriesID
 	typ, name string, tmdbID int64, seasonNo, episodeNo int, path string, size int64) int64 {
 	t.Helper()
 	var id int64
+	// Stamp identity_key like the scanner upsert does: since
+	// 0.10.64 the key is the only query-time identity, so a
+	// direct-insert shell must materialize it (season/episode
+	// leaves carry '').
 	err := f.store.Pool().QueryRow(context.Background(), `
 INSERT INTO items(library_id,root_id,parent_id,series_id,type,name,sort_name,
-	tmdb_id,season_no,episode_no,path,file_size,poster_path)
-VALUES($1,$2,NULLIF($3,0),NULLIF($4,0),$5,$6,$6,$7,$8,$9,$10,$11,'/poster.jpg')
+	tmdb_id,season_no,episode_no,path,file_size,poster_path,identity_key)
+VALUES($1,$2,NULLIF($3,0),NULLIF($4,0),$5,$6,$6,$7,$8,$9,$10,$11,'/poster.jpg',
+	CASE WHEN $5::text IN ('series','movie') AND $7::bigint>0
+	  THEN 'tmdb:' || CASE WHEN $5::text='series' THEN 'tv' ELSE 'movie' END || ':' || $7::bigint
+	  ELSE '' END)
 RETURNING id`, libID, rootID, parentID, seriesID, typ, name, tmdbID,
 		seasonNo, episodeNo, path, size).Scan(&id)
 	if err != nil {

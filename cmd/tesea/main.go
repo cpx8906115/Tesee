@@ -361,6 +361,16 @@ func run() error {
 	// are skipped for the rest of the day (no fake health).
 	radarSvc := radar.New(radar.Options{
 		Settings: settings, Subs: subsEngine, Notify: brief, Logger: log,
+		// TMDB alternative titles for alias matching (English /
+		// original names in channel posts); radar caches them in
+		// settings, so this runs about monthly per subscription.
+		AliasFetcher: func(ctx context.Context, mediaType string, tmdbID int64) ([]string, error) {
+			client := tmdb.FromSettings(ctx, settings)
+			if client == nil {
+				return nil, fmt.Errorf("TMDB 未配置")
+			}
+			return client.AlternativeTitles(ctx, mediaType, tmdbID)
+		},
 	})
 	// Unify legacy radar_* keys into the canonical spellings once
 	// at startup (idempotent; housekeeping re-checks daily).

@@ -116,7 +116,17 @@ func ScoreCandidate(sub Subscription, in CandidateInput, missing []int, weights 
 		return 0, true, reason
 	}
 
-	score := 60 * TitleSimilarity(sub.Title, in.Title)
+	sim := TitleSimilarity(sub.Title, in.Title)
+	if in.IdentityConfirmed {
+		sim = 1
+	} else {
+		for _, alias := range in.Aliases {
+			if s := TitleSimilarity(alias, in.Title); s > sim {
+				sim = s
+			}
+		}
+	}
+	score := 60 * sim
 
 	switch {
 	case sub.Year > 0 && in.Year == sub.Year:

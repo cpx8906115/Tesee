@@ -400,6 +400,8 @@ SELECT s.tmdb_id FROM (SELECT tmdb_id FROM items
   WHERE media_type='tv' AND tmdb_id>0) s
 LEFT JOIN tmdb_tv_totals t ON t.tmdb_id=s.tmdb_id
 WHERE t.tmdb_id IS NULL OR t.fetched_at < now()-interval '7 days'
+   OR (t.next_air_date <> '' AND t.next_air_date < CURRENT_DATE::text
+       AND t.fetched_at < now()-interval '6 hours')
 ORDER BY t.fetched_at ASC NULLS FIRST, s.tmdb_id
 LIMIT $1`, limit)
 	if err != nil {
@@ -448,12 +450,17 @@ ON CONFLICT(tmdb_id) DO UPDATE SET status='NotFound',title='',
 		}
 		raw, _ := json.Marshal(seasons)
 		if _, err := e.pool.Exec(ctx, `
-INSERT INTO tmdb_tv_totals(tmdb_id,title,status,total_episodes,seasons,fetched_at)
-VALUES($1,$2,$3,$4,$5,now())
+INSERT INTO tmdb_tv_totals(tmdb_id,title,status,total_episodes,seasons,fetched_at,
+  next_air_date,next_season_no,next_episode_no)
+VALUES($1,$2,$3,$4,$5,now(),$6,$7,$8)
 ON CONFLICT(tmdb_id) DO UPDATE SET title=EXCLUDED.title,
   status=EXCLUDED.status,total_episodes=EXCLUDED.total_episodes,
-  seasons=EXCLUDED.seasons,fetched_at=now()`,
-			id, meta.Title, meta.Status, meta.TotalEpisodes, raw); err != nil {
+  seasons=EXCLUDED.seasons,fetched_at=now(),
+  next_air_date=EXCLUDED.next_air_date,
+  next_season_no=EXCLUDED.next_season_no,
+  next_episode_no=EXCLUDED.next_episode_no`,
+			id, meta.Title, meta.Status, meta.TotalEpisodes, raw,
+			meta.NextEpisodeAirDate, meta.NextEpisodeSeason, meta.NextEpisodeNumber); err != nil {
 			return fetched, 0, errs, err
 		}
 		fetched++
@@ -464,7 +471,9 @@ SELECT count(*) FROM (SELECT tmdb_id FROM items
   UNION SELECT tmdb_id FROM subscriptions
   WHERE media_type='tv' AND tmdb_id>0) s
 LEFT JOIN tmdb_tv_totals t ON t.tmdb_id=s.tmdb_id
-WHERE t.tmdb_id IS NULL OR t.fetched_at < now()-interval '7 days'`).Scan(&remaining)
+WHERE t.tmdb_id IS NULL OR t.fetched_at < now()-interval '7 days'
+   OR (t.next_air_date <> '' AND t.next_air_date < CURRENT_DATE::text
+       AND t.fetched_at < now()-interval '6 hours')`).Scan(&remaining)
 	if err == nil {
 		// Totals moved: following subscriptions must not keep
 		// a frozen total, and done ones reopen on growth.

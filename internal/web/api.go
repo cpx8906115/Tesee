@@ -500,16 +500,18 @@ func logBranchWhere(branch, typ, level string, includeRoutine bool) string {
 		}
 		switch level {
 		case "INFO":
-			add(`status IN ('success','running')`)
+			// Cancelled = shutdown/deploy interrupt, routine
+			// INFO, never WARNING (was a 误报 every deploy).
+			add(`status IN ('success','running','cancelled')`)
 		case "DEBUG":
 			add(`status='skipped'`)
 		case "WARNING":
-			add(`status='cancelled'`)
+			add("false")
 		case "ERROR":
 			add(`status IN ('failed','timeout')`)
 		}
 		if !includeRoutine {
-			add(`(status NOT IN ('success','skipped')
+			add(`status <> 'cancelled' AND (status NOT IN ('success','skipped')
   OR (finished_at IS NOT NULL AND finished_at-started_at > interval '60 seconds'))`)
 		}
 	case "scan":
@@ -521,16 +523,16 @@ func logBranchWhere(branch, typ, level string, includeRoutine bool) string {
 		}
 		switch level {
 		case "INFO":
-			add(`status IN ('done','running')`)
+			add(`status IN ('done','running','cancelled')`)
 		case "DEBUG":
 			add("false")
 		case "WARNING":
-			add(`status IN ('partial','cancelled')`)
+			add(`status='partial'`)
 		case "ERROR":
 			add(`status='failed'`)
 		}
 		if !includeRoutine {
-			add(`(status <> 'done' OR COALESCE(error,'') <> '')`)
+			add(`status <> 'cancelled' AND (status <> 'done' OR COALESCE(error,'') <> '')`)
 		}
 	case "checkin", "pt-checkin":
 		// Only live check-in sources render: rows left by a

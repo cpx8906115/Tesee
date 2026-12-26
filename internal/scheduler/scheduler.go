@@ -991,7 +991,12 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 		s.mu.Unlock()
 	}
 
-	if runErr != nil {
+	if status == StatusCancelled {
+		// Shutdown/deploy interrupt: expected, resumes on the
+		// next schedule. INFO, not a WARNING 误报.
+		s.log.Info("scheduler: job cancelled (shutdown)",
+			"job", st.job.Name, "err", errText)
+	} else if runErr != nil {
 		s.log.Warn("scheduler: job finished with error",
 			"job", st.job.Name, "status", status, "err", errText)
 	} else if quiet && finished.Sub(started) < slowRunThreshold {

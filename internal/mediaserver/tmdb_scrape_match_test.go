@@ -132,51 +132,56 @@ func TestPickSearchMatchAmbiguity(t *testing.T) {
 	}
 }
 
-// The hint check fires only on year clash + near-unrelated
-// title AND original; English originals, aliases with the
-// right year, and TV season years must not be false-killed.
-func TestHintMetaMismatch(t *testing.T) {
+// Identity invariant (0.10.63): an explicit {tmdb-…} hint is
+// refused only by a >1 year clash; title similarity —
+// translated, alias, or plain unrelated — never vetoes it.
+func TestHintYearMismatch(t *testing.T) {
 	movie := scrapeIdentity{pathTitle: "第一滴血3", pathYear: 1988, season: -1}
-	if !hintMetaMismatch("movie", movie,
+	if !hintYearMismatch("movie", movie,
 		&TMDBMeta{Title: "完全不同的片", OriginalName: "Something Else", Year: 2008}) {
-		t.Error("year clash + unrelated title/original should mismatch")
+		t.Error("year clash should mismatch")
 	}
-	if hintMetaMismatch("movie", movie,
+	if hintYearMismatch("movie", movie,
 		&TMDBMeta{Title: "第一滴血3", OriginalName: "Rambo III", Year: 1988}) {
 		t.Error("matching hint must pass")
 	}
-	// English folder, Chinese meta title, matching original:
-	// year clash alone must not kill it.
-	english := scrapeIdentity{pathTitle: "Rambo III", pathYear: 1990, season: -1}
-	if hintMetaMismatch("movie", english,
-		&TMDBMeta{Title: "第一滴血3", OriginalName: "Rambo III", Year: 1988}) {
-		t.Error("original-name match must pass despite year clash")
+	// Translated folder title, exact year: direct （完美世界
+	// "Perfect World {tmdb-124003}" regression).
+	perfect := scrapeIdentity{pathTitle: "Perfect World", pathYear: 2021, season: 1, seasonSet: true}
+	if hintYearMismatch("tv", perfect,
+		&TMDBMeta{Title: "完美世界", OriginalName: "完美世界", Year: 2021}) {
+		t.Error("translated title + exact year must pass")
 	}
-	// Alias folder with the right year passes.
-	alias := scrapeIdentity{pathTitle: "肖申克的救赎", pathYear: 1994, season: -1}
-	if hintMetaMismatch("movie", alias,
-		&TMDBMeta{Title: "刺激1995", OriginalName: "The Shawshank Redemption", Year: 1994}) {
-		t.Error("alias with matching year must pass")
+	// Same-script alias, exact year: also direct （新聊斋
+	// "Liao Zhai {tmdb-48774}").
+	liaozhai := scrapeIdentity{pathTitle: "Liao Zhai", pathYear: 2025, season: -1}
+	if hintYearMismatch("tv", liaozhai,
+		&TMDBMeta{Title: "新聊斋", OriginalName: "新聊斋", Year: 2025}) {
+		t.Error("alias title + exact year must pass")
+	}
+	// Unrelated title but year within ±1: title never vetoes.
+	if hintYearMismatch("movie", movie,
+		&TMDBMeta{Title: "毫不相干", Year: 1989}) {
+		t.Error("title similarity must not veto an explicit hint")
 	}
 	// No path year: nothing to judge, never block.
 	noYear := scrapeIdentity{pathTitle: "第一滴血3", season: -1}
-	if hintMetaMismatch("movie", noYear,
+	if hintYearMismatch("movie", noYear,
 		&TMDBMeta{Title: "完全不同的片", Year: 2008}) {
 		t.Error("missing path year must not block")
 	}
-	// TV season-pack path: year is the season's, exempt even
-	// when the title looks unrelated (alias/romaji folders).
+	// TV season-pack path: year is the season's, exempt.
 	seasonPack := scrapeIdentity{pathTitle: "Sousou no Frieren", pathYear: 2026,
 		season: 2, seasonSet: true}
-	if hintMetaMismatch("tv", seasonPack,
+	if hintYearMismatch("tv", seasonPack,
 		&TMDBMeta{Title: "葬送的芙莉莲", OriginalName: "葬送のフリーレン", Year: 2023}) {
 		t.Error("tv season year must not block")
 	}
 	// TV show dir without a season marker: year is first-air,
-	// so the same clash does block.
+	// so a clash blocks even with a matching title.
 	showDir := scrapeIdentity{pathTitle: "某部剧", pathYear: 2024, season: -1}
-	if !hintMetaMismatch("tv", showDir,
-		&TMDBMeta{Title: "完全不同的剧", OriginalName: "Other Show", Year: 2010}) {
-		t.Error("tv show-dir year clash + unrelated title should mismatch")
+	if !hintYearMismatch("tv", showDir,
+		&TMDBMeta{Title: "某部剧", Year: 2010}) {
+		t.Error("tv show-dir year clash should mismatch")
 	}
 }

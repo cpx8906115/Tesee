@@ -20,7 +20,7 @@ func TestQuickSearch(t *testing.T) {
 	insertMergeItem(t, f, m.libID, aItem.RootID, 0, 0,
 		"series", "牧神记", 236534, 0, 0, "/c/牧神记", 0)
 
-	hits, err := f.svc.QuickSearch(ctx, "牧神记", 8)
+	hits, err := f.svc.QuickSearch(ctx, "牧神记", 8, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestQuickSearch(t *testing.T) {
 	if hits[0].Type != "series" || hits[0].EpisodeCount != 6 {
 		t.Fatalf("hit=%+v, want series with union episode_count 6", hits[0])
 	}
-	none, err := f.svc.QuickSearch(ctx, "不存在的片名xyz", 8)
+	none, err := f.svc.QuickSearch(ctx, "不存在的片名xyz", 8, false)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("none=%v err=%v", none, err)
 	}

@@ -256,6 +256,13 @@ WITH target AS (SELECT * FROM items WHERE id=$2),
 ids AS (
   SELECT $2::bigint AS id
   UNION
+  -- A movie mark applies to every copy of the identity: the
+  -- shelf shows one canonical card, so marking it played must
+  -- not leave the folded sibling unplayed (and vice versa).
+  SELECT o.id FROM items o, target t
+  WHERE o.type='movie' AND o.missing_rounds=0
+    AND t.type='movie' AND `+identityGroupMatch("t", "o")+`
+  UNION
   SELECT e.id FROM items e, target t
   WHERE e.type='audio' AND e.missing_rounds=0
     AND t.type IN ('album','audiobook') AND e.parent_id=t.id
@@ -264,20 +271,17 @@ ids AS (
   WHERE e.type='episode' AND e.missing_rounds=0 AND (
     (t.type='series' AND e.series_id IN (
       SELECT g.id FROM items g WHERE g.type='series' AND (
-        (t.tmdb_id>0 AND g.library_id=t.library_id AND g.tmdb_id=t.tmdb_id)
-        OR (t.tmdb_id=0 AND g.id=t.id))))
+        (`+identityGroupMatch("t", "g")+` OR (t.identity_key='' AND g.id=t.id)))))
     OR (t.type='season' AND e.season_no=t.season_no AND e.series_id IN (
       SELECT g.id FROM items g JOIN items par ON par.id=t.parent_id
       WHERE g.type='series' AND (
-        (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
-        OR (par.tmdb_id=0 AND g.id=par.id))))
+        (`+identityGroupMatch("par", "g")+` OR (par.identity_key='' AND g.id=par.id)))))
     OR (t.type='episode' AND e.season_no=t.season_no
         AND e.episode_no=t.episode_no AND t.episode_no>0
         AND e.series_id IN (
           SELECT g.id FROM items g JOIN items par ON par.id=t.series_id
           WHERE g.type='series' AND (
-            (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
-            OR (par.tmdb_id=0 AND g.id=par.id))))
+            (`+identityGroupMatch("par", "g")+` OR (par.identity_key='' AND g.id=par.id)))))
   ))
 INSERT INTO play_states(user_id,item_id,played,position_ticks,last_played_at,updated_at)
 SELECT $1, id, $3, 0,
@@ -293,7 +297,7 @@ ON CONFLICT(user_id,item_id) DO UPDATE SET played=EXCLUDED.played,
 }
 
 // SetFavorite toggles the favorite flag on the item and every
-// same-work copy in its merge group (series shells, the same
+// same-work copy in its merge group (series/movie shells, the same
 // season number / episode across shells). groupFavorite ORs
 // shells for display, so toggling only the canonical shell
 // could never un-favorite a show favorited on a sibling shell.
@@ -310,20 +314,17 @@ ids AS (
   UNION
   SELECT o.id FROM items o, target t
   WHERE o.type=t.type AND (
-    (t.type='series' AND t.tmdb_id>0
-      AND o.library_id=t.library_id AND o.tmdb_id=t.tmdb_id)
+    (t.type IN ('series','movie') AND `+identityGroupMatch("t", "o")+`)
     OR (t.type='season' AND o.season_no=t.season_no AND o.parent_id IN (
       SELECT g.id FROM items g JOIN items par ON par.id=t.parent_id
       WHERE g.type='series' AND (
-        (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
-        OR (par.tmdb_id=0 AND g.id=par.id))))
+        (`+identityGroupMatch("par", "g")+` OR (par.identity_key='' AND g.id=par.id)))))
     OR (t.type='episode' AND t.episode_no>0
         AND o.season_no=t.season_no AND o.episode_no=t.episode_no
         AND o.series_id IN (
           SELECT g.id FROM items g JOIN items par ON par.id=t.series_id
           WHERE g.type='series' AND (
-            (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
-            OR (par.tmdb_id=0 AND g.id=par.id))))
+            (`+identityGroupMatch("par", "g")+` OR (par.identity_key='' AND g.id=par.id)))))
   ))
 INSERT INTO play_states(user_id,item_id,favorite,favorite_at,updated_at)
 SELECT $1, id, $3, CASE WHEN $3 THEN now() END, now() FROM ids
@@ -543,8 +544,7 @@ WHERE e.type='episode' AND e.missing_rounds=0 AND e.source_path <> ''
   AND e.series_id IN (
     SELECT g.id FROM items g JOIN items par ON par.id=$1
     WHERE g.type='series' AND (
-      (par.tmdb_id>0 AND g.library_id=par.library_id AND g.tmdb_id=par.tmdb_id)
-      OR (par.tmdb_id=0 AND g.id=par.id)))
+      (`+identityGroupMatch("par", "g")+` OR (par.identity_key='' AND g.id=par.id))))
   AND (e.season_no, e.episode_no) > ($2, $3)
 ORDER BY e.season_no, e.episode_no, `+copyPlayableRank("e")+` DESC,
   `+copySizeExpr("e")+` DESC, e.id LIMIT 1`,

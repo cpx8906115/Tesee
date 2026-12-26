@@ -508,7 +508,7 @@ WHERE i.root_id=$1 AND i.missing_rounds > 0
 	}
 	if _, err := seen.conn.Exec(ctx, `
 UPDATE items p SET missing_rounds=0, missing_since=NULL
-WHERE p.root_id=$1 AND p.missing_rounds > 0 AND p.id IN (
+WHERE p.missing_rounds > 0 AND p.id IN (
   SELECT c.parent_id FROM items c
     JOIN `+seen.name+` t ON t.path=c.path
     WHERE c.root_id=$1 AND c.parent_id IS NOT NULL
@@ -712,7 +712,12 @@ WHERE i.root_id=$1
   AND NOT EXISTS (SELECT 1 FROM `+seen.name+` t WHERE t.path=i.path)
   AND NOT EXISTS (SELECT 1 FROM items c
     JOIN `+seen.name+` t ON t.path=c.path
-    WHERE c.root_id=$1 AND (c.parent_id=i.id OR c.series_id=i.id))`,
+    WHERE c.root_id=$1 AND (c.parent_id=i.id OR c.series_id=i.id))
+  -- Identity-reused shell: live children on another root
+  -- prove the shell exists even when this root's copy is gone.
+  AND NOT EXISTS (SELECT 1 FROM items c
+    WHERE (c.parent_id=i.id OR c.series_id=i.id) AND c.id<>i.id
+      AND c.missing_rounds=0 AND c.root_id<>i.root_id)`,
 		root.ID, rootPath, prefix, interval.String())
 	if err != nil {
 		s.log.Warn("missing increment failed", "root", root.Path, "err", err)
@@ -759,9 +764,10 @@ WHERE i.root_id=$1
   AND NOT EXISTS (SELECT 1 FROM items c
     WHERE (c.parent_id=items.id OR c.series_id=items.id)
       AND c.id <> items.id
-      AND (c.missing_rounds < 2 OR c.missing_since IS NULL
-           OR c.missing_since > now() - $4::interval)
-      AND (c.path = $2 OR starts_with(c.path, $3)))
+      AND ((c.missing_rounds=0 AND c.root_id<>items.root_id)
+        OR ((c.missing_rounds < 2 OR c.missing_since IS NULL
+             OR c.missing_since > now() - $4::interval)
+            AND (c.path = $2 OR starts_with(c.path, $3)))))
   AND NOT EXISTS (SELECT 1 FROM items c
     JOIN ` + seen.name + ` t ON t.path=c.path
     WHERE (c.parent_id=items.id OR c.series_id=items.id)
@@ -1227,13 +1233,37 @@ parsed:
 		if hint == 0 {
 			hint = parsed.TmdbID
 		}
-		seriesID, seriesCreated, err := s.upsertParent(ctx, parents, upsert{
-			libraryID: lib.ID, rootID: root.ID, typ: ItemSeries,
-			name: seriesName, year: seriesParsed.Year, tmdbHint: hint,
-			path: seriesDir, runID: runID,
-		})
-		if err != nil {
-			return ingestPlan{}, err
+		// Identity resolution (0.10.63): an existing shell of
+		// the same identity in this library is reused instead
+		// of minting a duplicate shell for a second root /
+		// renamed folder. The season/episode rows still land
+		// under this root's paths; presentation unions them.
+		var seriesID int64
+		var seriesCreated, seriesNeedsScrape bool
+		if e, ok := parents[seriesDir]; ok {
+			seriesID = e.id
+		} else if reuseID, needsScrape, found := s.resolveExistingSeriesShell(
+			ctx, lib.ID, seriesName, seriesParsed.Year, hint); found {
+			seriesID, seriesNeedsScrape = reuseID, needsScrape
+			parents[seriesDir] = parentEntry{id: reuseID}
+			if hint > 0 {
+				s.execLog(ctx, `
+UPDATE items SET tmdb_hint=CASE WHEN tmdb_hint=0 THEN $2 ELSE tmdb_hint END,
+  identity_key=$3, updated_at=now()
+WHERE id=$1 AND tmdb_id=0`, reuseID, hint, tmdbIdentityKey(ItemSeries, hint))
+			}
+			s.log.Info("series shell reused by identity", "item", reuseID,
+				"library", lib.ID, "hint", hint, "dir", seriesDir)
+		} else {
+			var err error
+			seriesID, seriesCreated, err = s.upsertParent(ctx, parents, upsert{
+				libraryID: lib.ID, rootID: root.ID, typ: ItemSeries,
+				name: seriesName, year: seriesParsed.Year, tmdbHint: hint,
+				path: seriesDir, runID: runID,
+			})
+			if err != nil {
+				return ingestPlan{}, err
+			}
 		}
 		seasonPath := seasonDir
 		if seasonPath == "" {
@@ -1264,7 +1294,7 @@ parsed:
 			path: f.path, source: source, isStrm: f.isStrm,
 			fileSize: f.size, runID: runID,
 		}}
-		if seriesCreated {
+		if seriesCreated || seriesNeedsScrape {
 			plan.scrapeSeriesID = seriesID
 		}
 		if parsed.EpisodeTo-parsed.Episode+1 > maxMultiEpisodeLeaves {
@@ -1343,7 +1373,7 @@ func (s *Service) upsertItem(ctx context.Context, u upsert) (int64, bool, error)
 	err := s.pool.QueryRow(ctx, `
 INSERT INTO items(library_id,root_id,parent_id,series_id,type,name,sort_name,
   year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,
-  missing_rounds,last_seen_run,poster_path)
+  missing_rounds,last_seen_run,poster_path,identity_key)
 VALUES($1,$2,
   CASE WHEN $3=0 THEN NULL
     WHEN EXISTS (SELECT 1 FROM items p WHERE p.id=$3 AND (
@@ -1358,7 +1388,7 @@ VALUES($1,$2,
     WHEN EXISTS (SELECT 1 FROM items p WHERE p.id=$4 AND p.type<>'series')
       THEN NULL
     ELSE $4 END,
-  $5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15,$16)
+  $5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,0,$15,$16,$17)
 ON CONFLICT(root_id,path) DO UPDATE SET
   -- 自动归类 (v36): an 'auto'-classified row keeps its
   -- metadata-assigned library; the root library only
@@ -1396,8 +1426,25 @@ ON CONFLICT(root_id,path) DO UPDATE SET
   tmdb_collection_id=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN 0 ELSE items.tmdb_collection_id END,
   tmdb_collection_name=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN '' ELSE items.tmdb_collection_name END,
   tmdb_collection_checked_at=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN NULL ELSE items.tmdb_collection_checked_at END,
-  tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
+  -- A manually locked shell's hint is pinned: a {tmdb-…} in
+  -- the folder name must not flip a manual scrape back.
+  tmdb_hint=CASE WHEN jsonb_array_length(COALESCE(items.locked_fields,'[]'::jsonb))>0
+                   AND items.tmdb_hint>0 THEN items.tmdb_hint
+                 WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
                  ELSE items.tmdb_hint END,
+  identity_key=CASE
+    WHEN items.type IN ('series','season','album','audiobook')
+      AND EXCLUDED.type IN ('series','season','album','audiobook')
+      AND items.type<>EXCLUDED.type THEN items.identity_key
+    WHEN EXCLUDED.type NOT IN ('series','movie') THEN ''
+    WHEN items.tmdb_id>0 AND items.type IN ('series','movie')
+      AND NOT (items.type<>EXCLUDED.type
+        AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode'))
+      THEN 'tmdb:' || CASE WHEN items.type='series' THEN 'tv' ELSE 'movie' END
+        || ':' || items.tmdb_id
+    WHEN EXCLUDED.identity_key LIKE 'tmdb:%' THEN EXCLUDED.identity_key
+    WHEN items.identity_key<>'' THEN items.identity_key
+    ELSE EXCLUDED.identity_key END,
   season_no=EXCLUDED.season_no, episode_no=EXCLUDED.episode_no,
   poster_path=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN EXCLUDED.poster_path
     WHEN items.type IN ('album','audiobook','audio')
@@ -1411,7 +1458,8 @@ ON CONFLICT(root_id,path) DO UPDATE SET
 RETURNING id, (xmax = 0)`,
 		u.libraryID, u.rootID, u.parentID, u.seriesID, u.typ, u.name,
 		u.year, u.tmdbHint, u.seasonNo, u.episodeNo, u.path, u.source,
-		u.isStrm, u.fileSize, u.runID, u.posterPath).Scan(&id, &created)
+		u.isStrm, u.fileSize, u.runID, u.posterPath,
+		identityKeyFor(u.typ, u.name, u.year, u.tmdbHint)).Scan(&id, &created)
 	return id, created, err
 }
 
@@ -1470,6 +1518,7 @@ func (s *Service) upsertChunk(ctx context.Context, rows []upsert, out []batchUps
 	fileSizes := make([]int64, n)
 	runIDs := make([]int64, n)
 	posterPaths := make([]string, n)
+	identityKeys := make([]string, n)
 	for j, i := range uniq {
 		u := rows[i]
 		libraryIDs[j], rootIDs[j] = u.libraryID, u.rootID
@@ -1480,11 +1529,12 @@ func (s *Service) upsertChunk(ctx context.Context, rows []upsert, out []batchUps
 		paths[j], sources[j] = u.path, u.source
 		isStrms[j], fileSizes[j], runIDs[j] = u.isStrm, u.fileSize, u.runID
 		posterPaths[j] = u.posterPath
+		identityKeys[j] = identityKeyFor(u.typ, u.name, u.year, u.tmdbHint)
 	}
 	qrows, err := s.pool.Query(ctx, `
 INSERT INTO items(library_id,root_id,parent_id,series_id,type,name,sort_name,
   year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,
-  missing_rounds,last_seen_run,poster_path)
+  missing_rounds,last_seen_run,poster_path,identity_key)
 SELECT library_id,root_id,
   CASE WHEN parent_id=0 THEN NULL
     WHEN EXISTS (SELECT 1 FROM items p WHERE p.id=t.parent_id AND (
@@ -1500,12 +1550,13 @@ SELECT library_id,root_id,
       THEN NULL
     ELSE series_id END,
   type,name,name,
-  year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,0,run_id,poster_path
+  year,tmdb_hint,season_no,episode_no,path,source_path,is_strm,file_size,0,run_id,poster_path,identity_key
 FROM unnest($1::bigint[],$2::bigint[],$3::bigint[],$4::bigint[],$5::text[],
   $6::text[],$7::int[],$8::bigint[],$9::int[],$10::int[],$11::text[],
-  $12::text[],$13::bool[],$14::bigint[],$15::bigint[],$16::text[])
+  $12::text[],$13::bool[],$14::bigint[],$15::bigint[],$16::text[],$17::text[])
   AS t(library_id,root_id,parent_id,series_id,type,name,year,tmdb_hint,
-       season_no,episode_no,path,source_path,is_strm,file_size,run_id,poster_path)
+       season_no,episode_no,path,source_path,is_strm,file_size,run_id,poster_path,
+       identity_key)
 ON CONFLICT(root_id,path) DO UPDATE SET
   -- 自动归类 (v36): an 'auto'-classified row keeps its
   -- metadata-assigned library; the root library only
@@ -1543,8 +1594,25 @@ ON CONFLICT(root_id,path) DO UPDATE SET
   tmdb_collection_id=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN 0 ELSE items.tmdb_collection_id END,
   tmdb_collection_name=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN '' ELSE items.tmdb_collection_name END,
   tmdb_collection_checked_at=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN NULL ELSE items.tmdb_collection_checked_at END,
-  tmdb_hint=CASE WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
+  -- A manually locked shell's hint is pinned: a {tmdb-…} in
+  -- the folder name must not flip a manual scrape back.
+  tmdb_hint=CASE WHEN jsonb_array_length(COALESCE(items.locked_fields,'[]'::jsonb))>0
+                   AND items.tmdb_hint>0 THEN items.tmdb_hint
+                 WHEN EXCLUDED.tmdb_hint>0 THEN EXCLUDED.tmdb_hint
                  ELSE items.tmdb_hint END,
+  identity_key=CASE
+    WHEN items.type IN ('series','season','album','audiobook')
+      AND EXCLUDED.type IN ('series','season','album','audiobook')
+      AND items.type<>EXCLUDED.type THEN items.identity_key
+    WHEN EXCLUDED.type NOT IN ('series','movie') THEN ''
+    WHEN items.tmdb_id>0 AND items.type IN ('series','movie')
+      AND NOT (items.type<>EXCLUDED.type
+        AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode'))
+      THEN 'tmdb:' || CASE WHEN items.type='series' THEN 'tv' ELSE 'movie' END
+        || ':' || items.tmdb_id
+    WHEN EXCLUDED.identity_key LIKE 'tmdb:%' THEN EXCLUDED.identity_key
+    WHEN items.identity_key<>'' THEN items.identity_key
+    ELSE EXCLUDED.identity_key END,
   season_no=EXCLUDED.season_no, episode_no=EXCLUDED.episode_no,
   poster_path=CASE WHEN items.type<>EXCLUDED.type AND items.type IN ('movie','episode') AND EXCLUDED.type IN ('movie','episode') THEN EXCLUDED.poster_path
     WHEN items.type IN ('album','audiobook','audio')
@@ -1558,7 +1626,7 @@ ON CONFLICT(root_id,path) DO UPDATE SET
 RETURNING id, path, (xmax = 0)`,
 		libraryIDs, rootIDs, parentIDs, seriesIDs, types, names, years,
 		hints, seasonNos, episodeNos, paths, sources, isStrms, fileSizes, runIDs,
-		posterPaths)
+		posterPaths, identityKeys)
 	if err == nil {
 		byPath := map[string]batchUpsertResult{}
 		for qrows.Next() {

@@ -139,7 +139,7 @@ const LOG_TYPES=[['global','全局日志'],['subs','订阅日志'],['archive','�
  ['sync','同步日志'],['checkin','签到日志'],['error','异常日志']];
 const LOG_LEVELS=['ALL','INFO','DEBUG','ERROR','WARNING'];
 const logLevelOfStatus=s=>['failed','error','timeout'].includes(s)?'ERROR'
- :['partial','cancelled'].includes(s)?'WARNING'
+ :s==='partial'?'WARNING'
  :s==='skipped'?'DEBUG':'INFO';
 const PENDING_LABEL={login_expired:'登录过期',login_manual:'安全验证',
  cooldown:'风控冷却',recycle_failed:'回收站',checkin_failed:'签到失败',

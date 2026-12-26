@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 45 {
-		t.Fatalf("schema version = %d, %v; want 45", v, err)
+	if err != nil || v != 50 {
+		t.Fatalf("schema version = %d, %v; want 50", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,7 +36,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 45 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 50 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	// v22 dropped direct_url_cache / sso_used_tokens; v43
@@ -73,7 +73,7 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 45 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 50 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
@@ -390,5 +390,141 @@ func TestSettingsGetManyPresentMany(t *testing.T) {
 	vals, err = settings.GetMany(ctx, []string{"plain_a"})
 	if err != nil || vals["plain_a"] != "2" {
 		t.Fatalf("GetMany after Set = %v, %v", vals, err)
+	}
+}
+
+// v49 (0.10.64): identity_key normalization — the key is the
+// only query-time identity, so stock shells must always carry
+// it materialized: confirmed tmdb_id overwrites stale/local/
+// empty keys, hint/local backfill fills keyless shells, leaves
+// stay ”. Simulated by rewinding schema_migrations to 48 and
+// reopening (reruns only v49).
+func TestMigrationV49IdentityKeyNormalize(t *testing.T) {
+	st, dsn := openStore(t)
+	ctx := context.Background()
+	var libID, rootID int64
+	if err := st.Pool().QueryRow(ctx,
+		`INSERT INTO libraries(name,type) VALUES('电影','movies') RETURNING id`).
+		Scan(&libID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pool().QueryRow(ctx,
+		`INSERT INTO library_roots(library_id,path) VALUES($1,'/v49') RETURNING id`,
+		libID).Scan(&rootID); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, typ, key string
+		year           int
+		tmdb, hint     int64
+		want           string // exact, or "local:" prefix when wantPrefix
+		wantPrefix     bool
+	}{
+		{"无键剧", "series", "", 2023, 111, 0, "tmdb:tv:111", false},
+		{"本地键电影", "movie", "local:movie:abc", 2024, 222, 0, "tmdb:movie:222", false},
+		{"错键剧", "series", "tmdb:tv:999", 2023, 444, 0, "tmdb:tv:444", false},
+		{"提示剧", "series", "", 2025, 0, 333, "tmdb:tv:333", false},
+		{"本地电影", "movie", "", 2020, 0, 0, "local:movie:", true},
+		{"正键剧", "series", "tmdb:tv:555", 2023, 555, 0, "tmdb:tv:555", false},
+		{"集叶", "episode", "", 2023, 111, 0, "", false},
+	}
+	ids := make([]int64, len(cases))
+	for i, c := range cases {
+		if err := st.Pool().QueryRow(ctx, `
+INSERT INTO items(library_id,root_id,type,name,sort_name,year,tmdb_id,
+  tmdb_hint,identity_key,path)
+VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,$9) RETURNING id`,
+			libID, rootID, c.typ, c.name, c.year, c.tmdb, c.hint, c.key,
+			"/v49/"+c.name).Scan(&ids[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Pool().Exec(ctx,
+		`DELETE FROM schema_migrations WHERE version IN (49,50)`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st2, err := store.Open(ctx, dsn, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if v, _ := st2.SchemaVersion(ctx); v != 50 {
+		t.Fatalf("schema version after v49 rerun = %d, want 50", v)
+	}
+	for i, c := range cases {
+		var got string
+		if err := st2.Pool().QueryRow(ctx,
+			`SELECT identity_key FROM items WHERE id=$1`, ids[i]).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if c.wantPrefix {
+			if !strings.HasPrefix(got, c.want) || len(got) <= len(c.want) {
+				t.Errorf("%s identity_key = %q, want prefix %q + hash", c.name, got, c.want)
+			}
+		} else if got != c.want {
+			t.Errorf("%s identity_key = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// v50 (0.10.66 BoxSet 货架折叠): collapse_shelf/display_name
+// columns plus marks for the five verified two-part sets,
+// keyed by TMDB collection id. A set with a third part
+// （魔法少女小圆 212166) stays unmarked. Simulated by rewinding
+// schema_migrations to 49 and reopening.
+func TestMigrationV50CollapseMarks(t *testing.T) {
+	st, dsn := openStore(t)
+	ctx := context.Background()
+	seed := []struct {
+		name string
+		tmdb int64
+	}{
+		{"National Theatre Live: Angels In America Collection", 1485296},
+		{"赤壁（系列）", 96677},
+		{"魔法少女小圆 剧场版（系列）", 212166},
+		{"手动合集", 0},
+	}
+	for _, c := range seed {
+		if _, err := st.Pool().Exec(ctx, `
+INSERT INTO collections(name, source, tmdb_collection_id)
+VALUES($1,'tmdb',$2)`, c.name, c.tmdb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Pool().Exec(ctx,
+		`DELETE FROM schema_migrations WHERE version=50`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st2, err := store.Open(ctx, dsn, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if v, _ := st2.SchemaVersion(ctx); v != 50 {
+		t.Fatalf("schema version after v50 rerun = %d, want 50", v)
+	}
+	want := map[int64]struct {
+		collapse bool
+		display  string
+	}{
+		1485296: {true, "天使在美国"},
+		96677:   {true, "赤壁"},
+		212166:  {false, ""},
+		0:       {false, ""},
+	}
+	for tmdb, w := range want {
+		var collapse bool
+		var display string
+		if err := st2.Pool().QueryRow(ctx, `
+SELECT collapse_shelf, display_name FROM collections
+WHERE tmdb_collection_id=$1`, tmdb).Scan(&collapse, &display); err != nil {
+			t.Fatal(err)
+		}
+		if collapse != w.collapse || display != w.display {
+			t.Errorf("tmdb_collection %d marks = %v/%q, want %v/%q",
+				tmdb, collapse, display, w.collapse, w.display)
+		}
 	}
 }

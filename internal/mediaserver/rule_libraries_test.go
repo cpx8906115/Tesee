@@ -100,7 +100,10 @@ func TestBuildListQueriesRule(t *testing.T) {
 	}
 	// Rule conditions are not copy-invariant: the distinct-key
 	// count must be off even though no other filter blocks it.
-	if strings.Contains(countSQL, "SELECT DISTINCT") {
+	// (Marker is the presentation-key alias; the canonical-
+	// shell predicate's own-episode subquery also contains
+	// SELECT DISTINCT.)
+	if strings.Contains(countSQL, "AS k FROM items i") {
 		t.Fatalf("rule count used distinct-key fold:\n%s", countSQL)
 	}
 	for _, want := range []string{

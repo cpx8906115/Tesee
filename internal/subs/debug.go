@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cpx8906115/Tesee/internal/unlock"
 )
@@ -428,12 +429,18 @@ func evaluateDebug(sub Subscription, missing []int, rows []debugRow, opts DebugO
 			// Offerable/Selected match the next check round.
 			poolScore, poolVetoed = row.stored.Score, row.stored.Vetoed
 		}
-		synthetic = append(synthetic, Candidate{
+		sc := Candidate{
 			ID: cd.CandidateID, Source: in.Source, ResourceKey: in.ResourceKey,
 			Title: in.Title, Year: in.Year, Season: in.Season,
 			EpisodeFrom: in.EpisodeFrom, EpisodeTo: in.EpisodeTo,
 			Score: poolScore, Vetoed: poolVetoed, Status: row.status, Points: in.Points,
-		})
+		}
+		if row.stored != nil {
+			sc.CooldownUntil = row.stored.CooldownUntil
+			sc.FailCount = row.stored.FailCount
+			sc.Blacklisted = row.stored.Blacklisted
+		}
+		synthetic = append(synthetic, sc)
 	}
 
 	// Pool order (non-vetoed, score desc, points asc), then the
@@ -663,6 +670,18 @@ func priceUnknown(detail json.RawMessage) bool {
 // its missing coverage is already handled by an accepted/done
 // candidate (duplicate-unlock guard).
 func poolBlockReason(sub Subscription, c Candidate, missing []int, uncovered map[int]bool) DebugReason {
+	if c.Blacklisted {
+		return DebugReason{Code: "blacklisted", Blocking: true,
+			Message: "在途超时失败 3 次已拉黑（不再提供）"}
+	}
+	if c.CooldownUntil != nil && c.CooldownUntil.After(time.Now()) {
+		return DebugReason{Code: "cooldown", Blocking: true,
+			Message: "整包对账过期冷却中（防同一整包反复选中），冷却后可再选"}
+	}
+	if c.EpisodeFrom <= 0 && sub.MediaType != MediaMovie {
+		return DebugReason{Code: "pack_in_flight", Blocking: true,
+			Message: "已有整包在等待入库对账，同一时间只推一个整包（定向集数候选不受限）"}
+	}
 	if sub.MediaType != MediaMovie && len(missing) > 0 && len(uncovered) == 0 {
 		return DebugReason{Code: "covered_by_accepted", Blocking: true,
 			Message: "缺集已被已接受候选覆盖（避免重复解锁）"}

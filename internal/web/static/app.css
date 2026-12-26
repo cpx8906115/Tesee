@@ -1383,7 +1383,8 @@ html[data-theme="light"][data-color-style="vivid"]{--accent:#2563eb;--accent-dar
 .poster-grid .sub-card{border-radius:16px;background:linear-gradient(180deg,var(--card-2),var(--card));
  box-shadow:var(--shadow);transition:transform var(--transition-fast),box-shadow var(--transition-fast),border-color var(--transition-fast)}
 .poster-grid .sub-card:hover{transform:translateY(-3px);box-shadow:var(--shadow-hover);border-color:var(--border-2)}
-.poster-grid .sub-card .media-poster-wrap{aspect-ratio:2/3}
+.poster-grid .sub-card .media-poster-wrap{aspect-ratio:2/3;cursor:pointer}
+.poster-grid .sub-card .media-card-title{cursor:pointer}
 .poster-grid .sub-card .media-poster{transition:transform .4s var(--ease)}
 .poster-grid .sub-card:hover .media-poster{transform:scale(1.05)}
 .poster-grid .sub-card.is-paused .media-poster{filter:saturate(.45) brightness(.82)}
@@ -1399,6 +1400,19 @@ html[data-theme="light"][data-color-style="vivid"]{--accent:#2563eb;--accent-dar
  white-space:nowrap;text-overflow:ellipsis;display:block;-webkit-line-clamp:1}
 .poster-grid .sub-card .media-card-meta{font-size:11.5px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .poster-grid .sub-card .sub-next{color:var(--placeholder)}
+/* 集级可观测：分段进度（已有实色/在途斜纹/放弃红，缺集为轨道）
+   + 集级计数/在途来源/卡住原因/对账行。390px 三列卡约 115px
+   宽，新行允许换行（原因/整包最多两行截断），不撑破卡片。 */
+.sub-progress.is-seg{display:flex;overflow:hidden}
+.sub-progress.is-seg i{border-radius:0;flex:none}
+.sub-progress .seg-inflight{background:repeating-linear-gradient(45deg,var(--warn) 0 4px,color-mix(in srgb,var(--warn) 40%,transparent) 4px 8px)}
+.sub-progress .seg-abandoned{background:var(--err);opacity:.8}
+.poster-grid .sub-card .sub-eps{color:var(--text);font-weight:650;white-space:normal;overflow-wrap:anywhere}
+.poster-grid .sub-card .sub-inflight{color:var(--accent);white-space:normal;overflow-wrap:anywhere}
+.poster-grid .sub-card .sub-stuck{color:var(--warn);white-space:normal;overflow-wrap:anywhere;
+ display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical}
+.poster-grid .sub-card .sub-pack{color:var(--accent-2);white-space:normal;overflow-wrap:anywhere;
+ display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical}
 .poster-grid .sub-card .sub-ops{display:flex;flex-wrap:nowrap;gap:2px;margin-top:7px;
  padding:5px 6px 7px;border-top:1px solid var(--border)}
 .poster-grid .sub-card .sub-ops .btn{flex:1 1 0;min-width:0;min-height:40px;border:none;

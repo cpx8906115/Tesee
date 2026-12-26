@@ -93,12 +93,15 @@ func TestHintNamespaceByEpisode(t *testing.T) {
 	}
 }
 
-// A hint whose candidate disagrees on title or year must not
-// direct-match; recognition falls through to search.
+// Identity invariant (0.10.63): a hint whose candidate
+// disagrees on year (or type) must not direct-match, but title
+// disagreement with a compatible year never vetoes the
+// explicit identity.
 func TestHintValidationRejectsMismatch(t *testing.T) {
 	ctx := context.Background()
 
-	// Title mismatch -> search finds the real entry.
+	// Title mismatch + exact year -> hint direct-matches
+	// (translated/alias release titles carry hints).
 	fake := &recognizeFakeTMDB{
 		byKey: map[string]mediaserver.TMDBCandidate{
 			"movie/999": {ID: 999, Title: "毫不相干", Year: 2023, MediaType: "movie"},
@@ -108,15 +111,17 @@ func TestHintValidationRejectsMismatch(t *testing.T) {
 		},
 	}
 	out := NewRecognizer(fake, 0).Recognize(ctx, "/x/示例电影 (2023) {tmdb-999}.mkv")
-	expectMatch(t, out, 202)
-	if !strings.Contains(out.Recognition.Note, "未直达") {
-		t.Fatalf("note = %q, want hint rejection recorded", out.Recognition.Note)
+	expectMatch(t, out, 999)
+	if out.Confidence != 1.0 {
+		t.Fatalf("hint direct conf = %v note=%s", out.Confidence, out.Recognition.Note)
 	}
 
-	// Title mismatch with no search fallback -> unmatched.
-	fake.byTitle = nil
-	out = NewRecognizer(fake, 0).Recognize(ctx, "/x/示例电影 (2023) {tmdb-999}.mkv")
-	expectUnmatched(t, out, "未直达")
+	// Yearless path + unrelated title -> no direct match
+	// (title floor still guards the no-year case).
+	out = NewRecognizer(fake, 0).Recognize(ctx, "/x/示例电影 {tmdb-999}.mkv")
+	if out.Recognition.Match != nil && out.Recognition.Match.ID == 999 {
+		t.Fatalf("yearless unrelated hint direct-matched: %+v", out.Recognition.Match)
+	}
 
 	// Year mismatch (remake namesake) -> search picks by year.
 	fake = &recognizeFakeTMDB{
@@ -170,6 +175,31 @@ func TestHintNormalHits(t *testing.T) {
 	// English original title.
 	out = NewRecognizer(fake, 0).Recognize(ctx, "/x/Interstellar (2014) {tmdb-157336}.mkv")
 	expectMatch(t, out, 157336)
+}
+
+// Translated release title with an explicit hint: "Perfect
+// World (2021) {tmdb-124003}" is 《完美世界》 — cross-script
+// similarity is ~0, and rejecting the hint let search archive
+// it as the 2000 British namesake (tmdb-7120) into 欧美剧
+// (2026-12-26). Exact year + script mismatch direct-matches;
+// a year mismatch still rejects.
+func TestHintTranslatedTitle(t *testing.T) {
+	ctx := context.Background()
+	fake := &recognizeFakeTMDB{byKey: map[string]mediaserver.TMDBCandidate{
+		"tv/124003": {ID: 124003, Title: "完美世界", OriginalTitle: "完美世界",
+			Year: 2021, MediaType: "tv", GenreIDs: []int{16},
+			OriginCountry: []string{"CN"}},
+	}}
+	out := NewRecognizer(fake, 0).Recognize(ctx,
+		"/x/Perfect World (2021) {tmdb-124003}/Season 1/Perfect World.2021.S01E94.2160p.mkv")
+	expectMatch(t, out, 124003)
+	if out.Confidence != 1.0 {
+		t.Fatalf("translated hint conf = %v note=%s", out.Confidence, out.Recognition.Note)
+	}
+	// Same path, wrong year: no direct match.
+	out = NewRecognizer(fake, 0).Recognize(ctx,
+		"/x/Perfect World (2019) {tmdb-124003}/Season 1/Perfect World.2019.S01E94.mkv")
+	expectUnmatched(t, out, "未直达")
 }
 
 // LocalLookup direct hits are year/type validated: a same-title

@@ -260,6 +260,8 @@ func (s *Service) ApplyManualScrape(ctx context.Context, id, tmdbID int64, media
 	if err := s.applyManualMeta(ctx, target, meta); err != nil {
 		return nil, err
 	}
+	// Align any other shell already carrying this identity.
+	s.mergeIdentityMetadataForItem(ctx, target.ID)
 	s.log.Info("manual scrape applied",
 		"item", id, "target", target.ID, "tmdb_id", meta.TmdbID,
 		"media_type", mediaType, "title", meta.Title)
@@ -325,8 +327,10 @@ func (s *Service) applyManualMeta(ctx context.Context, target *Item, m *TMDBMeta
 	if target.Type == ItemSeries && target.TmdbID > 0 {
 		rows, err := tx.Query(ctx, `
 SELECT id FROM items
-WHERE type='series' AND library_id=$1 AND tmdb_id=$2`,
-			target.LibraryID, target.TmdbID)
+WHERE type='series' AND library_id=$1
+  AND (tmdb_id=$2 OR (identity_key<>'' AND identity_key=$3))`,
+			target.LibraryID, target.TmdbID,
+			tmdbIdentityKey(ItemSeries, target.TmdbID))
 		if err != nil {
 			return err
 		}
@@ -355,12 +359,13 @@ UPDATE items SET name=$2,sort_name=$2,overview=$3,year=$4,
   match_confidence=1,scrape_status='ok',locked_fields=$11,
   tmdb_collection_id=$12,tmdb_collection_name=$13,
   tmdb_collection_checked_at=now(),
-  countries=$14,countries_fetched_at=now(),
+  countries=$14,countries_fetched_at=now(),identity_key=$15,
   scraped_at=now(),updated_at=now()
 WHERE id = ANY($1)`,
 		groupIDs, name, m.Overview, m.Year, m.TmdbID, m.Rating,
 		genresJSON, m.PosterPath, m.BackdropPath, runtimeTicks,
-		lockedJSON, m.CollectionID, m.CollectionName, countriesJSON); err != nil {
+		lockedJSON, m.CollectionID, m.CollectionName, countriesJSON,
+		tmdbIdentityKey(target.Type, m.TmdbID)); err != nil {
 		return err
 	}
 

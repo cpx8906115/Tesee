@@ -148,10 +148,6 @@ const (
 	// means the search did not actually decide — same-name
 	// remakes/sequels used to be settled by result order.
 	searchAmbiguityMargin = 0.10
-	// hintMismatchMaxSimilarity bounds the "obviously not the
-	// same title" side of the hint sanity check; it only ever
-	// acts together with a >1 year clash (see hintMetaMismatch).
-	hintMismatchMaxSimilarity = 0.20
 )
 
 // scrapeIdentity is what the item's path says it is, kept apart
@@ -281,6 +277,24 @@ func pickSearchMatch(mediaType string, id scrapeIdentity,
 	var order []int64
 	for i, r := range results {
 		c := tmdb.ConfidenceFor(mediaType, id.season, id.searchName, id.searchYear, r)
+		// Triple validation, year leg (identity invariant):
+		// a known path year clashing by >1 with the candidate
+		// vetoes it outright — exact-title TV namesakes used
+		// to apply on the dented score alone （完美世界 2021
+		// vs the 2000 namesake). TV season years (known
+		// season >=2 or specials) are exempt: that year is
+		// the season's, not first-air. Type is already scoped
+		// by the search namespace; country breaks remaining
+		// same-title ties below.
+		if id.searchYear > 0 && r.Year() > 0 {
+			diff := r.Year() - id.searchYear
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 1 && !(mediaType == "tv" && (id.season == 0 || id.season >= 2)) {
+				c = 0
+			}
+		}
 		if prev, ok := byID[r.ID]; !ok {
 			order = append(order, r.ID)
 			byID[r.ID] = scored{i, c}
@@ -302,20 +316,59 @@ func pickSearchMatch(mediaType string, id scrapeIdentity,
 		bestConf >= scrapeApplyThreshold &&
 		runnerUpConf >= scrapeApplyThreshold &&
 		bestConf-runnerUpConf <= searchAmbiguityMargin+1e-9
+	if ambiguous && hasCJKTitle(id.searchName) {
+		// Triple validation, country leg: a CJK search title
+		// with same-title/year/type candidates is decided by
+		// origin country when exactly one side is CN/TW/HK
+		// （黑盒子 CN vs GB namesake). Both or neither stays
+		// ambiguous -> needs_review, never a guess.
+		bestCN := originIsCJK(results[best].OriginCountry)
+		runnerCN := originIsCJK(results[runnerUp].OriginCountry)
+		if bestCN != runnerCN {
+			if runnerCN {
+				best, runnerUp = runnerUp, best
+				bestConf, runnerUpConf = runnerUpConf, bestConf
+			}
+			ambiguous = false
+		}
+	}
 	return best, runnerUp, bestConf, runnerUpConf, ambiguous
 }
 
-// hintMetaMismatch is the deliberately narrow sanity check on
-// a {tmdb-…} hint's metadata: it fires only when the path year
-// clashes with the meta year by >1 AND the path title is
-// near-unrelated to both the meta title and its original name.
-// Folder names often already are the scraped title, and
-// English/original or alias titles must not be false-killed —
-// an alias with the right year, or a matching original name
-// with any year, passes. TV paths carrying an explicit season
-// are exempt: their year is the season's, not first-air.
-func hintMetaMismatch(mediaType string, id scrapeIdentity, meta *TMDBMeta) bool {
-	if meta == nil || id.pathTitle == "" || id.pathYear == 0 || meta.Year == 0 {
+// hasCJKTitle reports whether a title carries CJK characters
+// (country-evidence gate for search tiebreaks).
+func hasCJKTitle(s string) bool {
+	for _, r := range s {
+		if r >= 0x4e00 && r <= 0x9fff {
+			return true
+		}
+	}
+	return false
+}
+
+// originIsCJK reports whether an origin-country list is
+// CN/TW/HK.
+func originIsCJK(countries []string) bool {
+	for _, c := range countries {
+		if c == "CN" || c == "TW" || c == "HK" {
+			return true
+		}
+	}
+	return false
+}
+
+// hintYearMismatch is the only sanity check on a {tmdb-…}
+// hint's metadata (identity invariant, 0.10.63): an explicit
+// hint plus a compatible year direct-matches, and title
+// similarity may never veto it — translated/alias folder
+// titles ("Perfect World {tmdb-124003}" for 《完美世界》,
+// "Liao Zhai" for 《新聊斋》) are exactly the packs that carry
+// hints. Only a >1 year clash between path and meta refuses
+// the hint (wrong-id marker / remake namesake), and TV paths
+// carrying an explicit season are exempt: their year is the
+// season's, not first-air. Unknown years never block.
+func hintYearMismatch(mediaType string, id scrapeIdentity, meta *TMDBMeta) bool {
+	if meta == nil || id.pathYear == 0 || meta.Year == 0 {
 		return false
 	}
 	if mediaType == "tv" && id.seasonSet {
@@ -325,12 +378,7 @@ func hintMetaMismatch(mediaType string, id scrapeIdentity, meta *TMDBMeta) bool 
 	if diff < 0 {
 		diff = -diff
 	}
-	if diff <= 1 {
-		return false
-	}
-	sim := max(tmdb.TitleSimilarity(id.pathTitle, meta.Title),
-		tmdb.TitleSimilarity(id.pathTitle, meta.OriginalName))
-	return sim < hintMismatchMaxSimilarity
+	return diff > 1
 }
 
 // scrapeWith first tries the season-pack inheritance: a bare
@@ -454,8 +502,11 @@ UPDATE items SET name=$2,sort_name=$2,
   poster_path=CASE WHEN poster_path='' THEN $3 ELSE poster_path END,
   backdrop_path=CASE WHEN backdrop_path='' THEN $4 ELSE backdrop_path END,
   overview=CASE WHEN overview='' THEN $5 ELSE overview END,
+  identity_key=CASE WHEN tmdb_id>0
+    THEN 'tmdb:tv:' || tmdb_id ELSE $6 END,
   updated_at=now()
-WHERE id=$1`, it.ID, name, poster, backdrop, overview)
+WHERE id=$1`, it.ID, name, poster, backdrop, overview,
+		localIdentityKey(ItemSeries, base, it.Year))
 	s.execLog(ctx, `
 UPDATE items SET
   name=CASE WHEN name='' OR name ~ '^Season [0-9]+$'
@@ -481,7 +532,7 @@ WHERE series_id=$1 AND type='episode' AND poster_path=''`,
 
 // scrapeWithInner applies TMDB metadata with Tesee's rules:
 //   - a {tmdb-…} hint wins (confidence 1.0) unless its metadata
-//     obviously contradicts the path title+year (hintMetaMismatch);
+//     obviously contradicts the path title+year (hintYearMismatch);
 //   - search uses the path-parsed title/year, not the stored
 //     name/year (which may already be a wrong scrape), picks the
 //     best candidate, and applies nothing below 0.5 or when a
@@ -610,13 +661,13 @@ UPDATE items SET scrape_status='needs_review',match_confidence=$2,
 			it.ID, status)
 		return err
 	}
-	if hintUsed && hintMetaMismatch(mediaType, identity, meta) {
+	if hintUsed && hintYearMismatch(mediaType, identity, meta) {
 		// The hint locks in whatever id the archive wrote;
 		// when that id's metadata obviously contradicts the
 		// path (year clash + near-unrelated title/original),
 		// surface it for a human instead of re-applying the
 		// wrong scrape. Existing metadata stays untouched.
-		s.log.Warn("tmdb hint metadata contradicts path; needs review",
+		s.log.Warn("tmdb hint year contradicts path; needs review",
 			"item", it.ID, "hint", it.TmdbHint,
 			"path_title", identity.pathTitle, "path_year", identity.pathYear,
 			"meta_title", meta.Title, "meta_original", meta.OriginalName,
@@ -702,11 +753,12 @@ UPDATE items SET name=$2,sort_name=$2,overview=$3,year=$4,tmdb_id=$5,
   runtime_ticks=$10,match_confidence=$11,scrape_status='ok',
   tmdb_collection_id=$12,tmdb_collection_name=$13,
   tmdb_collection_checked_at=now(),
-  countries=$14,countries_fetched_at=now(),
+  countries=$14,countries_fetched_at=now(),identity_key=$15,
   scraped_at=now(),updated_at=now()
 WHERE id=$1`, it.ID, name, overview, year, m.TmdbID, rating,
 		genresJSON, poster, backdrop, runtimeTicks, conf,
-		m.CollectionID, m.CollectionName, countriesJSON)
+		m.CollectionID, m.CollectionName, countriesJSON,
+		tmdbIdentityKey(it.Type, m.TmdbID))
 	if err != nil {
 		return err
 	}
@@ -788,5 +840,9 @@ WHERE e.type='episode' AND e.runtime_ticks=0
       OR g.id=$1))`, it.ID, runtimeTicks, it.LibraryID, m.TmdbID)
 		}
 	}
+	// Identity metadata merge: every shell of this identity
+	// now presents the canonical metadata (small wrong-art
+	// shells aligned, canonical filled from donors).
+	s.mergeIdentityMetadataForItem(ctx, it.ID)
 	return nil
 }

@@ -31,37 +31,63 @@ func (s *Service) embySearchHints(w http.ResponseWriter, r *http.Request, u *sto
 	hints := []any{}
 	if term != "" {
 		types := []string{ItemMovie, ItemSeries, ItemEpisode, ItemVideo, ItemAlbum, ItemAudio}
+		wantBoxSet := false
 		if raw := qget(r, "IncludeItemTypes", "includeItemTypes"); raw != "" {
 			var want []string
 			for _, t := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(t), "BoxSet") {
+					wantBoxSet = true
+					continue
+				}
 				if internal, ok := embyTypeReverse[strings.TrimSpace(t)]; ok {
 					want = append(want, internal)
 				}
 			}
 			if len(want) > 0 {
 				types = want
+			} else if wantBoxSet {
+				types = []string{ItemMovie, ItemSeries, ItemVideo}
 			}
 		}
-		items, _, err := s.ListItems(r.Context(), ItemFilter{
+		// Shelf collapse: a marked set hints as one BoxSet
+		// (Chinese display/member names match), its parts do
+		// not hint separately.
+		collapseMode := CollapseMarked
+		if qbool(r, "CollapseBoxSetItems") {
+			collapseMode = CollapseAll
+		}
+		f := ItemFilter{
 			Types: types, Search: term, Sort: "name",
 			Limit: limit, UserID: u.ID, SkipTotal: true,
-		})
+			ExcludeBoxSetMembers: collapseMode,
+			InjectBoxSets:        collapseMode,
+		}
+		if wantBoxSet {
+			f.InjectBoxSets = CollapseAll
+		}
+		items, _, err := s.ListItems(r.Context(), f)
 		if err == nil {
 			sid := s.ServerID(r.Context())
 			for i := range items {
 				it := &items[i]
+				hintID := strconv.FormatInt(it.ID, 10)
+				hintType := embyTypeNames[it.Type]
+				if it.Type == ItemBoxSet {
+					hintID = collectionViewID(it.CollectionID)
+					hintType = "BoxSet"
+				}
 				hint := map[string]any{
-					"ItemId":   strconv.FormatInt(it.ID, 10),
-					"Id":       strconv.FormatInt(it.ID, 10),
+					"ItemId":   hintID,
+					"Id":       hintID,
 					"Name":     it.Name,
-					"Type":     embyTypeNames[it.Type],
+					"Type":     hintType,
 					"ServerId": sid,
 					"IsFolder": it.IsFolder(),
 				}
 				if it.Year > 0 {
 					hint["ProductionYear"] = it.Year
 				}
-				if it.PosterURL != "" || it.PosterPath != "" {
+				if it.PosterURL != "" || it.PosterPath != "" || it.CoverItemID > 0 {
 					hint["PrimaryImageTag"] = "poster"
 				}
 				if it.SeriesID > 0 {

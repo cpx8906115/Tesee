@@ -231,7 +231,7 @@ func facetCacheKey(kind string, sc facetScope, sortOrder string) string {
 // /Genres and the audio family for /MusicGenres;
 // IncludeItemTypes/ParentId/SearchTerm narrow it, Limit/
 // StartIndex page it (Limit=0 = empty page, real total).
-// Duplicate series shells are folded by canonicalSeriesPred so
+// Duplicate series/movie shells are folded by canonicalShellPred so
 // ChildCount matches what the player lists.
 func (s *Service) embyGenres(music bool) embyHandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -256,7 +256,7 @@ WHERE i.missing_rounds=0 AND i.type = ANY($1)
   AND jsonb_typeof(i.genres)='array' AND btrim(g) <> ''
   AND ($2 = 0 OR i.library_id = $2)
   AND ($3 = '' OR g ILIKE $3 ESCAPE '\')
-  AND ` + canonicalSeriesPred("i") + `
+  AND ` + canonicalShellPred("i") + `
 GROUP BY g`
 		args := []any{sc.types, sc.libraryID, ""}
 		if sc.search != "" {
@@ -298,7 +298,7 @@ FROM items i
 WHERE i.missing_rounds=0 AND i.type = ANY($1) AND i.year > 0
   AND ($2 = 0 OR i.library_id = $2)
   AND ($3 = '' OR i.year::text ILIKE $3 ESCAPE '\')
-  AND ` + canonicalSeriesPred("i") + `
+  AND ` + canonicalShellPred("i") + `
 GROUP BY i.year`
 	args := []any{sc.types, sc.libraryID, ""}
 	if sc.search != "" {

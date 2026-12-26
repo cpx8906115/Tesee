@@ -251,6 +251,9 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 	watchAPI := s.cfg.apiPath(s.kind, s.prefix, s.task.WatchDir)
 	rootID, err := drv.ResolveDirPath(ctx, watchAPI)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if drives.KindOf(err) == drives.KindNotFound {
 			s.cfg.log().Info("archive watch dir not present yet",
 				"task", s.task.label(), "watch", s.task.WatchDir)
@@ -280,6 +283,10 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 		}
 		listed, err := drv.ListDir(ctx, item.id)
 		if err != nil {
+			if ctx.Err() != nil {
+				// Shutdown/deploy interrupt, not a listing failure.
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("列举 watch 目录失败（%s）: %w", item.logical, err)
 		}
 		sort.Slice(listed, func(i, j int) bool { return listed[i].Name < listed[j].Name })

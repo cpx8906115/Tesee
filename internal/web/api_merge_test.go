@@ -1,6 +1,11 @@
 package web
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func contains(s, sub string) bool { return strings.Contains(s, sub) }
 
 func TestMergeLogRows(t *testing.T) {
 	rows := []recordRow{
@@ -50,6 +55,21 @@ func TestLogTypeLevelFilters(t *testing.T) {
 	}
 	if got := logBranchWhere("pt-checkin", "subs", "ALL", true); got != "WHERE false" {
 		t.Fatalf("subs pt-checkin where = %q", got)
+	}
+	// Cancelled (shutdown/deploy interrupt) is INFO, never
+	// WARNING, and hidden on the default view even when slow;
+	// real failures stay ERROR.
+	if got := logBranchWhere("job", "global", "WARNING", true); got != "WHERE false" {
+		t.Fatalf("warning job where = %q", got)
+	}
+	if got := logBranchWhere("job", "global", "INFO", true); got != "WHERE status IN ('success','running','cancelled')" {
+		t.Fatalf("info job where = %q", got)
+	}
+	if got := logBranchWhere("scan", "global", "WARNING", true); got != "WHERE status='partial'" {
+		t.Fatalf("warning scan where = %q", got)
+	}
+	if got := logBranchWhere("job", "global", "ALL", false); !contains(got, "status <> 'cancelled'") {
+		t.Fatalf("cancelled not hidden by default: %q", got)
 	}
 	// Routine guard still applies by default on the global view.
 	if got := logBranchWhere("job", "global", "ALL", false); got == "" {

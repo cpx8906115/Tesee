@@ -58,6 +58,12 @@ type Post struct {
 	Date           string // RFC3339 from <time datetime>, "" if absent
 	TitleCandidate string
 	Edited         bool
+	// TMDBID is the post's declared TMDB id ("TMDB: <id>" line
+	// or [tmdbid-<id>] tag), 0 when absent. Both followed
+	// channels print it; it is the strongest match evidence.
+	TMDBID int64
+	// Year is the (YYYY) year on the title line, 0 when absent.
+	Year int
 }
 
 // URL is the canonical post URL.
@@ -291,7 +297,9 @@ func ParseChannelHTML(body, channel string) []Post {
 			Channel: channel, PostID: b.id, Text: text, Date: b.date,
 			TitleCandidate: TitleCandidate(text),
 			Edited:         strings.Contains(strings.ToLower(b.metaText.String()), "edited"),
+			TMDBID:         ParseTMDBID(text),
 		}
+		post.Year = ParsePostYear(post.TitleCandidate, text)
 		post.Links = postLinks(text, b.hrefs)
 		posts = append(posts, post)
 	}
