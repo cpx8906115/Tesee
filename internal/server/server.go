@@ -107,6 +107,12 @@ func AdminHandler(d Deps) http.Handler {
 	mux.Handle("GET /api/settings", d.Auth.RequireAdmin(settingsapi.ListHandler(d.Settings)))
 	mux.Handle("PUT /api/settings/{key}", d.Auth.RequireAdmin(
 		settingsapi.PutHandler(d.Settings, auth.GuestDisabler(d.Auth))))
+	// B4/B7: derived-value suggestions + saved-credential
+	// probes (settingsapi/discover.go), admin-only.
+	mux.Handle("GET /api/settings/discover", d.Auth.RequireAdmin(
+		settingsapi.DiscoverHandler(d.Settings)))
+	mux.Handle("POST /api/settings/probe", d.Auth.RequireAdmin(
+		settingsapi.ProbeHandler(d.Settings)))
 
 	// Account management (users + API keys, admin-only) lives
 	// here on :8220 since the 8320 B组 split (:8320 is a pure

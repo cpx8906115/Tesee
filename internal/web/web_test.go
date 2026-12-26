@@ -523,11 +523,16 @@ func TestUIParityAssets(t *testing.T) {
 		last = i
 	}
 	// Full nav entry set in Symedia group order （总览/订阅/链接/归档/系统）.
-	entries := []string{"仪表盘", "媒体库", "插件", "日志",
-		"发现", "搜索", "电影", "电视剧", "订阅日历",
+	// A1 (2026-12-26): 插件杂物间拆分——AI助手进总览、PT 进
+	// 订阅（关闭时隐藏）、签到/备份进系统。
+	// A2/A6/C1 (2026-12-26): 发现/电影/电视剧合并为发现一项
+	// (电影/电视剧为发现页内 tab), 权重洗版/永久缓存降二级
+	// (插件工具卡), 8220 通用配置改名归档配置.
+	entries := []string{"仪表盘", "媒体库", "音乐", "AI助手", "插件", "日志",
+		"发现", "搜索", "订阅日历", "我的订阅", "PT",
 		"链接同步", "115网盘", "光鸭云盘", "添加同步",
-		"归档刮削", "权重洗版", "通用配置", "历史记录", "永久缓存", "文件管理",
-		"设置"}
+		"归档刮削", "归档配置", "历史记录", "文件管理",
+		"签到", "备份", "设置"}
 	navStart := strings.Index(js, "const NAV=")
 	navEnd := strings.Index(js[navStart:], "];") + navStart
 	nav := js[navStart:navEnd]
@@ -542,13 +547,26 @@ func TestUIParityAssets(t *testing.T) {
 	if strings.Contains(nav, "'扩展'") {
 		t.Error("扩展 must not be a nav entry (merged into 设置)")
 	}
-	// 通用配置补齐搜索设置页（分词/相似度/TMDB 持久化/阈值/
-	// 缓存/Cron 真接线），不再跳设置，阈值字段只出现一次。
+	for _, gone := range []string{"subs-movie", "subs-tv", "'meta-weight'", "'cache'"} {
+		if strings.Contains(nav, gone) {
+			t.Errorf("nav must not carry %s as a primary entry (A2/A6)", gone)
+		}
+	}
+	// 二级入口: 权重洗版/永久缓存 live on as plugin tool cards.
+	for _, want := range []string{"['权重洗版','候选评分权重", "['永久缓存','播放永久缓存"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("plugin secondary entry missing %q", want)
+		}
+	}
+	// 归档配置搜索设置（分词/相似度/TMDB 持久化/阈值/缓存/
+	// Cron 真接线）B1 (2026-12-26) 收进设置中心「归档配置」
+	// 组一个编辑入口，功能页只留快捷跳锚点。C1: 8220 归档
+	// 配置 / 8320 通用设置.
 	// 手动同步 2026-12-20 按 用户 要求删除；115/光鸭登录
 	// 入口恢复到侧栏+插件，深链设置网盘账号扫码区。
 	for _, want := range []string{"'pan-p115','115网盘','/settings?pan=p115'",
 		"'pan-guangya','光鸭云盘','/settings?pan=guangya'",
-		"'archive-settings','通用配置','/archive-settings'"} {
+		"'archive-settings','归档配置','/archive-settings'"} {
 		if !strings.Contains(nav, want) {
 			t.Errorf("nav entry %s missing (Symedia sidebar screenshot)", want)
 		}
@@ -556,18 +574,32 @@ func TestUIParityAssets(t *testing.T) {
 	for _, want := range []string{"启用分词搜索", "启用相似度匹配",
 		"启用 TMDB 信息持久化", "相似度阈值", "缓存有效期",
 		"规则自动更新 Cron 表达式", "search_rules_cron",
-		"search_tmdb_persist", "archiveSettingsPage"} {
+		"search_tmdb_persist", "archiveSettingsPage",
+		"/settings#settings-group-general-config"} {
 		if !strings.Contains(js, want) {
-			t.Errorf("通用配置搜索设置 missing %q", want)
+			t.Errorf("归档配置搜索设置 missing %q", want)
 		}
 	}
-	if strings.Contains(js, "location.replace('/settings#settings-group-4')") {
-		t.Error("通用配置 must be a real page, not a settings redirect")
+	// 阈值键只在设置中心分组引用一次（一个编辑入口，B1/B2）。
+	if n := strings.Count(js, "'archive_confidence_threshold'"); n != 1 {
+		t.Errorf("archive_confidence_threshold referenced %d times, want 1 （设置中心分组 only)", n)
 	}
-	// 通用配置滑杆读+存各引用一次键名；设置页只剩 FIELD_LABELS
-	// 标签（未加引号的键），不再渲染该字段。
-	if n := strings.Count(js, "'archive_confidence_threshold'"); n != 2 {
-		t.Errorf("archive_confidence_threshold referenced %d times, want 2 （通用配置 read+save only)", n)
+	// B2: emby_hide_music_library 只渲染一处（音乐组）。
+	if n := strings.Count(js, ",'emby_hide_music_library']],"); n != 1 {
+		t.Errorf("emby_hide_music_library referenced %d times, want 1", n)
+	}
+	// A3 端切换胶囊 + A1 PT 关闭隐藏 + B3 前端不写死默认。
+	for _, want := range []string{"buildEndSwitch", "end-pill",
+		"location.assign(a.href)", "ptEnabledState",
+		"settingDefaults", "dangerMessage"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("配置导航优化 missing %q", want)
+		}
+	}
+	for _, gone := range []string{"FIELD_DEFAULTS", "BOOL_DEFAULT_ON"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("%s must stay deleted (B3 服务端单一下发默认)", gone)
+		}
 	}
 	// 设置折叠进顶部导航：点导航只显示该组（showPanel），
 	// 不再整页堆叠靠锚点滚动；搜索跨组展开。
@@ -627,7 +659,6 @@ func TestUIParityAssets(t *testing.T) {
 	}
 	for _, want := range []string{"data-drive-dot", "设置", "今日播放", "待处理",
 		"内置扩展", "settings-extensions", "extensionsStatusCard",
-		"location.replace('/settings#settings-extensions')",
 		"disc-source-tabs", "豆瓣榜单", "豆瓣片单", "加载片单", "更多筛选", "disc-detail", "disc-detail-stars", "/api/discover/detail",
 		"榜单", "热播", "今日趋势", "本周趋势", "高分榜", "正在上映", "热播中", "即将上映", "今日播出",
 		"/api/discover/douban", "/api/discover/douban/detail", "/api/discover/douban/resolve",
@@ -808,7 +839,6 @@ func TestPageScriptSubsets(t *testing.T) {
 		"/recognize":        {"app-core.js", "app-tools.js", "app-router.js"},
 		"/cache":            {"app-core.js", "app-tools.js", "app-router.js"},
 		"/plugins":          {"app-core.js", "app-settings.js", "app-tools.js", "app-router.js"},
-		"/extensions":       {"app-core.js", "app-tools.js", "app-router.js"},
 		"/search":           {"app-core.js", "app-tools.js", "app-router.js"},
 		"/meta-weight":      {"app-core.js", "app-settings.js", "app-tools.js", "app-router.js"},
 		"/archive-settings": {"app-core.js", "app-settings.js", "app-tools.js", "app-router.js"},
@@ -834,5 +864,25 @@ func TestPageScriptSubsets(t *testing.T) {
 		if strings.Join(got, ",") != strings.Join(scripts, ",") {
 			t.Errorf("%s scripts = %v, want %v", path, got, scripts)
 		}
+	}
+}
+
+// A6: /extensions is a dead shell no more — old links get a
+// plain server redirect to the settings 内置扩展 card.
+func TestExtensionsRedirect(t *testing.T) {
+	srv, _, _ := newWebServer(t)
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Get(srv.URL + "/extensions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Errorf("/extensions: %d, want 302", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/settings#settings-extensions" {
+		t.Errorf("/extensions Location = %q", loc)
 	}
 }

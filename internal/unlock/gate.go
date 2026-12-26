@@ -25,11 +25,12 @@ type GateConfig struct {
 	MinBalanceReserve      int // unlock_min_balance_reserve
 }
 
-// DefaultGateConfig returns Tesee's production defaults: auto-unlock
+// DefaultGateConfig returns the production defaults: auto-unlock
 // off and daily max 0 (i.e. paused until explicitly opened),
-// per-run 3, direct caps 0 (free-only).
+// per-run 1 (2026-12-26 caliber; settingsapi.Defaults mirrors
+// it for the UI), direct caps 0 (free-only).
 func DefaultGateConfig() GateConfig {
-	return GateConfig{AutoUnlock: false, DailyMax: 0, PerRunMax: 3}
+	return GateConfig{AutoUnlock: false, DailyMax: 0, PerRunMax: 1}
 }
 
 // Usage is the current consumption against the gate budgets.

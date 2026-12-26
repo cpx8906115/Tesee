@@ -554,7 +554,11 @@ async function rapidPage(){
 /* 图标贴：brand = 截图同款文字标（5），其余用内置 SVG。 */
 /* 插件以工具/功能页为主；115/光鸭登录卡 2026-12-20 按
    用户 要求恢复（深链设置网盘账号扫码区），其余配置类
-   入口仍只在设置。EmbyServer 与链接同步合并为一卡。 */
+   入口仍只在设置。EmbyServer 与链接同步合并为一卡。
+   2026-12-26 A1 杂物间拆分：AI助手进总览导航、PT 进订阅
+   导航（关闭时隐藏）、签到/备份进系统导航，不再占插件卡。
+   A6:权重洗版/永久缓存降二级，进插件工具卡（另保留全局
+   搜索与设置内入口），不再占归档一级导航。 */
 const PLUGIN_TOOLS=[
  ['EmbyServer','链接同步生成 Strm｜归档后自动扫描入库','/libraries?mode=sync',['Emby','链接同步'],'play','green'],
  ['识别测试','文件名规则解析与库内匹配测试；后端返回候选时展示识别候选','/recognize',['AI工具','归档相关'],'sparkles','mint'],
@@ -567,13 +571,11 @@ const PLUGIN_TOOLS=[
  ['转存监控','转存/解锁记录','/records',['链接同步'],'swap','teal'],
  ['归档刮削','归档任务','/tasks',['归档相关'],'box','amber'],
  ['字幕补全','缺字幕扫描与补全','/subtitles',['归档相关'],'subtitles','violet'],
- ['助手','AI 助手','/ai',['AI工具'],'sparkles','mint'],
  ['文件管理','库根内文件浏览','/files',['文件管理'],'file','amber'],
  ['qB归档记录','qB 下载与归档记录','/downloads',['其他工具'],'download','teal'],
- ['PT','PT 搜索与订阅','/pt',['其他工具'],'compass','violet'],
- ['签到','网盘与 PT 签到','/checkin',['其他工具'],'calendar','amber'],
- ['备份','备份与恢复','/backup',['其他工具'],'db','teal'],
  ['频道雷达','TG 频道监控','/subs?tab=radar',['其他工具'],'bell','red'],
+ ['权重洗版','候选评分权重、配置方案与试算','/meta-weight',['归档相关'],'chart','violet'],
+ ['永久缓存','播放永久缓存查看与清空','/cache',['归档相关','其他工具'],'db','teal'],
 ];
 async function pluginsPage(){
  const body=await shell('插件');if(!body)return;
@@ -584,13 +586,10 @@ async function pluginsPage(){
  const pByKey={};(pluginSettings||[]).forEach(e=>pByKey[e.key]=e);
  const pVal=k=>(pByKey[k]&&pByKey[k].value)||'';
  const pHas=k=>!!(pByKey[k]&&pByKey[k].has_value);
- const pOn=k=>parseBoolSetting(k,pVal(k));
  const aiConfigured=!!(pVal('ai_base_url')&&pVal('ai_model'));
  const pluginState=name=>{
   if(!pluginSettings)return['状态未知','badge-warn'];
   switch(name){
-   case 'PT':return pOn('pt_enabled')?['已启用','badge-ok']:['未启用','badge-muted'];
-   case '助手':return aiConfigured?['已配置','badge-ok']:['未配置','badge-muted'];
    case '识别测试':return aiConfigured?['规则可用 · AI 已配置','badge-ok']
      :['规则可用 · AI 未配置','badge-warn'];
    case '字幕补全':return pHas('opensubtitles_api_key')
@@ -602,8 +601,6 @@ async function pluginsPage(){
       ?['已设置','badge-ok']:['未设置','badge-muted'];
    case 'qB归档记录':return pVal('qb_url')
      ?['已配置','badge-ok']:['未配置','badge-muted'];
-   case '签到':return pOn('checkin_enabled')
-     ?['已启用','badge-ok']:['未启用','badge-muted'];
    case '频道雷达':return pVal('radar_channels').trim()
      ?['已配置','badge-ok']:['未配置','badge-muted'];
    default:return['内置 · 可用','badge-ok']}};
@@ -661,12 +658,9 @@ async function pluginsPage(){
    list.querySelector('.empty-state').append(clear)}};
  bar.querySelector('#q').addEventListener('input',render);render();
 }
-async function extensionsPage(){
- /* 扩展已并入设置（2026-12-18）：原扩展页只是各集成状态列表，
-    「配置」又跳回设置，与设置重复。状态总览移到设置页顶部
-    「内置扩展」卡，旧链接重定向到该卡。 */
- location.replace('/settings#settings-extensions');
-}
+/* A6:/extensions 死页已删（无导航入口、只做 JS 重定向的
+   空壳 shell），旧链接由服务端 302 到设置「内置扩展」卡
+   （web.go Register），不再下发页面脚本。 */
 async function searchPage(){
  const body=await shell('搜索');if(!body)return;
  const card=el('div','card');
@@ -995,104 +989,29 @@ async function metaWeightPage(){
    `<span>分辨率 ${(res*100).toFixed(0)}% · 字幕 ${(sub*100).toFixed(0)}% · 标尺 ${tier>=0?'+':''}${tier.toFixed(1)}（按当前滑杆，未保存也生效于试算）</span>`))};
  render();
 }
-/* 通用配置（Sy 截图版式 2026-12-20）：搜索设置卡。字段真接线——
-   分词搜索=库内搜索分词 AND；相似度匹配关=归档只认精确标题，
-   阈值滑杆=archive_confidence_threshold（已从设置页移走，不重复）；
-   TMDB 信息持久化+缓存有效期=tmdb_search_cache；规则 Cron=
-   search-rules-refresh 任务（到期清理搜索缓存）。二级分类在
-   Tesea 无独立页，不做假页签。 */
+/* 归档配置（C1:8220 叫归档配置，8320 叫通用设置）：搜索
+   设置字段真接线（分词 AND/相似度阈值
+   archive_confidence_threshold/TMDB 持久化缓存/规则 Cron），
+   编辑入口 2026-12-26 B1 收进设置中心「归档配置」组，
+   本页只留页签 + 快捷跳锚点。路由 /archive-settings 不变。 */
 async function archiveSettingsPage(){
- const body=await shell('通用配置',{head:false});if(!body)return;
- let entries;try{entries=await loadSettings()}
- catch(e){body.append(errorState(e.message,()=>location.reload()));return}
- const byKey={};entries.forEach(e=>byKey[e.key]=e);
- const val=k=>(byKey[k]&&byKey[k].value)||'';
- const draft={
-  tokenized:parseBoolSetting('search_tokenized',val('search_tokenized')),
-  similarity:parseBoolSetting('search_similarity_enabled',val('search_similarity_enabled')),
-  persist:parseBoolSetting('search_tmdb_persist',val('search_tmdb_persist')),
-  threshold:(()=>{const v=parseFloat(val('archive_confidence_threshold'));
-   return isNaN(v)?0.6:Math.min(0.95,Math.max(0.3,v))})(),
-  cacheHours:(()=>{const v=parseInt(val('search_cache_hours'),10);
-   return isNaN(v)?24:Math.min(168,Math.max(1,v))})(),
-  cron:val('search_rules_cron')||'30 2 * * *'};
+ const body=await shell('归档配置',{head:false});if(!body)return;
  const tabs=el('nav','cal-tabs');
  [['识别测试','/recognize'],['搜索设置',''],['历史记录','/records?kind=archive']]
  .forEach(([label,href])=>{
-  if(!href){const s=el('span','cal-tab is-active',esc(label));tabs.append(s)}
+  if(!href){const sp=el('span','cal-tab is-active',esc(label));tabs.append(sp)}
   else{const a=el('a','cal-tab',esc(label));a.href=href;tabs.append(a)}});
  body.append(tabs);
- const saveRow=el('div','gc-save-row');
- const saveBtn=el('button','btn btn-primary','保存更改');saveBtn.type='button';
- saveRow.append(saveBtn);body.append(saveRow);
+ /* B1 设置中心：搜索设置（分词/相似度/阈值/TMDB 持久化/
+    缓存/Cron）只在 8220 设置页「归档配置」组编辑，功能页
+    只留快捷跳锚点（一个编辑入口）。 */
  const card=el('div','card gc-card');body.append(card);
  card.append(el('h2','gc-title',ICON.recognize+' 搜索设置'));
- const switchRow=(label,key)=>{
-  const sw=el('label','mw-switch gc-switch');
-  const cb=el('input');cb.type='checkbox';cb.checked=draft[key];
-  cb.onchange=()=>{draft[key]=cb.checked};
-  sw.style.cssText='display:flex;width:100%;align-items:center;justify-content:space-between;gap:14px';
-  sw.append(el('span','',esc(label)),cb,el('span','mw-switch-track'));
-  card.append(sw)};
- switchRow('启用分词搜索','tokenized');
- switchRow('启用相似度匹配','similarity');
- switchRow('启用 TMDB 信息持久化','persist');
- const sliderRow=(label,min,max,step,get,set,fmt)=>{
-  const row=el('div','mw-slider-row');
-  const head=el('div','mw-slider-head',
-   `<span>${esc(label)}</span><strong>${esc(fmt(get()))}</strong>`);
-  const input=el('input','mw-slider');input.type='range';
-  input.min=min;input.max=max;input.step=step;input.value=get();
-  input.setAttribute('aria-label',label);
-  const paint=()=>input.style.setProperty('--p',
-   ((input.value-min)/(max-min)*100)+'%');
-  paint();
-  input.oninput=()=>{set(parseFloat(input.value));
-   head.querySelector('strong').textContent=fmt(get());paint()};
-  row.append(head,input);card.append(row)};
- sliderRow('相似度阈值',0.3,0.95,0.01,
-  ()=>draft.threshold,v=>draft.threshold=v,v=>v.toFixed(2));
- card.append(el('div','muted small','归档识别置信阈值，默认 0.60；调高更严，未识别会变多'));
- sliderRow('缓存有效期',1,168,1,
-  ()=>draft.cacheHours,v=>draft.cacheHours=Math.round(v),v=>Math.round(v)+'h');
- const cronWrap=el('div','gc-cron');
- cronWrap.append(el('label','gc-cron-label','规则自动更新 Cron 表达式'));
- const cronInput=el('input','gc-cron-input');
- cronInput.value=draft.cron;
- cronInput.setAttribute('aria-label','规则自动更新 Cron 表达式');
- cronInput.spellcheck=false;cronInput.autocomplete='off';
- cronInput.oninput=()=>{draft.cron=cronInput.value};
- cronWrap.append(cronInput);
- cronWrap.append(el('div','muted small',
-  '可点选下方常用周期，或直接输入自定义 5 段 Cron 表达式'));
- const presets=el('div','gc-presets');
- presets.append(el('span','muted small','常用周期：'));
- [['每小时','0 * * * *'],['每 6 小时','0 */6 * * *'],
-  ['每天 4:00','0 4 * * *'],['每周一 4:00','0 4 * * 1']]
- .forEach(([label,expr])=>{
-  const b=el('button','cal-chip',esc(label));b.type='button';
-  b.onclick=()=>{draft.cron=expr;cronInput.value=expr};
-  presets.append(b)});
- cronWrap.append(presets);card.append(cronWrap);
- saveBtn.onclick=async()=>{
-  if(saveBtn.disabled)return;saveBtn.disabled=true;
-  const puts=[
-   ['search_tokenized',draft.tokenized?'1':'0'],
-   ['search_similarity_enabled',draft.similarity?'1':'0'],
-   ['search_tmdb_persist',draft.persist?'1':'0'],
-   ['archive_confidence_threshold',draft.threshold.toFixed(2)],
-   ['search_cache_hours',String(draft.cacheHours)],
-   ['search_rules_cron',draft.cron.trim()]];
-  try{
-   for(const [k,v] of puts){
-    if(val(k)===v)continue;
-    invalidateSettings();
-    await api('/api/settings/'+encodeURIComponent(k),
-     {method:'PUT',body:JSON.stringify({value:v})});
-    byKey[k]={key:k,value:v}}
-   toast('已保存');
-  }catch(e){toastError(e.message)}
-  finally{saveBtn.disabled=false}};
+ card.append(el('p','muted','分词搜索、相似度匹配与阈值、TMDB 信息持久化、缓存有效期与规则 Cron 已收进设置中心「归档配置」组统一编辑。'));
+ const row=el('div','btn-row');
+ const go=el('a','btn btn-primary','打开设置 · 归档配置组');
+ go.href='/settings#settings-group-general-config';
+ row.append(go);card.append(row);
 }
 const fmtFileSize=n=>{if(!n)return '—';const u=['B','KB','MB','GB','TB'];let i=0;
  while(n>=1024&&i<u.length-1){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]};

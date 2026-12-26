@@ -57,6 +57,8 @@ async function api(path,opt={}){
    distinct; a failed fetch must never render as empty/default. */
 const loadingState=(t='加载中…')=>
  `<div class="empty-state empty-state-sm is-loading" role="status"><p class="empty-state-title">${esc(t)}</p></div>`;
+/* C2 骨架屏：海报墙加载占位（固定 2/3 宽高比，不跳版） */
+const skeletonGrid=(n=9)=>`<div class="skeleton-grid" role="status" aria-label="加载中">${'<div class="skeleton-card"></div>'.repeat(n)}</div>`;
 function errorState(msg,retry){
  const wrap=el('div','empty-state empty-state-sm is-error');
  wrap.append(el('p','empty-state-title','加载失败：'+String(msg||'未知错误')));
@@ -119,25 +121,29 @@ const ICON={
  x:svg('<circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/>'),
 };
 
-/* Sidebar groups follow Symedia （总览/订阅/链接/归档/系统）,
-   mapped onto Tesea pages (2026-12-18, 用户: 按 sy 改）:
-   发现/电影/电视剧 are the discover tabs, 我的订阅 the subs
-   list; 链接 = 转存记录/秒传/媒体库同步管理； 归档 keeps
-   归档刮削/历史记录/直链缓存（Sy 永久缓存）; 设置+备份 in 系统. */
+/* Sidebar groups follow Symedia （总览/订阅/链接/归档/系统）.
+   2026-12-26 配置导航优化 A1:「插件」杂物间拆分——AI助手进
+   总览、PT 进订阅（pt_enabled=0 时隐藏入口，开启才显示）、
+   签到/备份进系统；插件页只剩工具类。NAV 一棵树双呈现
+   （桌面侧栏/移动抽屉共用 buildNav）。
+   2026-12-26 A2/A6/C1:发现/电影/电视剧三入口合并为发现
+   一项（电影/电视剧改发现页内类型 tab，深链 dtab=movie/tv
+   保留）；权重洗版/永久缓存降二级（插件工具卡+全局搜索）；
+   8220 归档配置与 8320 通用设置命名分工。 */
 const NAV=[
  ['overview','总览',[
    ['','仪表盘','/',ICON.grid],
    ['media','媒体库','media:',ICON.film],
    ['music','音乐','music:',ICON.play],
+   ['ai','AI助手','/ai',ICON.sparkles],
    ['plugins','插件','/plugins',ICON.box],
    ['logs','日志','/logs',ICON.file]]],
  ['subs','订阅',[
    ['subs-discover','发现','/subs?tab=discover',ICON.compass],
    ['search','搜索','/search',ICON.recognize],
-   ['subs-movie','电影','/subs?tab=discover&dtab=movie',ICON.film],
-   ['subs-tv','电视剧','/subs?tab=discover&dtab=tv',ICON.play],
    ['subs-calendar','订阅日历','/subs?tab=calendar',ICON.calendar],
-   ['subs-mine','我的订阅','/subs',ICON.layers]]],
+   ['subs-mine','我的订阅','/subs',ICON.layers],
+   ['pt','PT','/pt',ICON.compass]]],
  ['links','链接',[
    ['libraries-sync','链接同步','/libraries?mode=sync',ICON.list],
    ['pan-p115','115网盘','/settings?pan=p115',ICON.cloud],
@@ -145,21 +151,21 @@ const NAV=[
    ['libraries-add','添加同步','/libraries?mode=add',ICON.plus]]],
  ['archive','归档',[
    ['tasks','归档刮削','/tasks',ICON.list],
-   ['meta-weight','权重洗版','/meta-weight',ICON.chart],
-   ['archive-settings','通用配置','/archive-settings',ICON.gear],
+   ['archive-settings','归档配置','/archive-settings',ICON.gear],
    ['records-archive','历史记录','/records?kind=archive',ICON.history],
-   ['cache','永久缓存','/cache',ICON.db],
    ['files','文件管理','/files',ICON.folder]]],
  ['system','系统',[
+   ['checkin','签到','/checkin',ICON.calendar],
+   ['backup','备份','/backup',ICON.db],
    ['settings','设置','/settings',ICON.gear]]],
 ];
-const CRUMB={'':'总览',plugins:'总览',extensions:'系统',logs:'总览',discover:'订阅',search:'订阅',
- subs:'订阅',libraries:'链接',tasks:'归档','meta-weight':'归档','archive-settings':'归档',
- records:'归档',cache:'归档',files:'归档',settings:'系统',media:'总览',item:'总览',play:'总览',
- pt:'总览',checkin:'总览',downloads:'总览',subtitles:'归档',recognize:'归档',rapid:'链接',
+const CRUMB={'':'总览',plugins:'总览',logs:'总览',discover:'订阅',search:'订阅',
+ subs:'订阅',libraries:'链接',tasks:'归档','meta-weight':'总览','archive-settings':'归档',
+ records:'归档',cache:'总览',files:'归档',settings:'系统',media:'总览',item:'总览',play:'总览',
+ pt:'订阅',checkin:'系统',downloads:'总览',subtitles:'归档',recognize:'归档',rapid:'链接',
  ai:'总览',backup:'系统'};
 function navActive(p){
- if(p==='plugins')return ['plugins','pt','checkin','downloads','subtitles','recognize','ai','backup','rapid'].includes(page)
+ if(p==='plugins')return ['plugins','downloads','subtitles','recognize','rapid','meta-weight','cache'].includes(page)
   ||(page==='records'&&qs.get('kind')!=='archive');
  if(p==='subs-mine')return page==='subs'&&!['discover','calendar'].includes(qs.get('tab')||'subs');
  if(p==='records-archive')return page==='records'&&qs.get('kind')==='archive';
@@ -171,27 +177,22 @@ function navActive(p){
  if(p==='settings')return page==='settings'&&!qs.get('pan');
  if(p==='libraries-add')return page==='libraries'&&qs.get('mode')==='add';
  if(p==='subs-calendar')return page==='subs'&&qs.get('tab')==='calendar';
- /* 底栏：发现=热榜，订阅=订阅列表/电影/电视剧/日历（Sy 口径） */
- if(p==='tab-discover')return page==='subs'&&qs.get('tab')==='discover'&&!['movie','tv'].includes(qs.get('dtab')||'hot');
- if(p==='tab-subs')return page==='subs'&&(qs.get('tab')!=='discover'||['movie','tv'].includes(qs.get('dtab')||'hot'));
- if(p.startsWith('subs-')){
-  if(page!=='subs')return false;
-  const tab=qs.get('tab')||'subs',dtab=qs.get('dtab')||'hot';
-  if(p==='subs-movie')return tab==='discover'&&dtab==='movie';
-  if(p==='subs-tv')return tab==='discover'&&dtab==='tv';
-  if(p==='subs-discover')return tab==='discover'&&dtab!=='movie'&&dtab!=='tv';
-  return false}
+ /* A2:发现一项含电影/电视剧页内 tab（dtab 深链），底栏与
+    侧栏发现高亮不分 dtab；订阅只管订阅列表/日历等。 */
+ if(p==='tab-discover'||p==='subs-discover')
+  return page==='subs'&&qs.get('tab')==='discover';
+ if(p==='tab-subs')return page==='subs'&&qs.get('tab')!=='discover';
  return p===page;
 }
 const SEARCH_PAGES=[['仪表盘','/'],['媒体库','/media'],['插件','/plugins'],['日志','/logs'],
- ['发现','/subs?tab=discover'],['搜索','/search'],['电影','/subs?tab=discover&dtab=movie'],
- ['电视剧','/subs?tab=discover&dtab=tv'],['订阅日历','/subs?tab=calendar'],['我的订阅','/subs'],
+ ['发现','/subs?tab=discover'],['搜索','/search'],
+ ['订阅日历','/subs?tab=calendar'],['我的订阅','/subs'],
  ['链接同步','/libraries?mode=sync'],['添加同步','/libraries?mode=add'],['115网盘登录','/settings?pan=p115'],['光鸭云盘登录','/settings?pan=guangya'],
- ['归档刮削','/tasks'],['权重洗版','/meta-weight'],['通用配置','/archive-settings'],
+ ['归档刮削','/tasks'],['权重洗版','/meta-weight'],['归档配置','/archive-settings'],
  ['历史记录','/records?kind=archive'],['永久缓存','/cache'],['文件管理','/files'],['设置','/settings'],
  ['播放记录','/records?kind=play'],['PT','/pt'],['签到','/checkin'],
  ['记录','/records'],['115 秒传','/rapid'],['qB归档记录','/downloads'],['字幕补全','/subtitles'],
- ['识别测试','/recognize'],['助手','/ai'],['备份','/backup']];
+ ['识别测试','/recognize'],['AI助手','/ai'],['备份','/backup']];
 
 /* /media entries jump straight to Tesea (2026-12-15 A组):
    dashboard/search/play links used to land on the /media
@@ -203,6 +204,13 @@ document.addEventListener('click',e=>{
  if(!a||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
  e.preventDefault();gotoMedia()});
 let currentMe=null; /* set by shell(); pages gate admin-only ops on it */
+/* PT 入口可见性（A1):shell() 读 pt_enabled 后置位；默认隐藏
+   （fail-closed，未读到/读失败不亮 PT 入口）。 */
+let ptEnabledState=false;
+/* 服务端默认值注册表下发（B3):loadSettings 把每条 entry 的
+   default_value 收进这里，parseBoolSetting 等只认这一份，
+   前端不再写死默认值。 */
+const settingDefaults={};
 let statusPromise=null;
 const loadStatus=()=>statusPromise||(statusPromise=api('/api/system-status')
  .catch(()=>{statusPromise=null;return null}));
@@ -215,6 +223,9 @@ let settingsPromise=null;
    operator could save over the real values. Reject instead;
    callers render an error state. Cache clears so retry works. */
 const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings')
+ .then(entries=>{(entries||[]).forEach(e=>{
+   if(e&&e.key&&e.default_value!=null)settingDefaults[e.key]=e.default_value});
+  return entries})
  .catch(e=>{settingsPromise=null;throw e}));
 const invalidateSettings=()=>{settingsPromise=null};
 
@@ -279,7 +290,8 @@ function buildNav(mode){
     dead links / permanent zeros. */
  const isAdmin=!currentMe||currentMe.is_admin;
  for(const[key,group,items]of NAV){
-  const visible=isAdmin?items:items.filter(([p])=>p==='media'||p==='music');
+  const visible=isAdmin?items.filter(([p])=>p!=='pt'||ptEnabledState)
+   :items.filter(([p])=>p==='media'||p==='music');
   if(!visible.length)continue;
   const block=el('div','nav-group-block');block.dataset.navGroup=key;
   if(mode==='drawer'&&localStorage.getItem('tesea-nav-'+key)==='0')
@@ -299,8 +311,30 @@ function buildNav(mode){
  return nav;
 }
 
+/* A3 端切换胶囊：管理8220/媒体8320/音乐8360/容器8420。
+   同页 location.assign（飞牛 WKWebView 吞新标签），目标地址
+   用当前 protocol+hostname+目标端口推导，不硬编码域名/IP；
+   当前端高亮且点击不跳。 */
+const END_SWITCH=[['管理',8220],['媒体',8320],['音乐',8360],['容器',8420]];
+function buildEndSwitch(currentPort){
+ const nav=el('nav','end-switch');nav.setAttribute('aria-label','端切换');
+ for(const[label,port]of END_SWITCH){
+  const a=el('a','end-pill'+(port===currentPort?' is-active':''),
+   `${label}<span class="end-port">${port}</span>`);
+  a.href=`${location.protocol}//${location.hostname}:${port}/`;
+  a.title=label+' '+port;
+  if(port===currentPort)a.setAttribute('aria-current','page');
+  a.onclick=e=>{
+   if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+   e.preventDefault();
+   if(port!==currentPort)location.assign(a.href)};
+  nav.append(a)}
+ return nav}
 async function shell(title,opts={}){
  if(title)document.title=title+' · Tesea';
+ /* 与 me 并行预读设置（管理员才有权限；非管理员 403 后清缓存
+    不影响后续），供 PT 入口可见性与驱动点共用同一份。 */
+ const settingsP=loadSettings().catch(()=>null);
  let me;
  try{me=await api('/api/auth/me')}
  catch(e){
@@ -318,6 +352,13 @@ async function shell(title,opts={}){
   row.append(retry);card.append(row);app.append(card);
   return null}
  currentMe=me;
+ if(me.is_admin){
+  const entries=await Promise.race([settingsP,
+   new Promise(res=>setTimeout(()=>res(null),2000))]);
+  const pt=(entries||[]).find(e=>e.key==='pt_enabled');
+  const v=pt?(pt.has_value?pt.value:(pt.default_value??pt.value)):'';
+  ptEnabledState=['1','true','yes','y','on','t']
+   .includes(String(v??'').trim().toLowerCase())}
  const app=$('#app');app.innerHTML='';
  if(!me.is_admin&&!['media','item','play'].includes(page)){
   /* Non-admin: management pages/APIs are admin-only; showing
@@ -343,6 +384,7 @@ async function shell(title,opts={}){
   <div class="topbar-row">
   <a class="brand" href="/" aria-label="Tesea 仪表盘"><img src="${iconURL('icon-192.png')}" alt="" width="34" height="34"><span class="brand-word">Te<span class="grad">sea</span></span></a>
   <div class="topbar-title"><nav class="breadcrumb" aria-label="面包屑">${group?`<span class="crumb-group">${group}</span>`:''}</nav></div>
+  <div class="end-switch-slot"></div>
   <div class="global-search" id="global-search">
    <button class="icon-btn search-toggle-btn" id="search-toggle" type="button" aria-expanded="false" aria-controls="global-search-box" aria-label="打开搜索">
     <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
@@ -367,6 +409,7 @@ async function shell(title,opts={}){
    <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
   </button>
   </div>`;
+ top.querySelector('.end-switch-slot').append(buildEndSwitch(8220));
  /* desktop left rail / mobile drawer: same element, full
     nav tree + status + account */
  const side=el('aside','sidebar');side.id='sidebar';side.setAttribute('aria-label','主导航');
@@ -412,6 +455,28 @@ async function shell(title,opts={}){
  more.setAttribute('aria-label','打开全部导航');
  tabbar.append(more);
  layout.append(top,side,overlay,content,tabbar);app.append(layout);
+ /* C1 底栏胶囊滑动：指示器从上一页位置滑到当前项（MPA 跨页
+    靠 sessionStorage 记上次下标；同页无动画起点则直接落位） */
+ (()=>{const items=[...tabbar.querySelectorAll('.tab-item')];
+  const idx=Math.max(0,items.findIndex(x=>x.classList.contains('active')));
+  const ind=el('span','tab-indicator');ind.setAttribute('aria-hidden','true');
+  tabbar.prepend(ind);
+  const place=i=>{const it=items[i];if(!it)return;
+   ind.style.width=it.offsetWidth+'px';
+   ind.style.transform=`translateX(${it.offsetLeft-6}px)`};
+  let prev=idx;try{prev=parseInt(sessionStorage.getItem('tesea-tab-idx'),10);
+   if(!Number.isFinite(prev)||prev<0||prev>=items.length)prev=idx;
+   sessionStorage.setItem('tesea-tab-idx',String(idx))}catch(e){}
+  requestAnimationFrame(()=>{place(prev);
+   requestAnimationFrame(()=>place(idx))});
+  addEventListener('resize',()=>place(idx),{passive:true})})();
+ /* C7 回到顶部 */
+ (()=>{const b=el('button','back-top','↑');b.type='button';
+  b.setAttribute('aria-label','回到顶部');document.body.append(b);
+  const onScroll=()=>b.classList.toggle('show',scrollY>600);
+  addEventListener('scroll',onScroll,{passive:true});onScroll();
+  b.onclick=()=>scrollTo({top:0,behavior:
+   matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})})();
  /* keep the active rail entry visible on short screens */
  const activeSide=side.querySelector('a.active');
  if(activeSide&&window.innerWidth>860)
@@ -478,7 +543,7 @@ async function shell(title,opts={}){
   if(searchCtl)searchCtl.abort();
   if(!q){closeResults();return}
   const pagesFound=SEARCH_PAGES.filter(([l])=>l.includes(q)&&
-   (me.is_admin||l==='媒体库'));
+   (me.is_admin||l==='媒体库')&&(ptEnabledState||l!=='PT'));
   /* Page hits render instantly; media hits fill in when the
      quick search returns (old keystroke requests are aborted
      so they cannot queue behind each other on the server). */
@@ -857,14 +922,11 @@ function posterCard(it){
    ${it.poster_url?`<img class="media-poster" loading="lazy" decoding="async" src="${esc(it.poster_url)}" alt="${esc(it.name||'')} 海报" onload="this.parentElement.classList.remove('is-loading');this.parentElement.classList.add('is-loaded')" onerror="this.parentElement.classList.remove('is-loading');this.parentElement.classList.add('is-error');this.classList.add('is-broken')">`:''}
    ${it.played?'<span class="badge badge-ok media-played-badge">已播</span>':''}
    ${n?`<span class="media-count-badge${badgeMode()==='unplayed'&&it.type==='series'?' media-count-badge-unplayed':''}" title="${badgeMode()==='unplayed'&&it.type==='series'?'未看':'已入库'} ${n} ${unit}">${badgeMode()==='unplayed'&&it.type==='series'?'未看':''}${n}${unit}</span>`:''}
-   ${(it.quality_badges||[]).length?`<span class="media-quality-badges">${it.quality_badges.slice(0,3).map(b=>`<span class="media-quality-badge">${esc(b)}</span>`).join('')}</span>`:''}
+   ${(it.community_rating||(it.quality_badges||[]).length)?`<span class="media-quality-badges">${it.community_rating?`<span class="media-quality-badge">★ ${Number(it.community_rating).toFixed(1)}</span>`:''}${(it.quality_badges||[]).slice(0,2).map(b=>`<span class="media-quality-badge">${esc(b)}</span>`).join('')}</span>`:''}
    ${pct?`<span class="media-progress" aria-hidden="true"><span class="media-progress-fill" style="width:${pct}%"></span></span>`:''}
   </span>
   <span class="media-card-body">
    <span class="media-card-title">${esc(it.name)}</span>
-   <span class="media-card-meta">${[it.year||'',isAudioType(it.type)?itemTypeLabel(it.type):'',
-    isAudioParent(it)&&it.child_count?it.child_count+' '+audioUnit(it):'',
-    isAudioLeaf(it)?clockText(it.runtime_ticks):''].filter(Boolean).join(' · ')}${it.community_rating?' · <span class="media-rating">★ '+Number(it.community_rating).toFixed(1)+'</span>':''}</span>
   </span>`;
  const card=el('article','media-card');card.append(a);return card;
 }

@@ -14,12 +14,12 @@ const FIELD_LABELS={
  tg_poll_enabled:'启用收链接转存机器人',ai_base_url:'AI 接口地址（Base URL）',ai_model:'AI 模型',
  ai_api_key:'AI API Key',p115_cookie:'115 登录令牌（Cookie）',
  guangya_session:'光鸭登录令牌',
- opensubtitles_api_key:'OpenSubtitles API Key',qb_url:'qB 地址',qb_username:'qB 用户名',
+ opensubtitles_api_key:'OpenSubtitles API Key',qb_url:'qB 地址（可自动探测，高级可手填覆盖）',qb_username:'qB 用户名',
  qb_password:'qB 密码',media_auto_scan_hours:'自动扫描间隔（小时，0 关闭）',
  scan_warm_guangya_cache:'扫描后预热光鸭路径缓存（首播免冷列目录）',
  scan_warm_115_cache:'扫描后预热 115 路径缓存（每轮至多 50 目录，只解析不取直链）',
  server_name:'服务器名称',log_retention_days:'日志保留天数',
- media_missing_min_interval_minutes:'缺失删除两轮最小间隔（分钟，0 关闭）',media_missing_delete_paused:'暂停缺失计数/删除（排查 mass-missing 时开）',media_missing_integrity_gate:'缺失删除完整性闸（复枚举指纹一致才计数/删除）',qb_archive_enabled:'下载完成自动归档（先上云 115 再归档）',backup_keep:'备份保留份数',media_url:'媒体库（Tesea）地址（留空=同主机 8320）',
+ media_missing_min_interval_minutes:'缺失删除两轮最小间隔（分钟，0 关闭）',media_missing_delete_paused:'暂停缺失计数/删除（排查 mass-missing 时开）',media_missing_integrity_gate:'缺失删除完整性闸（复枚举指纹一致才计数/删除）',qb_archive_enabled:'下载完成自动归档（先上云 115 再归档）',backup_keep:'备份保留份数',media_url:'媒体库（Tesea）地址（留空自动推导同主机 8320）',
  checkin_enabled:'每日自动签到',p115_checkin_enabled:'115 自动签到（枫叶）',
  pt_enabled:'启用 PT（搜索/订阅轮询/签到/推送）',pt_free_first:'PT 搜索免费优先',
  prefetch_next_episode:'播放预热：播放成功后后台预取同剧下一集直链',archive_api_115:'115 归档走 115 API',
@@ -30,7 +30,7 @@ const FIELD_LABELS={
  candidate_wash_multi_version:'启用多版本共存',candidate_wash_profiles:'权重洗版配置方案',
  candidate_wash_active:'当前权重洗版配置',
  candidate_score_weight_source:'来源权重',candidate_score_weight_subtitle:'字幕权重',
- candidate_source_priority:'来源优先级（逗号分隔，越靠前越优先）',subs_poll_interval_sec:'订阅轮询间隔（秒）',hot_auto_subscribe_min_rating:'热播榜单最低评分（投票≥20时）',radar_channels:'雷达频道',
+ candidate_source_priority:'来源优先级（越靠前越优先，结构化排序）',subs_poll_interval_sec:'订阅轮询间隔（秒）',hot_auto_subscribe_min_rating:'热播榜单最低评分（投票≥20时）',radar_channels:'雷达频道（按名/链接验证添加）',
  radar_poll_interval_sec:'雷达轮询间隔（秒）',unlock_max_points_per_item:'单条积分上限（0 不限）',
  unlock_min_balance_reserve:'积分保留下限',daily_briefing_time:'每日简报时刻（HH:MM）',tg_chat_id:'Chat ID',tg_allowed_user_ids:'允许的命令用户（逗号分隔）',
  tg_notify_enabled:'启用 Telegram 通知（总开关）',tg_notify_daily_briefing:'每日追更简报',
@@ -45,19 +45,19 @@ const FIELD_LABELS={
  hdhaven_app_key:'HDHaven 应用密钥',
  jying_token:'聚影令牌（解锁用）',jying_api_key:'聚影个人 API Key（查询/签到）',
  archive_confidence_threshold:'归档匹配置信度阈值（0-1）',collection_auto_backfill:'合集自动补全成员',media_runtime_backfill_enabled:'时长回填（自动补齐未知时长）',media_people_backfill_enabled:'演员表回填（自动补齐演员表与海报）',emby_hide_music_library:'Emby 隐藏音乐库（音乐走 8360）',
- mappings_json:'目录映射（JSON 数组）',media_guangya_api_bases:'光鸭 API 基址（逗号分隔）',
- media_guangya_mount_prefix:'光鸭挂载路径前缀',media_p115_api_bases:'115 API 基址（逗号分隔）',
+ mappings_json:'目录映射（结构化编辑，保存为 JSON 数组）',media_guangya_api_bases:'光鸭 API 基址（挂载前缀→云盘基路径）',
+ media_guangya_mount_prefix:'光鸭挂载路径前缀',media_p115_api_bases:'115 API 基址（挂载前缀→云盘基路径）',
  media_p115_mount_prefix:'115 挂载路径前缀',opensubtitles_password:'OpenSubtitles 密码',
  opensubtitles_username:'OpenSubtitles 用户名',pt_min_seeders:'PT 最少做种数',
  qb_archive_retry_max:'qB 归档重试上限',qb_archive_task_id:'qB 归档任务 ID',
  qb_download_dir:'qB 下载目录',qb_poll_interval_sec:'qB 轮询间隔（秒）',
  subtitle_daily_max:'字幕每日补全上限',subtitle_interval_sec:'字幕补全间隔（秒）',
- subtitle_languages:'字幕语言（逗号分隔）',subtitle_provider:'字幕来源',ua_fixed:'固定 UA（UA 策略为固定时）',media_missing_settle_hours:'缺失删除延迟结算（小时，默认24）',login_alert_enabled:'网盘掉登录 TG 告警',notify_batch_enabled:'通知 5 秒聚批防刷屏',notify_template:'通知模板（{title} {count} {time}）',archive_subtitle_only:'仅归档字幕模式（不动视频）',open_api_key:'API Token（Open API 密钥，留空关闭）',
+ subtitle_languages:'字幕语言（多选排序，越靠前越优先）',subtitle_provider:'字幕来源',ua_fixed:'固定 UA（UA 策略为固定时）',media_missing_settle_hours:'缺失删除延迟结算（小时，默认24）',login_alert_enabled:'网盘掉登录 TG 告警',notify_batch_enabled:'通知 5 秒聚批防刷屏',notify_template:'通知模板（{title} {count} {time}）',archive_subtitle_only:'仅归档字幕模式（不动视频）',open_api_key:'API Token（Open API 密钥，留空关闭）',
  startup_delay_sec:'延时启动（秒，后台任务延时，0 不延时）',file_manager_root:'文件管理根目录（留空=媒体库根，须在库根内）',
- http_proxy_url:'HTTP 代理（留空用环境变量，内网地址不走代理）',public_url:'公网地址（通知链接用，如 https://nas.example:8220）',
+ http_proxy_url:'HTTP 代理（留空用环境变量，内网地址不走代理）',public_url:'公网地址（通知链接用，留空可按当前访问地址推导填入）',
  tmdb_image_base_url:'TMDB 图片域名（留空 https://image.tmdb.org）',
  wechat_notify_enabled:'启用微信通知（企业微信群机器人）',wechat_webhook_url:'企业微信 Webhook 地址',
- onepush_notify_enabled:'启用 OnePush 通知',onepush_provider:'OnePush 渠道（custom/bark/serverchan/pushplus）',
+ onepush_notify_enabled:'启用 OnePush 通知',onepush_provider:'OnePush 渠道',
  onepush_url:'OnePush 地址（custom 模板含 {title} {content}；bark 填基址）',onepush_token:'OnePush Token / SendKey',
  notify_event_archive:'归档通知',notify_event_subs:'订阅通知',notify_event_sync:'同步任务完成通知',
  ui_theme:'主题外观',ui_dark_style:'暗色主题风格',ui_color_style:'全站色彩风格',
@@ -76,26 +76,20 @@ const FIELD_LABELS={
  music_src_itunes_enabled:'音乐源：iTunes',music_src_deezer_enabled:'音乐源：Deezer',
  music_src_musicbrainz_enabled:'音乐源：MusicBrainz',navidrome_enabled:'Navidrome/Subsonic 接口（8360）',
  };
-const FIELD_DEFAULTS={candidate_score_weight_resolution:'40',candidate_score_weight_subtitle:'20',
- candidate_score_weight_size:'15',candidate_score_weight_source:'25',
- candidate_score_weight_release_type:'1',candidate_score_weight_dolby_vision:'1',
- candidate_score_weight_dynamic_range:'1',candidate_score_weight_codec:'1',candidate_wash_active:'默认配置',
- candidate_source_priority:'hdhaven,jying,radar',daily_briefing_time:'09:00',
- checkin_time:'06:30',pt_checkin_time:'07:30',guangya_target_dir:'来自：分享',
- p115_target_dir:'最近接收',unlock_max_per_run:'3',media_auto_scan_hours:'24',subs_poll_interval_sec:'1800',drive_min_interval_sec:'0.35',media_missing_min_interval_minutes:'60',tg_watch_rate_per_min:'10'};
+/* 默认值只认服务端下发（B3,settingsapi.Defaults 注册表经
+   /api/settings 的 default_value/is_default 注入 settingDefaults
+   与 entry.default_value)，前端不再写死默认表——写死副本曾与服务端漂移（单轮解锁 3 vs
+   口径 1、TG 监听未激活显示开）。 */
 function fieldLabel(key){const m=/^pt_site_cookie_(\d+)$/.exec(key);
  return m?'PT 站点 '+m[1]+' 登录 Cookie':(FIELD_LABELS[key]||'未命名设置')}
 const BOOL_KEYS=new Set(['cloud_write_enabled','auto_unlock','tg_poll_enabled','tg_watch_enabled',
  'scan_warm_guangya_cache','scan_warm_115_cache','qb_archive_enabled','checkin_enabled',
  'p115_checkin_enabled','pt_enabled','pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya',
- 'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled']);
-/* Bool settings whose backend default is ON: unset shows 开. */
-const BOOL_DEFAULT_ON=new Set(['notify_event_archive','notify_event_subs','scan_warm_guangya_cache','scan_warm_115_cache','tg_notify_enabled','tg_notify_daily_briefing','tg_watch_enabled',
- 'pt_free_first',
- 'prefetch_next_episode','archive_api_115','archive_api_guangya','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_missing_integrity_gate','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','search_similarity_enabled','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled']);
+ 'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled','search_tokenized','search_similarity_enabled','search_tmdb_persist']);
 /* Mirror backend boolx.Parse: 1/true/yes/y/on/t vs 0/false/no/n/off/f,
-   anything else falls back to the setting's default. */
+   anything else falls back to the server-issued default
+   (settingDefaults, B3). */
 function parseBoolSetting(key,value){
  const v=String(value??'').trim().toLowerCase();
  if(['1','true','yes','y','on','t'].includes(v))return true;
@@ -103,55 +97,66 @@ function parseBoolSetting(key,value){
  /* Garbage stored value: PT fails closed (never show/save ON
     from an unparsable value); others keep backend default. */
  if(v&&key==='pt_enabled')return false;
- return BOOL_DEFAULT_ON.has(key)}
+ return settingDefaults[key]==='1'}
 const SECRET_KEYS=new Set(['tmdb_api_key','tg_bot_token','ai_api_key','p115_cookie',
  'p115_recycle_password','guangya_session','guangya_access_token','guangya_refresh_token',
  'opensubtitles_api_key','opensubtitles_password','qb_password','hdhaven_app_key',
  'hdhaven_access_token','jying_token','jying_api_key','http_proxy_url','wechat_webhook_url','onepush_token','open_api_key','tg_watch_api_hash']);
+/* 设置中心一页分组（B1,2026-12-26):散落设置收齐到本页
+   ——追更/归档配置/签到与PT 进组，权重洗版只留跳编辑页的
+   快捷卡（滑杆/方案是专用编辑器，一个编辑入口在该页）；
+   功能页只留快捷跳锚点。组锚点用 slug
+   (#settings-group-<slug>)，旧数字锚点仍兼容解析。
+   每键只渲染一处（B2):emby_hide_music_library 只在音乐组，
+   hdhaven_direct_max_points 只在解锁门控，每日简报只在通知。 */
 const SETTING_GROUPS=[
- ['常规设置',[['常用设置',['startup_delay_sec','file_manager_root','http_proxy_url','public_url','tmdb_base_url','tmdb_image_base_url','open_api_key']],
+ ['general','常规设置',[['常用设置',['startup_delay_sec','file_manager_root','http_proxy_url','public_url','tmdb_base_url','tmdb_image_base_url','open_api_key']],
   ['网盘账号',['p115_recycle_password','guangya_access_token','guangya_refresh_token']],
-  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_auto_classify_enabled','mappings_json']]]],
- ['通知',[['Telegram设置',['tg_notify_enabled','tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id','tg_watch_enabled','tg_watch_api_id','tg_watch_api_hash','tg_watch_rate_per_min']],
+  ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','media_auto_classify_enabled','mappings_json']]]],
+ ['notify','通知',[['Telegram设置',['tg_notify_enabled','tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id','tg_watch_enabled','tg_watch_api_id','tg_watch_api_hash','tg_watch_rate_per_min','tg_notify_daily_briefing','daily_briefing_time']],
   ['微信设置',['wechat_notify_enabled','wechat_webhook_url']],
   ['OnePush设置',['onepush_notify_enabled','onepush_provider','onepush_url','onepush_token']],
   ['通知事件',['notify_event_archive','notify_event_subs','notify_event_sync','login_alert_enabled','notify_batch_enabled','notify_template']]]],
- ['外观主题',[['主题外观',[]]]],
- ['媒体服务端',[['媒体服务',['tmdb_api_key','tmdb_language','tmdb_rate_ms','ai_base_url','ai_model','ai_api_key','opensubtitles_api_key','opensubtitles_username','opensubtitles_password','subtitle_provider','subtitle_languages','subtitle_daily_max','subtitle_interval_sec']],
+ ['appearance','外观主题',[['主题外观',[]]]],
+ ['media','媒体服务端',[['媒体服务',['tmdb_api_key','tmdb_language','tmdb_rate_ms','ai_base_url','ai_model','ai_api_key','opensubtitles_api_key','opensubtitles_username','opensubtitles_password','subtitle_provider','subtitle_languages','subtitle_daily_max','subtitle_interval_sec']],
   ['音乐（8360）',['media_music_scrape_enabled','music_scrape_batch','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_source_priority','music_lyrics_source','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled','emby_hide_music_library']],
-  ['播放',['ua_strategy','ua_fixed','url_cache_expire','drive_min_interval_sec','prefetch_next_episode','hdhaven_direct_max_points','media_p115_mount_prefix','media_p115_api_bases','media_guangya_mount_prefix','media_guangya_api_bases']]]],
- ['网盘与转存',[['归档触发（轮询）',['cloud_write_enabled','archive_api_guangya','archive_api_115','archive_subtitle_only']],
+  ['播放',['ua_strategy','ua_fixed','url_cache_expire','drive_min_interval_sec','prefetch_next_episode','media_p115_mount_prefix','media_p115_api_bases','media_guangya_mount_prefix','media_guangya_api_bases']]]],
+ ['cloud','网盘与转存',[['归档触发（轮询）',['cloud_write_enabled','archive_api_guangya','archive_api_115','archive_subtitle_only']],
   ['下载器',['qb_url','qb_username','qb_password','qb_archive_enabled','qb_poll_interval_sec','qb_archive_retry_max','qb_archive_task_id','qb_download_dir']]]],
- ['资源站与雷达',[['HDHaven',['hdhaven_app_key','hdhaven_access_token','hdhaven_api_base']],
-  ['聚影与雷达',['jying_api_key','jying_token','jying_host','radar_channels']],
+ ['sources','资源站与雷达',[['HDHaven',['hdhaven_app_key','hdhaven_access_token','hdhaven_api_base']],
+  ['聚影与雷达',['jying_api_key','jying_token','jying_host','radar_channels','radar_poll_interval_sec']],
   ['PT',['pt_free_first','pt_min_seeders']]]],
- ['系统与维护',[['账号与安全',[]],
+ ['subs','追更',[['解锁门控',['auto_unlock','unlock_daily_max','unlock_max_per_run','unlock_max_points_per_item','unlock_min_balance_reserve','hdhaven_direct_max_points']],
+  ['调度',['subs_poll_interval_sec']],
+  ['转存目标目录',['guangya_target_dir','p115_target_dir']],
+  ['发现与热播',['hot_auto_subscribe_min_rating']]]],
+ ['wash','权重洗版',[['权重洗版',[]]]],
+ ['general-config','归档配置',[['搜索设置',['search_tokenized','search_similarity_enabled','archive_confidence_threshold','search_tmdb_persist','search_cache_hours','search_rules_cron']]]],
+ ['checkin-pt','签到与PT',[['签到',['checkin_enabled','p115_checkin_enabled','checkin_time']],
+  ['PT总开关',['pt_enabled','pt_checkin_time']]]],
+ ['system','系统与维护',[['账号与安全',[]],
   ['系统',['backup_keep','log_retention_days','media_url']]]]];
-/* Keys rendered on other pages, not this one: 追更设置
-   (app-subs.js sections) plus the 权重洗版/签到时刻 keys it
-   also owns. Everything else labeled is grouped above or
-   special-rendered （网盘账号/主题/访客）. */
-const SUBS_KEYS=new Set(['auto_unlock','unlock_daily_max','unlock_max_per_run','unlock_max_points_per_item','unlock_min_balance_reserve','tg_notify_daily_briefing','daily_briefing_time','subs_poll_interval_sec','radar_poll_interval_sec','checkin_enabled','p115_checkin_enabled','checkin_time','pt_checkin_time','guangya_target_dir','p115_target_dir','candidate_score_weight_resolution','candidate_score_weight_subtitle','candidate_score_weight_size','candidate_score_weight_source','candidate_score_weight_release_type','candidate_score_weight_dolby_vision','candidate_score_weight_dynamic_range','candidate_score_weight_codec','candidate_wash_multi_version','candidate_wash_profiles','candidate_wash_active','candidate_source_priority','hot_auto_subscribe_min_rating','pt_enabled']);
+/* Keys rendered on other pages, not this one: only the
+   权重洗版 editor keys (candidate_*). Everything else labeled
+   is grouped above or special-rendered （网盘账号/主题/访客）. */
+const SUBS_KEYS=new Set(['candidate_score_weight_resolution','candidate_score_weight_subtitle','candidate_score_weight_size','candidate_score_weight_source','candidate_score_weight_release_type','candidate_score_weight_dolby_vision','candidate_score_weight_dynamic_range','candidate_score_weight_codec','candidate_wash_multi_version','candidate_wash_profiles','candidate_wash_active','candidate_source_priority']);
 /* 设置搜索索引自动生成（不再手写跨页词表）：索引 = FIELD_LABELS
    ∪ SETTING_GROUPS ∪ SUBS_KEYS ∪ 后端 entries，新增字段只要
    加了标签/分组/落库，搜索立刻能命中（key、中文名、所在页）。
-   跨页归类按 key 前缀/归属自动判定；本页分组内的键已由 DOM
-   行搜索覆盖，不重复建行。手写只剩页面级别名（无对应键的
-   页面入口）。 */
+   本页分组内的键已由 DOM 行搜索覆盖，不重复建行；跨页只剩
+   权重洗版键、PT 站点 Cookie 与主题/访客锚点。手写只剩
+   页面级别名（无对应键的页面入口）。 */
 function settingsKeyPage(key){
  if(key.startsWith('candidate_'))return['权重洗版','/meta-weight'];
- if(key.startsWith('search_')||key.endsWith('_confidence_threshold'))
-  return['通用配置','/archive-settings'];
- if(key==='checkin_time'||key==='pt_checkin_time')return['签到','/checkin'];
- if(key==='pt_enabled')return['PT','/pt'];
  if(/^pt_site_cookie_\d+$/.test(key))return['PT 站点设置','/pt?tab=settings'];
- if(key.startsWith('ui_'))return['外观主题','/settings#settings-group-2'];
- if(key.startsWith('guest_'))return['账号与安全','/settings#settings-group-6'];
- if(SUBS_KEYS.has(key))return['追更设置','/subs?tab=settings'];
+ if(key.startsWith('ui_'))return['外观主题','/settings#settings-group-appearance'];
+ if(key.startsWith('guest_'))return['账号与安全','/settings#settings-group-system'];
  return null}
 function buildSettingsSearchIndex(entries){
+ /* candidate_source_priority 已在权重洗版卡结构化编辑，不再跨页重复 */
+ entries=(entries||[]).filter(e=>e.key!=='candidate_source_priority');
  const grouped=new Set();
- SETTING_GROUPS.forEach(([,sections])=>sections.forEach(([,keys])=>
+ SETTING_GROUPS.forEach(([,,sections])=>sections.forEach(([,keys])=>
   keys.forEach(k=>grouped.add(k))));
  const keys=new Set([...Object.keys(FIELD_LABELS),...grouped,
   ...SUBS_KEYS,...(entries||[]).map(e=>e.key)]);
@@ -167,46 +172,481 @@ function buildSettingsSearchIndex(entries){
   a.label.localeCompare(b.label,'zh'))}
 const SETTINGS_PAGE_ALIASES=[
  ['权重洗版','洗版 评分','/meta-weight'],
- ['通用配置（搜索设置）','通用配置 搜索设置','/archive-settings'],
- ['签到','签到状态 立即签到','/checkin'],
- ['追更设置','追更','/subs?tab=settings'],
+ ['归档配置（搜索设置）','归档配置 搜索设置 通用配置','/settings#settings-group-general-config'],
+ ['签到设置','签到时刻 自动签到','/settings#settings-group-checkin-pt'],
+ ['签到状态','签到 立即签到','/checkin'],
+ ['追更设置','追更 解锁门控','/settings#settings-group-subs'],
  ['归档任务','归档刮削 任务管理 监控目录 固定映射','/tasks'],
  ['PT 站点与订阅','PT 站点 订阅','/pt?tab=settings'],
  ['频道雷达','雷达频道 Telegram 频道导入','/subs?tab=radar&ctab=channels'],
  ['字幕补全','字幕 扫描 补全','/subtitles'],
  ['qB归档记录','qB 下载 归档记录','/downloads']];
+
+/* ===== B4/B5/B7 设置剩余项（2026-12-26）=====
+   B4 自动发现替代手填：推导值来自 /api/settings/discover
+   （按当前访问地址），填入只是填表单、仍需保存；手填输入
+   保留为高级覆盖。B5 结构化编辑器保存格式与旧值兼容
+   （JSON 数组/对象、逗号串原样）。B7 凭据组统一探活徽标：
+   探活走 /api/settings/probe（只用已保存凭据，密钥不回显）；
+   没探活的只报已设置/未设置，不冒充已登录。 */
+let settingsDiscover=null,settingsByKey={},settingsCloudStatus={};
+const probeState={}; /* kind -> {state,message} 本页探活结果 */
+const PROBE_KIND_BY_KEY={tg_bot_token:'tg',tmdb_api_key:'tmdb',ai_api_key:'ai',
+ qb_password:'qb',hdhaven_access_token:'hdhaven',hdhaven_app_key:'hdhaven',
+ jying_token:'jying',jying_api_key:'jying'};
+const CRED_GROUPS=[
+ ['115 网盘',['p115_cookie','p115_recycle_password'],'general',null],
+ ['光鸭云盘',['guangya_session','guangya_access_token','guangya_refresh_token'],'general',null],
+ ['HDHaven',['hdhaven_app_key','hdhaven_access_token'],'sources','hdhaven'],
+ ['聚影',['jying_api_key','jying_token'],'sources','jying'],
+ ['qBittorrent',['qb_password'],'cloud','qb'],
+ ['Telegram 机器人',['tg_bot_token','tg_watch_api_hash'],'notify','tg'],
+ ['TMDB',['tmdb_api_key'],'media','tmdb'],
+ ['AI 助手',['ai_api_key'],'media','ai'],
+ ['OpenSubtitles',['opensubtitles_api_key','opensubtitles_password'],'media',null],
+ ['微信通知',['wechat_webhook_url'],'notify',null],
+ ['OnePush',['onepush_token'],'notify',null],
+ ['Open API',['open_api_key'],'general',null],
+ ['HTTP 代理',['http_proxy_url'],'general',null]];
+function credStateOf(key,entry){
+ const health=(settingsCloudStatus&&settingsCloudStatus.drive_health)||{};
+ if(key==='p115_cookie')return driveHealthState(health.p115,!!entry?.has_value);
+ if(key.startsWith('guangya_')){
+  const any=['guangya_session','guangya_access_token','guangya_refresh_token']
+   .some(k=>settingsByKey[k]?.has_value);
+  return driveHealthState(health.guangya,any)}
+ const kind=PROBE_KIND_BY_KEY[key],pr=kind&&probeState[kind];
+ if(pr){
+  if(pr.state==='ok')return{label:'已登录',cls:'badge-ok'};
+  if(pr.state==='expired')return{label:'已过期',cls:'badge-err'};
+  if(pr.state==='unconfigured')return{label:'未设置',cls:'badge-muted'};
+  return{label:entry?.has_value?'已设置·待确认':'未设置',cls:'badge-warn'}}
+ return entry?.has_value?{label:'已设置',cls:'badge-ok'}:{label:'未设置',cls:'badge-muted'}}
+function refreshCredBadges(){
+ document.querySelectorAll('[data-cred-badge]').forEach(b=>{
+  const key=b.dataset.credBadge,st=credStateOf(key,settingsByKey[key]);
+  b.textContent=st.label;b.className='badge '+st.cls});
+ document.querySelectorAll('[data-cred-group]').forEach(b=>{
+  const g=CRED_GROUPS.find(([name])=>name===b.dataset.credGroup);if(!g)return;
+  const states=g[1].map(k=>credStateOf(k,settingsByKey[k]));
+  const worst=states.find(x=>x.cls==='badge-err')||states.find(x=>x.cls==='badge-warn')||
+   states.find(x=>x.cls==='badge-ok')||states[0];
+  b.textContent=worst.label;b.className='badge '+worst.cls})}
+async function runProbe(kind,value,quiet){
+ const r=await api('/api/settings/probe',{method:'POST',
+  body:JSON.stringify({kind,value:value||''})});
+ probeState[kind]=r;refreshCredBadges();
+ if(!quiet)toast(r.message||'探活完成');
+ return r}
+function probeBtn(label,kind,valueFn,guard){
+ const b=opBtn(label,async()=>{
+  if(guard&&guard())return;
+  b.disabled=true;const old=b.textContent;b.textContent='测试中…';
+  try{await runProbe(kind,valueFn?valueFn():'')}catch(e){toastError(e.message)}
+  b.disabled=false;b.textContent=old});
+ return b}
+/* 自动推导值（discover 接口）；无推导返回 '' */
+function autoValueFor(key){
+ const d=settingsDiscover;if(!d)return'';
+ if(key==='public_url')return d.public_url||'';
+ if(key==='media_url')return d.media_url||'';
+ return (d.defaults||{})[key]||''}
+const AUTO_KEYS=new Set(['public_url','media_url','qb_url','tmdb_base_url',
+ 'hdhaven_api_base','jying_host','media_p115_mount_prefix','media_guangya_mount_prefix']);
+/* B4 自动块：推导值 + 填入/恢复自动 + 测试；输入框本身
+   即高级覆盖（手填值保存后优先于推导）。 */
+function infoToggle(note){
+ const frag=document.createDocumentFragment();
+ const btn=el('button','setting-hint-btn','i');btn.type='button';
+ btn.title='查看说明';btn.setAttribute('aria-label','查看说明');
+ btn.setAttribute('aria-expanded','false');
+ note.hidden=true;note.classList.add('setting-hint');
+ btn.onclick=()=>{note.hidden=!note.hidden;
+  btn.setAttribute('aria-expanded',note.hidden?'false':'true')};
+ frag.append(btn,note);return frag}
+function autoBlock(key,entry,input){
+ const wrap=el('div','setting-auto');
+ wrap.style.cssText='flex-basis:100%;display:flex;flex-wrap:wrap;gap:8px;align-items:center';
+ const auto=autoValueFor(key);
+ const overridden=!!entry?.has_value;
+ const note=el('span','muted small');
+ if(key==='qb_url'){
+  note.textContent=overridden?'当前为手填地址（高级覆盖）；可重新探测候选地址。'
+   :'未手填：点探测在常用位置找 qB（同主机/容器宿主/本机 8080），选中后填入再保存。';
+  wrap.append(infoToggle(note));
+  const out=el('div');out.style.cssText='flex-basis:100%;display:flex;flex-wrap:wrap;gap:8px';
+  const detect=opBtn('探测 qB 地址',async()=>{detect.disabled=true;detect.textContent='探测中…';
+   try{const r=await runProbe('qb_detect','',true);out.innerHTML='';
+    (r.candidates||[]).forEach(c=>{
+     if(c.state==='unreachable')return;
+     out.append(opBtn('填入 '+esc(c.url)+'（'+esc(c.message)+'）',()=>{
+      input.value=c.url;toast('已填入，保存后生效；再点测试连接验证账号')},'btn-primary'))});
+    if(!out.children.length)out.append(el('span','muted small',
+     '常用位置没发现 qB，请在高级覆盖里手填地址。'));
+    toast(r.message)}catch(e){toastError(e.message)}
+   detect.disabled=false;detect.textContent='探测 qB 地址'});
+  wrap.append(detect,probeBtn('测试连接','qb',null,()=>{
+   if(input.value&&input.value!==input.dataset.original){
+    toast('地址已填入但未保存，请先保存再测试连接');return true}return false}),out);
+  return wrap}
+ note.textContent=key==='tmdb_base_url'&&!overridden
+  ?'留空即官方地址 '+auto+'，无需填入；反代时才手填覆盖。'
+  :auto?((overridden?'手填覆盖中；自动推导值：':'自动推导值：')+auto)
+  :'暂无推导值（discover 接口未返回），可手填。';
+ wrap.append(infoToggle(note));
+ if(auto&&input.value!==auto&&key!=='tmdb_base_url')wrap.append(opBtn('填入推导值',()=>{
+  input.value=auto;toast('已填入推导值，保存后生效')}));
+ if(overridden)wrap.append(opBtn('恢复自动（清空手填）',()=>{
+  input.value='';toast('已清空，保存后恢复自动/默认')}));
+ if(key==='media_url'||key==='public_url')
+  wrap.append(probeBtn('测试地址','self_url',()=>key,()=>{
+   if(input.value!==input.dataset.original){
+    toast('地址有未保存修改，请先保存再测试（探活测已保存/推导值）');return true}return false}));
+ if(key==='tmdb_base_url')wrap.append(probeBtn('测试 TMDB','tmdb'));
+ if(key==='hdhaven_api_base')wrap.append(probeBtn('测试 HDHaven','hdhaven'));
+ if(key==='jying_host')wrap.append(probeBtn('测试聚影','jying'));
+ if(key.endsWith('_mount_prefix'))wrap.append(opBtn('校验前缀',()=>{
+  const v=input.value.trim();
+  toast(v.startsWith('/')&&v.length>1?'前缀格式正常：'+v+'（保存后归档/播放按此识别）'
+   :'前缀应为 / 开头的绝对路径，如 '+auto)}));
+ return wrap}
+/* ---- B5 结构化编辑器（hidden input 仍走 saveSettingsIn） ---- */
+function hiddenSettingInput(key,entry){
+ const input=el('input');input.type='hidden';
+ input.value=entry?(entry.has_value?entry.value:(entry.default_value??entry.value??'')):'';
+ input.id='set-'+key;input.dataset.settingKey=key;input.dataset.secret='';
+ input.dataset.original=input.value;return input}
+function orderedListEditor(items,labels,onChange,addable,minItems){
+ /* items: 有序值数组；labels: value->显示名；addable: 可添加值 */
+ const wrap=el('div');wrap.style.cssText='display:flex;flex-direction:column;gap:6px';
+ const render=()=>{
+  wrap.innerHTML='';
+  items.forEach((v,i)=>{
+   const row=el('div');row.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+   row.append(el('span','badge badge-muted',esc((i+1)+'. '+(labels[v]||v))));
+   const up=opBtn('↑',()=>{if(i>0){[items[i-1],items[i]]=[items[i],items[i-1]];onChange(items);render()}});
+   const down=opBtn('↓',()=>{if(i<items.length-1){[items[i+1],items[i]]=[items[i],items[i+1]];onChange(items);render()}});
+   up.disabled=i===0;down.disabled=i===items.length-1;row.append(up,down);
+   if(addable){const rm=opBtn('移除',()=>{items.splice(i,1);onChange(items);render()},'btn-danger');
+    rm.disabled=items.length<=(minItems||0);row.append(rm)}
+   wrap.append(row)});
+  if(addable){
+   const rest=addable.filter(v=>!items.includes(v));
+   if(rest.length){
+    const row=el('div');row.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+    const sel=el('select');sel.setAttribute('aria-label','添加选项');
+    rest.forEach(v=>{const o=el('option','',esc(labels[v]||v));o.value=v;sel.append(o)});
+    row.append(sel,opBtn('添加',()=>{items.push(sel.value);onChange(items);render()}));
+    wrap.append(row)}}};
+ render();return wrap}
+const SUBTITLE_LANGS={'zh-CN':'简体中文 zh-CN','zh-TW':'繁体中文 zh-TW',en:'英语 en',
+ ja:'日语 ja',ko:'韩语 ko',fr:'法语 fr',de:'德语 de',es:'西班牙语 es',ru:'俄语 ru'};
+function structuredControl(key,entry){
+ const input=hiddenSettingInput(key,entry);
+ const wrap=el('div','structured-control');
+ const sync=v=>{input.value=v};
+ if(key==='onepush_provider'){
+  const sel=el('select');sel.setAttribute('aria-label','OnePush 渠道');
+  [['custom','custom（自定义 URL 模板）'],['bark','Bark'],['serverchan','Server酱'],
+   ['pushplus','PushPlus']].forEach(([v,label])=>{
+   const o=el('option','',esc(label));o.value=v;sel.append(o)});
+  sel.value=['custom','bark','serverchan','pushplus'].includes(input.value)?input.value:'custom';
+  /* 未手填时显示默认 custom，但 original 保持空/默认，不物化 */
+  sel.onchange=()=>sync(sel.value);
+  wrap.append(sel,input);return{control:wrap,input}}
+ if(key==='candidate_source_priority'){
+  const labels={hdhaven:'HDHaven',jying:'聚影',radar:'雷达'};
+  let items=[...new Set(input.value.split(/[,，\s]+/).filter(v=>labels[v]))];
+  ['hdhaven','jying','radar'].forEach(v=>{if(!items.includes(v))items.push(v)});
+  wrap.append(orderedListEditor(items,labels,v=>sync(v.join(','))),input);
+  return{control:wrap,input}}
+ if(key==='subtitle_languages'){
+  let items=[...new Set(input.value.split(/[,，\s]+/).filter(Boolean))];
+  if(!items.length)items=['zh-CN'];
+  const labels={...SUBTITLE_LANGS};
+  items.forEach(v=>{if(!labels[v])labels[v]=v+'（原有代码）'});
+  wrap.append(orderedListEditor(items,labels,v=>sync(v.join(',')),
+   Object.keys(SUBTITLE_LANGS),1),input);
+  wrap.append(el('p','muted small','至少保留一种；原有非内置代码会保留显示，可移除。保存为逗号串，与旧格式一致。'));
+  return{control:wrap,input}}
+ if(key==='mappings_json'||key.endsWith('_api_bases')){
+  const isMap=key==='mappings_json';
+  let rows=[],invalid=false;
+  try{const parsed=input.value?JSON.parse(input.value):(isMap?[]:{});
+   if(isMap){if(!Array.isArray(parsed))throw 0;rows=parsed.map(r=>({...r}))}
+   else{if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw 0;
+    rows=Object.entries(parsed).map(([from,to])=>({from,to}))}}
+  catch(_){invalid=true}
+  const list=el('div');list.style.cssText='display:flex;flex-direction:column;gap:8px';
+  const commit=()=>{const live=rows.filter(r=>r.from);
+   sync(!live.length?'':isMap?JSON.stringify(live)
+    :JSON.stringify(Object.fromEntries(live.map(r=>[r.from,r.to||'']))))};
+  const render=()=>{
+   list.innerHTML='';
+   if(invalid){list.append(el('p','muted small',
+    '原值不是合法 '+(isMap?'JSON 数组':'JSON 对象')+'，已保留原样不覆盖；点「清空重建」才用结构化编辑。'));
+    list.append(opBtn('清空重建',()=>{invalid=false;rows=[];commit();render()},'btn-danger'));
+    return}
+   if(!rows.length)list.append(el('p','muted small',isMap
+    ?'未配置自定义映射：内置映射（/media/115open、/media/光鸭云盘 等）自动生效。'
+    :'未配置：使用内置默认基址（见自动推导）。'));
+   rows.forEach((r,i)=>{
+    const row=el('div');row.style.cssText='display:flex;gap:8px;flex-wrap:wrap;align-items:center';
+    const from=el('input');from.value=r.from||'';from.placeholder=isMap?'STRM 前缀，如 /media/115open/':'挂载前缀，如 /media/115open';
+    from.style.cssText='flex:2;min-width:160px';from.setAttribute('aria-label','来源前缀');
+    from.oninput=()=>{r.from=from.value.trim();commit()};
+    const to=el('input');to.value=r.to||'';to.placeholder=isMap?'云盘路径前缀（可空）':'云盘基路径（可空）';
+    to.style.cssText='flex:1;min-width:120px';to.setAttribute('aria-label','目标路径');
+    to.oninput=()=>{r.to=to.value.trim();commit()};
+    row.append(from,el('span','muted','→'),to);
+    if(isMap){
+     const drive=el('select');drive.setAttribute('aria-label','网盘');
+     [['115','115'],['guangya','光鸭']].forEach(([v,label])=>{
+      const o=el('option','',label);o.value=v;drive.append(o)});
+     drive.value=r.drive==='guangya'?'guangya':'115';r.drive=drive.value;
+     drive.onchange=()=>{r.drive=drive.value;commit()};row.append(drive)}
+    row.append(opBtn('删除',()=>{rows.splice(i,1);commit();render()},'btn-danger'));
+    list.append(row)});
+   list.append(opBtn(isMap?'添加映射':'添加基址',()=>{
+    rows.push(isMap?{from:'',to:'',drive:'115'}:{from:'',to:''});commit();render()}))};
+  render();wrap.append(list,input);
+  const checkRow=el('div');checkRow.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin-top:6px';
+  checkRow.append(opBtn('校验',()=>{
+   if(invalid){toastError('原值格式不合法，未覆盖');return}
+   const live=rows.filter(r=>r.from);
+   if(!live.length){toast(isMap?'无自定义映射，内置映射自动生效':'无手填基址，内置默认自动生效');return}
+   const bad=live.find(r=>!r.from.startsWith('/'));
+   if(bad){toastError('前缀应以 / 开头：'+bad.from);return}
+   const ex=live[0];
+   toast('校验通过 '+live.length+' 条；例 '+ex.from+'… → '+(ex.to||'（云盘根）')+
+    (isMap?'（'+(ex.drive==='guangya'?'光鸭':'115')+'）':''))}));
+  wrap.append(checkRow);
+  if(!isMap){
+   const def=autoValueFor(key);
+   const note=el('div');note.style.cssText='display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px';
+   note.append(el('span','muted small',entry?.has_value
+    ?'当前为手填覆盖；内置默认：'+def:'自动使用内置默认：'+def));
+   if(def)note.append(opBtn('填入默认基址（可再改）',()=>{
+    try{rows=Object.entries(JSON.parse(def)).map(([from,to])=>({from,to}));
+     invalid=false;commit();render();toast('已填入默认基址，保存后成为手填覆盖')}catch(_){}}));
+   if(entry?.has_value)note.append(opBtn('恢复自动（清空手填）',()=>{
+    rows=[];invalid=false;commit();render();toast('已清空，保存后恢复内置默认')}));
+   wrap.append(note)}
+  return{control:wrap,input}}
+ if(key==='radar_channels'){
+  /* 雷达频道：增删走 /api/radar/channels 立即生效（与频道页
+     同一后端），hidden input 只占位不参与保存，避免整串覆盖。
+     诚实标注：无公开频道目录可关键词搜索，只能按频道名/
+     t.me 链接验证公开预览后添加。 */
+  const box=el('div');box.innerHTML='<p class="muted small">加载频道中…</p>';
+  const render=async()=>{
+   let channels=[];
+   try{channels=(await api('/api/radar')).channels||[]}
+   catch(e){box.innerHTML='';box.append(errorState(e.message,render));return}
+   box.innerHTML='';
+   const list=el('div','list');
+   channels.forEach(ch=>list.append(recCard(
+    (ch.label&&ch.label!==ch.name?ch.label+'（@'+ch.name+'）':'@'+ch.name),
+    `<span class="badge ${ch.enabled?'badge-ok':'badge-muted'}">${ch.enabled?'已启用':'已停用'}</span>`+
+    `<span>${esc({multi:'多盘聚合','115':'115网盘',guangya:'光鸭云盘'}[ch.group]||'多盘聚合')} · 状态 ${esc(ch.status||'未扫描')}</span>`,
+    [opBtn(ch.enabled?'停用':'启用',async()=>{
+      await api('/api/radar/channels/import',{method:'POST',body:JSON.stringify({
+       channels:[{name:ch.name,label:ch.label,group:ch.group,enabled:!ch.enabled}]})});
+      toast(ch.enabled?'已停用':'已启用');render()}),
+     opBtn('删除',async()=>{
+      if(!await confirmModal('删除雷达频道 @'+ch.name+'？',{title:'删除频道',okLabel:'删除',danger:true}))return;
+      await api('/api/radar/channels/'+encodeURIComponent(ch.name),{method:'DELETE'});
+      toast('已删除');render()},'btn-danger')])));
+   if(!channels.length)list.append(el('p','muted small','暂无频道（未配置时默认 hdhavenpd，保存空列表即停用雷达）。'));
+   box.append(list);
+   const bar=el('div');bar.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin-top:10px';
+   const nameIn=el('input');nameIn.placeholder='频道名或 t.me 链接，如 oneonefivewpfx';
+   nameIn.style.cssText='flex:1;min-width:180px';nameIn.setAttribute('aria-label','雷达频道名');
+   const groupSel=el('select');groupSel.setAttribute('aria-label','频道分组');
+   [['multi','多盘聚合'],['115','115网盘'],['guangya','光鸭云盘']].forEach(([v,label])=>{
+    const o=el('option','',label);o.value=v;groupSel.append(o)});
+   const add=opBtn('验证并添加',async()=>{
+    const v=nameIn.value.trim();if(!v){toast('请填频道名或链接');return}
+    add.disabled=true;
+    try{const r=await runProbe('radar_channel',v,true);
+     if(!r.ok){toastError(r.message);return}
+     if(!await confirmModal('频道 @'+r.channel+'（'+(r.title||r.channel)+'）公开预览可用，添加到雷达？',
+       {title:'添加雷达频道',okLabel:'添加'}))return;
+     await api('/api/radar/channels',{method:'POST',
+      body:JSON.stringify({name:r.channel,label:r.title,group:groupSel.value})});
+     toast('已添加 @'+r.channel);nameIn.value='';render()}
+    catch(e){toastError(e.message)}add.disabled=false},'btn-primary');
+   bar.append(nameIn,groupSel,add);box.append(bar,
+    el('p','muted small','说明：Telegram 无公开频道目录接口，不能按关键词搜频道；这里按频道名/链接验证 t.me/s 公开预览后添加，增删立即生效（不用点保存）。'))};
+  render();wrap.append(box,input);return{control:wrap,input}}
+ return null}
+const STRUCTURED_KEYS=new Set(['mappings_json','subtitle_languages','onepush_provider',
+ 'candidate_source_priority','radar_channels','media_p115_api_bases','media_guangya_api_bases']);
+/* TG 绑定回填：先给机器人发消息，再读最近私聊回填
+   chat_id/admin_id（确认本人后才填，保存才生效）。 */
+function tgBindBlock(){
+ const wrap=el('div','tg-bind');
+ wrap.innerHTML='<h3>绑定机器人管理员（免手填 ID）</h3>'+
+  '<p class="muted small">步骤：填上方 Bot Token 并保存 → 在 Telegram 给机器人发一条消息（如 /start）→ 点「读取并回填」。轮询开启时不能读取（会冲突），请先关轮询或手填。</p>';
+ const row=el('div','btn-row');
+ row.append(probeBtn('测试机器人','tg'));
+ const bind=opBtn('读取并回填 ID',async()=>{bind.disabled=true;
+  try{const r=await runProbe('tg_bind','',true);
+   if(!r.ok){toastError(r.message);return}
+   if(!await confirmModal('读到最近私聊：'+(r.from_name||'未知')+
+     '，chat_id='+r.chat_id+'，admin_id='+r.admin_id+'。确认是本人？回填后仍需点保存。',
+     {title:'绑定确认',okLabel:'确认回填',danger:true}))return;
+   const chat=document.getElementById('set-tg_chat_id');
+   const admin=document.getElementById('set-tg_admin_id');
+   if(chat)chat.value=String(r.chat_id);
+   if(admin){const ids=admin.value.split(/[,，\s]+/).filter(Boolean);
+    if(!ids.includes(String(r.admin_id)))ids.push(String(r.admin_id));
+    admin.value=ids.join(',')}
+   toast('已回填，检查后点保存')}catch(e){toastError(e.message)}
+  bind.disabled=false},'btn-primary');
+ row.append(bind);wrap.append(row);return wrap}
+/* B7 凭据组总览：统一状态 + 测试 + 定位编辑（编辑仍只在
+   各分组一处，不重复渲染输入框）。 */
+function credentialSummaryCard(locate){
+ const c=sectionCard('凭据组（统一探活）');c.classList.add('settings-section');
+ c.append(el('p','muted small','密钥只显示状态不回显；「已设置」表示已保存未探活，「已登录/已过期」来自探活或网盘健康检查。'));
+ const list=el('div','list');c.append(list);
+ CRED_GROUPS.forEach(([name,keys,slug,kind])=>{
+  const states=keys.map(k=>credStateOf(k,settingsByKey[k]));
+  const worst=states.find(x=>x.cls==='badge-err')||states.find(x=>x.cls==='badge-warn')||
+   states.find(x=>x.cls==='badge-ok')||states[0];
+  const ops=[];
+  if(kind)ops.push(probeBtn('测试',kind));
+  ops.push(opBtn('定位',()=>locate(slug)));
+  const card=recCard(name,
+   `<span class="badge ${worst.cls}" data-cred-group="${esc(name)}">${worst.label}</span>`+
+   `<span>${keys.map(k=>esc(fieldLabel(k).replace(/（.*）$/,''))).join(' · ')}</span>`,ops);
+  card.classList.add('ext-status-row');list.append(card)});
+ return c}
+
 function settingRow(key,entry){
  const secret=SECRET_KEYS.has(key)||(entry&&entry.secret);
  const row=el('div','setting-row');
- const label=el('label','',esc(fieldLabel(key)));label.htmlFor='set-'+key;
+ /* B7 说明 ❕：标签括号内说明拆到 ❕ 展开行，行内只留名称 */
+ const fullLabel=fieldLabel(key);
+ const hintMatch=/^(.+?)（(.+)）$/.exec(fullLabel);
+ const label=el('label','',esc(hintMatch?hintMatch[1]:fullLabel));
+ label.htmlFor='set-'+key;
+ let hintBtn=null,hintEl=null;
+ if(hintMatch){
+  hintBtn=el('button','setting-hint-btn','i');hintBtn.type='button';
+  hintBtn.title=hintMatch[2];hintBtn.setAttribute('aria-label',hintMatch[1]+' 说明');
+  hintBtn.setAttribute('aria-expanded','false');
+  hintEl=el('div','setting-hint',esc(hintMatch[2]));hintEl.hidden=true;
+  hintBtn.onclick=()=>{hintEl.hidden=!hintEl.hidden;
+   hintBtn.setAttribute('aria-expanded',hintEl.hidden?'false':'true')};
+ }
  let input,control;
  if(BOOL_KEYS.has(key)){
   /* 布尔项真开关靠右：左文右开关，不用开/关下拉。checkbox 的
      value 与 checked 同步为 1/0，saveSettingsIn 沿用原契约。 */
-  const on=parseBoolSetting(key,entry?entry.value:'');
+  const on=parseBoolSetting(key,entry
+   ?(entry.has_value?entry.value:(entry.default_value??entry.value)):'');
   const made=makeSwitch(on,fieldLabel(key));
   input=made.cb;control=made.sw;
   input.value=on?'1':'0';
   input.onchange=()=>{input.value=input.checked?'1':'0'};
   row.style.cssText='display:flex;flex-direction:row;align-items:center;gap:14px';
   label.style.flex='1';label.style.minWidth='0';
+ }else if(STRUCTURED_KEYS.has(key)){
+  const made=structuredControl(key,entry);input=made.input;control=made.control;
  }else{input=el('input');input.type=secret?'password':'text';
-  input.value=secret?'':((entry&&entry.value)||FIELD_DEFAULTS[key]||'');
-  input.placeholder=secret?(entry&&entry.has_value?'已设置，留空不改':'未设置'):'';
+  /* 生效值：已存值优先，未存显示服务端默认（B3)；original
+     记生效值，未改动保存不会把默认值物化落库。 */
+  input.value=secret?'':(entry
+   ?(entry.has_value?entry.value:(entry.default_value??entry.value??'')):'');
+  input.placeholder=secret?(entry&&entry.has_value?'留空不改':'输入新密钥'):'';
   control=input}
  input.id='set-'+key;input.dataset.settingKey=key;input.dataset.secret=secret?'1':'';
  input.dataset.original=secret?'':input.value;
- const badge=secret?el('span','badge '+(entry&&entry.has_value?'badge-ok':'badge-muted'),
-   entry&&entry.has_value?'已设置':'未设置'):null;
- row.append(label,control);if(badge)row.append(badge);return row;
+ let badge=null;
+ if(secret){const st=credStateOf(key,entry);
+  badge=el('span','badge '+st.cls,st.label);badge.dataset.credBadge=key}
+ row.append(label);if(hintBtn)row.append(hintBtn);
+ row.append(control);if(badge)row.append(badge);
+ const probeKind=PROBE_KIND_BY_KEY[key];
+ if(secret&&probeKind)row.append(opBtn('测试',async()=>{
+  if(input.value){toast('有未保存的新密钥，请先保存再测试（探活只用已保存凭据）');return}
+  try{await runProbe(probeKind)}catch(e){toastError(e.message)}}));
+ if(hintEl)row.append(hintEl);
+ if(AUTO_KEYS.has(key))row.append(autoBlock(key,entry,input));
+ if(key==='ai_base_url'||key==='ai_model')row.append(probeBtn('测试 AI 接口','ai',null,()=>{
+  const dirty=['ai_base_url','ai_model','ai_api_key'].some(k=>{
+   const i=document.getElementById('set-'+k);
+   return i&&i.value&&i.value!==i.dataset.original});
+  if(dirty){toast('AI 设置有未保存修改，请先保存再测试');return true}return false}));
+ return row;
 }
+/* B6 危险开关二次确认：保存前逐项核对危险方向变更，后果
+   一句话；取消则整卡不保存（不留半截）。只拦危险方向，
+   关掉/调严不拦。 */
+function dangerMessage(key,oldV,newV){
+ const on=(o,n)=>o!=='1'&&n==='1',off=(o,n)=>o==='1'&&n!=='1';
+ const num=v=>{const n=parseFloat(v);return isNaN(n)?null:n};
+ const o=num(oldV),n=num(newV);
+ switch(key){
+  case 'cloud_write_enabled':
+   return on(oldV,newV)?'开启写路径后，归档/解锁/转存将真实写入云盘，解锁可能扣积分。确定开启？':null;
+  case 'auto_unlock':
+   return on(oldV,newV)?'开启自动解锁后，订阅命中将自动花积分解锁（仍受每日/单轮/单条上限门控）。确定开启？':null;
+  case 'tg_poll_enabled':
+   return on(oldV,newV)?'开启后机器人将处理转发链接并自动转存/解锁（受门控）。确定开启？':null;
+  case 'tg_watch_enabled':
+   return on(oldV,newV)?'开启后将用你的 TG 账号监听已添加的群并自动处理链接（付费超上限只通知）。确定开启？':null;
+  case 'qb_archive_enabled':
+   return on(oldV,newV)?'开启后 qB 下载完成将自动上云 115 并归档。确定开启？':null;
+  case 'media_auto_classify_enabled':
+   return on(oldV,newV)?'开启后影视将按元数据自动分到对应库，库归属会变化。确定开启？':null;
+  case 'archive_subtitle_only':
+   return on(oldV,newV)?'开启后只归档字幕，视频文件不再归档。确定开启？':null;
+  case 'navidrome_enabled':
+   return on(oldV,newV)?'开启后 8360 的 Navidrome/Subsonic 接口可被播放器登录访问。确定开启？':null;
+  case 'pt_enabled':
+   return on(oldV,newV)?'开启 PT 后，PT 搜索、订阅轮询、站点签到与推送 qB 将恢复运行。确定开启？':null;
+  case 'media_missing_delete_paused':
+   return off(oldV,newV)?'取消暂停后缺失计数恢复，连续缺失的条目将被删除。确定？':null;
+  case 'media_missing_integrity_gate':
+   return off(oldV,newV)?'关闭完整性闸后，枚举异常时也可能计数/删除条目，有误删风险。确定关闭？':null;
+  case 'media_missing_settle_hours':
+   return(o!==null&&n!==null&&n<o)
+    ?`缺失删除延迟结算从 ${o} 小时降到 ${n} 小时，缺失条目会更快被删除。确定？`:null;
+  case 'media_missing_min_interval_minutes':
+   return(o!==null&&n!==null&&n<o)
+    ?`缺失删除两轮最小间隔从 ${o} 分钟降到 ${n} 分钟，删除判定会更快。确定？`:null;
+  case 'unlock_daily_max':
+   return(o!==null&&n!==null&&n>o)
+    ?`每日解锁上限从 ${o} 提高到 ${n}，自动解锁每天可花更多积分。确定？`:null;
+  case 'unlock_max_per_run':
+   return(o!==null&&n!==null&&n>o)
+    ?`单轮解锁上限从 ${o} 提高到 ${n}，一轮可连续解锁更多。确定？`:null;
+  case 'hdhaven_direct_max_points':
+   return(o!==null&&n!==null&&n>o)
+    ?`HDHaven 直达上限从 ${o} 分提高到 ${n} 分，不超过 ${n} 分的候选将自动扣分解锁。确定？`:null;
+  case 'unlock_max_points_per_item':
+   if(o!==null&&o>0&&n===0)return'单条积分上限改为 0（不限），高价候选也可能自动解锁。确定？';
+   return(o!==null&&o>0&&n!==null&&n>o)
+    ?`单条积分上限从 ${o} 分提高到 ${n} 分。确定？`:null;
+  case 'open_api_key':
+   return newV?'设置 Open API 密钥后，持有该密钥即可调用 Open API。确定保存新密钥？':null;
+  default:return null}}
 async function saveSettingsIn(root){
  const inputs=[...root.querySelectorAll('[data-setting-key]')];
+ const changes=inputs.filter(input=>!input.disabled&&
+  !(input.dataset.secret&&!input.value)&&
+  (input.dataset.secret||input.value!==input.dataset.original));
+ for(const input of changes){
+  const msg=dangerMessage(input.dataset.settingKey,
+   input.dataset.original||'',input.value);
+  if(msg&&!await confirmModal(msg,
+   {title:'危险开关确认',okLabel:'确认保存',danger:true})){
+   toast('已取消保存');return}}
  let saved=0;
- for(const input of inputs){
-  if(input.disabled)continue;
-  if(input.dataset.secret&&!input.value)continue;
-  if(!input.dataset.secret&&input.value===input.dataset.original)continue;
+ for(const input of changes){
   invalidateSettings();
   await api('/api/settings/'+encodeURIComponent(input.dataset.settingKey),
    {method:'PUT',body:JSON.stringify({value:input.value,secret:!!input.dataset.secret})});
@@ -371,7 +811,7 @@ function extensionsStatusCard(entries,st){
  const unlockState=gates.unlock_paused?'已暂停':
   `开 · 每日上限 ${gates.unlock_daily_max} · 单轮 ${gates.unlock_max_per_run} · 今日已解锁 ${(st&&st.unlocks_today)??0}`;
  rows.push(['自动解锁',!gates.unlock_paused,gates.unlock_paused?'已暂停':'已开启',
-  unlockState,['打开','/subs?tab=settings']]);
+  unlockState,['打开','/settings#settings-group-subs']]);
  rows.push(['云盘写路径',gates.write_enabled,gates.write_enabled?'已开启':'已关闭',
   '转存 · 归档 · 秒传',null]);
  const c=sectionCard('内置扩展');c.id='settings-extensions';
@@ -430,16 +870,27 @@ function applyThemeChoice(mode,darkStyle,colorStyle){
  if(meta)meta.setAttribute('content',eff==='light'?'#f5f3ee':'#0a0c10')}
 function themeCard(byKey){
  const wrap=el('div','theme-settings');
- let mode=(byKey.ui_theme&&byKey.ui_theme.value)||localStorage.getItem('tesea-theme')||'dark';
- let darkStyle=(byKey.ui_dark_style&&byKey.ui_dark_style.value)||localStorage.getItem('tesea-dark-style')||'deepblack';
- let colorStyle=(byKey.ui_color_style&&byKey.ui_color_style.value)||localStorage.getItem('tesea-color-style')||'amber';
+ const stored=k=>byKey[k]&&byKey[k].has_value?byKey[k].value:'';
+ let mode=stored('ui_theme')||localStorage.getItem('tesea-theme')||'dark';
+ let darkStyle=stored('ui_dark_style')||localStorage.getItem('tesea-dark-style')||'deepblack';
+ let colorStyle=stored('ui_color_style')||localStorage.getItem('tesea-color-style')||'amber';
  const save=async()=>{applyThemeChoice(mode,darkStyle,colorStyle);render();
   try{await api('/api/settings/ui_theme',{method:'PUT',body:JSON.stringify({value:mode})});
    await api('/api/settings/ui_dark_style',{method:'PUT',body:JSON.stringify({value:darkStyle})});
    await api('/api/settings/ui_color_style',{method:'PUT',body:JSON.stringify({value:colorStyle})});
-   toast('主题已保存')}catch(e){toastError(e.message)}};
+   toast('主题已保存（服务端，跨设备生效）');render()}catch(e){toastError(e.message)}};
  const render=()=>{
   wrap.innerHTML='';
+  const srcOf=(k,ls)=>byKey[k]&&byKey[k].has_value?'服务端设置（跨设备）'
+   :(localStorage.getItem(ls)?'本机浏览器（未同步服务端）':'内置默认');
+  const effName=mode==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'浅色':'暗色')
+   :(mode==='light'?'浅色':'暗色');
+  const pageTheme=document.documentElement.dataset.theme==='light'?'浅色':'暗色';
+  wrap.append(el('p','muted small',
+   '生效来源：模式='+srcOf('ui_theme','tesea-theme')+'；暗色风格='+
+   srcOf('ui_dark_style','tesea-dark-style')+'；色彩='+
+   srcOf('ui_color_style','tesea-color-style')+'。当前模式解析为'+effName+
+   '，页面实际'+pageTheme+(effName!==pageTheme?'（本机顶栏切换未同步，点下方任意主题保存后同步服务端）':'')+'。'));
   const seg=el('div','theme-seg');
   [['light','浅色'],['dark','暗色'],['system','跟随系统']].forEach(([v,label])=>{
    const b=el('button',mode===v?'is-active':'',label);b.type='button';
@@ -470,13 +921,18 @@ function guestTotpBlock(byKey){
   <div class="setting-row" style="display:flex;flex-direction:row;align-items:center;gap:14px"><label for="guest-enabled" style="flex:1;min-width:0">开启访客用户（只读浏览/播放，不能改设置）</label>
    <label class="mw-switch" style="margin-left:auto;flex:none;cursor:pointer"><input type="checkbox" id="guest-enabled" aria-label="开启访客用户"><span class="mw-switch-track"></span></label></div>
   <div class="setting-row"><label for="guest-username">访客用户名</label>
-   <input id="guest-username" type="text" autocomplete="off" value="${esc((byKey.guest_username&&byKey.guest_username.value)||'guest')}"></div>
+   <input id="guest-username" type="text" autocomplete="off" value="${esc((byKey.guest_username&&byKey.guest_username.value)||'')}"></div>
   <div class="setting-row"><label for="guest-password">访客密码（至少 8 位，启用时必填）</label>
    <input id="guest-password" type="password" autocomplete="new-password"></div>`;
  g.querySelector('#guest-enabled').checked=
   parseBoolSetting('guest_enabled',byKey.guest_enabled?byKey.guest_enabled.value:'');
  const grow=el('div','btn-row');
+ const guestWasOn=parseBoolSetting('guest_enabled',
+  byKey.guest_enabled?byKey.guest_enabled.value:'');
  const gsave=opBtn('保存访客设置',async()=>{
+  if(!guestWasOn&&g.querySelector('#guest-enabled').checked&&
+   !await confirmModal('开启访客后，访客账号可只读浏览/播放媒体库（不能改设置）。确定开启？',
+    {title:'危险开关确认',okLabel:'确认开启',danger:true}))return;
   gsave.disabled=true;
   try{const r=await api('/api/auth/guest',{method:'POST',body:JSON.stringify({
     enabled:g.querySelector('#guest-enabled').checked,
@@ -638,10 +1094,13 @@ function accountAdminBlock(){
  kBtnRow.append(opBtn('新建 API 密钥',async()=>{
   const app=kForm.querySelector('#new-key-app').value.trim();
   if(!app){toast('请填写应用名称');return}
+  const scope=kForm.querySelector('#new-key-scope').value;
+  const days=+kForm.querySelector('#new-key-days').value;
+  if(!await confirmModal(`新建${scope==='read'?'只读':'全部权限'} API 密钥「${app}」（${days?days+' 天':'永不过期'}）？持有密钥的客户端可${scope==='read'?'查看/播放':'查看、播放并修改'}，明文只显示一次。`,
+   {title:'危险开关确认',okLabel:'确认新建',danger:true}))return;
   const r=await api('/api/api-keys',{method:'POST',body:JSON.stringify({
    app_name:app,
-   scope:kForm.querySelector('#new-key-scope').value,
-   expires_days:+kForm.querySelector('#new-key-days').value})});
+   scope,expires_days:days})});
   kForm.querySelector('#new-key-app').value='';
   if(r.token)showToken(r.token);
   toast('API 密钥已创建');refreshKeys()},'btn-primary'));
@@ -774,8 +1233,14 @@ async function settingsPage(){
     不再整页堆叠靠锚点滚动；搜索时跨组显示匹配项。 */
  const anchor=el('nav','settings-anchor-bar');anchor.setAttribute('aria-label','设置分组导航');
  const extAnchor=el('a','','扩展状态');extAnchor.href='#settings-extensions';anchor.append(extAnchor);
- SETTING_GROUPS.forEach(([gname],i)=>{const a=el('a','',gname);a.href='#settings-group-'+i;anchor.append(a)});
- body.append(anchor);
+ SETTING_GROUPS.forEach(([slug,gname])=>{const a=el('a','',gname);a.href='#settings-group-'+slug;anchor.append(a)});
+ const anchorWrap=el('div','settings-anchor-wrap');anchorWrap.append(anchor);body.append(anchorWrap);
+ const syncAnchorFade=()=>{
+  anchorWrap.classList.toggle('can-scroll-left',anchor.scrollLeft>4);
+  anchorWrap.classList.toggle('can-scroll-right',
+   anchor.scrollLeft<anchor.scrollWidth-anchor.clientWidth-4)};
+ anchor.addEventListener('scroll',syncAnchorFade,{passive:true});
+ requestAnimationFrame(syncAnchorFade);
  const panels=[];let activePanel=0;
  const showPanel=(idx,updateHash=true)=>{
   activePanel=idx;
@@ -785,19 +1250,30 @@ async function settingsPage(){
    if(i===idx)a.setAttribute('aria-current','true');else a.removeAttribute('aria-current')});
   if(updateHash)history.replaceState(null,'',anchor.children[idx].getAttribute('href'));
   const chip=anchor.children[idx];
-  if(chip)chip.scrollIntoView({block:'nearest',inline:'nearest'})};
+  /* 只滚锚点栏容器：chip.scrollIntoView 会连页面一起横滚，
+     390px 下把布局视口撑宽（审计 scrollW 444+，同仪表盘
+     2026-12-18 教训）。 */
+  if(chip){const left=anchor.scrollLeft+chip.getBoundingClientRect().left
+    -anchor.getBoundingClientRect().left-(anchor.clientWidth-chip.clientWidth)/2;
+   anchor.scrollTo({left:Math.max(0,left),behavior:'smooth'});setTimeout(syncAnchorFade,350)}};
  [...anchor.children].forEach((a,i)=>{a.onclick=e=>{e.preventDefault();showPanel(i)}});
  let entries,cloudStatus={};
- try{[entries,cloudStatus]=await Promise.all([loadSettings(),
-  api('/api/cloud/status').catch(e=>({error:e.message}))])}
+ try{[entries,cloudStatus,settingsDiscover]=await Promise.all([loadSettings(),
+  api('/api/cloud/status').catch(e=>({error:e.message})),
+  api('/api/settings/discover').catch(()=>null)]);
+  settingsCloudStatus=cloudStatus||{};
+  settingsByKey={};entries.forEach(e=>settingsByKey[e.key]=e)}
  catch(e){body.append(errorState(e.message,()=>location.reload()));return}
  const extCard=extensionsStatusCard(entries,cloudStatus);
+ extCard.append(credentialSummaryCard(slug=>{
+  const gi=SETTING_GROUPS.findIndex(([s])=>s===slug);
+  if(gi>=0)showPanel(gi+1)}));
  panels.push(extCard);body.append(extCard);
  const me=await api('/api/auth/me').catch(()=>({username:''}));
  const byKey={};entries.forEach(e=>byKey[e.key]=e);
  const known=new Set(['ui_theme','ui_dark_style','ui_color_style','guest_enabled','guest_username']);
- SETTING_GROUPS.forEach(([gname,sections],gi)=>{
-  const group=el('div','settings-group');group.id='settings-group-'+gi;
+ SETTING_GROUPS.forEach(([slug,gname,sections])=>{
+  const group=el('div','settings-group');group.id='settings-group-'+slug;
   group.append(el('h2','settings-group-title',gname));
   for(const[sname,keys]of sections){
    const card=el('div','card settings-section');card.innerHTML=`<h2>${esc(sname)}</h2>`;
@@ -811,6 +1287,15 @@ async function settingsPage(){
     ['p115_cookie','guangya_session'].forEach(k=>known.add(k));
    }else if(sname==='主题外观'){
     card.append(themeCard(byKey));
+   }else if(sname==='权重洗版'){
+    /* 权重滑杆/方案是专用编辑器（一个编辑入口在权重洗版页），
+       设置中心只留快捷跳，不重复渲染 candidate_* 键。 */
+    card.append(el('p','muted','候选评分权重、配置方案与试算在权重洗版页编辑，保存后立即影响订阅候选排序（不自动洗版、不花积分）。'));
+    const row=el('div','btn-row');
+    const go=el('a','btn btn-primary','打开权重洗版');go.href='/meta-weight';
+    row.append(go);card.append(row);
+    known.add('candidate_source_priority');
+    card.append(settingRow('candidate_source_priority',byKey.candidate_source_priority));
    }else if(sname==='账号与安全'){
     const form=el('div','account-form');
     form.innerHTML=`
@@ -840,10 +1325,19 @@ async function settingsPage(){
       form.querySelector('#acct-confirm').value='';
       toast('已保存，其他会话已退出')}
      catch(e){toastError(e.message)}save.disabled=false},'btn-primary');
-    row.append(save);form.append(row);card.append(form);card.append(guestTotpBlock(byKey));card.append(accountAdminBlock());
+    row.append(save);form.append(row);
+    /* C4 账号安全统一折叠：管理员密码/访客/二次验证/用户/
+       API 密钥同卡分节，默认折叠，搜索命中自动展开。 */
+    const fold=(title,node)=>{const d=el('details','account-fold');
+     const sum=el('summary','',esc(title));
+     sum.style.cssText='cursor:pointer;font-weight:700;padding:10px 0';
+     d.append(sum,node);return d};
+    card.append(fold('管理员用户名与密码（'+(me.username||'当前账号')+'）',form));
+    card.append(fold('访客用户与二次验证',guestTotpBlock(byKey)));
+    card.append(fold('用户管理与 API 密钥',accountAdminBlock()));
    }
    for(const k of keys){known.add(k);card.append(settingRow(k,byKey[k]))}
-   if(sname==='Telegram设置')card.append(tgWatchBlock());
+   if(sname==='Telegram设置'){card.append(tgBindBlock());card.append(tgWatchBlock())}
    if(sname==='微信设置'||sname==='OnePush设置'){
     const ch=sname==='微信设置'?'wechat':'onepush';
     const row=el('div','btn-row');
@@ -852,11 +1346,11 @@ async function settingsPage(){
       const r=await api('/api/notify/test',{method:'POST',body:JSON.stringify({channel:ch})});
       toast(r.message||'测试通知已发送')}catch(e){toastError(e.message)}}));
     card.append(row)}
-   /* 备份入口只留插件「备份」一处，设置里不再重复按钮。 */
+   /* 备份入口在系统组导航，设置里不再重复按钮。 */
    if(sname==='系统'){card.append(envCheckBlock())}
    if(card.querySelector('[data-setting-key]')){
     const saveRow=el('div','btn-row');
-    const save=opBtn('保存'+sname+'设置',async()=>{save.disabled=true;
+    const save=opBtn('保存'+sname+(sname.endsWith('设置')?'':'设置'),async()=>{save.disabled=true;
      try{await saveSettingsIn(card)}catch(e){toastError(e.message)}save.disabled=false},'btn-primary');
     saveRow.append(save);card.append(saveRow)}
    group.append(card)}
@@ -878,7 +1372,7 @@ async function settingsPage(){
   const saveRow=el('div','btn-row');
   saveRow.append(opBtn('保存登录态',async()=>{try{await saveSettingsIn(card)}catch(err){toastError(err.message)}},'btn-primary'));
   card.append(saveRow);panels[panels.length-1].append(card)}
- /* 跨页设置入口：自动索引逐键建行（权重/签到/追更/通用配置
+ /* 跨页设置入口：自动索引逐键建行（权重/签到/追更/归档配置
     等不在本页的键，搜 key 或中文名直达对应页），手写别名只
     补无对应键的页面入口。平时隐藏，不与导航重复。 */
  const crossCard=el('div','card settings-section');crossCard.hidden=true;
@@ -898,6 +1392,34 @@ async function settingsPage(){
  SETTINGS_PAGE_ALIASES.forEach(([name,terms,href])=>
   crossRow(name,'',(name+' '+terms).toLowerCase(),href));
  body.append(crossCard);
+ /* 吸底保存栏：任一卡有未保存改动即浮现，统一保存全部脏卡；
+    卡内保存按钮保留为就地入口。脏判定与 saveSettingsIn 同口径。 */
+ const saveBar=el('div','settings-save-bar');saveBar.hidden=true;
+ const saveBarText=el('span','settings-save-bar-text','');
+ const saveBarBtn=opBtn('保存全部',async()=>{
+  saveBarBtn.disabled=true;
+  try{for(const card of document.querySelectorAll('.settings-section')){
+    if(card===crossCard)continue;
+    if([...card.querySelectorAll('[data-setting-key]')].some(isDirtySetting))
+     await saveSettingsIn(card)}}
+  catch(e){toastError(e.message)}
+  saveBarBtn.disabled=false;syncSaveBar()},'btn-primary');
+ saveBar.append(saveBarText,saveBarBtn);body.append(saveBar);
+ function isDirtySetting(input){
+  return !input.disabled&&((input.dataset.secret&&!!input.value)||
+   (!input.dataset.secret&&input.value!==input.dataset.original))}
+ function syncSaveBar(){
+  if(!saveBar.isConnected)return;
+  const n=[...document.querySelectorAll('.settings-section [data-setting-key]')]
+   .filter(isDirtySetting).length;
+  saveBar.hidden=!n;
+  if(n)saveBarText.textContent=n+' 项未保存';
+  document.body.classList.toggle('settings-dirty',!!n)}
+ body.addEventListener('input',syncSaveBar);
+ body.addEventListener('change',syncSaveBar);
+ const saveBarTimer=setInterval(()=>{if(!saveBar.isConnected){
+  clearInterval(saveBarTimer);document.body.classList.remove('settings-dirty');return}
+  syncSaveBar()},700);
  const searchInput=tools.querySelector('#settings-search');
  const noHit=el('div','card');noHit.hidden=true;
  noHit.innerHTML=emptyState('没有匹配的设置',true);body.append(noHit);
@@ -911,7 +1433,8 @@ async function settingsPage(){
    card.querySelectorAll('.setting-row,.ext-status-row').forEach(row=>{
     const key=(row.querySelector('[data-setting-key]')||{}).dataset?.settingKey||'';
     const hit=!q||titleHit||row.textContent.toLowerCase().includes(q)||key.includes(q);
-    row.style.display=hit?'':'none';if(hit){shown++;cardShown++}});
+    row.style.display=hit?'':'none';if(hit){shown++;cardShown++;
+     const d=row.closest('details');if(d&&q)d.open=true}});
    /* Hide cards with no visible row (search used to leave a
       column of empty cards); cards without setting rows
       follow their title. */
@@ -939,9 +1462,12 @@ async function settingsPage(){
     #settings-group-N / #settings-extensions 直接开该组。 */
  const pan=qs.get('pan');
  let initial=0;
- if(pan)initial=1;
- else{const m=/^#settings-group-(\d+)$/.exec(location.hash);
-  if(m)initial=Math.min(+m[1]+1,panels.length-1)}
+ if(pan)initial=1; /* 网盘账号在常规设置组（panels[1]) */
+ else{const m=/^#settings-group-([a-z-]+|\d+)$/.exec(location.hash);
+  if(m){const legacy=[0,1,2,3,4,5,10]; /* 旧数字锚点组序 */
+   const gi=/^\d+$/.test(m[1])?(legacy[+m[1]]??-1)
+    :SETTING_GROUPS.findIndex(([slug])=>slug===m[1]);
+   if(gi>=0)initial=Math.min(gi+1,panels.length-1)}}
  showPanel(initial,false);
  if(pan){const t=document.getElementById('pan-'+pan);
   if(t)requestAnimationFrame(()=>t.scrollIntoView({block:'start'}))}

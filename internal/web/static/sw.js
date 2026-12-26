@@ -29,7 +29,7 @@ const KNOWN_PAGES = new Set(['/', '/login', '/setup', '/discover',
   '/media', '/item', '/play', '/libraries', '/subs', '/pt',
   '/checkin', '/tasks', '/downloads', '/subtitles', '/recognize',
   '/cache', '/rapid', '/records', '/logs', '/ai', '/backup',
-  '/settings', '/plugins', '/extensions', '/search',
+  '/settings', '/plugins', '/search',
   '/meta-weight', '/archive-settings', '/files']);
 const offlinePage = () => new Response(
   '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +

@@ -33,7 +33,6 @@ defRoute('ai',typeof aiPage!=='undefined'?aiPage:undefined);
 defRoute('backup',typeof backupPage!=='undefined'?backupPage:undefined);
 defRoute('settings',typeof settingsPage!=='undefined'?settingsPage:undefined);
 defRoute('plugins',typeof pluginsPage!=='undefined'?pluginsPage:undefined);
-defRoute('extensions',typeof extensionsPage!=='undefined'?extensionsPage:undefined);
 defRoute('search',typeof searchPage!=='undefined'?searchPage:undefined);
 defRoute('meta-weight',typeof metaWeightPage!=='undefined'?metaWeightPage:undefined);
 defRoute('archive-settings',typeof archiveSettingsPage!=='undefined'?archiveSettingsPage:undefined);

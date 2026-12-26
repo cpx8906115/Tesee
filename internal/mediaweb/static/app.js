@@ -57,6 +57,35 @@ function goMusic() {
   location.assign(location.port === '8320'
     ? `${location.protocol}//${location.hostname}:8360/` : '/');
 }
+/* A3 端切换胶囊（顶栏 + 侧栏各一处，桌面无顶栏靠侧栏）：
+   管理8220/媒体8320/音乐8360/容器8420，同页 location.assign
+   （飞牛 WKWebView 吞新标签），地址用当前 hostname+目标端口
+   推导，当前端（媒体）高亮。非管理员隐藏（同 Tesea 管理入口）。 */
+function buildEndSwitches() {
+  document.querySelectorAll('[data-end-switch]').forEach((slot) => {
+    slot.innerHTML = '';
+    const nav = document.createElement('nav');
+    nav.className = 'end-switch';
+    nav.setAttribute('aria-label', '端切换');
+    [['管理', 8220], ['媒体', 8320], ['音乐', 8360], ['容器', 8420]]
+      .forEach(([label, port]) => {
+        const a = document.createElement('a');
+        a.className = 'end-pill' + (port === 8320 ? ' is-active' : '');
+        a.innerHTML = `${label}<span class="end-port">${port}</span>`;
+        a.href = `${location.protocol}//${location.hostname}:${port}/`;
+        a.title = `${label} ${port}`;
+        if (port === 8320) a.setAttribute('aria-current', 'page');
+        a.addEventListener('click', (e) => {
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+          e.preventDefault();
+          if (port !== 8320) location.assign(a.href);
+        });
+        nav.append(a);
+      });
+    slot.append(nav);
+  });
+}
+buildEndSwitches();
 
 /* ---------------- icons (inline SVG, no emoji) ---------------- */
 const ICONS = {
@@ -408,6 +437,8 @@ async function enterApp() {
   $('#app').hidden = false;
   $('#side-username').textContent = me.username || '';
   const teseaLink = $('#tesea-link'); if (teseaLink) teseaLink.hidden = !me.is_admin;
+  document.querySelectorAll('[data-end-switch]')
+    .forEach((slot) => { slot.hidden = !me.is_admin; });
   const adminSec = $('#side-admin-sec'), adminNav = $('#side-admin-nav');
   if (adminSec) adminSec.hidden = !me.is_admin;
   if (adminNav) adminNav.hidden = !me.is_admin;
@@ -537,7 +568,39 @@ function markActiveNav() {
     : r.name === 'rule' || r.name === 'rule-edit' ? 'rules'
     : r.name === 'item' || r.name === 'search' || r.name === 'person' ? '' : r.name;
   $$('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === key));
+  placeTabIndicator();
 }
+/* C1 底栏胶囊滑动指示器 + C7 回到顶部（8320） */
+function placeTabIndicator() {
+  const bar = $('#tabbar');
+  if (!bar) return;
+  let ind = bar.querySelector('.tab-indicator');
+  if (!ind) {
+    ind = document.createElement('span');
+    ind.className = 'tab-indicator';
+    ind.setAttribute('aria-hidden', 'true');
+    bar.prepend(ind);
+  }
+  const items = $$('.tab-link', bar);
+  const active = items.find((a) => a.classList.contains('active')) || items[0];
+  if (!active) return;
+  requestAnimationFrame(() => {
+    ind.style.width = active.offsetWidth + 'px';
+    ind.style.transform = `translateX(${active.offsetLeft - 6}px)`;
+  });
+}
+window.addEventListener('resize', placeTabIndicator, { passive: true });
+(() => {
+  const b = document.createElement('button');
+  b.className = 'back-top'; b.type = 'button'; b.textContent = '↑';
+  b.setAttribute('aria-label', '回到顶部');
+  document.body.appendChild(b);
+  const onScroll = () => b.classList.toggle('show', window.scrollY > 600);
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+  b.addEventListener('click', () => window.scrollTo({ top: 0,
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }));
+})();
 /* inert fallback for older WKWebView without inert support. */
 function setFocusable(root, enabled) {
   if (!root) return;
@@ -717,15 +780,13 @@ function cardHTML(it, opts) {
         : it.poster_url ? posterImg(it.poster_url) : ''}
       ${epLabel(it) ? `<span class="badge badge-tl">${esc(epLabel(it))}</span>` : epBadgeHTML(it)}
       ${it.played ? `<span class="badge badge-tr badge-check">${icon('check')}${isAudioType(it.type) ? '已听' : '已看'}</span>`
-        : it.favorite ? `<span class="badge badge-tr">${icon('heart')}</span>` : ''}
+        : it.favorite ? `<span class="badge badge-tr">${icon('heart')}</span>`
+        : ratingHTML(it) ? `<span class="badge badge-tr">${ratingHTML(it)}</span>` : ''}
       ${qualityBadgesHTML(it)}
       ${o.resume ? `<span class="resume-play" aria-hidden="true">${icon('play')}<span>继续播放</span></span>` : ''}
       <span class="card-hover" aria-hidden="true"><span>${icon(o.resume ? 'play' : isAudioParent(it) ? (it.type === 'audiobook' ? 'headphones' : 'music') : 'detail')}</span></span>
       <div class="card-overlay">
         <div class="card-name">${esc(it.series_name && it.type === 'episode' ? it.series_name : it.name)}</div>
-        <div class="card-meta">${ratingHTML(it)}<span>${esc(o.sub != null ? o.sub
-          : it.series_name && it.type === 'episode'
-            ? [epLabel(it), it.name].filter(Boolean).join(' · ') : meta)}</span></div>
       </div>
       ${pct ? `<span class="progress"><i style="width:${pct}%"></i></span>` : ''}
     </div>
@@ -1186,6 +1247,8 @@ async function pageLibrary(id, alive) {
         <select id="lib-sort">${SORTS.map(([v, t]) =>
           `<option value="${v}">${t}</option>`).join('')}</select>
       </label>
+      <button type="button" class="filter-more-btn" id="lib-more-btn" aria-expanded="false">更多筛选 <span class="filter-count" id="lib-filter-count" hidden>0</span><span class="chev" aria-hidden="true">⌄</span></button>
+      <div class="filter-more-box" id="lib-more-box" hidden>
       <label class="tool-field">地区
         <select id="lib-country">${COUNTRY_OPTS.map(([v, t]) =>
           `<option value="${v}">${t}</option>`).join('')}</select>
@@ -1202,6 +1265,7 @@ async function pageLibrary(id, alive) {
       </label>
       <label class="unplayed-toggle tool-unplayed">
         <input type="checkbox" id="lib-unplayed"><span>只看未看</span></label>
+      </div>
     </div>
     <div id="lib-empty"></div>
     <div id="lib-grid" class="grid"></div>
@@ -1301,17 +1365,28 @@ async function pageLibrary(id, alive) {
     $$('[data-lib-view]', view).forEach((b) => b.classList.toggle('on', b === btn));
     renderGrid();
   }));
+  const moreBtn = $('#lib-more-btn'), moreBox = $('#lib-more-box');
+  const paintFilterCount = () => {
+    const n = (filters.country ? 1 : 0) + (filters.genre ? 1 : 0) +
+      (filters.year_min || filters.year_max ? 1 : 0) + (filters.unplayed ? 1 : 0);
+    const badge = $('#lib-filter-count');
+    if (badge) { badge.textContent = n; badge.hidden = !n; }
+  };
+  if (moreBtn && moreBox) moreBtn.addEventListener('click', () => {
+    moreBox.hidden = !moreBox.hidden;
+    moreBtn.setAttribute('aria-expanded', moreBox.hidden ? 'false' : 'true');
+  });
   $('#lib-sort').addEventListener('change', (e) => { filters.sort = e.target.value; loadPage(true); });
-  $('#lib-country').addEventListener('change', (e) => { filters.country = e.target.value; loadPage(true); });
-  $('#lib-unplayed').addEventListener('change', (e) => { filters.unplayed = e.target.checked; loadPage(true); });
+  $('#lib-country').addEventListener('change', (e) => { filters.country = e.target.value; paintFilterCount(); loadPage(true); });
+  $('#lib-unplayed').addEventListener('change', (e) => { filters.unplayed = e.target.checked; paintFilterCount(); loadPage(true); });
   let filterTimer = null;
   const debounced = () => {
     clearTimeout(filterTimer);
     filterTimer = setTimeout(() => loadPage(true), 450);
   };
-  $('#lib-genre').addEventListener('input', (e) => { filters.genre = e.target.value.trim(); debounced(); });
-  $('#lib-year-min').addEventListener('input', (e) => { filters.year_min = e.target.value.trim(); debounced(); });
-  $('#lib-year-max').addEventListener('input', (e) => { filters.year_max = e.target.value.trim(); debounced(); });
+  $('#lib-genre').addEventListener('input', (e) => { filters.genre = e.target.value.trim(); paintFilterCount(); debounced(); });
+  $('#lib-year-min').addEventListener('input', (e) => { filters.year_min = e.target.value.trim(); paintFilterCount(); debounced(); });
+  $('#lib-year-max').addEventListener('input', (e) => { filters.year_max = e.target.value.trim(); paintFilterCount(); debounced(); });
   await loadPage(true);
   if (!alive()) return;
   const sentinel = $('#lib-sentinel');
@@ -1409,9 +1484,9 @@ async function pageDetail(id, alive) {
               : `<button class="btn btn-primary" id="detail-play">${icon('play')}${isAudioParent(it) ? '播放全部' : it.position_ticks ? '继续播放' : '立即播放'}</button>`}
             ${isPlayable(it) ? `<label class="version-wrap" id="version-wrap" hidden><span>版本</span>
               <select id="detail-version" aria-label="选择版本"></select></label>` : ''}
-            ${guest ? '' : `<button class="btn btn-ghost btn-fav ${it.favorite ? 'on' : ''}" id="detail-fav">
+            ${guest ? '' : `<button class="btn btn-ghost btn-fav ${it.favorite ? 'on' : ''}" id="detail-fav" aria-label="${it.favorite ? '取消收藏' : '收藏'}" title="${it.favorite ? '已收藏' : '收藏'}">
               ${icon('heart')}<span>${it.favorite ? '已收藏' : '收藏'}</span></button>
-            <button class="btn btn-ghost ${it.played ? 'on' : ''}" id="detail-played" aria-pressed="${it.played ? 'true' : 'false'}">
+            <button class="btn btn-ghost ${it.played ? 'on' : ''}" id="detail-played" aria-pressed="${it.played ? 'true' : 'false'}" aria-label="${playedLabel()}" title="${playedLabel()}">
               ${icon('check')}<span>${playedLabel()}</span></button>`}
           </div>
         </div>
@@ -2082,19 +2157,12 @@ async function pageAccount(alive) {
         </div>
         <p class="set-note">本地选择优先于管理端主题；选「跟随管理端」恢复 8220 设置跟随。流畅档关闭动画与阴影。</p>
       </section>
-      <section class="set-card">
-        <h2>探索</h2>
-        <div class="entry-list">
-          <a class="entry-row" href="#/rules"><span>规则库</span><span class="entry-arrow">›</span></a>
-          <a class="entry-row" href="#/history"><span>观看历史</span><span class="entry-arrow">›</span></a>
-          <a class="entry-row" href="#/missing"><span>缺集巡检</span><span class="entry-arrow">›</span></a>
-          <a class="entry-row" href="#" data-music-link><span>音乐（8360）</span><span class="entry-arrow">›</span></a>
-        </div>
-      </section>
       ${isAdmin() ? `<section class="set-card">
         <h2>管理</h2>
         <div class="entry-list">
           <a class="entry-row" href="#/admin/libraries"><span>媒体库管理</span><span class="entry-arrow">›</span></a>
+          <a class="entry-row" href="#/rules"><span>规则库</span><span class="entry-arrow">›</span></a>
+          <a class="entry-row" href="#/missing"><span>缺集巡检</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/admin/settings"><span>通用设置</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/admin/users"><span>用户与密钥</span><span class="entry-arrow">›</span></a>
         </div>
@@ -3533,93 +3601,32 @@ async function pageAdminLibraries(alive) {
   }));
 }
 
-/* ---------------- admin: settings (B5) ---------------- */
-const SETTING_LABELS_8320 = {
-  ui_theme: '主题外观', ui_dark_style: '暗色主题风格', ui_color_style: '全站色彩风格',
-  http_proxy_url: 'HTTP 代理（留空用环境变量）',
-  tmdb_base_url: 'TMDB 域名（反代地址，留空官方）',
-  tmdb_image_base_url: 'TMDB 图片域名（留空官方）',
-  open_api_key: 'API Token（Open API 密钥，留空关闭）',
-};
-function normalizeSettings(data) {
-  /* 8220 形状：entries 数组 [{key,value,secret,has_value}]；
-     契约亦可能是键值对象，两种都认。 */
-  const map = new Map();
-  if (Array.isArray(data)) {
-    data.forEach((e) => { if (e && e.key) map.set(e.key, e); });
-  } else if (data && typeof data === 'object') {
-    Object.entries(data).forEach(([key, value]) => {
-      map.set(key, (value && typeof value === 'object' && 'value' in value)
-        ? Object.assign({ key }, value) : { key, value });
-    });
-  }
-  return map;
-}
+/* ---------------- admin: settings ----------------
+   B1/B2 (2026-12-26):设置只在 8220 设置中心编辑一处，
+   8320 通用设置不再重复渲染主题/代理/TMDB 域名/API 令牌
+   等键，只留跳 8220 的快捷入口 + 日志。 */
 async function pageAdminSettings(alive) {
   document.title = '通用设置 · Tesea';
   view.innerHTML = `<div class="page-head"><h1>通用设置</h1></div>${loadingHTML()}`;
-  let settings, logs = [], logsError = '';
+  let logs = [], logsError = '';
   try {
-    [settings, logs] = await Promise.all([
-      apiGet('/api/settings'),
-      apiGet('/api/logs?limit=100')
-        .then((d) => (Array.isArray(d) ? d : (d && d.items) || []))
-        .catch((ex) => { logsError = ex.message; return []; }),
-    ]);
+    logs = await apiGet('/api/logs?limit=100')
+      .then((d) => (Array.isArray(d) ? d : (d && d.items) || []))
+      .catch((ex) => { logsError = ex.message; return []; });
   } catch (ex) {
     if (alive()) view.innerHTML = errorHTML(ex.message);
     return;
   }
   if (!alive()) return;
-  const byKey = normalizeSettings(settings);
-  const isSecret = (key, entry) => !!(entry && entry.secret) ||
-    ['http_proxy_url', 'open_api_key'].includes(key) || /(_key|_token)$/.test(key);
-  const selectRow = (key, options) => {
-    const entry = byKey.get(key);
-    if (!entry) return '';
-    return `<label class="field set-field"><span>${esc(SETTING_LABELS_8320[key] || key)}</span>
-      <select class="txt" data-setting="${esc(key)}">
-        ${options.map(([v, t]) => `<option value="${v}"
-          ${String(entry.value || '') === v ? 'selected' : ''}>${t}</option>`).join('')}
-      </select></label>`;
-  };
-  const textRow = (key) => {
-    const entry = byKey.get(key);
-    if (!entry) return '';
-    const secret = isSecret(key, entry);
-    return `<label class="field set-field"><span>${esc(SETTING_LABELS_8320[key] || key)}</span>
-      <input class="txt" type="${secret ? 'password' : 'text'}" data-setting="${esc(key)}"
-        data-secret="${secret ? '1' : ''}" autocomplete="off"
-        value="${secret ? '' : esc(entry.value == null ? '' : entry.value)}"
-        placeholder="${secret ? (entry.has_value ? '已设置，留空不改' : '未设置') : ''}"></label>`;
-  };
-  const tmdbKeys = Array.from(byKey.keys())
-    .filter((k) => /^tmdb_.*(url|base|domain)/.test(k));
-  const apiKeys = Array.from(byKey.keys())
-    .filter((k) => k === 'open_api_key' || /(^|_)(api_key|api_token|open_api)/.test(k));
-  const appearance = [
-    selectRow('ui_theme', [['light', '浅色'], ['dark', '暗色'], ['system', '跟随系统']]),
-    selectRow('ui_dark_style', [['deepblack', '深曜黑'], ['deepblue', '经典深蓝']]),
-    selectRow('ui_color_style', [['amber', '琥珀'], ['vivid', '多彩']]),
-  ].filter(Boolean).join('');
   view.innerHTML = `
     <div class="page-head"><h1>通用设置</h1></div>
-    <div class="set-grid">
-      ${appearance ? `<section class="set-card"><h2>外观</h2>${appearance}
-        <p class="set-note">这是管理端默认主题；账号页的本地主题优先于它。</p></section>` : ''}
-      ${byKey.has('http_proxy_url') ? `<section class="set-card"><h2>代理</h2>
-        ${textRow('http_proxy_url')}</section>` : ''}
-      ${tmdbKeys.length ? `<section class="set-card"><h2>TMDB 域名</h2>
-        ${tmdbKeys.map(textRow).join('')}</section>` : ''}
-      ${apiKeys.length ? `<section class="set-card"><h2>API 令牌</h2>
-        ${apiKeys.map(textRow).join('')}
-        <p class="set-note">用户 API 密钥在「用户与密钥」页管理。</p></section>` : ''}
-      ${!appearance && !byKey.has('http_proxy_url') && !tmdbKeys.length && !apiKeys.length
-        ? emptyHTML('暂无可编辑设置', '后端未返回本页支持的设置项。') : ''}
-    </div>
-    <div class="set-actions" style="margin:18px 0 26px">
-      <button class="btn btn-primary btn-sm" type="button" id="settings-save">保存设置</button>
-    </div>
+    <section class="set-card" style="margin-bottom:18px">
+      <h2>设置中心（管理端 8220）</h2>
+      <p class="set-note">外观、代理、TMDB 域名、API 令牌等全部设置已收进管理端设置中心统一编辑，本页不再重复一份。</p>
+      <div class="set-actions">
+        <button class="btn btn-primary btn-sm" type="button" id="goto-settings">打开设置中心</button>
+      </div>
+    </section>
     <section class="set-card">
       <h2>日志</h2>
       ${logsError ? `<p class="set-note err">日志加载失败：${esc(logsError)}</p>`
@@ -3633,33 +3640,8 @@ async function pageAdminSettings(alive) {
           </div>`).join('')}</div>`
         : '<p class="set-note">暂无日志。</p>'}
     </section>`;
-  const originals = new Map();
-  $$('[data-setting]', view).forEach((input) =>
-    originals.set(input.dataset.setting, input.value));
-  $('#settings-save').addEventListener('click', async (e) => {
-    const btn = e.currentTarget;
-    const changed = $$('[data-setting]', view).filter((input) =>
-      input.value !== originals.get(input.dataset.setting) &&
-      !(input.dataset.secret && !input.value));
-    if (!changed.length) { toast('未修改'); return; }
-    btn.disabled = true;
-    let saved = 0;
-    try {
-      for (const input of changed) {
-        await apiPut(`/api/settings/${encodeURIComponent(input.dataset.setting)}`,
-          { value: input.value, secret: !!input.dataset.secret });
-        saved++;
-        if (input.dataset.secret) {
-          input.value = '';
-          input.placeholder = '已设置，留空不改';
-        }
-        originals.set(input.dataset.setting, input.value);
-      }
-      toast(`已保存 ${saved} 项`);
-      refreshTheme();
-    } catch (ex) {
-      toast(`保存失败：${ex.message}${saved ? `（已保存 ${saved} 项）` : ''}`, true);
-    } finally { btn.disabled = false; }
+  $('#goto-settings').addEventListener('click', () => {
+    location.assign(adminURL() + 'settings#settings-group-general');
   });
 }
 
@@ -3836,13 +3818,17 @@ async function pageAdminUsers(alive) {
     e.preventDefault();
     const app = $('#kc-app').value.trim();
     if (!app) { toast('请填写应用名称', true); return; }
+    const scope = $('#kc-scope').value;
+    const days = Number($('#kc-days').value);
+    if (!await confirmAction('危险开关确认',
+      `新建${scope === 'read' ? '只读' : '全部权限'} API 密钥「${app}」（${days ? days + ' 天' : '永不过期'}）？持有密钥的客户端可${scope === 'read' ? '查看/播放' : '查看、播放并修改'}，明文只显示一次。`,
+      '确认新建')) return;
     const btn = $('button[type="submit"]', e.target);
     btn.disabled = true;
     try {
       const r = await apiPost('/api/api-keys', {
         app_name: app,
-        scope: $('#kc-scope').value,
-        expires_days: Number($('#kc-days').value),
+        scope, expires_days: days,
       });
       toast('API 密钥已创建');
       if (r && r.token) {

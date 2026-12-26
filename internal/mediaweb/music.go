@@ -134,6 +134,14 @@ func MusicHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/auth/login", d.Auth.HandleLogin)
 	mux.HandleFunc("POST /api/auth/logout", d.Auth.HandleLogout)
 	reg("GET /api/auth/me", d.Auth.HandleMe)
+	// Appearance theme follows :8320/:8220 (same saved settings;
+	// localStorage cannot cross ports). Not sensitive.
+	mux.HandleFunc("GET /api/theme", func(w http.ResponseWriter, r *http.Request) {
+		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
+		httpx.WriteJSON(w, 200, map[string]string{
+			"mode": mode, "darkStyle": darkStyle, "colorStyle": colorStyle,
+		})
+	})
 
 	reg("GET /api/music/overview", func(w http.ResponseWriter, r *http.Request) {
 		lib := d.musicLibraryID(r)
@@ -386,9 +394,14 @@ func MusicHandler(d Deps) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// Inject the saved appearance theme into the first frame,
+		// same placeholder/mechanism as the :8320 shell.
+		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
+		html := strings.Replace(string(page), "/*__TESEA_THEME__*/",
+			`window.__teseaTheme={mode:"`+mode+`",darkStyle:"`+darkStyle+`",colorStyle:"`+colorStyle+`"};`, 1)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write(page)
+		_, _ = w.Write([]byte(html))
 	})
 	return httpx.Chain(d.Log, httpx.CSRFGuard(auth.CookieName, mux))
 }

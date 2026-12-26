@@ -140,7 +140,7 @@ func (s *Service) Gates(ctx context.Context) Gates {
 		WriteEnabled:     boolx.Parse(vals[KeyWriteEnabled], false),
 		AutoUnlock:       boolx.Parse(vals[KeyAutoUnlock], false),
 		DailyMax:         intOf(KeyUnlockDailyMax, 0),
-		PerRunMax:        intOf(KeyUnlockMaxPerRun, 3),
+		PerRunMax:        intOf(KeyUnlockMaxPerRun, unlock.DefaultGateConfig().PerRunMax),
 		HDHavenMaxPoints: intOf(KeyHDHavenMaxPoints, 0),
 	}
 	g.Paused = !g.WriteEnabled || !g.AutoUnlock || g.DailyMax <= 0 || g.PerRunMax <= 0

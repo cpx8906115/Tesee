@@ -8,8 +8,11 @@ const fmtRate=n=>{n=+n||0;if(n<1024)return n.toFixed(n<10?1:0)+' B/s';
 const spark=(up,down)=>{
  const pts=a=>{const m=Math.max(1,...up,...down);
   return a.map((v,i)=>`${(i/Math.max(1,a.length-1)*100).toFixed(1)},${(34-v/m*30).toFixed(1)}`).join(' ')};
- if(up.length<2)return '<svg class="dash-spark" viewBox="0 0 100 36" preserveAspectRatio="none" aria-hidden="true"></svg>';
+ if(up.length<2){up=[up[0]||0,up[0]||0];down=[down[0]||0,down[0]||0]}
+ const area=a=>`0,36 ${pts(a)} 100,36`;
  return `<svg class="dash-spark" viewBox="0 0 100 36" preserveAspectRatio="none" aria-hidden="true">
+  <polygon class="spark-area-down" points="${area(down)}"/>
+  <polygon class="spark-area-up" points="${area(up)}"/>
   <polyline class="spark-up" points="${pts(up)}"/><polyline class="spark-down" points="${pts(down)}"/></svg>`};
 async function dashboard(){
  document.body.classList.add('is-dashboard');
@@ -41,7 +44,9 @@ async function dashboard(){
    const grid=el('div','dash-task-grid');
    [['待处理',s.pending_total??0,'/logs'],['订阅',`${s.subs_following??0}/${s.subs_total??0}`,'/subs'],
     ['今日播放',s.today_play??0,'/records?kind=play'],['今日解锁',s.unlocks_today??0,'/records?kind=unlock'],
-    ['PT 站',s.pt_sites??0,'/pt'],['写路径',s.cloud_write?'开':'关','/settings']]
+    /* PT 关闭时不亮 PT 入口（A1)，该格换插件。 */
+    ptEnabledState?['PT 站',s.pt_sites??0,'/pt']:['插件','打开','/plugins'],
+    ['写路径',s.cloud_write?'开':'关','/settings']]
     .forEach(([label,val,href])=>{const a=el('a','dash-task');
      a.href=href;a.innerHTML=`<span>${label}</span><strong>${esc(String(val))}</strong>`;grid.append(a)});
    sys.append(grid);
@@ -133,7 +138,9 @@ async function dashboard(){
        ${h.poster_url?`<img loading="lazy" src="${esc(h.poster_url)}" alt="" onerror="this.remove()">`:''}
        <span>${posterFallback(h)}</span></button>`).join('')}
     </div>
+    ${heroItems.length>1?'<div class="dash-hero-progress" aria-hidden="true"><i></i></div>':''}
    </div>`;
+  hero.classList.toggle('is-paused',heroPaused);
   hero.classList.remove('dash-hero-swap');void hero.offsetWidth;
   hero.classList.add('dash-hero-swap');
   hero.querySelectorAll('.dash-hero-thumb').forEach(b=>b.onclick=()=>heroGo(+b.dataset.i));
@@ -151,13 +158,13 @@ async function dashboard(){
    if(heroItems[heroIdx]&&heroItems[heroIdx].overview&&p&&!p.textContent.trim())renderHero()});
   heroDetail((heroIdx+1)%heroItems.length);
  };
- hero.addEventListener('pointerenter',()=>{heroPaused=true;heroStop()});
- hero.addEventListener('pointerleave',()=>{heroPaused=false;heroStart()});
+ hero.addEventListener('pointerenter',()=>{heroPaused=true;hero.classList.add('is-paused');heroStop()});
+ hero.addEventListener('pointerleave',()=>{heroPaused=false;hero.classList.remove('is-paused');renderHero();heroStart()});
  hero.addEventListener('focusin',()=>{heroPaused=true;heroStop()});
  hero.addEventListener('focusout',()=>{heroPaused=false;heroStart()});
  hero.addEventListener('touchstart',e=>{
   heroTouchX=e.target.closest('.dash-hero-strip')?null:e.touches[0].clientX;
-  heroPaused=true;heroStop()},{passive:true});
+  heroPaused=true;hero.classList.add('is-paused');heroStop()},{passive:true});
  hero.addEventListener('touchend',e=>{heroPaused=false;
   if(heroTouchX!==null){const dx=e.changedTouches[0].clientX-heroTouchX;
    if(Math.abs(dx)>48){heroGo(heroIdx+(dx<0?1:-1));heroTouchX=null;return}}

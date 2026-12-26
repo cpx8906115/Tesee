@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 50 {
-		t.Fatalf("schema version = %d, %v; want 50", v, err)
+	if err != nil || v != 51 {
+		t.Fatalf("schema version = %d, %v; want 51", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,7 +36,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 50 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 51 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	// v22 dropped direct_url_cache / sso_used_tokens; v43
@@ -73,7 +73,7 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 50 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 51 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
 	}
 }
@@ -440,7 +440,7 @@ VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,$9) RETURNING id`,
 		}
 	}
 	if _, err := st.Pool().Exec(ctx,
-		`DELETE FROM schema_migrations WHERE version IN (49,50)`); err != nil {
+		`DELETE FROM schema_migrations WHERE version IN (49,50,51)`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -449,8 +449,8 @@ VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,$9) RETURNING id`,
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v, _ := st2.SchemaVersion(ctx); v != 50 {
-		t.Fatalf("schema version after v49 rerun = %d, want 50", v)
+	if v, _ := st2.SchemaVersion(ctx); v != 51 {
+		t.Fatalf("schema version after v49 rerun = %d, want 51", v)
 	}
 	for i, c := range cases {
 		var got string
@@ -493,7 +493,7 @@ VALUES($1,'tmdb',$2)`, c.name, c.tmdb); err != nil {
 		}
 	}
 	if _, err := st.Pool().Exec(ctx,
-		`DELETE FROM schema_migrations WHERE version=50`); err != nil {
+		`DELETE FROM schema_migrations WHERE version IN (50,51)`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -502,8 +502,8 @@ VALUES($1,'tmdb',$2)`, c.name, c.tmdb); err != nil {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v, _ := st2.SchemaVersion(ctx); v != 50 {
-		t.Fatalf("schema version after v50 rerun = %d, want 50", v)
+	if v, _ := st2.SchemaVersion(ctx); v != 51 {
+		t.Fatalf("schema version after v50 rerun = %d, want 51", v)
 	}
 	want := map[int64]struct {
 		collapse bool
@@ -526,5 +526,35 @@ WHERE tmdb_collection_id=$1`, tmdb).Scan(&collapse, &display); err != nil {
 			t.Errorf("tmdb_collection %d marks = %v/%q, want %v/%q",
 				tmdb, collapse, display, w.collapse, w.display)
 		}
+	}
+}
+
+// v51 (0.10.70 B3): tg_watch_enabled default flipped on->off;
+// an already-activated instance (api_id/session stored, switch
+// never stored) is seeded '1' so the flip cannot silently stop
+// group listening. Unconfigured instances stay unset (=off).
+func TestMigrationV51TGWatchSeed(t *testing.T) {
+	st, dsn := openStore(t)
+	ctx := context.Background()
+	if _, err := st.Pool().Exec(ctx, `
+INSERT INTO settings(key,value) VALUES('tg_watch_api_id','12345')
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool().Exec(ctx, `
+DELETE FROM settings WHERE key='tg_watch_enabled';
+DELETE FROM schema_migrations WHERE version=51`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st2, err := store.Open(ctx, dsn, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	var got string
+	if err := st2.Pool().QueryRow(ctx,
+		`SELECT value FROM settings WHERE key='tg_watch_enabled'`).Scan(&got); err != nil || got != "1" {
+		t.Fatalf("tg_watch_enabled = %q, %v; want seeded 1", got, err)
 	}
 }

@@ -1,5 +1,5 @@
 // Package tgwatch is the Telegram user-account group watcher
-// (2026-12-26「自助添加群名或链接」): the admin fills
+// (self-service add group by name or link): the admin fills
 // api_id/api_hash on the :8220 settings page, logs in with his
 // own TG account (phone+code, 2FA password, or QR scan), adds
 // groups by name / @username / invite link, and new messages in
@@ -47,7 +47,7 @@ import (
 // Setting keys. tg_watch_api_hash / tg_watch_groups /
 // tg_watch_session are stored encrypted; the rest are plain.
 const (
-	KeyEnabled    = "tg_watch_enabled" // default on, inert until configured
+	KeyEnabled    = "tg_watch_enabled" // default off until activated (login turns it on)
 	KeyAPIID      = "tg_watch_api_id"
 	KeyAPIHash    = "tg_watch_api_hash"
 	KeyRatePerMin = "tg_watch_rate_per_min"
@@ -295,8 +295,8 @@ func (c config) fingerprint() string {
 
 func (s *Service) loadConfig(ctx context.Context) config {
 	cfg := config{ratePerMin: defaultRate}
-	if v, _ := s.kv.Get(ctx, KeyEnabled, "1"); true {
-		cfg.enabled = boolx.Parse(v, true)
+	if v, _ := s.kv.Get(ctx, KeyEnabled, "0"); true {
+		cfg.enabled = boolx.Parse(v, false)
 	}
 	if v, _ := s.kv.Get(ctx, KeyAPIID, ""); v != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {

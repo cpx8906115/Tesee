@@ -1646,6 +1646,21 @@ UPDATE collections SET collapse_shelf = TRUE,
   END
 WHERE tmdb_collection_id IN (1485296, 968880, 248534, 96677, 1273939);
 `,
+	// v51 (2026-12-26 配置导航优化 B3): tg_watch_enabled default
+	// flips on->off so an unactivated watcher no longer displays
+	// (or runs) as enabled. Installs that already activated it
+	// (api_id filled or a login session stored) relied on the
+	// old default-on, so seed explicit '1' for them; explicit
+	// values are untouched and fresh/unconfigured installs stay
+	// off until the admin logs in (the login flow enables it).
+	`
+INSERT INTO settings(key,value)
+SELECT 'tg_watch_enabled','1'
+WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='tg_watch_enabled')
+  AND EXISTS (SELECT 1 FROM settings
+              WHERE key IN ('tg_watch_api_id','tg_watch_session')
+                AND value <> '');
+`,
 }
 
 // migrationLockKey serializes migrations across instances

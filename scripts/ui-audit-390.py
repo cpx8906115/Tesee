@@ -225,17 +225,24 @@ RECORDS = {
          "detail": "HDHaven 解锁 3 积分", "created_at": NOW}]}
 
 def settings_seed(static: Path):
-    """Every FIELD_LABELS key from app-settings.js + group-only keys,
-    so 未命名设置/undefined reflect real gaps, not seed gaps."""
+    """Mirror GET /api/settings: every registry key ships its
+    server default (default_value/is_default), audit overrides
+    count as stored values. Registry parsed from
+    internal/settingsapi/defaults.go (single source, B3)."""
     src = (static / "app-settings.js").read_text()
     keys = []
-    if "FIELD_LABELS={" in src and "const FIELD_DEFAULTS" in src:
-        seg = src[src.index("FIELD_LABELS={"):src.index("const FIELD_DEFAULTS")]
-        keys = sorted(set(re.findall(r"([a-z0-9_]+):'", seg)))
+    if "FIELD_LABELS={" in src:
+        seg = src.split("FIELD_LABELS={", 1)[1].split("\n};", 1)[0]
+        keys = sorted(set(re.findall(r"([a-z0-9_]+):\[", seg)))
+    registry = {}
+    defaults_go = static.parents[1] / "settingsapi" / "defaults.go"
+    if defaults_go.exists():
+        registry = dict(re.findall(r'"([a-z0-9_]+)":\s*"([^"]*)"',
+                                   defaults_go.read_text()))
     extra = ["media_auto_scan_hours", "tmdb_base_url", "tmdb_language", "qb_url",
              "qb_username", "p115_cookie", "hdhaven_access_token",
              "guangya_session", "tg_bot_token", "tg_admin_ids"]
-    defaults = {"candidate_score_weight_resolution": "40",
+    stored = {"candidate_score_weight_resolution": "40",
                 "candidate_score_weight_subtitle": "20",
                 "candidate_score_weight_size": "15",
                 "candidate_score_weight_source": "25",
@@ -261,11 +268,19 @@ def settings_seed(static: Path):
                 "subtitle_languages": "zh,en", "subtitle_daily_max": "20",
                 "subtitle_interval_sec": "60", "url_cache_expire": "259200",
                 "drive_min_interval_sec": "0.35", "ui_theme": "dark"}
-    secret = ("token", "password", "cookie", "session", "api_key", "app_key", "secret")
+    secret = ("password", "token", "cookie", "secret", "api_key", "session")
     no_value = {"opensubtitles_api_key", "opensubtitles_password", "media_url"}
-    return [{"key": k, "value": defaults.get(k, ""), "has_value": k not in no_value,
-             "secret": any(x in k for x in secret)}
-            for k in sorted(set(keys + extra))]
+    out = []
+    for k in sorted(set(keys + extra + list(registry))):
+        dv = registry.get(k, "")
+        has = k in stored or (k in registry and k not in no_value)
+        out.append({"key": k,
+                    "value": stored.get(k, dv if k not in no_value else ""),
+                    "has_value": k in stored,
+                    "secret": any(x in k for x in secret),
+                    "default_value": dv,
+                    "is_default": k not in stored})
+    return out
 
 def build_api(static: Path, version: str):
     return {

@@ -247,7 +247,7 @@ func TestGateConfigDefaultsPaused(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, Options{})
 	cfg := GateConfigFromSettings(ctx, f.settings)
-	if cfg.AutoUnlock || cfg.DailyMax != 0 || cfg.PerRunMax != 3 {
+	if cfg.AutoUnlock || cfg.DailyMax != 0 || cfg.PerRunMax != 1 {
 		t.Fatalf("default gate must be paused: %+v", cfg)
 	}
 	if WriteEnabled(ctx, f.settings) {

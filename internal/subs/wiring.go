@@ -87,7 +87,7 @@ func settingStr(ctx context.Context, settings *store.Settings, key string) strin
 }
 
 // GateConfigFromSettings reads the unlock gate settings with
-// Tesee's defaults (auto off, daily 0 = paused, per-run 3, direct
+// the defaults (auto off, daily 0 = paused, per-run 1, direct
 // caps 0 = free-only).
 func GateConfigFromSettings(ctx context.Context, settings *store.Settings) unlock.GateConfig {
 	cfg := unlock.DefaultGateConfig()

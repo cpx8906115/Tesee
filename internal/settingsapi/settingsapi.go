@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -98,6 +99,53 @@ func jsonArrayOrEmpty(v string) error {
 	var arr []json.RawMessage
 	if err := json.Unmarshal([]byte(v), &arr); err != nil {
 		return fmt.Errorf("must be a JSON array")
+	}
+	return nil
+}
+
+// jsonObjectOrEmpty: drive API bases are a JSON object
+// (mount prefix -> cloud base), archiveexec.apiBases口径.
+func jsonObjectOrEmpty(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	var obj map[string]string
+	if err := json.Unmarshal([]byte(v), &obj); err != nil {
+		return fmt.Errorf("must be a JSON object")
+	}
+	return nil
+}
+
+// csvTokens: comma list of bare tokens (source priority /
+// subtitle languages structured editors save this shape;
+// legacy spellings with spaces/中文逗号 are normalized by
+// the editors before save, readers tolerate both).
+func csvTokens(v string) error {
+	for _, tok := range strings.FieldsFunc(v, func(r rune) bool {
+		return r == ',' || r == '，' || r == ' ' || r == '\t'
+	}) {
+		if len(tok) > 32 {
+			return fmt.Errorf("token too long")
+		}
+		for _, c := range tok {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '_' || c == '-') {
+				return fmt.Errorf("invalid token %q", tok)
+			}
+		}
+	}
+	return nil
+}
+
+// intIDList: TG numeric ids, comma separated (chat ids may
+// be negative for groups).
+func intIDList(v string) error {
+	for _, tok := range strings.FieldsFunc(v, func(r rune) bool {
+		return r == ',' || r == '，' || r == ' ' || r == ';'
+	}) {
+		if _, err := strconv.ParseInt(strings.TrimSpace(tok), 10, 64); err != nil {
+			return fmt.Errorf("must be numeric id(s)")
+		}
 	}
 	return nil
 }
@@ -205,9 +253,9 @@ var whitelist = map[string]spec{
 	"url_cache_expire":                 {validate: intRange(0, 31536000)},
 	"drive_min_interval_sec":           {validate: floatRange(0, 60)},
 	"media_p115_mount_prefix":          {validate: maxLen(512)},
-	"media_p115_api_bases":             {validate: maxLen(2048)},
+	"media_p115_api_bases":             {validate: jsonObjectOrEmpty},
 	"media_guangya_mount_prefix":       {validate: maxLen(512)},
-	"media_guangya_api_bases":          {validate: maxLen(2048)},
+	"media_guangya_api_bases":          {validate: jsonObjectOrEmpty},
 	// Cloud drives / archive.
 	"cloud_write_enabled":          {validate: bool01},
 	"p115_cookie":                  {secret: true},
@@ -266,7 +314,7 @@ var whitelist = map[string]spec{
 	"candidate_wash_multi_version":         {validate: bool01},
 	"candidate_wash_profiles":              {validate: maxLen(16384)},
 	"candidate_wash_active":                {validate: maxLen(128)},
-	"candidate_source_priority":            {validate: maxLen(256)},
+	"candidate_source_priority":            {validate: csvTokens},
 	// PT.
 	"pt_enabled":     {validate: bool01},
 	"pt_free_first":  {validate: bool01},
@@ -279,9 +327,9 @@ var whitelist = map[string]spec{
 	"daily_briefing_time":  {validate: timeHHMM},
 	// Telegram.
 	"tg_bot_token":             {secret: true},
-	"tg_admin_id":              {validate: maxLen(512)},
-	"tg_chat_id":               {validate: maxLen(128)},
-	"tg_allowed_user_ids":      {validate: maxLen(512)},
+	"tg_admin_id":              {validate: intIDList},
+	"tg_chat_id":               {validate: intIDList},
+	"tg_allowed_user_ids":      {validate: intIDList},
 	"tg_poll_enabled":          {validate: bool01},
 	"tg_notify_enabled":        {validate: bool01},
 	"tg_notify_daily_briefing": {validate: bool01},
@@ -299,7 +347,7 @@ var whitelist = map[string]spec{
 	"opensubtitles_username": {validate: maxLen(128)},
 	"opensubtitles_password": {secret: true},
 	"subtitle_provider":      {validate: enumOf("opensubtitles")},
-	"subtitle_languages":     {validate: maxLen(256)},
+	"subtitle_languages":     {validate: csvTokens},
 	"subtitle_daily_max":     {validate: intRange(0, 100000)},
 	"subtitle_interval_sec":  {validate: intRange(0, 86400)},
 	// A-group parity (2026-12-18): missing settle delay, login
@@ -394,8 +442,13 @@ var boolKeys = map[string]bool{
 
 // ListHandler serves GET /api/settings: every stored key, secret
 // values masked (store.List), plus a readonly flag so the UI can
-// render imported snapshot keys as display-only. Mount behind
-// RequireAdmin.
+// render imported snapshot keys as display-only. Defaults are
+// issued from the single server registry (defaults.go): stored
+// entries carry default_value, and defaulted keys that were
+// never stored are synthesized with value=default,
+// has_value=false, is_default=true so frontends display the
+// effective value without hard-coding their own defaults.
+// Mount behind RequireAdmin.
 func ListHandler(settings *store.Settings) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		entries, err := settings.List(r.Context())
@@ -405,13 +458,27 @@ func ListHandler(settings *store.Settings) http.HandlerFunc {
 		}
 		type entry struct {
 			store.Entry
-			Readonly bool `json:"readonly,omitempty"`
+			Readonly     bool   `json:"readonly,omitempty"`
+			DefaultValue string `json:"default_value,omitempty"`
+			IsDefault    bool   `json:"is_default,omitempty"`
 		}
-		out := make([]entry, 0, len(entries))
+		out := make([]entry, 0, len(entries)+len(Defaults))
+		seen := make(map[string]bool, len(entries))
 		for _, e := range entries {
 			sp, _ := lookup(e.Key)
-			out = append(out, entry{Entry: e, Readonly: sp.readonly})
+			seen[e.Key] = true
+			out = append(out, entry{Entry: e, Readonly: sp.readonly,
+				DefaultValue: Defaults[e.Key]})
 		}
+		for key, def := range Defaults {
+			if seen[key] {
+				continue
+			}
+			out = append(out, entry{
+				Entry:        store.Entry{Key: key, Value: def},
+				DefaultValue: def, IsDefault: true})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 		httpx.WriteJSON(w, http.StatusOK, out)
 	}
 }

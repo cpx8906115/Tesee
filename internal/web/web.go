@@ -80,10 +80,9 @@ var pages = map[string]string{
 	"/recognize":        "识别测试",
 	"/cache":            "永久缓存",
 	"/plugins":          "插件",
-	"/extensions":       "设置",
 	"/search":           "搜索",
 	"/meta-weight":      "权重洗版",
-	"/archive-settings": "通用配置",
+	"/archive-settings": "归档配置",
 	"/files":            "文件管理",
 	"/rapid":            "115 秒传",
 	"/records":          "记录",
@@ -114,8 +113,9 @@ var jsAssets = []string{
 //     parseBoolSetting from app-settings.js; the other tools
 //     pages only need core.
 //   - settings/extensionsStatusCard and authPage live in
-//     app-settings.js / app-core.js respectively; discover and
-//     extensions are redirect-only pages in app-tools.js.
+//     app-settings.js / app-core.js respectively; discover is
+//     a redirect-only page in app-tools.js, /extensions is a
+//     server-side redirect (Register) with no shell at all.
 //
 // When in doubt a page carries one file too many rather than
 // white-screening; unknown pages fall back to the full set.
@@ -141,7 +141,6 @@ var pageScripts = map[string][]string{
 	"/recognize":        {"app-tools.js"},
 	"/cache":            {"app-tools.js"},
 	"/plugins":          {"app-settings.js", "app-tools.js"},
-	"/extensions":       {"app-tools.js"},
 	"/search":           {"app-tools.js"},
 	"/meta-weight":      {"app-settings.js", "app-tools.js"},
 	"/archive-settings": {"app-settings.js", "app-tools.js"},
@@ -205,6 +204,12 @@ func Register(mux *http.ServeMux, d Deps) {
 	assetV := staticAssets.Version
 	tmpl := template.Must(template.ParseFS(assets, "templates/shell.html"))
 	mux.Handle("GET /static/", staticAssets.Handler())
+	// A6: /extensions was a dead shell (no nav entry, JS-only
+	// redirect to the settings 内置扩展 card). Keep old links
+	// working with a plain server redirect, no page/scripts.
+	mux.HandleFunc("GET /extensions", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/settings#settings-extensions", http.StatusFound)
+	})
 	for path, title := range pages {
 		p := path
 		pattern := "GET " + p
