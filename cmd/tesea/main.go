@@ -47,6 +47,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
 	"github.com/cpx8906115/Tesee/internal/tgbot"
+	"github.com/cpx8906115/Tesee/internal/tgwatch"
 )
 
 func main() {
@@ -150,6 +151,20 @@ func run() error {
 	mediaSvc.CleanupStaleScanRuns(context.Background())
 	cloudSvc := cloudsvc.New(st, settings)
 	bot := tgbot.New(st, settings)
+	// TG 账号监听转发 (tgwatch): group messages -> the same
+	// gated link chain as the bot (confirmed=false, paid
+	// candidates notify instead of spending). Inert until
+	// api_id/api_hash are filled and the account logs in.
+	tgWatch := tgwatch.New(tgwatch.Options{
+		KV:     settings,
+		Logger: log,
+		Handle: func(ctx context.Context, link tgbot.Link) (tgbot.LinkResult, error) {
+			return bot.LinkService().Handle(ctx, link, false)
+		},
+		Notify: func(ctx context.Context, text string) error {
+			return bot.SendBrief(ctx, text)
+		},
+	})
 	// Drain the 5s notify batch queue on shutdown.
 	defer func() {
 		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -441,6 +456,7 @@ func run() error {
 		Checkin:   checkinEngine,
 		Scheduler: sched,
 		Links:     bot.LinkService(),
+		TGWatch:   tgWatch,
 		Log:       log,
 		DataDir:   cfg.DataDir,
 		AdminAddr: cfg.AdminAddr,
@@ -487,6 +503,7 @@ func run() error {
 		// Supervised: starting with tg_poll_enabled=0 (or a lock
 		// conflict) must not kill polling until restart.
 		logx.Go(log, "tg-poll", func() { bot.PollSupervised(bgCtx) })
+		logx.Go(log, "tg-watch", func() { tgWatch.Run(bgCtx) })
 		logx.Go(log, "collection-backfill", func() { collectionBackfill(bgCtx, settings, mediaSvc, log) })
 		logx.Go(log, "runtime-backfill", func() { runtimeBackfill(bgCtx, mediaSvc, log) })
 		logx.Go(log, "people-backfill", func() { peopleBackfill(bgCtx, mediaSvc, log) })

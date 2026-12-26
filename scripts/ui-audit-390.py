@@ -392,6 +392,18 @@ def build_api(static: Path, version: str):
              "created_at": days(-2, 4)}],
         "/api/ai/status": {"configured": True, "model": "audit-model",
                            "provider": "ollama"},
+        "/api/tgwatch/status": {
+            "enabled": True, "configured": True, "api_id_set": True,
+            "api_hash_set": True, "state": "logged_in",
+            "account": {"id": 1, "name": "审计账号", "username": "audit",
+                        "phone": "+86****00"},
+            "groups": [{"id": 111, "kind": "channel", "title": "光鸭资源群",
+                        "username": "guangya_res", "joined": True,
+                        "added_at": 1766700000}],
+            "group_count": 1, "last_message_at": 1766700000,
+            "counters": {"messages_seen": 42, "links_found": 7,
+                         "handled": 5, "deduped": 2, "rate_limited": 0,
+                         "dropped": 0}},
         "/api/rapid/tasks": {"tasks": [
             {"id": 1, "name": "封神第二部.2160p.mkv", "status": "success",
              "detail": "秒传完成", "created_at": NOW},

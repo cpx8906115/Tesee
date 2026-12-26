@@ -21,6 +21,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/settingsapi"
 	"github.com/cpx8906115/Tesee/internal/store"
 	"github.com/cpx8906115/Tesee/internal/subs"
+	"github.com/cpx8906115/Tesee/internal/tgwatch"
 	"github.com/cpx8906115/Tesee/internal/web"
 )
 
@@ -49,6 +50,8 @@ type Deps struct {
 	// Links is the manual-transfer chain (tgbot.LinkService,
 	// the same unlock/transfer code as the TG bot).
 	Links ManualLinkHandler
+	// TGWatch is the TG user-account group watcher admin API.
+	TGWatch *tgwatch.Service
 	// QBAdder adds downloads; nil builds a settings-fresh
 	// pt.SettingsQBAdder per request.
 	QBAdder pt.QBAdder
@@ -122,6 +125,9 @@ func AdminHandler(d Deps) http.Handler {
 	}
 	if d.Radar != nil {
 		d.Radar.RegisterAdmin(mux, d.Auth.RequireAdmin)
+	}
+	if d.TGWatch != nil {
+		d.TGWatch.RegisterAdmin(mux, d.Auth.RequireAdmin)
 	}
 	if d.Cloud != nil {
 		d.Cloud.RegisterAdmin(mux, d.Auth.RequireAdmin)

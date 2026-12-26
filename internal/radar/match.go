@@ -117,6 +117,15 @@ func MatchSubscription(sub subs.Subscription, post Post, aliases []string) Match
 		// Same title, different work: never match on text.
 		return MatchResult{}
 	}
+	// Year veto (text-evidence path only; TMDB-confirmed above
+	// already returned): both years known and different = not
+	// this work. The candidate scorer hard-vetoes the same
+	// mismatch, so matching here would only notify/wake on a
+	// same-name different-year post （完美世界 2000 vs 2021
+	// without a TMDB line).
+	if post.Year > 0 && sub.Year > 0 && post.Year != sub.Year {
+		return MatchResult{}
+	}
 	if titleMatches(sub.Title, post) {
 		return MatchResult{Matched: true, Via: "title"}
 	}

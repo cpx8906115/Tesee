@@ -34,6 +34,8 @@ const FIELD_LABELS={
  radar_poll_interval_sec:'雷达轮询间隔（秒）',unlock_max_points_per_item:'单条积分上限（0 不限）',
  unlock_min_balance_reserve:'积分保留下限',daily_briefing_time:'每日简报时刻（HH:MM）',tg_chat_id:'Chat ID',tg_allowed_user_ids:'允许的命令用户（逗号分隔）',
  tg_notify_enabled:'启用 Telegram 通知（总开关）',tg_notify_daily_briefing:'每日追更简报',
+ tg_watch_enabled:'启用 TG 账号监听转发',tg_watch_api_id:'TG 监听 api_id（my.telegram.org）',
+ tg_watch_api_hash:'TG 监听 api_hash',tg_watch_rate_per_min:'TG 监听每分钟最多处理链接数',
  drive_min_interval_sec:'网盘请求最小间隔（秒，下限 0.3）',
  p115_target_dir:'115 转存落点（最近接收）',p115_recycle_password:'115 回收站安全密钥（6 位，12 小时清空用）',
  guangya_target_dir:'光鸭目标目录',
@@ -80,16 +82,16 @@ const FIELD_DEFAULTS={candidate_score_weight_resolution:'40',candidate_score_wei
  candidate_score_weight_dynamic_range:'1',candidate_score_weight_codec:'1',candidate_wash_active:'默认配置',
  candidate_source_priority:'hdhaven,jying,radar',daily_briefing_time:'09:00',
  checkin_time:'06:30',pt_checkin_time:'07:30',guangya_target_dir:'来自：分享',
- p115_target_dir:'最近接收',unlock_max_per_run:'3',media_auto_scan_hours:'24',subs_poll_interval_sec:'1800',drive_min_interval_sec:'0.35',media_missing_min_interval_minutes:'60'};
+ p115_target_dir:'最近接收',unlock_max_per_run:'3',media_auto_scan_hours:'24',subs_poll_interval_sec:'1800',drive_min_interval_sec:'0.35',media_missing_min_interval_minutes:'60',tg_watch_rate_per_min:'10'};
 function fieldLabel(key){const m=/^pt_site_cookie_(\d+)$/.exec(key);
  return m?'PT 站点 '+m[1]+' 登录 Cookie':(FIELD_LABELS[key]||'未命名设置')}
-const BOOL_KEYS=new Set(['cloud_write_enabled','auto_unlock','tg_poll_enabled',
+const BOOL_KEYS=new Set(['cloud_write_enabled','auto_unlock','tg_poll_enabled','tg_watch_enabled',
  'scan_warm_guangya_cache','scan_warm_115_cache','qb_archive_enabled','checkin_enabled',
  'p115_checkin_enabled','pt_enabled','pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya',
  'tg_notify_enabled','tg_notify_daily_briefing','wechat_notify_enabled','onepush_notify_enabled','notify_event_archive','notify_event_subs','notify_event_sync','guest_enabled','media_missing_delete_paused','media_missing_integrity_gate','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','archive_subtitle_only','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled']);
 /* Bool settings whose backend default is ON: unset shows 开. */
-const BOOL_DEFAULT_ON=new Set(['notify_event_archive','notify_event_subs','scan_warm_guangya_cache','scan_warm_115_cache','tg_notify_enabled','tg_notify_daily_briefing',
+const BOOL_DEFAULT_ON=new Set(['notify_event_archive','notify_event_subs','scan_warm_guangya_cache','scan_warm_115_cache','tg_notify_enabled','tg_notify_daily_briefing','tg_watch_enabled',
  'pt_free_first',
  'prefetch_next_episode','archive_api_115','archive_api_guangya','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_missing_integrity_gate','candidate_wash_multi_version','login_alert_enabled','notify_batch_enabled','search_similarity_enabled','media_auto_classify_enabled','media_music_scrape_enabled','music_scrape_domestic_enabled','music_scrape_foreign_enabled','music_lyrics_prefetch_enabled','music_avatar_enabled','music_compilation_scrape_enabled','music_src_netease_enabled','music_src_qq_enabled','music_src_kugou_enabled','music_src_itunes_enabled','music_src_deezer_enabled','music_src_musicbrainz_enabled','navidrome_enabled']);
 /* Mirror backend boolx.Parse: 1/true/yes/y/on/t vs 0/false/no/n/off/f,
@@ -105,12 +107,12 @@ function parseBoolSetting(key,value){
 const SECRET_KEYS=new Set(['tmdb_api_key','tg_bot_token','ai_api_key','p115_cookie',
  'p115_recycle_password','guangya_session','guangya_access_token','guangya_refresh_token',
  'opensubtitles_api_key','opensubtitles_password','qb_password','hdhaven_app_key',
- 'hdhaven_access_token','jying_token','jying_api_key','http_proxy_url','wechat_webhook_url','onepush_token','open_api_key']);
+ 'hdhaven_access_token','jying_token','jying_api_key','http_proxy_url','wechat_webhook_url','onepush_token','open_api_key','tg_watch_api_hash']);
 const SETTING_GROUPS=[
  ['常规设置',[['常用设置',['startup_delay_sec','file_manager_root','http_proxy_url','public_url','tmdb_base_url','tmdb_image_base_url','open_api_key']],
   ['网盘账号',['p115_recycle_password','guangya_access_token','guangya_refresh_token']],
   ['媒体服务端（自建）',['server_name','media_auto_scan_hours','media_missing_min_interval_minutes','media_missing_delete_paused','media_missing_integrity_gate','media_missing_settle_hours','scan_warm_guangya_cache','scan_warm_115_cache','collection_auto_backfill','media_runtime_backfill_enabled','media_people_backfill_enabled','emby_hide_music_library','media_auto_classify_enabled','mappings_json']]]],
- ['通知',[['Telegram设置',['tg_notify_enabled','tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id']],
+ ['通知',[['Telegram设置',['tg_notify_enabled','tg_bot_token','tg_chat_id','tg_allowed_user_ids','tg_poll_enabled','tg_admin_id','tg_watch_enabled','tg_watch_api_id','tg_watch_api_hash','tg_watch_rate_per_min']],
   ['微信设置',['wechat_notify_enabled','wechat_webhook_url']],
   ['OnePush设置',['onepush_notify_enabled','onepush_provider','onepush_url','onepush_token']],
   ['通知事件',['notify_event_archive','notify_event_subs','notify_event_sync','login_alert_enabled','notify_batch_enabled','notify_template']]]],
@@ -649,6 +651,118 @@ function accountAdminBlock(){
  return wrap;
 }
 
+/* TG 账号监听转发（tgwatch）：状态/登录（手机号+验证码/两步
+   验证/扫码）/监听群自助添加删除。api_id/api_hash 在上方字段
+   填写保存（hash 加密存不回显）；此处只调 /api/tgwatch/*。 */
+function tgWatchBlock(){
+ const wrap=el('div','tgwatch-block');
+ wrap.innerHTML='<h3>TG 账号监听转发</h3>'+
+  '<p class="muted small">用你的 TG 账号监听指定群的新消息，识别 115/光鸭/HDHaven/聚影链接自动转存；付费超上限只发机器人通知、不扣分。步骤：填上方 api_id/api_hash 并保存 → 登录账号 → 添加监听群（群名/@用户名/邀请链接）。</p>';
+ const statusBox=el('div','tgwatch-status');wrap.append(statusBox);
+ const actionBox=el('div','tgwatch-actions');wrap.append(actionBox);
+ const groupBox=el('div','tgwatch-groups');wrap.append(groupBox);
+ const STATE_LABEL={unconfigured:'未配置 api_id/api_hash',disabled:'已关闭',connecting:'连接中…',
+  logged_out:'未登录',waiting_code:'等待验证码',waiting_password:'等待两步验证密码',
+  waiting_qr:'等待扫码',logged_in:'监听中',error:'连接异常'};
+ let timer=null;
+ const post=async(path,body)=>api(path,{method:'POST',body:JSON.stringify(body||{})});
+ const refresh=async()=>{
+  let st;
+  try{st=await api('/api/tgwatch/status')}
+  catch(e){statusBox.innerHTML='';statusBox.append(errorState(e.message,refresh));return}
+  if(!wrap.isConnected){if(timer)clearInterval(timer);return}
+  const ok=st.state==='logged_in';
+  const cls=ok?'badge-ok':(st.state==='error'?'badge-err':
+   (st.state==='unconfigured'||st.state==='disabled'||st.state==='logged_out')?'badge-muted':'badge-warn');
+  const acct=st.account?`账号 ${esc(st.account.name)}${st.account.username?' @'+esc(st.account.username):''}${st.account.phone?' · '+esc(st.account.phone):''}`:'';
+  const last=st.last_message_at?`最近消息 ${esc(fmtTime(st.last_message_at*1000))}`:'暂无消息';
+  const c=st.counters||{};
+  statusBox.innerHTML=`<div class="pan-head"><span class="badge ${cls}">${esc(STATE_LABEL[st.state]||st.state)}</span>`+
+   `<span class="muted small">${acct}</span></div>`+
+   `<p class="muted small">监听群 ${st.group_count||0} 个 · ${last} · 已处理链接 ${c.handled||0} · 去重 ${c.deduped||0} · 限频 ${c.rate_limited||0}`+
+   `${st.last_event?` · 最近处理：${esc(st.last_event.group)} ${esc(st.last_event.kind)} ${esc(st.last_event.status)}`:''}`+
+   `${st.error?`<br>${esc(st.error)}`:''}</p>`;
+  renderActions(st);renderGroups(st);
+  const transient=['connecting','waiting_code','waiting_password','waiting_qr'].includes(st.state);
+  if(transient&&!timer)timer=setInterval(()=>{if(wrap.isConnected)refresh();else clearInterval(timer)},3000);
+  if(!transient&&timer){clearInterval(timer);timer=null}};
+ const row=(...nodes)=>{const r=el('div','btn-row');nodes.forEach(n=>r.append(n));return r};
+ const input=(type,ph,ac)=>{const i=el('input');i.type=type;i.placeholder=ph;
+  i.autocomplete=ac||'off';i.style.cssText='flex:1;min-width:0';return i};
+ function renderActions(st){
+  actionBox.innerHTML='';
+  if(st.state==='unconfigured'){
+   actionBox.append(el('p','muted small','先填上方「TG 监听 api_id / api_hash」并点保存（在 my.telegram.org 申请，api_hash 只存服务器不回显）。'));
+   return}
+  if(st.state==='disabled'){
+   actionBox.append(row(opBtn('开启监听',async()=>{
+    await post('/api/tgwatch/enabled',{enabled:true});toast('已开启');refresh()},'btn-primary')));
+   return}
+  if(st.state==='logged_in'){
+   actionBox.append(row(opBtn('退出 TG 登录',async()=>{
+    if(!await confirmModal('退出后停止监听（群列表保留）。确定退出？',
+      {title:'退出 TG 登录',okLabel:'退出',danger:true}))return;
+    await post('/api/tgwatch/logout');toast('已退出');refresh()})));
+   return}
+  if(st.state==='waiting_code'){
+   const code=input('text','验证码','one-time-code');code.inputMode='numeric';
+   actionBox.append(row(code,opBtn('登录',async()=>{
+    await post('/api/tgwatch/login/code',{code:code.value.trim()});
+    toast('已提交');refresh()},'btn-primary')));
+   return}
+  if(st.state==='waiting_password'){
+   const pw=input('password','两步验证密码','current-password');
+   actionBox.append(row(pw,opBtn('确认',async()=>{
+    await post('/api/tgwatch/login/password',{password:pw.value});
+    pw.value='';toast('已提交');refresh()},'btn-primary')));
+   return}
+  if(st.state==='waiting_qr'){
+   if(st.qr_image){
+    const img=el('img','pan-qr-img');img.alt='TG 登录二维码';img.src=st.qr_image;
+    actionBox.append(img)}
+   actionBox.append(el('p','muted small','用 Telegram 手机端扫码：设置 → 设备 → 扫码登录。二维码自动刷新。'));
+  }
+  const phone=input('tel','手机号（带区号，如 +86…）','tel');
+  actionBox.append(row(phone,opBtn('获取验证码',async()=>{
+   await post('/api/tgwatch/login/phone',{phone:phone.value.trim()});
+   toast('验证码已发送');refresh()},'btn-primary'),
+   opBtn('扫码登录',async()=>{
+    await post('/api/tgwatch/login/qr');refresh()})))}
+ function renderGroups(st){
+  groupBox.innerHTML='<h4>监听群</h4>';
+  const list=el('div','list');
+  (st.groups||[]).forEach(g=>{
+   const meta=`<span>${g.username?'@'+esc(g.username)+' · ':''}${g.kind==='channel'?'频道/超级群':'群组'}${g.joined?'':' · 未加入'}</span>`;
+   const card=recCard(g.title||('群 '+g.id),meta,[opBtn('删除',async()=>{
+    await api('/api/tgwatch/groups/'+g.kind+'/'+g.id,{method:'DELETE'});
+    toast('已删除监听');refresh()},'btn-danger')]);
+   list.append(card)});
+  if(!(st.groups||[]).length)
+   list.append(el('p','muted small','还没有监听群。登录后在下面添加。'));
+  groupBox.append(list);
+  const addInput=input('text','群名 / @用户名 / 邀请链接（t.me/+…）');
+  const candBox=el('div','list');
+  const doAdd=async()=>{
+   const v=addInput.value.trim();if(!v){toast('请填写群名或链接');return}
+   const r=await post('/api/tgwatch/groups',{input:v});
+   candBox.innerHTML='';
+   if(r.group){toast('已添加监听：'+r.group.title);addInput.value='';refresh();return}
+   if(r.candidates&&r.candidates.length){
+    candBox.append(el('p','muted small','找到多个群，点选要监听的：'));
+    r.candidates.forEach(cd=>{
+     candBox.append(recCard(cd.title,
+      `<span>${cd.username?'@'+esc(cd.username)+' · ':''}${cd.members?cd.members+' 人 · ':''}${cd.joined?'已加入':'未加入（添加时自动加入）'}</span>`,
+      [opBtn('监听这个',async()=>{
+       const rr=await post('/api/tgwatch/groups/add',{kind:cd.kind,id:cd.id});
+       toast('已添加监听：'+(rr.group?rr.group.title:cd.title));
+       addInput.value='';candBox.innerHTML='';refresh()},'btn-primary')]))});
+    return}
+   toast('未添加，请检查群名或链接')};
+  groupBox.append(row(addInput,opBtn('添加监听群',doAdd,'btn-primary')),candBox)}
+ refresh();
+ return wrap;
+}
+
 async function settingsPage(){
  const body=await shell('设置');if(!body)return;
  const tools=el('div','settings-search');
@@ -729,6 +843,7 @@ async function settingsPage(){
     row.append(save);form.append(row);card.append(form);card.append(guestTotpBlock(byKey));card.append(accountAdminBlock());
    }
    for(const k of keys){known.add(k);card.append(settingRow(k,byKey[k]))}
+   if(sname==='Telegram设置')card.append(tgWatchBlock());
    if(sname==='微信设置'||sname==='OnePush设置'){
     const ch=sname==='微信设置'?'wechat':'onepush';
     const row=el('div','btn-row');

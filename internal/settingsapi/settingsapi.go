@@ -285,6 +285,12 @@ var whitelist = map[string]spec{
 	"tg_poll_enabled":          {validate: bool01},
 	"tg_notify_enabled":        {validate: bool01},
 	"tg_notify_daily_briefing": {validate: bool01},
+	// TG 账号监听转发 (tgwatch): api_hash secret, session/groups
+	// are internal secret keys written by the service itself.
+	"tg_watch_enabled":      {validate: bool01},
+	"tg_watch_api_id":       {validate: intRange(0, 1<<31-1)},
+	"tg_watch_api_hash":     {secret: true},
+	"tg_watch_rate_per_min": {validate: intRange(1, 60)},
 	// AI / subtitles.
 	"ai_base_url":            {validate: httpURLOrEmpty},
 	"ai_model":               {validate: maxLen(128)},
@@ -357,6 +363,7 @@ var boolKeys = map[string]bool{
 	"pt_enabled":           true, "pt_free_first": true, "prefetch_next_episode": true,
 	"archive_api_115": true, "archive_api_guangya": true,
 	"tg_notify_enabled": true, "tg_notify_daily_briefing": true,
+	"tg_watch_enabled":               true,
 	"media_missing_delete_paused":    true,
 	"media_missing_integrity_gate":   true,
 	"collection_auto_backfill":       true,

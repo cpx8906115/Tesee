@@ -110,6 +110,21 @@ func TestMatchRealChannelPosts(t *testing.T) {
 		}
 	}
 
+	// Year veto on the text path: same name, different year,
+	// no TMDB line = not this work (candidate scorer would
+	// veto it anyway; matching must not notify/wake either).
+	pY := realPost("guangya_hdhive", 101, "[剧集·光鸭] 完美世界 (2000)", "S01 1080P", "")
+	pY.TMDBID = 0
+	if m := MatchSubscription(wanmei, pY, aliases[748]); m.Matched {
+		t.Errorf("year-veto false match: %+v", m)
+	}
+	// Unknown post year does not veto.
+	pY2 := realPost("guangya_hdhive", 102, "[剧集·光鸭] 完美世界", "S01 1080P", "")
+	pY2.TMDBID, pY2.Year = 0, 0
+	if m := MatchSubscription(wanmei, pY2, aliases[748]); !m.Matched {
+		t.Errorf("unknown-year should still match: %+v", m)
+	}
+
 	// Latin alias must be whole tokens, not substrings.
 	p := realPost("oneonefivewpfx", 100, "[剧集·115] Perfect Worlds Apart (2026)", "S01E01", "")
 	p.TMDBID = 0
