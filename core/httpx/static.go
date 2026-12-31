@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"io/fs"
 	"net/http"
@@ -45,16 +46,26 @@ type StaticAssets struct {
 // per-frontend code this replaced: a packaging mistake surfaces
 // as a 404 from the file server, not a startup crash.
 func NewStaticAssets(root fs.FS, fingerprint, precompress []string) *StaticAssets {
+	s := &StaticAssets{
+		raw: map[string][]byte{},
+		gz:  map[string][]byte{},
+	}
 	h := sha256.New()
 	for _, name := range fingerprint {
-		raw, _ := fs.ReadFile(root, name)
+		raw := readAsset(root, name)
 		h.Write(raw)
+		// Icons ship as .b64 in clean checkouts (binary-safe
+		// snapshot; Docker decodes at build time). Serve the
+		// decoded bytes from memory so a source run does not
+		// 404 PWA icons, and hash the decoded bytes either
+		// way so the fingerprint is packaging-independent.
+		if strings.HasSuffix(name, ".png") && len(raw) > 0 {
+			if _, err := fs.ReadFile(root, name); err != nil {
+				s.raw[strings.TrimPrefix(name, "static/")] = raw
+			}
+		}
 	}
-	s := &StaticAssets{
-		Version: hex.EncodeToString(h.Sum(nil))[:10],
-		raw:     map[string][]byte{},
-		gz:      map[string][]byte{},
-	}
+	s.Version = hex.EncodeToString(h.Sum(nil))[:10]
 	for _, name := range precompress {
 		raw, err := fs.ReadFile(root, "static/"+name)
 		if err != nil {
@@ -257,4 +268,23 @@ func ServeETaggedGzip(w http.ResponseWriter, r *http.Request, etag, contentType,
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
+}
+
+// readAsset reads one embedded asset, decoding the .b64 copy
+// when the binary itself is absent (clean-checkout icons).
+// Missing both ways hashes/serves as empty, as before.
+func readAsset(root fs.FS, name string) []byte {
+	raw, err := fs.ReadFile(root, name)
+	if err == nil {
+		return raw
+	}
+	enc, err := fs.ReadFile(root, name+".b64")
+	if err != nil {
+		return nil
+	}
+	raw, err = base64.StdEncoding.DecodeString(strings.TrimSpace(string(enc)))
+	if err != nil {
+		return nil
+	}
+	return raw
 }

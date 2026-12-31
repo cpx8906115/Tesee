@@ -39,9 +39,10 @@ func TestMigrationsIdempotent(t *testing.T) {
 	if v2, _ := st2.SchemaVersion(ctx); v2 != 57 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
-	// v22 dropped direct_url_cache / sso_used_tokens; v43
-	// dropped hot_auto_subscribe_seen.
-	for _, table := range []string{"direct_url_cache", "sso_used_tokens", "hot_auto_subscribe_seen"} {
+	// v22 dropped direct_url_cache / sso_used_tokens. (v43
+	// dropped hot_auto_subscribe_seen; v57 re-created it for
+	// hot-drama auto-subscribe seen-tracking, so it exists.)
+	for _, table := range []string{"direct_url_cache", "sso_used_tokens"} {
 		var exists bool
 		if err := st.Pool().QueryRow(ctx,
 			"SELECT to_regclass('public.' || $1) IS NOT NULL", table).Scan(&exists); err != nil || exists {

@@ -58,6 +58,8 @@ func TestRegisterJobsSnapshot(t *testing.T) {
 	want := []string{
 		"subs-run every 30m0s",
 		"radar every 20m0s",
+		"hot-auto-subscribe daily 08:10",
+		"library-auto-follow daily 08:20",
 		"subs-brief daily 09:00",
 		"pt-subs every 30m0s",
 		"checkin daily 06:30",

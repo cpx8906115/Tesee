@@ -211,7 +211,7 @@ func TestPagesAndStatic(t *testing.T) {
 	core, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
 	for _, want := range []string{"'plugins','插件','/plugins'",
-		"'libraries-sync','链接同步','/libraries?mode=sync'", ":8320", "location.assign(base+'/')"} {
+		"'libraries-sync','链接同步','/libraries?mode=sync'", "endBase(8320)", "location.assign(base+'/')"} {
 		if !strings.Contains(string(core), want) {
 			t.Errorf("app-core.js missing %q", want)
 		}
