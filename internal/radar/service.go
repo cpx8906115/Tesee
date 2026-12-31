@@ -171,6 +171,9 @@ type Options struct {
 	// unaffected. Results are cached in settings
 	// (KeyAliasCache), so this is called rarely.
 	AliasFetcher func(ctx context.Context, mediaType string, tmdbID int64) ([]string, error)
+	// OnMatch fires after a post matched a following
+	// subscription (C1: trigger subs-run, debounced by caller).
+	OnMatch func()
 }
 
 // Service is the radar engine. Safe for concurrent use; RunOnce
@@ -183,6 +186,7 @@ type Service struct {
 	log          *slog.Logger
 	nowFn        func() time.Time
 	aliasFetcher func(ctx context.Context, mediaType string, tmdbID int64) ([]string, error)
+	onMatch      func()
 
 	runMu  sync.Mutex
 	logMu  sync.Mutex
@@ -193,8 +197,8 @@ func New(opts Options) *Service {
 	s := &Service{
 		settings: opts.Settings, subs: opts.Subs, client: opts.Client,
 		notify: opts.Notify, log: opts.Logger, nowFn: opts.Now,
-		aliasFetcher: opts.AliasFetcher,
-		logged:       map[string]bool{},
+		aliasFetcher: opts.AliasFetcher, onMatch: opts.OnMatch,
+		logged: map[string]bool{},
 	}
 	if s.client == nil {
 		s.client = &Client{}
@@ -959,6 +963,9 @@ func (s *Service) processPost(ctx context.Context, post Post,
 				break
 			}
 		}
+	}
+	if len(matched) > 0 && s.onMatch != nil {
+		s.onMatch()
 	}
 	return matched, written, nil
 }

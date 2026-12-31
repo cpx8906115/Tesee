@@ -118,6 +118,10 @@ type Notifier struct {
 	BarkBaseURL       string
 	ServerChanBaseURL string
 	PushPlusURL       string
+
+	// retryBase is the first transient-failure retry delay
+	// (doubles per attempt); tests shrink it. Zero = 2s.
+	retryBase time.Duration
 }
 
 // New builds a Notifier over settings with the shared proxied
@@ -202,7 +206,9 @@ func (n *Notifier) Send(ctx context.Context, event, title, text string) error {
 		go func() {
 			defer logx.Recover(nil, "notify-wechat")
 			defer wg.Done()
-			errs[0] = n.sendWeChat(ctx, title, text)
+			errs[0] = n.retryTransient(ctx, func() error {
+				return n.sendWeChat(ctx, title, text)
+			})
 		}()
 	}
 	if onePushOn {
@@ -210,11 +216,53 @@ func (n *Notifier) Send(ctx context.Context, event, title, text string) error {
 		go func() {
 			defer logx.Recover(nil, "notify-onepush")
 			defer wg.Done()
-			errs[1] = n.sendOnePush(ctx, title, text)
+			errs[1] = n.retryTransient(ctx, func() error {
+				return n.sendOnePush(ctx, title, text)
+			})
 		}()
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// retryTransient retries one channel send on transient
+// failures only (network error, HTTP 429/5xx): bounded at 3
+// total tries with backoff (A4). Configuration/provider
+// errors (missing webhook, errcode, HTTP 4xx) return at once —
+// retrying them only delays the caller. Per-channel retry
+// also avoids re-sending to a channel that already succeeded.
+func (n *Notifier) retryTransient(ctx context.Context, send func() error) error {
+	base := n.retryBase
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(base << (attempt - 1)):
+			}
+		}
+		if err = send(); err == nil || !transientSendError(err) {
+			return err
+		}
+	}
+	return err
+}
+
+func transientSendError(err error) bool {
+	msg := err.Error()
+	if strings.Contains(msg, "网络错误") {
+		return true
+	}
+	for _, code := range []string{"HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
 }
 
 // Test sends a fixed test notice on one channel

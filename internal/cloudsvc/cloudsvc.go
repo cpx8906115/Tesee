@@ -90,9 +90,10 @@ type Service struct {
 	qrBases            map[string]string
 
 	// Drive login-health probe cache (health.go).
-	healthMu   sync.Mutex
-	probeCache map[string]probeCacheEntry
-	probeLocks map[string]*sync.Mutex
+	healthMu         sync.Mutex
+	probeCache       map[string]probeCacheEntry
+	probeLocks       map[string]*sync.Mutex
+	healthRefreshing map[string]bool // SWR background refresh in flight
 	// Test seams: probeOverride replaces the upstream probe,
 	// fingerprintOverride the credential fingerprint,
 	// healthNow the cache clock.

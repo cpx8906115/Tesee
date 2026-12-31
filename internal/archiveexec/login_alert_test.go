@@ -197,12 +197,13 @@ func TestLoginAlertPollListHook(t *testing.T) {
 	if snap := drives.LoginHealthSnapshot(DriveP115); snap.Consecutive != 1 {
 		t.Fatalf("health=%+v, want 1 recorded auth failure", snap)
 	}
-	// Backoff: subsequent cycles skip without listing or
-	// erroring (previously one failed job_run + WARN each).
+	// Backoff: subsequent cycles make no upstream call but
+	// fail explicitly (A6: never a silent success), alert
+	// still deduped.
 	for i := 0; i < 3; i++ {
 		obs, err := src.list(ctx)
-		if err != nil || obs != nil {
-			t.Fatalf("backoff list obs=%v err=%v, want nil,nil skip", obs, err)
+		if err == nil || obs != nil {
+			t.Fatalf("backoff list obs=%v err=%v, want nil,explicit failure", obs, err)
 		}
 	}
 	if drv.resolveCalls != 1 {
@@ -289,13 +290,13 @@ func TestManualVerification911AlertPauseRecovery(t *testing.T) {
 	if strings.Contains(text, "登录已失效，请重新登录（") {
 		t.Fatalf("911 alert must differ from login-expiry wording: %q", text)
 	}
-	// Paused: further cycles skip quietly, no upstream call.
-	// (The tracker uses the real clock; the pause is 1h, so
-	// these immediate cycles are inside it.)
+	// Paused: further cycles make no upstream call but fail
+	// explicitly (A6). (The tracker uses the real clock; the
+	// pause is 1h, so these immediate cycles are inside it.)
 	for i := 0; i < 3; i++ {
 		obs, err := src.list(ctx)
-		if err != nil || obs != nil {
-			t.Fatalf("paused list obs=%v err=%v, want nil,nil", obs, err)
+		if err == nil || obs != nil {
+			t.Fatalf("paused list obs=%v err=%v, want nil,explicit failure", obs, err)
 		}
 	}
 	if drv.resolveCalls != 1 {

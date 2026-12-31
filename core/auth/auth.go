@@ -10,6 +10,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -83,7 +84,15 @@ type Store interface {
 	// UpdateUserTOTP stores the TOTP secret/enabled pair:
 	// pending setup is (secret, false), verified is
 	// (secret, true), disabled/cancelled is ("", false).
+	// The secret is encrypted at rest by the store; callers
+	// always pass/read plaintext.
 	UpdateUserTOTP(ctx context.Context, userID int64, secret string, enabled bool) error
+	// ClaimTOTPCode atomically records counter as the last
+	// accepted TOTP step for the user and reports whether it
+	// was fresh (strictly greater than every previously
+	// claimed counter). false = replay of an already-used
+	// code, refused even inside the ±1 step window.
+	ClaimTOTPCode(ctx context.Context, userID, counter int64) (bool, error)
 }
 
 type ctxKey struct{}
@@ -104,6 +113,12 @@ type Service struct {
 	// service): one failure budget per username+IP across
 	// both login surfaces.
 	limiter *loginlimit.Limiter
+
+	// loginHook, when set, fires after a session is created
+	// by HandleLogin/HandleSetup (new-IP TG reminder, app
+	// layer). It must not block: the app hook observes
+	// asynchronously. Nil = no hook (tests/embeddings).
+	loginHook func(r *http.Request, u *User, surface string)
 }
 
 // New builds the auth service. secure marks cookies Secure
@@ -118,6 +133,13 @@ func New(s Store, secure bool, cookieName string) *Service {
 // once at wiring time, before serving.
 func (a *Service) SetGuestChecker(fn func(ctx context.Context, u *User) bool) {
 	a.guestChecker = fn
+}
+
+// SetLoginHook injects the login-success observer (surface
+// names the entry point for the alert text). Call once at
+// wiring time, before serving.
+func (a *Service) SetLoginHook(fn func(r *http.Request, u *User, surface string)) {
+	a.loginHook = fn
 }
 
 func (a *Service) isGuest(ctx context.Context, u *User) bool {
@@ -302,10 +324,22 @@ func (a *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 				Error: "需要二次验证码", TOTPRequired: true})
 			return
 		}
-		if !verifyTOTP(u.TOTPSecret, cred.TOTPCode, time.Now()) {
+		counter, ok := verifyTOTPCounter(u.TOTPSecret, cred.TOTPCode, time.Now())
+		if !ok {
 			a.limiter.RecordFailure(key)
 			httpx.WriteJSON(w, http.StatusUnauthorized, totpRequiredResponse{
 				Error: "二次验证码不正确", TOTPRequired: true})
+			return
+		}
+		// Single-use: the same code must not log in twice
+		// inside its acceptance window (shoulder-surfed /
+		// logged code replay). Claim failure (DB) fails
+		// closed as a wrong code, never silently accepts.
+		fresh, err := a.store.ClaimTOTPCode(r.Context(), u.ID, counter)
+		if err != nil || !fresh {
+			a.limiter.RecordFailure(key)
+			httpx.WriteJSON(w, http.StatusUnauthorized, totpRequiredResponse{
+				Error: "二次验证码已使用，请等新验证码", TOTPRequired: true})
 			return
 		}
 	}
@@ -338,13 +372,21 @@ func (a *Service) cookieSecure(r *http.Request) bool {
 
 // HandleLogout revokes the current session.
 func (a *Service) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	var revokeErr error
 	if c, err := r.Cookie(a.cookieName); err == nil && c.Value != "" {
-		_ = a.store.DeleteSession(r.Context(), c.Value)
+		revokeErr = a.store.DeleteSession(r.Context(), c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: a.cookieName, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: a.cookieSecure(r),
 	})
+	if revokeErr != nil {
+		// Cookie cleared locally, but the server session may
+		// still be valid — say so instead of a clean logout.
+		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "本地登录已清除，但服务端会话吊销失败，请稍后重试退出"})
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, okResponse{OK: true})
 }
 
@@ -415,7 +457,13 @@ func (a *Service) HandleChangeCredentials(w http.ResponseWriter, r *http.Request
 	if c, err := r.Cookie(a.cookieName); err == nil {
 		keep = c.Value
 	}
-	_ = a.store.DeleteOtherSessions(r.Context(), u.ID, keep)
+	if err := a.store.DeleteOtherSessions(r.Context(), u.ID, keep); err != nil {
+		// A3: never report a clean password change while
+		// other sessions may still be valid.
+		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "密码已修改，但吊销其他登录会话失败，旧会话可能仍有效，请重试"})
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, changeCredentialsResponse{OK: true, Username: username})
 }
 
@@ -445,6 +493,9 @@ func (a *Service) startSession(w http.ResponseWriter, r *http.Request, u *User, 
 	if !a.startSessionCookie(w, r, u, remember) {
 		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 		return
+	}
+	if a.loginHook != nil {
+		a.loginHook(r, u, webSurface(r))
 	}
 	httpx.WriteJSON(w, http.StatusOK, meResponse{
 		ID: u.ID, Username: u.Username, IsAdmin: u.IsAdmin, TOTPEnabled: u.TOTPEnabled,
@@ -493,4 +544,24 @@ type statusResponse struct {
 type changeCredentialsResponse struct {
 	OK       bool   `json:"ok"`
 	Username string `json:"username"`
+}
+
+// webSurface names the web entry point by the port the
+// connection actually landed on (LocalAddr, set by
+// http.Server — never the spoofable Host header). Unknown
+// ports (custom config, tests) stay generic.
+func webSurface(r *http.Request) string {
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && addr != nil {
+		if _, port, err := net.SplitHostPort(addr.String()); err == nil {
+			switch port {
+			case "8220":
+				return "网页端（8220 管理）"
+			case "8320":
+				return "网页端（8320 媒体）"
+			case "8360":
+				return "网页端（8360 音乐）"
+			}
+		}
+	}
+	return "网页端"
 }

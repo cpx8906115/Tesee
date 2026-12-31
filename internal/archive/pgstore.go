@@ -41,14 +41,16 @@ type fileStateJSON struct {
 	FailCount    int       `json:"fail_count,omitempty"`
 	LastFailedAt time.Time `json:"last_failed_at,omitempty"`
 	LastError    string    `json:"last_error,omitempty"`
+	FirstSeenAt  time.Time `json:"first_seen_at,omitempty"`
 }
 
 func (s *PGStore) GetState(ctx context.Context, path string) (FileState, bool, error) {
 	var signature string
 	var seen int
+	var updatedAt time.Time
 	err := s.Pool.QueryRow(ctx, `
-SELECT signature, seen_count FROM archive_stability WHERE watch_key=$1`,
-		path).Scan(&signature, &seen)
+SELECT signature, seen_count, updated_at FROM archive_stability WHERE watch_key=$1`,
+		path).Scan(&signature, &seen, &updatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return FileState{}, false, nil
 	}
@@ -66,6 +68,7 @@ SELECT signature, seen_count FROM archive_stability WHERE watch_key=$1`,
 		Path: path, Size: j.Size, StableCount: seen,
 		Processed: j.Processed, FailCount: j.FailCount,
 		LastFailedAt: j.LastFailedAt, LastError: j.LastError,
+		FirstSeenAt: j.FirstSeenAt, UpdatedAt: updatedAt,
 	}
 	if j.MtimeUnixNs != 0 {
 		st.Mtime = time.Unix(0, j.MtimeUnixNs).UTC()
@@ -80,7 +83,7 @@ func (s *PGStore) GetStates(ctx context.Context, paths []string) (map[string]Fil
 		return out, nil
 	}
 	rows, err := s.Pool.Query(ctx, `
-SELECT watch_key, signature, seen_count FROM archive_stability
+SELECT watch_key, signature, seen_count, updated_at FROM archive_stability
 WHERE watch_key = ANY($1)`, paths)
 	if err != nil {
 		return nil, err
@@ -89,7 +92,8 @@ WHERE watch_key = ANY($1)`, paths)
 	for rows.Next() {
 		var path, signature string
 		var seen int
-		if err := rows.Scan(&path, &signature, &seen); err != nil {
+		var updatedAt time.Time
+		if err := rows.Scan(&path, &signature, &seen, &updatedAt); err != nil {
 			return nil, err
 		}
 		var j fileStateJSON
@@ -100,6 +104,7 @@ WHERE watch_key = ANY($1)`, paths)
 			Path: path, Size: j.Size, StableCount: seen,
 			Processed: j.Processed, FailCount: j.FailCount,
 			LastFailedAt: j.LastFailedAt, LastError: j.LastError,
+			FirstSeenAt: j.FirstSeenAt, UpdatedAt: updatedAt,
 		}
 		if j.MtimeUnixNs != 0 {
 			st.Mtime = time.Unix(0, j.MtimeUnixNs).UTC()
@@ -110,9 +115,17 @@ WHERE watch_key = ANY($1)`, paths)
 }
 
 func (s *PGStore) PutState(ctx context.Context, st FileState) error {
+	firstSeen := st.FirstSeenAt
+	if firstSeen.IsZero() {
+		// Stamp first observation here (DecideStability is
+		// pure and the drive may expose no mtime); later
+		// writes carry it forward unchanged.
+		firstSeen = time.Now().UTC()
+	}
 	j := fileStateJSON{
 		Size: st.Size, Processed: st.Processed, FailCount: st.FailCount,
 		LastFailedAt: st.LastFailedAt, LastError: st.LastError,
+		FirstSeenAt: firstSeen,
 	}
 	if !st.Mtime.IsZero() {
 		j.MtimeUnixNs = st.Mtime.UnixNano()
@@ -244,7 +257,8 @@ func (s *PGStore) TryLock(ctx context.Context, key string) (func(), bool, error)
 // written before the move + success record after it = the move
 // is fully accounted; either write failing leaves the intent
 // visible for reconciliation. A success likewise soft-hides
-// earlier failed rows for the same target_path: a transient
+// earlier failed/unmatched/conflict rows for the same
+// target_path or (v55) the same source_path: a transient
 // failure (cloud network blip, match miss) that a later run
 // superseded must not stay in the pending badge forever.
 // Keyed by target_path, not title (2026-12-18 audit P3-15):
@@ -272,7 +286,11 @@ func (s *PGStore) RecordArchive(ctx context.Context, ev RecordEvent) error {
 	// unmatched/skipped_conflict for the same title repeat every
 	// poll round (production: 60/35 rows = 12/7 titles x5).
 	// Collapse same source+title+status within a day into the
-	// existing row, bumping its repeat count + timestamp.
+	// existing row, bumping its repeat count + timestamp. With
+	// provenance (v55 source_path) the collapse only merges the
+	// same source file (or a legacy row without a path, which
+	// then adopts it): same-title different files stay distinct
+	// rows so exact retry never points at the wrong file.
 	if ev.Status == string(StatusUnmatched) || ev.Status == string(StatusSkippedConflict) {
 		var existingID int64
 		var existingDetail []byte
@@ -280,7 +298,9 @@ func (s *PGStore) RecordArchive(ctx context.Context, ev RecordEvent) error {
 SELECT id, detail FROM archive_records
 WHERE source=$1 AND title=$2 AND status=$3 AND NOT hidden
   AND created_at >= date_trunc('day', now())
-ORDER BY id DESC LIMIT 1`, ev.Source, ev.Title, ev.Status).Scan(&existingID, &existingDetail)
+  AND ($4='' OR source_path=$4 OR source_path='')
+ORDER BY id DESC LIMIT 1`, ev.Source, ev.Title, ev.Status,
+			ev.SourcePath).Scan(&existingID, &existingDetail)
 		if err == nil {
 			var prev map[string]any
 			_ = json.Unmarshal(existingDetail, &prev)
@@ -291,8 +311,12 @@ ORDER BY id DESC LIMIT 1`, ev.Source, ev.Title, ev.Status).Scan(&existingID, &ex
 			merged, _ := json.Marshal(map[string]any{"detail": ev.Detail, "repeats": repeats})
 			if _, err := tx.Exec(ctx, `
 UPDATE archive_records SET created_at=now(), detail=$2::jsonb,
-  target_path=$3, strm_path=$4 WHERE id=$1`,
-				existingID, string(merged), ev.TargetPath, ev.StrmPath); err != nil {
+  target_path=$3, strm_path=$4,
+  source_path=CASE WHEN $5<>'' THEN $5 ELSE source_path END,
+  task_id=CASE WHEN $6<>0 THEN $6 ELSE task_id END
+WHERE id=$1`,
+				existingID, string(merged), ev.TargetPath, ev.StrmPath,
+				ev.SourcePath, ev.TaskID); err != nil {
 				return fmt.Errorf("archive: record dedupe: %w", err)
 			}
 			return tx.Commit(ctx)
@@ -312,10 +336,12 @@ SELECT EXISTS(SELECT 1 FROM archive_records
 	if !duplicate {
 		if _, err := tx.Exec(ctx, `
 INSERT INTO archive_records(source, drive, title, target_path, strm_path,
-                            file_count, total_size, status, detail)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+                            file_count, total_size, status, detail,
+                            source_path, task_id)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11)`,
 			ev.Source, ev.Drive, ev.Title, ev.TargetPath, ev.StrmPath,
-			ev.FileCount, ev.TotalSize, ev.Status, string(detail)); err != nil {
+			ev.FileCount, ev.TotalSize, ev.Status, string(detail),
+			ev.SourcePath, ev.TaskID); err != nil {
 			return fmt.Errorf("archive: record: %w", err)
 		}
 	}
@@ -327,10 +353,15 @@ WHERE status='inflight' AND target_path=$1 AND strm_path=$2`,
 			return fmt.Errorf("archive: close intent: %w", err)
 		}
 	}
-	if success && ev.TargetPath != "" {
+	if success && (ev.TargetPath != "" || ev.SourcePath != "") {
+		// Hide superseded failures for the same target, and
+		// (v55 provenance) for the same source file even when
+		// the failure never got a target_path (unmatched).
 		if _, err := tx.Exec(ctx, `
 UPDATE archive_records SET hidden=TRUE
-WHERE status='failed' AND NOT hidden AND target_path=$1`, ev.TargetPath); err != nil {
+WHERE status IN ('failed','unmatched','skipped_conflict') AND NOT hidden
+  AND (($1<>'' AND target_path=$1) OR ($2<>'' AND source_path=$2))`,
+			ev.TargetPath, ev.SourcePath); err != nil {
 			return fmt.Errorf("archive: hide superseded failures: %w", err)
 		}
 	}

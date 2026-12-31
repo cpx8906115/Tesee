@@ -8,8 +8,138 @@
    订阅日历/规则 页签，hero 卡（今天·M.DD + 窗口命中说明 + 今日），
    视图（按月/单日更新）、类型（全部/电视剧/电影）筛选，图例
    已入库/待补/今天/将更，周条选日，下方单日卡。
-   本地无播出日期：日历日期取订阅下次检查日（已完结取更新日），
-   状态由入库/缺集推导，不编造播出日。 */
+   A3 后：播出日取 TMDB 逐集 airdate 缓存（无缓存时下一集
+   播出日兜底），与下次检查/已完成分开标注，不编造播出日。 */
+
+/* ---------- P0 A1/A3/A4: 源健康 / 流式检查 / 选集预览 ---------- */
+const SRC_STATUS_TEXT={ok:'正常',empty:'暂无候选',cooldown:'风控冷却',budget:'预算已满',
+ not_configured:'未配置',auth_expired:'登录失效',restricted:'风控受限',
+ rate_limited:'限流',error:'搜索失败',unknown:'未检查'};
+const SRC_DOT={ok:'#3fb96f',empty:'#3fb96f',cooldown:'#e8a33d',budget:'#e8a33d',
+ not_configured:'#8a8f98',auth_expired:'#e5534b',restricted:'#e5534b',
+ rate_limited:'#e8a33d',error:'#e5534b',unknown:'#8a8f98'};
+function subsPanel(title){
+ const overlay=el('div','modal-overlay');
+ const box=el('div','modal-card');
+ box.style.width='min(640px,100%)';
+ box.innerHTML=`<h2 class="modal-title">${esc(title)}</h2>`;
+ const content=el('div');box.append(content);
+ const actions=el('div','btn-row modal-actions');actions.style.marginTop='14px';
+ const closeBtn=el('button','btn','关闭');closeBtn.type='button';
+ const close=()=>{overlay.remove();document.body.classList.remove('modal-open')};
+ closeBtn.onclick=close;actions.append(closeBtn);box.append(actions);
+ overlay.append(box);
+ overlay.onclick=e=>{if(e.target===overlay)close()};
+ document.body.append(overlay);document.body.classList.add('modal-open');
+ return {overlay,box,content,actions,close};
+}
+/* 流式检查面板：NDJSON 逐源事件实时渲染，失败源可只重试此源
+   （冷却/预算/门控后端不变）。source='' 全源。 */
+async function streamSubCheck(sub,source,onDone){
+ const panel=subsPanel(`搜索资源 · ${sub.title}${source?'（只重试 '+(source==='jying'?'聚影':'HDHaven')+'）':''}`);
+ const status=el('div','muted','检查中…');panel.content.append(status);
+ const rows=el('div','list');rows.style.marginTop='10px';panel.content.append(rows);
+ const rowFor=r=>{
+  const row=el('div','rec');
+  row.innerHTML=`<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${SRC_DOT[r.status]||'#8a8f98'};margin-right:6px"></span><strong>${esc(r.label||r.source)}</strong> <span>${esc(SRC_STATUS_TEXT[r.status]||r.status)}</span></div>
+   <div class="muted" style="margin-top:4px">${esc(r.message||'')}${r.duration_ms?' · '+(r.duration_ms/1000).toFixed(1)+'s':''}</div>`;
+  if(!['ok','empty'].includes(r.status)&&r.source){
+   const ops=el('div','ops');ops.style.marginTop='6px';
+   const retry=el('button','btn btn-sm','只重试此源');retry.type='button';
+   retry.onclick=()=>{panel.close();streamSubCheck(sub,r.source,onDone)};
+   ops.append(retry);row.append(ops);
+  }
+  rows.append(row);
+ };
+ try{
+  const resp=await fetch(`/api/subs/${sub.id}/check/stream${source?'?source='+encodeURIComponent(source):''}`,
+   {method:'POST',headers:{'Content-Type':'application/json','X-Tesea-Request':'1'},body:'{}'});
+  if(!resp.ok){const d=await resp.json().catch(()=>null);
+   throw new Error((d&&d.error)||('HTTP '+resp.status))}
+  const reader=resp.body.getReader(),decoder=new TextDecoder();
+  let buf='';
+  const handle=line=>{
+   if(!line.trim())return;
+   let ev;try{ev=JSON.parse(line)}catch(_){return}
+   if(ev.type==='source'&&ev.result)rowFor(ev.result);
+   else if(ev.type==='done'){
+    status.textContent=`检查完成：${ev.outcome_label||''}${ev.detail?' · '+ev.detail:''}`;
+    if(onDone)onDone();
+   }else if(ev.type==='error'){
+    status.textContent=`检查未完成：${ev.outcome_label||''}${ev.detail?' · '+ev.detail:''}${ev.error?'（'+ev.error+'）':''}`;
+    if(onDone)onDone();
+   }};
+  for(;;){const{done,value}=await reader.read();
+   if(done)break;
+   buf+=decoder.decode(value,{stream:true});
+   let idx;while((idx=buf.indexOf('\n'))>=0){handle(buf.slice(0,idx));buf=buf.slice(idx+1)}}
+  if(buf.trim())handle(buf);
+ }catch(e){status.textContent='检查失败：'+e.message}
+}
+/* 候选选集预览：树形勾选（缺集默认勾选、已有/未知/字幕标注），
+   转存所选走 selection-hash 幂等。付费待解锁后端 409 明示。 */
+async function previewCandidate(cand,sub,onDone){
+ const panel=subsPanel(`选集预览 · ${cand.title||sub.title}`);
+ panel.content.innerHTML=loadingState('读取分享目录…');
+ let data;
+ try{data=await api(`/api/subs/candidates/${cand.candidate_id||cand.id}/preview`,
+  {method:'POST',timeout:120000})}
+ catch(e){panel.content.innerHTML='';
+  panel.content.append(errorState(e.message,null));return}
+ panel.content.innerHTML='';
+ const plan=data.auto_plan||{};
+ const head=el('div','muted',
+  `${data.pan==='115'?'115':'光鸭'}分享 · 共 ${data.tree.total_files||0} 个文件`+
+  `${data.tree.nested?'（含嵌套目录）':''} · 缺集 ${(data.missing||[]).join('、')||'无'}`+
+  `${plan.note?' · 自动计划：'+plan.note:''}${data.warning?' · '+data.warning:''}`);
+ panel.content.append(head);
+ const STATE_TEXT={missing:'缺集',have:'已有',unknown:'集号不明',subtitle:'字幕',other:'其他',dir:'目录'};
+ const STATE_COLOR={missing:'#e8a33d',have:'#3fb96f',unknown:'#8a8f98',subtitle:'#6ea8fe',other:'#8a8f98'};
+ const checks=[];
+ const treeBox=el('div');treeBox.style.cssText='margin-top:10px;max-height:50dvh;overflow:auto';
+ const renderNodes=(nodes,depth)=>{
+  (nodes||[]).forEach(n=>{
+   const row=el('label');
+   row.style.cssText=`display:flex;gap:8px;align-items:flex-start;padding:5px 0 5px ${depth*18}px;cursor:${n.is_dir?'default':'pointer'}`;
+   if(n.is_dir){
+    row.innerHTML=`<span aria-hidden="true">▸</span><strong>${esc(n.name)}</strong><span class="muted">目录</span>`;
+    treeBox.append(row);renderNodes(n.children,depth+1);return;
+   }
+   const cb=document.createElement('input');cb.type='checkbox';
+   cb.checked=!!n.selected;cb.value=n.id;cb.style.marginTop='3px';
+   checks.push(cb);
+   const ep=n.episode?'E'+n.episode:(n.episodes&&n.episodes.length?
+    'E'+n.episodes[0]+'–E'+n.episodes[n.episodes.length-1]:'');
+   const info=el('span');
+   info.innerHTML=`<span style="word-break:break-all">${esc(n.name)}</span>
+    <span style="color:${STATE_COLOR[n.state]||'#8a8f98'};margin-left:6px">${esc(STATE_TEXT[n.state]||n.state||'')}${ep?' '+ep:''}</span>
+    ${n.size?`<span class="muted" style="margin-left:6px">${(n.size/1073741824).toFixed(2)} GB</span>`:''}`;
+   row.append(cb,info);treeBox.append(row);
+  })};
+ renderNodes(data.tree.root,0);
+ if(!checks.length)treeBox.innerHTML=emptyState('分享内没有文件',true);
+ panel.content.append(treeBox);
+ const bar=el('div','btn-row');bar.style.marginTop='12px';
+ const pickMissing=el('button','btn btn-sm','只选缺集');pickMissing.type='button';
+ pickMissing.onclick=()=>{const sel=new Set(plan.selected_ids||[]);
+  checks.forEach(cb=>cb.checked=sel.has(cb.value))};
+ const pickNone=el('button','btn btn-sm','清空');pickNone.type='button';
+ pickNone.onclick=()=>checks.forEach(cb=>cb.checked=false);
+ const go=el('button','btn btn-primary','转存所选');go.type='button';
+ go.onclick=async()=>{
+  const ids=checks.filter(cb=>cb.checked).map(cb=>cb.value);
+  if(!ids.length){toast('请先勾选要转存的文件');return}
+  if(!await confirmModal(`转存所选 ${ids.length} 个文件到云盘？已有文件会跳过，重复提交不会重复转存。`))return;
+  go.disabled=true;
+  try{const r=await api(`/api/subs/candidates/${data.candidate_id}/transfer-selected`,
+    {method:'POST',body:JSON.stringify({selected_ids:ids}),timeout:180000});
+   toast((r.result&&r.result.message)||'选集转存完成');
+   panel.close();if(onDone)onDone();
+  }catch(e){toastError(e.message)}finally{go.disabled=false}};
+ bar.append(pickMissing,pickNone,go);
+ panel.content.append(bar);
+}
+
 async function renderSubsCalendar(body){
  body.append(el('h1','page-title','订阅日历'));
  const tabsBar=el('div','cal-tabs');
@@ -19,15 +149,17 @@ async function renderSubsCalendar(body){
    a.href=href;tabsBar.append(a)});
  body.append(tabsBar);
  const wrap=el('div','cal-wrap');wrap.innerHTML=loadingState();body.append(wrap);
- let subs;try{subs=await api('/api/subs')}
- catch(e){wrap.innerHTML='';wrap.append(errorState(e.message,()=>location.reload()));return}
+ /* A3: 真实播出事件（逐集 airdate 缓存）/ 下次检查 / 已完成
+    三类区分，不再拿下次检查日冒充播出日。 */
  const dayKey=d=>{const x=new Date(d);return isNaN(x)?'':
   x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0')};
- const items=(subs||[]).map(x=>{
-  const when=x.status==='done'?x.updated_at:x.next_check_at;
-  const state=x.status==='done'||(x.have_count>0&&!x.missing_count)?'in'
-   :x.missing_count?'missing':'upcoming';
-  return {...x,day:dayKey(when),when,state}}).filter(x=>x.day);
+ const fromD=new Date();fromD.setDate(fromD.getDate()-62);
+ const toD=new Date();toD.setDate(toD.getDate()+92);
+ let cal;try{cal=await api(`/api/subs/calendar?from=${dayKey(fromD)}&to=${dayKey(toD)}`)}
+ catch(e){wrap.innerHTML='';wrap.append(errorState(e.message,()=>location.reload()));return}
+ const KIND_STATE={air:'upcoming',check:'missing',done:'in'};
+ const items=(cal.events||[]).map(x=>({...x,day:x.date,
+  state:KIND_STATE[x.kind]||'upcoming'})).filter(x=>x.day);
  const today=new Date();today.setHours(0,0,0,0);
  let selected=new Date(today),view='day',type='all';
  const WEEK=['周日','周一','周二','周三','周四','周五','周六'];
@@ -47,7 +179,7 @@ async function renderSubsCalendar(body){
   hero.innerHTML=`<div class="cal-hero__kicker">订阅日历</div>
    <div class="cal-hero__title">${titleOf(selected)}</div>
    <div class="muted">${windowItems.length?
-    `当前日期窗口共 ${windowItems.length} 项 · 已入库 ${windowItems.filter(x=>x.state==='in').length} · 待补 ${windowItems.filter(x=>x.state==='missing').length} · 将更 ${windowItems.filter(x=>x.state==='upcoming').length}`
+    `当前日期窗口共 ${windowItems.length} 项 · 播出 ${windowItems.filter(x=>x.kind==='air').length} · 下次检查 ${windowItems.filter(x=>x.kind==='check').length} · 已完成 ${windowItems.filter(x=>x.kind==='done').length}`
     :'当前日期窗口没有命中任何订阅日历项。'}</div>`;
   const todayBtn=el('button','btn cal-today-btn','▦ 今日');todayBtn.type='button';
   todayBtn.onclick=()=>{selected=new Date(today);render()};
@@ -61,7 +193,7 @@ async function renderSubsCalendar(body){
   wrap.append(chipGroup('视图',[['month','按月'],['day','单日更新']],view,v=>{view=v;render()}));
   wrap.append(chipGroup('类型',[['all','全部'],['tv','电视剧'],['movie','电影']],type,v=>{type=v;render()}));
   const legend=el('div','cal-legend');
-  [['in','已入库'],['missing','待补'],['today','今天'],['upcoming','将更']]
+  [['upcoming','播出'],['missing','下次检查'],['in','已完成'],['today','今天']]
    .forEach(([s,t])=>{const sEl=el('span','cal-legend__item');
     sEl.innerHTML=`<span class="cal-dot cal-dot--${s}"></span>${t}`;legend.append(sEl)});
   wrap.append(legend);
@@ -114,7 +246,7 @@ async function renderSubsCalendar(body){
     :(dayKey(selected)===dayKey(today)?'今天暂无订阅更新。':'这一天暂无订阅更新。')}</div>`;
   if(dayItems.length){const list=el('div','list');
    dayItems.forEach(x=>list.append(recCard(x.title,
-    `<span class="cal-dot cal-dot--${x.state}"></span><span>${x.state==='in'?'已入库':x.state==='missing'?'待补 · 缺 '+x.missing_count+' 集':'将更'}</span><span>${x.media_type==='tv'?'电视剧 S'+x.season:'电影'}${x.year?' · '+x.year:''} · ${x.status==='done'?'已完结':'下次检查 '+fmtTime(x.when)}</span>`,
+    `<span class="cal-dot cal-dot--${x.state}"></span><span>${esc(x.kind_label||x.kind)}${x.kind==='air'&&x.season?' S'+x.season+'E'+x.episode:''}${x.episode_name?' · '+esc(x.episode_name):''}</span><span>${x.media_type==='tv'?'电视剧'+(x.season?' S'+x.season:''):'电影'}${x.missing_count?' · 缺 '+x.missing_count+' 集':''}${x.next_season_no?' · 下一集 S'+x.next_season_no+'E'+x.next_episode_no+(x.next_air_date?'（'+x.next_air_date+'）':''):''}${x.detail?' · '+esc(x.detail):''}</span>`,
     [opBtn('查看订阅',()=>location.href='/subs')])));
    card.append(list);
   }else{
@@ -342,13 +474,38 @@ async function subsPage(){
     检查保留为次级操作。 */
  const filt={type:['tv','movie'].includes(qs.get('mtype'))?qs.get('mtype'):'all',
   status:'all',upd:'all',q:''};
+ /* C1: 筛选存 sessionStorage，离开再返回（含进详情后返回）恢复。 */
+ const saveSubsFilt=()=>{try{sessionStorage.setItem('tesea-subs-filt',
+  JSON.stringify({...filt,at:Date.now()}))}catch(e){}};
+ try{
+  const saved=JSON.parse(sessionStorage.getItem('tesea-subs-filt')||'null');
+  if(saved&&Date.now()-saved.at<30*60*1000&&!qs.get('mtype')){
+   if(['all','tv','movie'].includes(saved.type))filt.type=saved.type;
+   if(['all','following','paused','done'].includes(saved.status))filt.status=saved.status;
+   if(['all','today','3d','week'].includes(saved.upd))filt.upd=saved.upd;
+   if(typeof saved.q==='string')filt.q=saved.q;
+  }
+ }catch(e){}
  const filterCard=el('div','card sy-filter subs-panel');
  const summary=el('div','subs-summary');const stats=el('span','subs-stats');summary.append(stats);body.append(summary);
+ /* A1 源健康 chips：HDHaven/聚影 配置/冷却/登录状态一眼可见，
+    点 chip 看详情；只重试此源在卡片搜索面板里。 */
+ const healthChips=el('div','sy-chips');healthChips.style.margin='0 0 10px';
+ body.append(healthChips);
+ const loadSources=async()=>{
+  try{const d=await api('/api/subs/sources');healthChips.innerHTML='';
+   (d.sources||[]).forEach(src=>{
+    const chip=el('button','sy-chip');chip.type='button';
+    chip.innerHTML=`<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${SRC_DOT[src.status]||'#8a8f98'};margin-right:6px"></span>${esc(src.label)} · ${esc(SRC_STATUS_TEXT[src.status]||src.status)}${src.consecutive_failures?' · 连败 '+src.consecutive_failures:''}`;
+    chip.title=src.message||'';
+    chip.onclick=()=>toast(src.message||(src.label+' '+(SRC_STATUS_TEXT[src.status]||src.status)));
+    healthChips.append(chip)});
+  }catch(_){/* 源健康拉不到不挡订阅列表 */}};
  const chipRow=(label,opts,key)=>{const row=el('div','sy-filter-row');
   row.append(el('span','sy-filter-label',label));
   const chips=el('div','sy-chips');
   opts.forEach(([v,t])=>{const b=el('button','sy-chip'+(filt[key]===v?' is-active':''),t);b.type='button';
-   b.onclick=()=>{filt[key]=v;[...chips.children].forEach(x=>x.classList.toggle('is-active',x===b));renderSubs();if(typeof paintSubsMore==='function')paintSubsMore()};
+   b.onclick=()=>{filt[key]=v;[...chips.children].forEach(x=>x.classList.toggle('is-active',x===b));saveSubsFilt();renderSubs();if(typeof paintSubsMore==='function')paintSubsMore()};
    chips.append(b)});
   row.append(chips);return row};
  const filtRows=[chipRow('类型',[['all','全部'],['tv','电视剧'],['movie','电影']],'type'),
@@ -398,7 +555,8 @@ async function subsPage(){
  const qInput=filterCard.querySelector('#q');
  let lastSearchKey='';
  const invalidateSearch=()=>{searchSeq.invalidate();search.hidden=true;lastSearchKey=''};
- qInput.oninput=e=>{filt.q=e.target.value.trim();renderSubs();
+ if(filt.q)qInput.value=filt.q;
+ qInput.oninput=e=>{filt.q=e.target.value.trim();saveSubsFilt();renderSubs();
   /* Editing the keyword/source/type after a search left the
      old TMDB+豆瓣 results on screen under the new filter —
      they no longer match what the box says. */
@@ -524,6 +682,11 @@ async function subsPage(){
    if(eps.length&&eps.length<sum.total)
     lines.push('（集级列表未含全部集，计数以集级进度为准）');
   }
+  if(s.next_season_no)lines.push(`下一集：S${s.next_season_no}E${s.next_episode_no}`+
+   (s.next_air_date?' · '+s.next_air_date+' 播出':''));
+  if(s.last_outcome_label)lines.push('上次检查：'+s.last_outcome_label+
+   (s.last_outcome_detail?' · '+s.last_outcome_detail:'')+
+   (fmtShort(s.last_outcome_at)?'（'+fmtTime(s.last_outcome_at)+'）':''));
   if(fmtShort(s.next_reconcile_at))
    lines.push((s.accepted_pack?'已接受整包 · ':'')+'下次对账：'+fmtTime(s.next_reconcile_at));
   else if(s.accepted_pack)
@@ -538,8 +701,31 @@ async function subsPage(){
      if(d.overview)lines.push(d.overview);
     }}catch(_){/* 详情拉不到只显订阅信息，不报错打扰 */}
   }
-  await showModal({title:s.title||'订阅详情',message:lines.join('\n'),
-   okLabel:'知道了',cancelLabel:'关闭'});
+  const panel=subsPanel(s.title||'订阅详情');
+  const msg=el('div','modal-msg',esc(lines.join('\n')));panel.content.append(msg);
+  /* A4 候选选集：待处理候选可预览分享树、勾选转存；
+     付费待解锁预览会被后端 409 明示，不泄链接。 */
+  const candBox=el('div');candBox.innerHTML=loadingState('加载候选…');
+  panel.content.append(candBox);
+  try{
+   const d=await api('/api/subs/'+s.id+'/debug');
+   candBox.innerHTML='';
+   const cands=(d.candidates||[]).filter(c=>c.candidate_id&&
+    ['pending','accepted'].includes(c.status)&&!c.vetoed).slice(0,10);
+   if(cands.length){
+    candBox.append(el('div','muted','候选资源（可预览选集转存）：'));
+    const list=el('div','list');list.style.marginTop='8px';
+    cands.forEach(c=>{
+     const row=el('div','rec');
+     row.innerHTML=`<div><strong>${esc(c.title)}</strong></div>
+      <div class="muted" style="margin-top:4px">${esc(c.source==='jying'?'聚影':c.source==='hdhaven'?'HDHaven':c.source)} · ${c.points} 积分 · 评分 ${Number(c.score||0).toFixed(1)}${c.episode_from?' · E'+c.episode_from+'–E'+c.episode_to:' · 整包'}${c.needs_confirm?' · 付费待确认':''}</div>`;
+     const ops=el('div','ops');ops.style.marginTop='6px';
+     const prev=el('button','btn btn-sm','预览选集');prev.type='button';
+     prev.onclick=()=>previewCandidate(c,s,load);
+     ops.append(prev);row.append(ops);list.append(row)});
+    candBox.append(list);
+   }else candBox.append(el('div','muted','暂无待处理候选'));
+  }catch(_){candBox.innerHTML=''}
  };
  const subPosterCard=s=>{
   const c=el('div','rec sub-card is-'+s.status);
@@ -565,6 +751,8 @@ async function subsPage(){
   const srcPairs=inflight?epAgg(s,['inflight'],'source'):[];
   const reasonPairs=sum?epAgg(s,['missing','inflight','abandoned'],'reason'):[];
   const recAt=fmtShort(s.next_reconcile_at);
+  /* 订阅来源标记 (全自动追更): 手动订阅不显示。 */
+  const originLabel=s.origin==='hot'?'热播自动':s.origin==='library'?'库内追更':'';
   const packLine=s.accepted_pack
    ?(recAt?'已接受整包 · 下次对账 '+recAt
      :'已接受整包 · 等待入库对账'+(s.reconcile_at?'（'+fmtTime(s.reconcile_at)+'）':''))
@@ -575,8 +763,8 @@ async function subsPage(){
     <span class="badge ${missing||inflight?'badge-warn':'badge-ok'} media-played-badge">${badge}</span>
     ${progress}</span>
    <span class="media-card-body"><span class="media-card-title" title="${esc(s.title)}">${esc(s.title)}</span>
-   <span class="media-card-meta sub-meta-1">${s.media_type==='tv'?`S${s.season} · 已入库 ${have}/${epTotal||'?'} 集`:'电影'+(s.year?' · '+s.year:'')}${s.status==='done'?' · 已完成':s.status==='paused'?' · 已暂停':''}${s.media_type==='tv'&&(s.episode_from||s.episode_to)?' · '+(s.episode_from?'E'+s.episode_from+' 起':'')+(s.episode_to?'至 E'+s.episode_to:''):''}</span>
-   <span class="media-card-meta sub-meta-2">${sum?`已入库 ${sum.have} · 在途 ${sum.inflight} · 缺 ${sum.missing}${sum.abandoned?' · 放弃 '+sum.abandoned:''}`:(missing?'缺 '+missing+' 集':inflight?'在途 '+inflight+' 集':'已入库')}${srcPairs.length?' · 在途来源 '+esc(epAggText(srcPairs,srcPairs.length)):''}${reasonPairs.length?' · '+esc(epAggText(reasonPairs,reasonPairs.length)):''}${packLine?' · '+esc(packLine):''}${s.status==='following'&&fmtShort(s.next_check_at)?' · 下次 '+fmtShort(s.next_check_at):''}</span></span>`;
+   <span class="media-card-meta sub-meta-1">${s.media_type==='tv'?`S${s.season} · 已入库 ${have}/${epTotal||'?'} 集`:'电影'+(s.year?' · '+s.year:'')}${s.status==='done'?' · 已完成':s.status==='paused'?' · 已暂停':''}${s.media_type==='tv'&&(s.episode_from||s.episode_to)?' · '+(s.episode_from?'E'+s.episode_from+' 起':'')+(s.episode_to?'至 E'+s.episode_to:''):''}${originLabel?' · '+originLabel:''}</span>
+   <span class="media-card-meta sub-meta-2">${sum?`已入库 ${sum.have} · 在途 ${sum.inflight} · 缺 ${sum.missing}${sum.abandoned?' · 放弃 '+sum.abandoned:''}`:(missing?'缺 '+missing+' 集':inflight?'在途 '+inflight+' 集':'已入库')}${srcPairs.length?' · 在途来源 '+esc(epAggText(srcPairs,srcPairs.length)):''}${reasonPairs.length?' · '+esc(epAggText(reasonPairs,reasonPairs.length)):''}${packLine?' · '+esc(packLine):''}${s.next_season_no?' · 下一集 S'+s.next_season_no+'E'+s.next_episode_no+(s.next_air_date?' '+s.next_air_date.slice(5):''):''}${s.last_outcome_label?' · '+esc(s.last_outcome_label):''}${s.status==='following'&&fmtShort(s.next_check_at)?' · 下次 '+fmtShort(s.next_check_at):''}</span></span>`;
   const posterWrap=c.querySelector('.media-poster-wrap');
   posterWrap.setAttribute('role','button');posterWrap.tabIndex=0;
   posterWrap.setAttribute('aria-label',(s.title||'')+' 订阅详情');
@@ -594,9 +782,7 @@ async function subsPage(){
      body:JSON.stringify({status:s.status==='following'?'paused':'following'})});load()}));
   /* 暂停中点搜索后端必拒（先恢复）——不给必报错的按钮。 */
   if(s.status==='following')row.append(
-   iconBtn(ICON.search,'搜索资源',async()=>{try{const r=await api(`/api/subs/${s.id}/check`,{method:'POST',timeout:120000});
-     toast(`检查完成 · 连续失败 ${r.fail_streak||0} · 下次 ${fmtTime(r.next_check_at)}`);load()}
-    catch(e){toastError(e.message)}}));
+   iconBtn(ICON.search,'搜索资源（逐源）',()=>streamSubCheck(s,'',load)));
   if(s.media_type==='tv')row.append(iconBtn(ICON.hash,'设置集数范围',async()=>{
     const from=await promptModal('从第几集开始订阅（留空=第1集）',s.episode_from||'');
     if(from===null)return;
@@ -635,7 +821,7 @@ async function subsPage(){
   clearBtn.hidden=!subCount;
   const cnt=st=>allSubs.filter(x=>x.status===st).length;
   stats.innerHTML=allSubs.length?`<span class="subs-stat"><b>${cnt('following')}</b>未完成</span><span class="subs-stat"><b>${cnt('paused')}</b>已暂停</span><span class="subs-stat"><b>${cnt('done')}</b>已完成</span>`:'';
-  renderSubs()};
+  renderSubs();loadSources()};
  load();
 }
 
@@ -690,6 +876,20 @@ function renderDiscover(body){
  const filt={source:'tmdb',type:qs.get('dtab')==='tv'?'tv':'movie',list:qs.get('dlist')||'hot',
   sort:'hot-desc',state:'all',year:'all',q:'',more:false,
   doulist:localStorage.getItem('tesea-douban-doulist')||''};
+ /* C1: 发现筛选 session 恢复（深链 dtab/dlist 优先）。 */
+ const saveDiscFilt=()=>{try{sessionStorage.setItem('tesea-disc-filt',
+  JSON.stringify({...filt,at:Date.now()}))}catch(e){}};
+ try{
+  const saved=JSON.parse(sessionStorage.getItem('tesea-disc-filt')||'null');
+  if(saved&&Date.now()-saved.at<30*60*1000){
+   if(['tmdb','douban','douban-chart','douban-list'].includes(saved.source))filt.source=saved.source;
+   if(!qs.get('dtab')&&['movie','tv'].includes(saved.type))filt.type=saved.type;
+   if(!qs.get('dlist')&&typeof saved.list==='string'&&saved.list)filt.list=saved.list;
+   for(const k of ['sort','state','year','q'])
+    if(typeof saved[k]==='string')filt[k]=saved[k];
+   filt.more=!!saved.more;
+  }
+ }catch(e){}
  let items=[],seq=0,listTitle='',total=0,nextStart=0,stale=false;
  /* 上滑自动加载：哨兵进视口（含 600px 预取边距）即拉下一页，
     TMDB/豆瓣三源共用。loading 防并发、loadFailed 停自动重试
@@ -723,6 +923,7 @@ function renderDiscover(body){
    const paint=()=>{b.innerHTML=(filt[key]===v?'✓ ':'')+esc(t)};
    paint();b._paint=paint;
    b.onclick=()=>{filt[key]=v;[...chips.children].forEach(x=>{x.classList.toggle('is-active',x===b);x._paint()});
+    saveDiscFilt();
     if(root._paintDiscMore)root._paintDiscMore();
     (onChange||renderList)()};
    chips.append(b)});
@@ -875,7 +1076,7 @@ function renderDiscover(body){
   [['tmdb','TMDB'],['douban','豆瓣'],['douban-chart','豆瓣榜单'],['douban-list','豆瓣片单']]
    .forEach(([v,t])=>{const b=el('button','disc-source-tab'+(filt.source===v?' is-active':''),t);
     b.type='button';
-    b.onclick=()=>{filt.source=v;
+    b.onclick=()=>{filt.source=v;saveDiscFilt();
      [...srcTabs.children].forEach(x=>x.classList.toggle('is-active',x===b));
      buildList();load()};
     srcTabs.append(b)});
@@ -960,7 +1161,9 @@ function renderDiscover(body){
    observer.observe(sentinel);
   }
  }
+ let discScrollY=0;
  async function openDetail(it){
+  discScrollY=window.scrollY;
   if(observer)observer.disconnect();
   const my=++seq;
   const douban=!!it.douban_id;
@@ -1015,7 +1218,11 @@ function renderDiscover(body){
     ${d.douban_url?`<a class="disc-detail-douban" href="${esc(d.douban_url)}">在豆瓣查看</a>`:''}
    </div>`;
   root.innerHTML='';root.append(wrap);
-  wrap.querySelector('.disc-detail-back').onclick=()=>{buildList();renderList()};
+  wrap.querySelector('.disc-detail-back').onclick=()=>{
+   buildList();renderList();
+   /* C1: 返回发现列表恢复进详情前的滚动位置（筛选本就在闭包里保留）。 */
+   requestAnimationFrame(()=>window.scrollTo(0,discScrollY));
+   setTimeout(()=>window.scrollTo(0,discScrollY),120)};
   const ov=wrap.querySelector('.disc-detail-overview');
   const expand=wrap.querySelector('.disc-detail-expand');
   if((d.overview||'').length<=90){ov.classList.remove('is-clamped');expand.remove()}

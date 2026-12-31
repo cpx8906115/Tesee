@@ -58,6 +58,13 @@ type Jying struct {
 // against the same personal API Key / account.
 var jyingRequestLimiter rateLimiter
 
+// jyingRequestSem enforces the personal-Key guide's concurrency
+// limit of 1 across the whole process (the rate limiter only
+// spaces request starts; a slow response could otherwise overlap
+// the next paced request). Held only around the HTTP call, never
+// across relogin recursion.
+var jyingRequestSem = make(chan struct{}, 1)
+
 type jyingCacheEntry struct {
 	at  time.Time
 	res Result
@@ -192,7 +199,13 @@ func (c *Jying) requestAuth(ctx context.Context, method, path string,
 	if client == nil {
 		client = defaultHTTPClient()
 	}
+	select {
+	case jyingRequestSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	resp, err := doJSON(ctx, client, SourceJying, method, u, headers, rawBody)
+	<-jyingRequestSem
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +291,8 @@ func jyingAuthMessage(useAPIKey bool) string {
 func isJyingThrottleMessage(message string) bool {
 	for _, kw := range []string{
 		"频繁", "冷静期", "请求过于密集", "异常调用",
-		"暂时暂停", "限流", "rate limit", "too many requests",
+		"暂时暂停", "暂停", "冷却", "额度", "限流",
+		"rate limit", "too many requests",
 	} {
 		if strings.Contains(strings.ToLower(message), kw) {
 			return true
@@ -428,6 +442,23 @@ func (c *Jying) Profile(ctx context.Context) (Profile, error) {
 		Nickname: firstStr(user, "username", "name", "nickname"),
 		Points:   firstInt(user, 0, "points", "total_points", "balance", "score", "point"),
 	}, nil
+}
+
+// ProbeAPIKey judges the personal API Key on a compliant read
+// endpoint only (GET /api/read/v1/movies/, X-API-Key, one row):
+// the key does not authenticate /api/app/profile/, so judging it
+// there 401s a working key. No token fallback — the point is to
+// judge the key itself. 429/suspension classify as throttle via
+// the shared request path, never as expired.
+func (c *Jying) ProbeAPIKey(ctx context.Context) error {
+	if c.APIKey == "" {
+		return newError(SourceJying, KindNotConfigured,
+			"聚影未设置个人 API Key")
+	}
+	_, err := c.requestAuth(ctx, http.MethodGet, "/api/read/v1/movies/",
+		url.Values{"page": {"1"}, "page_size": {"1"}, "count": {"1"}},
+		nil, false, true)
+	return err
 }
 
 // Search finds candidates by title (TMDB id alone is not supported by

@@ -50,6 +50,7 @@ const (
 	KeyUnlockMaxPerRun    = "unlock_max_per_run"
 	KeyHDHavenMaxPoints   = "hdhaven_direct_max_points"
 	KeyUnlockMaxPerItem   = "unlock_max_points_per_item"
+	KeyUnlockUnlimited    = "unlock_max_points_unlimited"
 	KeyUnlockMinReserve   = "unlock_min_balance_reserve"
 	KeyHDHavenAppKey      = "hdhaven_app_key"
 	KeyHDHavenAccessToken = "hdhaven_access_token"
@@ -100,6 +101,8 @@ func GateConfigFromSettings(ctx context.Context, settings *store.Settings) unloc
 	cfg.PerRunMax = settingInt(ctx, settings, KeyUnlockMaxPerRun, cfg.PerRunMax)
 	cfg.HDHavenDirectMaxPoints = settingInt(ctx, settings, KeyHDHavenMaxPoints, 0)
 	cfg.MaxPointsPerItem = settingInt(ctx, settings, KeyUnlockMaxPerItem, 0)
+	unlim, _ := settings.Get(ctx, KeyUnlockUnlimited, "0")
+	cfg.MaxPointsUnlimited = boolx.Parse(unlim, false)
 	cfg.MinBalanceReserve = settingInt(ctx, settings, KeyUnlockMinReserve, 0)
 	return cfg
 }
@@ -196,7 +199,9 @@ func NewUnlockClients(ctx context.Context, settings *store.Settings) *UnlockClie
 			// present a dead token. Best effort, short deadline.
 			bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = settings.SetSecret(bg, KeyJyingToken, token)
+			if err := settings.SetSecret(bg, KeyJyingToken, token); err != nil {
+				slog.Default().Warn("jying token rotation: 落盘失败，令牌将在过期后失效", "err", err)
+			}
 		}
 	}
 	clients.configured[unlock.SourceJying] = jyingToken != "" || jyingAPIKey != ""
@@ -253,16 +258,47 @@ type cloudWiring struct {
 	mu      sync.Mutex
 	clients *UnlockClients
 	thisRun int // unlocks performed in the current RunOnce
-	// jyingSearches counts 聚影 candidate searches attempted in
-	// the current RunOnce/CheckOne (batch cap below).
-	jyingSearches int
+	// jyingSearchAt is the rolling-window 聚影 search budget
+	// (C1): max 6 searches per 30 minutes across runs, so
+	// radar-triggered runs cannot burst the personal Key.
+	// The 6s pacing / 65m cooldown are unchanged.
+	jyingSearchAt []time.Time
 	// clientOverride lets tests inject mock clients.
 	clientOverride *UnlockClients
 	// shareTransfer executes radar direct-link candidates
 	// (Options.ShareTransfer); nil = record-only.
 	shareTransfer ShareTransferFunc
+	// shareAutoTransfer is the A4 只转缺集 path (Options);
+	// nil = whole-pack only.
+	shareAutoTransfer ShareAutoTransferFunc
 	// magnetAdd executes unlocked magnet links (Options.MagnetAdd).
 	magnetAdd func(ctx context.Context, magnet string) error
+	// offerSubID/offerMissing/offerHave: the check round's
+	// missing/have for A4 只转缺集 (runMu-serialized).
+	offerSubID   int64
+	offerMissing []int
+	offerHave    []int
+}
+
+func (w *cloudWiring) setOfferContext(subID int64, missing, have []int) {
+	w.mu.Lock()
+	w.offerSubID, w.offerMissing, w.offerHave = subID, missing, have
+	w.mu.Unlock()
+}
+
+func (w *cloudWiring) clearOfferContext() {
+	w.mu.Lock()
+	w.offerSubID, w.offerMissing, w.offerHave = 0, nil, nil
+	w.mu.Unlock()
+}
+
+func (w *cloudWiring) offerContext(subID int64) (missing, have []int, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.offerSubID != subID {
+		return nil, nil, false
+	}
+	return w.offerMissing, w.offerHave, true
 }
 
 func newCloudWiring(pool *pgxpool.Pool, settings *store.Settings) *cloudWiring {
@@ -271,8 +307,7 @@ func newCloudWiring(pool *pgxpool.Pool, settings *store.Settings) *cloudWiring {
 
 func (w *cloudWiring) beginRun() {
 	w.mu.Lock()
-	w.thisRun = 0
-	w.jyingSearches = 0
+	w.thisRun = 0 // jying window intentionally survives runs
 	w.mu.Unlock()
 }
 
@@ -406,7 +441,8 @@ func SourceCooldownUntil(ctx context.Context, settings *store.Settings,
 			globalHash = clients.Hash
 		}
 		if !(globalHash != "" && parts[1] == globalHash) {
-			return time.Time{} // that source re-logged in
+			ClearSourceCooldown(ctx, settings, source)
+			return time.Time{} // that source re-logged in; stale row gone
 		}
 		reason := ""
 		if len(parts) > 2 {
@@ -485,6 +521,17 @@ WHERE source=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`,
 	return until
 }
 
+// ClearSourceCooldown drops any persisted cooldown row for
+// source (re-bind success / stale fingerprint). Best effort.
+func ClearSourceCooldown(ctx context.Context, settings *store.Settings, source string) {
+	if settings == nil {
+		return
+	}
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = settings.Set(bg, sourceCooldownKey(source), "")
+}
+
 // StartSourceCooldown persists a fresh shared cooldown for source
 // and returns its expiry. An already-active cooldown is extended
 // only when the new expiry is later (never shortened).
@@ -544,27 +591,59 @@ func (w *cloudWiring) cooldownUntil(ctx context.Context, source string, clients 
 	return SourceCooldownUntil(ctx, w.settings, clients, source, w.pool)
 }
 
-func (w *cloudWiring) startCooldown(ctx context.Context, source, hash, reason string) {
-	// hash kept for call-site compatibility; StartSourceCooldown
-	// derives the current per-source fingerprint itself.
-	_ = hash
-	StartSourceCooldown(ctx, w.settings, w.clientsFor(ctx), source, reason)
+// SearchCandidates implements CandidateSource over the sites.
+func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error) {
+	inputs, _, err := w.SearchCandidatesStructured(ctx, sub, missing, "", nil)
+	return inputs, err
 }
 
-// SearchCandidates implements CandidateSource over the sites.
-// Per-source failures are isolated: one dead login never blocks the
-// other sources; only when every configured source fails does the
-// search fail (subscription backs off). No configured source means
-// "waiting", not an error. A restricted source （风控） enters
-// a persisted search cooldown. When every configured source is in
-// cooldown / restricted / failed, the search returns an error —
-// never an empty success, which used to clear the fail streak and
-// report "no resource yet" for a search that never ran.
-func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, missing []int) ([]CandidateInput, error) {
+// SearchCandidatesStructured is SearchCandidates with per-source
+// structured results (P0 A1). Per-source failures are isolated:
+// one dead login never blocks the other sources; only when every
+// searched source fails does the search fail (subscription backs
+// off). No configured source means "waiting", not an error —
+// unless a single-source retry named that source, which is an
+// explicit request and fails honestly. A restricted source
+// （风控） enters a persisted search cooldown. When every
+// searched source is in cooldown / restricted / failed, the
+// search returns an error — never an empty success, which used
+// to clear the fail streak and report "no resource yet" for a
+// search that never ran. onlySource skips the other sources
+// only: cooldown, the 聚影 window budget and all unlock gates
+// downstream apply unchanged.
+func (w *cloudWiring) SearchCandidatesStructured(ctx context.Context,
+	sub Subscription, missing []int, onlySource string,
+	emit func(SourceResult)) ([]CandidateInput, []SourceResult, error) {
 	clients := w.clientsFor(ctx)
+	var results []SourceResult
+	report := func(r SourceResult) {
+		r.Label = SourceLabel(r.Source)
+		if r.Code == "" {
+			r.Code = r.Status
+		}
+		results = append(results, r)
+		if emit != nil {
+			emit(r)
+		}
+	}
+	if onlySource != "" && !ValidSearchSource(onlySource) {
+		return nil, nil, fmt.Errorf("%w: 未知来源 %q（可选 hdhaven/jying）",
+			ErrInvalid, onlySource)
+	}
 	sources := clients.Sources()
-	if len(sources) == 0 {
-		return nil, nil
+	if onlySource != "" {
+		if !clients.Configured(onlySource) {
+			report(SourceResult{Source: onlySource, Status: "not_configured",
+				Message: SourceLabel(onlySource) + " 未配置登录，无法重试该源"})
+			return nil, results, fmt.Errorf("%s 未配置登录", SourceLabel(onlySource))
+		}
+		sources = []string{onlySource}
+	} else if len(sources) == 0 {
+		for _, source := range knownSources {
+			report(SourceResult{Source: source, Status: "not_configured",
+				Message: SourceLabel(source) + " 未配置登录"})
+		}
+		return nil, results, nil
 	}
 	query := unlock.SearchQuery{
 		MediaType:       sub.MediaType,
@@ -578,57 +657,131 @@ func (w *cloudWiring) SearchCandidates(ctx context.Context, sub Subscription, mi
 	var failures []string
 	succeeded := 0
 	for _, source := range sources {
+		started := time.Now()
 		if until := w.cooldownUntil(ctx, source, clients); !until.IsZero() {
 			w.log.Debug("subs source in search cooldown, skipping",
 				"source", source, "until", until.Format("01-02 15:04"))
+			msg := SourceLabel(source) + " 风控冷却中（至 " +
+				until.Format("01-02 15:04:05") + "），本轮跳过"
 			failures = append(failures, source+": 风控冷却中（至 "+
 				until.Format("01-02 15:04:05")+"）")
+			report(SourceResult{Source: source, Status: "cooldown",
+				Message: msg, CooldownUntil: &until,
+				DurationMS: time.Since(started).Milliseconds()})
 			continue
 		}
 		if source == unlock.SourceJying {
 			// Batch cap: bound 聚影 searches per round so a large
 			// due batch cannot turn into a request burst against
 			// the personal Key. Skipped subscriptions keep their
-			// HDHaven results and rotate in next round.
+			// HDHaven results and rotate in next round. A
+			// single-source retry consumes the same budget —
+			// it never bypasses it.
 			w.mu.Lock()
-			if w.jyingSearches >= maxJyingSearchesPerRun {
+			cutoff := time.Now().Add(-30 * time.Minute)
+			kept := w.jyingSearchAt[:0]
+			for _, at := range w.jyingSearchAt {
+				if at.After(cutoff) {
+					kept = append(kept, at)
+				}
+			}
+			w.jyingSearchAt = kept
+			if len(w.jyingSearchAt) >= maxJyingSearchesPerRun {
 				w.mu.Unlock()
-				w.log.Debug("subs jying batch cap reached, skipping",
+				w.log.Debug("subs jying window budget reached, skipping",
 					"sub", sub.ID, "cap", maxJyingSearchesPerRun)
 				failures = append(failures, source+
-					": 本轮聚影搜索批量上限，下轮再搜")
+					": 聚影搜索时间窗预算已满（30分钟6次），稍后再搜")
+				report(SourceResult{Source: source, Status: "budget",
+					Message:    "聚影搜索时间窗预算已满（30分钟6次），稍后再搜",
+					DurationMS: time.Since(started).Milliseconds()})
 				continue
 			}
-			w.jyingSearches++
+			w.jyingSearchAt = append(w.jyingSearchAt, time.Now())
 			w.mu.Unlock()
 		}
 		cands, err := clients.Client(source).Search(ctx, query)
+		dur := time.Since(started).Milliseconds()
 		if err != nil {
 			if unlock.IsSourceRestricted(err) {
-				if _, started := MaybeStartSourceCooldown(ctx, w.settings,
-					clients, source, err); !started {
-					w.startCooldown(ctx, source, clients.SourceHash(source), err.Error())
+				if until, startedCooldown := MaybeStartSourceCooldown(ctx, w.settings,
+					clients, source, err); startedCooldown {
+					failures = append(failures, source+": 来源受限（风控），已进入风控冷却")
+					r := SourceResult{Source: source, Status: "restricted",
+						Message: SourceLabel(source) +
+							" 来源受限（风控/限流），已进入冷却（至 " +
+							until.Format("01-02 15:04:05") + "）",
+						DurationMS: dur}
+					if !until.IsZero() {
+						r.CooldownUntil = &until
+					}
+					// Plain 429 / key cooldown reads as
+					// rate-limited, not 风控.
+					if isPlainThrottleReason(err.Error()) ||
+						isKeyCooldownReason(err.Error()) {
+						r.Status = "rate_limited"
+						r.Message = SourceLabel(source) +
+							" 请求限流/冷静期，已暂停搜索（至 " +
+							until.Format("01-02 15:04:05") + "）"
+					}
+					report(r)
+				} else {
+					// Dead login / recoverable session state: needs
+					// re-binding, NOT a timed 风控 cooldown (2026-12-27:
+					// a 401 was mislabelled 风控冷却 for 6h).
+					failures = append(failures, source+": 登录失效，需重新绑定/登录（未启动风控冷却）: "+err.Error())
+					report(SourceResult{Source: source, Status: "auth_expired",
+						Message: SourceLabel(source) +
+							" 登录失效，需重新绑定/登录（未启动风控冷却）",
+						DurationMS: dur})
 				}
-				failures = append(failures, source+": 来源受限（风控），已进入风控冷却")
 				continue
 			}
 			w.log.Warn("subs candidate search failed", "source", source,
 				"sub", sub.ID, "err", err)
 			failures = append(failures, source+": "+err.Error())
+			status := "error"
+			msg := SourceLabel(source) + " 搜索失败：" + trimErr(err)
+			if e := unlock.AsError(err); e != nil {
+				switch e.Kind {
+				case unlock.KindAuth:
+					status = "auth_expired"
+					msg = SourceLabel(source) + " 登录失效，需重新绑定/登录"
+				case unlock.KindThrottle:
+					status = "rate_limited"
+					msg = SourceLabel(source) + " 请求限流，稍后再搜"
+				case unlock.KindNotConfigured:
+					status = "not_configured"
+					msg = SourceLabel(source) + " 未配置登录"
+				}
+			}
+			report(SourceResult{Source: source, Status: status,
+				Message: msg, DurationMS: dur})
 			continue
 		}
 		succeeded++
+		n := 0
 		for _, cand := range cands {
 			if in, ok := candidateInput(cand); ok {
 				out = append(out, in)
+				n++
 			}
+		}
+		if n > 0 {
+			report(SourceResult{Source: source, Status: "ok",
+				Message:        fmt.Sprintf("%s 找到 %d 个候选", SourceLabel(source), n),
+				CandidateCount: n, DurationMS: dur})
+		} else {
+			report(SourceResult{Source: source, Status: "empty",
+				Message:    SourceLabel(source) + " 暂无候选",
+				DurationMS: dur})
 		}
 	}
 	if succeeded == 0 {
-		return nil, fmt.Errorf("candidate sources all unavailable: %s",
+		return nil, results, fmt.Errorf("candidate sources all unavailable: %s",
 			strings.Join(failures, "; "))
 	}
-	return out, nil
+	return out, results, nil
 }
 
 // candidateDetail is the opaque Detail persisted with a candidate:
@@ -684,11 +837,18 @@ func unlockCandidate(cand Candidate) unlock.Candidate {
 		SizeBytes: d.SizeBytes, PanType: d.PanType, Points: cand.Points,
 		Link: d.Link, AccessCode: d.AccessCode, ResourceID: d.ResourceID,
 		Ticket: d.Ticket, NeedsUnlock: d.NeedsUnlock, PriceUnknown: d.PriceUnknown,
+		SubCandidateID: cand.ID,
 	}
 	if uc.Slug == "" && uc.ResourceID == "" {
 		uc.Slug = cand.ResourceKey
 	}
 	return uc
+}
+
+// UnlockCandidateForConfirm reconstructs the unlock
+// candidate for the TG paid-confirmation stash (C3).
+func UnlockCandidateForConfirm(cand Candidate) unlock.Candidate {
+	return unlockCandidate(cand)
 }
 
 // jyingCandidateMaxAge bounds how old a persisted 聚影
@@ -792,7 +952,8 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 		w.log.Warn("subs unlock succeeded, ledger record failed",
 			"source", cand.Source, "sub", sub.ID, "err", err)
 	}
-	if !res.Reused && res.Status != "already_owned" {
+	if !res.Reused && res.Status != "already_owned" && cand.Points > 0 {
+		// C4: 0-point unlocks do not consume the per-run budget.
 		w.mu.Lock()
 		w.thisRun++
 		w.mu.Unlock()
@@ -815,12 +976,12 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 	for _, link := range unlock.SplitLinks(res.Link) {
 		switch pan := unlock.NormalizePan(res.PanType, link); pan {
 		case "115", "guangya":
-			if w.shareTransfer == nil {
+			if w.shareTransfer == nil && w.shareAutoTransfer == nil {
 				w.log.Warn("subs unlocked share link not transferred: chain not wired",
 					"sub", sub.ID, "pan", pan)
 				return ErrCandidateDeferred
 			}
-			if err := w.shareTransfer(ctx, cand.Title, link, pan, ""); err != nil {
+			if err := w.executeShareLink(ctx, sub, cand, link, pan, ""); err != nil {
 				if errors.Is(err, ErrCandidateDeferred) {
 					// Post-unlock deferral: never PreSpend,
 					// or checkOne would unlock the next
@@ -859,7 +1020,7 @@ func (w *cloudWiring) OnCandidate(ctx context.Context, sub Subscription, cand Ca
 // spends go through that chain's own ledger/caps. The
 // cloud_write_enabled gate was already checked by OnCandidate.
 func (w *cloudWiring) onRadarCandidate(ctx context.Context, sub Subscription, cand Candidate) error {
-	if w.shareTransfer == nil {
+	if w.shareTransfer == nil && w.shareAutoTransfer == nil {
 		w.log.Warn("subs radar candidate deferred: share transfer not wired",
 			"sub", sub.ID)
 		return ErrCandidateDeferredPreSpend
@@ -868,6 +1029,27 @@ func (w *cloudWiring) onRadarCandidate(ctx context.Context, sub Subscription, ca
 	if uc.Link == "" {
 		w.log.Warn("subs radar candidate deferred: no link in detail",
 			"sub", sub.ID)
+		return ErrCandidateDeferredPreSpend
+	}
+	// A4: a visible 115/光鸭 share link goes through 只转缺集
+	// when wired; resource pages (hdhaven/jying) still go
+	// through the gated unlock chain whole-pack — the share
+	// tree is only visible after unlock there.
+	if pan := unlock.NormalizePan(uc.PanType, uc.Link); (pan == "115" || pan == "guangya") &&
+		w.shareAutoTransfer != nil && sub.MediaType == MediaTV {
+		if _, _, ok := w.offerContext(sub.ID); ok {
+			if err := w.executeShareLink(ctx, sub, cand, uc.Link, pan, uc.AccessCode); err != nil {
+				if errors.Is(err, ErrCandidateDeferred) {
+					return ErrCandidateDeferred
+				}
+				return err
+			}
+			w.log.Info("subs radar candidate transferred (auto-select)",
+				"sub", sub.ID, "pan", pan)
+			return nil
+		}
+	}
+	if w.shareTransfer == nil {
 		return ErrCandidateDeferredPreSpend
 	}
 	if err := w.shareTransfer(ctx, cand.Title, uc.Link, uc.PanType, uc.AccessCode); err != nil {
@@ -880,4 +1062,41 @@ func (w *cloudWiring) onRadarCandidate(ctx context.Context, sub Subscription, ca
 	}
 	w.log.Info("subs radar candidate transferred", "sub", sub.ID, "pan", uc.PanType)
 	return nil
+}
+
+// executeShareLink transfers one 115/光鸭 share link for a
+// subscription candidate. TV subscriptions with a known missing
+// list go through A4 只转缺集 (flat selection, nested/unknown
+// whole-pack fallback明示 in the result message); everything
+// else keeps the whole-pack ShareTransfer chain. The
+// cloud_write_enabled gate was already checked by OnCandidate;
+// points gates live upstream of this (unlock already happened
+// or the link was already visible).
+func (w *cloudWiring) executeShareLink(ctx context.Context, sub Subscription,
+	cand Candidate, link, pan, accessCode string) error {
+	if w.shareAutoTransfer != nil && sub.MediaType == MediaTV {
+		if missing, have, ok := w.offerContext(sub.ID); ok && len(missing) > 0 {
+			res, err := w.shareAutoTransfer(ctx, SelectedTransferRequest{
+				Title: cand.Title, Link: link, PanType: pan,
+				AccessCode: accessCode, CandidateID: cand.ID, SubID: sub.ID,
+			}, sub.Season, missing, have)
+			if err != nil {
+				return err
+			}
+			w.log.Info("subs auto-select transfer", "sub", sub.ID,
+				"pan", pan, "status", res.Status, "message", res.Message)
+			switch res.Status {
+			case "ok", "exists":
+				return nil
+			case "deferred":
+				return fmt.Errorf("%w: %s", ErrCandidateDeferred, res.Message)
+			default:
+				return fmt.Errorf("auto-select transfer: %s", res.Message)
+			}
+		}
+	}
+	if w.shareTransfer == nil {
+		return ErrCandidateDeferred
+	}
+	return w.shareTransfer(ctx, cand.Title, link, pan, accessCode)
 }

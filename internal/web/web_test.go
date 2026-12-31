@@ -580,9 +580,11 @@ func TestUIParityAssets(t *testing.T) {
 			t.Errorf("归档配置搜索设置 missing %q", want)
 		}
 	}
-	// 阈值键只在设置中心分组引用一次（一个编辑入口，B1/B2）。
-	if n := strings.Count(js, "'archive_confidence_threshold'"); n != 1 {
-		t.Errorf("archive_confidence_threshold referenced %d times, want 1 （设置中心分组 only)", n)
+	// 阈值键只在设置中心分组编辑一次（一个编辑入口，B1/B2);
+	// D1 COMMON_KEYS 层级引用 + 设置摘要 val() 只读引用不是
+	// 编辑入口（0.10.79 摘要行起共 4 处引用）。
+	if n := strings.Count(js, "'archive_confidence_threshold'"); n != 4 {
+		t.Errorf("archive_confidence_threshold referenced %d times, want 4 （分组+常用层+摘要只读）", n)
 	}
 	// B2: emby_hide_music_library 只渲染一处（音乐组）。
 	if n := strings.Count(js, ",'emby_hide_music_library']],"); n != 1 {
@@ -677,14 +679,17 @@ func TestUIParityAssets(t *testing.T) {
 		"gotoMedia", "正在打开媒体库…",
 		"补全记录", "一、规则解析结果", "识别候选", "库内匹配结果", "手机号登录",
 		// settings centre form parity
-		"settings-anchor-bar", "网盘账号", "115 网盘", "光鸭云盘",
+		"settings-list-row", "settings-back-btn", "网盘账号", "115 网盘", "光鸭云盘",
 		"粘贴令牌", "测试连接", "已登录", "保存", "TMDB API Key",
 		// 115 QR login (2026-12-18): settings pan block button +
 		// server-side session endpoints.
 		"扫码登录", "/qr/start", "/qr/status",
 		"每日解锁上限（0 暂停）", "机器人管理员 ID", "qB 地址", "saveSettingsIn", "管理员用户名", "当前密码", "确认新密码", "保存账号设置", "/api/auth/credentials",
 		// 环境体检入口（设置→系统，只读逐项红黄绿）。
-		"环境体检", "/api/system/env-check", "envCheckBlock"} {
+		"环境体检", "/api/system/env-check", "envCheckBlock",
+		// E3 慢查询采样（默认关）+ E2 车道等待时长。
+		"慢查询采样（默认关）", "/api/system/slow-queries/start", "slowQueryBlock",
+		"排队等了", "wait_sec"} {
 		if !strings.Contains(js, want) {
 			t.Errorf("split JS missing %q", want)
 		}
@@ -882,7 +887,7 @@ func TestExtensionsRedirect(t *testing.T) {
 	if resp.StatusCode != http.StatusFound {
 		t.Errorf("/extensions: %d, want 302", resp.StatusCode)
 	}
-	if loc := resp.Header.Get("Location"); loc != "/settings#settings-extensions" {
+	if loc := resp.Header.Get("Location"); loc != "/settings?group=extensions" {
 		t.Errorf("/extensions Location = %q", loc)
 	}
 }

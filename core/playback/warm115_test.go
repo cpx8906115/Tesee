@@ -70,7 +70,7 @@ func TestWarm115DedupePickcodeSkipIdempotent(t *testing.T) {
 	}
 }
 
-func TestWarm115CapSwitchIndependenceAndNotConfigured(t *testing.T) {
+func TestWarm115CapUnifiedSwitchAndNotConfigured(t *testing.T) {
 	warmer := &mockWarmer{drive: Drive115, pickcode: "pc"}
 	settings := &fakeSettings{kv: map[string]string{}}
 	r := NewWithOptions(Options{
@@ -79,7 +79,7 @@ func TestWarm115CapSwitchIndependenceAndNotConfigured(t *testing.T) {
 		Drives:   map[string]DriveResolver{Drive115: warmer},
 	})
 	ctx := context.Background()
-	if !r.ScanWarm115Enabled(ctx) || !r.ScanWarmAnyEnabled(ctx) {
+	if !r.ScanWarmEnabled(ctx) || !r.ScanWarmAnyEnabled(ctx) {
 		t.Fatal("115 scan warm must default on")
 	}
 	var sources []string
@@ -95,11 +95,10 @@ func TestWarm115CapSwitchIndependenceAndNotConfigured(t *testing.T) {
 		t.Fatalf("warming fetched %d direct URLs, want 0", warmer.urlCalls)
 	}
 
-	// Independent switch: 115 off leaves Guangya on, and vice
-	// versa.
-	settings.set(KeyScanWarm115, "0")
-	if r.ScanWarm115Enabled(ctx) || !r.ScanWarmEnabled(ctx) {
-		t.Fatal("scan_warm_115_cache=0 must disable only 115")
+	// Unified switch (A5): off disables warming entirely.
+	settings.set(KeyScanWarmCache, "0")
+	if r.ScanWarmEnabled(ctx) || r.ScanWarmAnyEnabled(ctx) {
+		t.Fatal("scan_warm_cache_enabled=0 must disable warming")
 	}
 	before := warmer.callCount()
 	if stats := r.Warm115(ctx, sources); stats != (WarmStats{}) {
@@ -108,17 +107,12 @@ func TestWarm115CapSwitchIndependenceAndNotConfigured(t *testing.T) {
 	if warmer.callCount() != before {
 		t.Fatal("disabled warm must not resolve")
 	}
-	settings.set(KeyScanWarm115, "1")
-	settings.set(KeyScanWarmGuangya, "0")
+	settings.set(KeyScanWarmCache, "1")
 	if stats := r.Warm115(ctx, sources[:1]); stats.Resolved != 1 {
-		t.Fatalf("guangya off must not disable 115: %+v", stats)
+		t.Fatalf("unified switch on must warm 115: %+v", stats)
 	}
-	if r.ScanWarmAnyEnabled(ctx) != true {
-		t.Fatal("any-enabled must stay on while 115 is on")
-	}
-	settings.set(KeyScanWarm115, "0")
-	if r.ScanWarmAnyEnabled(ctx) {
-		t.Fatal("any-enabled must be off when both switches are off")
+	if !r.ScanWarmAnyEnabled(ctx) {
+		t.Fatal("any-enabled must be on with unified switch on")
 	}
 
 	// No injected drive and no cookie: silent abort, no network.

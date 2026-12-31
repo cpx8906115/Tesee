@@ -31,6 +31,21 @@ func (s *Service) EmbyHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerEmby(mux, "")
 	s.registerEmby(mux, "/emby")
+	// B4: browser landing page (8240 is a player API, not a
+	// web UI — explain and jump to 8320) + unified 404 for
+	// everything else. Specific Emby patterns win over "/".
+	admin := func(r *http.Request) string {
+		if s.settings == nil {
+			return ""
+		}
+		v, _ := s.settings.Get(r.Context(), "public_url", "")
+		return httpx.ParseAdminOrigin(v)
+	}
+	landing := httpx.EmbyLanding(admin)
+	mux.HandleFunc("GET /{$}", landing)
+	mux.HandleFunc("GET /emby/{$}", landing)
+	mux.HandleFunc("GET /emby", landing)
+	mux.Handle("/", httpx.NotFound("Emby 8240", 8240, admin))
 	return mux
 }
 
@@ -358,6 +373,9 @@ func (s *Service) embyAuthenticate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
+	}
+	if s.OnLoginSuccess != nil {
+		s.OnLoginSuccess(r, u, "播放器端（Emby）")
 	}
 	sid := s.ServerID(r.Context())
 	httpx.WriteJSON(w, 200, map[string]any{
@@ -1453,19 +1471,35 @@ func (s *Service) listPage(r *http.Request, f ItemFilter) ([]Item, int, error) {
 
 func (s *Service) embyResume(w http.ResponseWriter, r *http.Request, u *store.User) {
 	limit, start := pageParams(r, 20)
+	// Continue-watching is a video surface: music/audiobook
+	// tracks never belong here (《挪威的森林》有声书混入
+	// SenPlayer 继续观看， 2026-12-27), whatever types the
+	// client asks for. Same口径 as the 8320 resume shelf.
 	f := ItemFilter{
 		UserID: u.ID, Resume: true, Sort: "played_desc",
 		Limit: limit, Offset: start,
+		Types: []string{ItemMovie, ItemEpisode, ItemVideo},
 	}
 	if types, _, present, ok := parseIncludeTypes(r); present {
 		if !ok || len(types) == 0 {
 			s.itemsResponse(w, r, []Item{}, 0, start)
 			return
 		}
-		f.Types = types
+		var video []string
+		for _, t := range types {
+			if t == ItemMovie || t == ItemEpisode || t == ItemVideo {
+				video = append(video, t)
+			}
+		}
+		if len(video) == 0 {
+			s.itemsResponse(w, r, []Item{}, 0, start)
+			return
+		}
+		f.Types = video
 	}
 	items, total, err := s.listPage(r, f)
 	if err != nil {
+		s.log.Warn("emby resume failed", "user", u.ID, "err", err)
 		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
 		return
 	}
@@ -1774,7 +1808,12 @@ SELECT EXISTS (
 }
 
 func (s *Service) embyCounts(w http.ResponseWriter, r *http.Request, u *store.User) {
-	counts, _ := s.Stats(r.Context())
+	counts, statsErr := s.Stats(r.Context())
+	if statsErr != nil {
+		// A5: counts may be empty on failure; log instead of
+		// silently advertising zeroes to players.
+		s.log.Warn("emby counts stats failed", "err", statsErr)
+	}
 	var boxSets int
 	if err := s.pool.QueryRow(r.Context(),
 		`SELECT count(*) FROM collections`).Scan(&boxSets); err != nil {

@@ -158,6 +158,64 @@ async function buildAudioSection(parent,leaf){
    applying requires the type to match the item — the backend
    rejects a mismatch, the dialog disables 应用 up front.
    Episode/season picks apply to their series. */
+/* Scrape diff preview (B3): read-only old→new table from
+   POST scrape/preview; apply carries the expected token back
+   so a row changed since preview refuses with 409. */
+function renderScrapeDiff(box,d){
+ const rows=(d.diff||[]).map(f=>
+  '<div style="display:flex;gap:8px;padding:3px 0;border-bottom:1px solid var(--border,transparent)">'+
+  '<span style="flex:0 0 84px" class="muted small">'+esc(f.label)+'</span>'+
+  '<span style="flex:1;min-width:0;overflow-wrap:anywhere" class="small">'+
+  esc(f.old||'（空）')+(f.changed?' → <strong>'+esc(f.new||'（空）')+'</strong>':'')+
+  '</span></div>').join('');
+ box.innerHTML='<div class="muted small">变更字段 '+(d.changed_fields||0)+' 个'+
+  ((d.warnings||[]).length?' · '+esc(d.warnings.join('；')):'')+'</div>'+rows;
+ box.hidden=false}
+async function fetchScrapePreview(it,tmdbId,mediaType){
+ return api(`/api/media/items/${it.id}/scrape/preview`,
+  {method:'POST',timeout:120000,body:JSON.stringify(
+   {tmdb_id:tmdbId||0,media_type:mediaType||''})})}
+/* 重刮预览：先看当前身份的 TMDB 最新元数据 diff，确认后才
+   自动重刮（带乐观锁 token，不锁定字段，与手动应用区分）。 */
+function openRescrapePreview(it){
+ const opener=document.activeElement;
+ const overlay=el('div','modal-overlay');const card=el('div','modal-card');
+ card.style.width='min(640px,100%)';
+ card.setAttribute('role','dialog');card.setAttribute('aria-modal','true');
+ card.setAttribute('aria-label','重刮预览');
+ card.innerHTML=`<h2 class="modal-title">重刮预览</h2>
+  <p class="modal-msg muted small">只读预览：确认前不会改动任何元数据。确认后按当前身份自动重刮（不锁定字段）。</p>
+  <div data-rp-diff></div>
+  <div class="btn-row modal-actions">
+   <button type="button" class="btn btn-sm" data-rp-cancel>取消</button>
+   <button type="button" class="btn btn-sm btn-primary" data-rp-apply disabled>确认重刮</button></div>`;
+ overlay.append(card);document.body.append(overlay);
+ document.body.classList.add('modal-open');
+ const diffBox=card.querySelector('[data-rp-diff]');
+ const applyBtn=card.querySelector('[data-rp-apply]');
+ let expected=null,closed=false;
+ const close=()=>{if(closed)return;closed=true;overlay.remove();
+  document.body.classList.remove('modal-open');
+  document.removeEventListener('keydown',onKey,true);
+  if(opener&&opener.focus)opener.focus()};
+ const onKey=e=>{if(e.key==='Escape'){e.preventDefault();close()}};
+ document.addEventListener('keydown',onKey,true);
+ overlay.addEventListener('click',e=>{if(e.target===overlay)close()});
+ card.querySelector('[data-rp-cancel]').onclick=close;
+ diffBox.innerHTML=loadingState('拉取 TMDB 详情并生成 diff…');
+ fetchScrapePreview(it,0,'').then(d=>{
+  if(closed)return;
+  expected=d.expected;renderScrapeDiff(diffBox,d);applyBtn.disabled=false;
+ }).catch(e=>{if(!closed){diffBox.innerHTML='';diffBox.append(errorState(e.message))}});
+ applyBtn.onclick=async()=>{
+  applyBtn.disabled=true;
+  try{
+   await api(`/api/media/items/${it.id}/scrape`,{method:'POST',timeout:120000,
+    body:JSON.stringify({expected_tmdb_id:expected?expected.tmdb_id:0,
+     expected_updated_at:expected?expected.updated_at:''})});
+   toast('重刮完成');close();location.reload();
+  }catch(e){toastError(e.message);applyBtn.disabled=false}};
+}
 function openManualScrape(it){
  const itemType=(it.type==='movie')?'movie':'tv';
  const opener=document.activeElement;
@@ -179,8 +237,10 @@ function openManualScrape(it){
    <button type="button" class="btn btn-primary" data-ms-search>搜索</button></div>
   <p class="small" data-ms-note hidden style="margin:0 0 10px"></p>
   <div data-ms-list style="display:flex;flex-direction:column;gap:8px"></div>
+  <div data-ms-diff hidden style="margin-top:10px"></div>
   <div class="btn-row modal-actions">
    <button type="button" class="btn btn-sm" data-ms-cancel>取消</button>
+   <button type="button" class="btn btn-sm" data-ms-preview disabled>预览变更</button>
    <button type="button" class="btn btn-sm btn-primary" data-ms-apply disabled>应用所选</button></div>`;
  overlay.append(card);document.body.append(overlay);
  document.body.classList.add('modal-open');
@@ -190,6 +250,9 @@ function openManualScrape(it){
  const note=card.querySelector('[data-ms-note]');
  const list=card.querySelector('[data-ms-list]');
  const applyBtn=card.querySelector('[data-ms-apply]');
+ const previewBtn=card.querySelector('[data-ms-preview]');
+ const diffBox=card.querySelector('[data-ms-diff]');
+ let previewExpected=null,previewFor=null;
  typeSel.value=itemType;
  let selected=null,seq=0,closed=false;
  const close=()=>{if(closed)return;closed=true;overlay.remove();
@@ -202,7 +265,10 @@ function openManualScrape(it){
  card.querySelector('[data-ms-cancel]').onclick=close;
  const syncApply=()=>{
   const mismatch=selected&&selected.media_type!==itemType;
-  applyBtn.disabled=!selected||!!mismatch;
+  previewBtn.disabled=!selected||!!mismatch;
+  const previewed=selected&&previewFor===selected.tmdb_id+'/'+selected.media_type;
+  applyBtn.disabled=!previewed||!!mismatch;
+  applyBtn.textContent=previewed?'应用所选':'先预览变更';
   note.hidden=!mismatch;
   if(mismatch)note.textContent='所选是'+(selected.media_type==='tv'?'电视剧':'电影')
    +'，与条目类型不一致，不能应用；请切换到'
@@ -233,7 +299,7 @@ function openManualScrape(it){
      ${c.overview?`<span class="muted small" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(c.overview)}</span>`:''}
     </span>`;
    row.onclick=()=>{
-    selected=c;
+    selected=c;previewExpected=null;previewFor=null;diffBox.hidden=true;
     list.querySelectorAll('button').forEach(b=>{
      b.setAttribute('aria-pressed',String(b===row));
      b.style.outline=b===row?'2px solid var(--accent)':''});
@@ -258,13 +324,26 @@ function openManualScrape(it){
  typeSel.onchange=()=>search(false);
  qInput.addEventListener('keydown',e=>{
   if(e.key==='Enter'){e.preventDefault();search(false)}});
- applyBtn.onclick=async()=>{
+ previewBtn.onclick=async()=>{
   if(!selected)return;
+  previewBtn.disabled=true;diffBox.hidden=false;
+  diffBox.innerHTML=loadingState('生成变更预览…');
+  try{
+   const d=await fetchScrapePreview(it,selected.tmdb_id,selected.media_type);
+   previewExpected=d.expected;
+   previewFor=selected.tmdb_id+'/'+selected.media_type;
+   renderScrapeDiff(diffBox,d);
+  }catch(e){diffBox.innerHTML='';diffBox.append(errorState(e.message))}
+  finally{syncApply()}};
+ applyBtn.onclick=async()=>{
+  if(!selected||!previewExpected)return;
   applyBtn.disabled=true;searchBtn.disabled=true;
   try{
    const out=await api(`/api/media/items/${it.id}/scrape/manual`,
     {method:'POST',body:JSON.stringify(
-     {tmdb_id:selected.tmdb_id,media_type:selected.media_type})});
+     {tmdb_id:selected.tmdb_id,media_type:selected.media_type,
+      expected_tmdb_id:previewExpected.tmdb_id,
+      expected_updated_at:previewExpected.updated_at})});
    toast('已应用：'+((out&&out.name)||selected.title||''));
    close();location.reload();
   }catch(e){toastError(e.message);searchBtn.disabled=false;syncApply()}};
@@ -332,11 +411,23 @@ async function itemPage(){
  /* Scrape is admin-only; non-admins used to see the button
     and only learn from the 403. Point them at the media UI. */
  if(currentMe&&currentMe.is_admin){
-  const scrape=el('button','btn','重新刮削');
-  scrape.onclick=async()=>{scrape.disabled=true;
-   try{await api(`/api/media/items/${it.id}/scrape`,{method:'POST'});location.reload()}
-   catch(e){toastError(e.message);scrape.disabled=false}};
+  const scrape=el('button','btn','重刮预览');
+  scrape.onclick=()=>openRescrapePreview(it);
   ops.append(scrape);
+  /* Playback acceptance (C2): resolve + ≤1KB Range probe,
+     no play record, signed URL never shown. */
+  if(['movie','episode','video','audio'].includes(it.type)){
+   const accept=el('button','btn','播放验收');
+   accept.onclick=async()=>{accept.disabled=true;
+    try{const a=await api('/api/playback/acceptance',{method:'POST',timeout:120000,
+      body:JSON.stringify({item_id:it.id})});
+     toast(({alive:'验收通过',dead:'判定死链',unknown:'未能确认'}[a.state]||a.state)+
+      '：'+(a.message||'')+(a.bytes_read?'（读 '+a.bytes_read+'B'+
+      (a.range_supported?'，支持 Range':'')+'）':''),
+      a.state==='alive'?'':'error')}
+    catch(e){toastError(e.message)}
+    finally{accept.disabled=false}};
+   ops.append(accept)}
   /* Manual pick for the repeatedly-mis-scraped titles;
      only movie/series (episode/season → series) scrape. */
   if(['movie','series','season','episode'].includes(it.type)){
@@ -369,7 +460,7 @@ async function itemPage(){
     <span class="media-episode-meta">${k.episode_count?k.episode_count+' 集 · ':''}${fmtTime(k.added_at)}${k.played?' · 已看':''}</span>
     ${k.type==='episode'?`<a class="media-episode-meta" href="/item?id=${k.id}">详情</a>`:''}`;
    list.append(li)}
-  if(!kids.items.length)list.innerHTML=emptyState('暂无',true);
+  if(!kids.items.length)list.innerHTML=emptyState('暂无内容',true,'内容入库后会出现在这里。');
   card.append(list);body.append(card)}
  else if(isAudioParent(it)||isAudioLeaf(it)){
   try{
@@ -546,16 +637,14 @@ async function librariesPage(){
      try{await api('/api/libraries/'+lib.id,{method:'DELETE'});location.reload()}catch(e){toastError(e.message)}},'btn-danger')],
    roots.join(' · '));
   list.append(c)}
- if(!libs.length&&!list.querySelector('.empty-state'))list.innerHTML=emptyState('暂无媒体库');
+ if(!libs.length&&!list.querySelector('.empty-state'))list.innerHTML=emptyState('暂无媒体库',false,'在媒体库管理新建媒体库，内容会出现在这里。');
  if(mode==='add')return;
  /* 规则分库编辑器已迁 8320（FBZ A+B核心）：此处只留入口，
-    同页直跳（飞牛内置浏览器吞新标签页），hash #/rules。 */
+    同页直跳，深链走 query ?route=/rules（B1 禁跨端口 hash）。 */
  const ruleCard=sectionCard('规则分库');
  const ruleNote=el('p','muted','规则库（华语精选 / 4K HDR / 豆瓣Top250 等智能分库）在媒体库端编辑：新建、模板一键建、个人库与首页货架都在那边。');
  const ruleBtn=el('button','btn','打开规则库编辑');
- ruleBtn.onclick=async()=>{
-  const base=await resolvedMediaBase();
-  location.assign(base+'/#/rules')};
+ ruleBtn.onclick=()=>gotoMediaRoute('/rules');
  ruleCard.append(ruleNote,ruleBtn);body.append(ruleCard);
  /* 系列合集：按 TMDB 合集信息自动生成（原 8320 设置页入口，
     B组纯观看端后迁管理端）。同步跑，200 部约 1 分钟。 */

@@ -129,6 +129,16 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		"SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
 		return 0, err
 	}
+	if version > len(migrations) {
+		// Old binary on a newer schema (rollback past a
+		// migration): refuse to start. The old code silently
+		// ran against tables/columns it does not know, which
+		// can corrupt data the new schema maintains (A7).
+		// Downgrade path: restore the pre-migration permanent
+		// backup, or deploy a binary that knows this schema.
+		return 0, fmt.Errorf("数据库 schema v%d 高于本二进制支持的 v%d，拒绝启动（旧二进制不得运行在新 schema 上；请部署新版或用迁移前永久备份回滚数据库）",
+			version, len(migrations))
+	}
 	if beforeMigrate != nil && version > 0 && version < len(migrations) {
 		// Schema upgrade of an existing database: the hook
 		// (permanent backup) must succeed first. A fresh

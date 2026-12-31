@@ -33,6 +33,15 @@ type FileState struct {
 	FailCount    int
 	LastFailedAt time.Time
 	LastError    string
+	// FirstSeenAt is when this exact size+mtime version was
+	// first OBSERVED by a poll (wall clock), never the file's
+	// mtime: a years-old pack transferred today is brand new
+	// to the landing dir, and cleanup age must measure time
+	// spent stuck here, not file age (A4). It is the sole age
+	// basis for leftover cleanup. UpdatedAt mirrors the row's
+	// updated_at (read-only; zero for memory store).
+	FirstSeenAt time.Time
+	UpdatedAt   time.Time
 }
 
 // StateStore persists FileState rows (the file_states table in
@@ -61,12 +70,31 @@ type BatchStateStore interface {
 //
 // It returns the state to persist and whether obs is a candidate now.
 func DecideStability(prev *FileState, obs FileObs) (next FileState, candidate bool) {
+	return DecideStabilityAt(prev, obs, time.Now())
+}
+
+// DecideStabilityAt is DecideStability with an explicit
+// observation clock (tests). FirstSeenAt is stamped from now
+// on first sight / version change — never from obs.Mtime.
+func DecideStabilityAt(prev *FileState, obs FileObs, now time.Time) (next FileState, candidate bool) {
 	if prev == nil {
-		return FileState{Path: obs.Path, Size: obs.Size, Mtime: obs.Mtime}, false
+		return FileState{Path: obs.Path, Size: obs.Size, Mtime: obs.Mtime,
+			FirstSeenAt: now}, false
 	}
 	same := prev.Size == obs.Size && prev.Mtime.Equal(obs.Mtime)
 	next = FileState{Path: obs.Path, Size: obs.Size, Mtime: obs.Mtime}
 	if same {
+		next.FirstSeenAt = prev.FirstSeenAt
+		if next.FirstSeenAt.IsZero() {
+			next.FirstSeenAt = prev.UpdatedAt
+		}
+		if !next.FirstSeenAt.IsZero() && !prev.Mtime.IsZero() &&
+			next.FirstSeenAt.Equal(prev.Mtime) {
+			// Legacy rows seeded FirstSeenAt=mtime (pre-A4):
+			// that is file age, not observation age. Restamp
+			// to now so cleanup waits a real stuck period.
+			next.FirstSeenAt = now
+		}
 		// Cap at 2: beyond the candidate threshold the exact
 		// count carries no information, and incrementing it
 		// forced a state write for every processed file on
@@ -82,6 +110,7 @@ func DecideStability(prev *FileState, obs FileObs) (next FileState, candidate bo
 	} else {
 		next.StableCount = 0
 		next.Processed = false
+		next.FirstSeenAt = now
 	}
 	return next, next.StableCount >= 1 && !next.Processed
 }

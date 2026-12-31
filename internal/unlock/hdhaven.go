@@ -261,7 +261,18 @@ func (c *HDHaven) request(ctx context.Context, method, path string,
 		if resp.Status == http.StatusTooManyRequests && !unlock && attempt < 2 {
 			wait := 2 * time.Second
 			if ra, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && ra > 0 {
-				wait = min(time.Duration(ra)*time.Second, 30*time.Second)
+				if ra > 30 {
+					// Long declared cooldown: do not retry
+					// into it (and do not block the caller
+					// for a minute); surface throttle with
+					// the recovery time instead.
+					e := newError(SourceHDHaven, KindThrottle,
+						"栖影请求过于频繁（429），稍后再试")
+					e.StatusCode = 429
+					e.CooldownUntil = retryAfterUntil(resp.Header)
+					return nil, e
+				}
+				wait = time.Duration(ra) * time.Second
 			}
 			if serr := sleepCtx(ctx, wait); serr != nil {
 				return nil, serr
@@ -271,6 +282,14 @@ func (c *HDHaven) request(ctx context.Context, method, path string,
 		if !resp.JSONOK {
 			// Non-JSON is usually a WAF/gateway page: retryable, never
 			// judged as dead token/link — except a bare 401.
+			// A bare 429 is throttle, never expired.
+			if resp.Status == http.StatusTooManyRequests {
+				e := newError(SourceHDHaven, KindThrottle,
+					"栖影请求过于频繁（429），稍后再试")
+				e.StatusCode = 429
+				e.CooldownUntil = retryAfterUntil(resp.Header)
+				return nil, e
+			}
 			if resp.Status == http.StatusUnauthorized {
 				e := newError(SourceHDHaven, KindAuth, "栖影令牌已失效，请重新绑定栖影")
 				e.StatusCode = 401
@@ -310,14 +329,18 @@ func hdhavenRaise(resp *rawResponse) error {
 		return mk(KindInvalid, msg)
 	}
 	switch {
+	case resp.Status == http.StatusTooManyRequests:
+		// Throttle wins over any login wording in the body:
+		// a 429 is never an expired token.
+		e := mk(KindThrottle, firstNonEmpty(message, "栖影请求过于频繁"))
+		e.CooldownUntil = retryAfterUntil(resp.Header)
+		return e
 	case resp.Status == http.StatusUnauthorized || strings.Contains(message, "请先登录"):
 		e := mk(KindAuth, "栖影令牌已失效，请重新绑定栖影")
 		if e.Code == "" {
 			e.Code = "401"
 		}
 		return e
-	case resp.Status == http.StatusTooManyRequests:
-		return mk(KindThrottle, firstNonEmpty(message, "栖影请求过于频繁"))
 	case resp.Status == http.StatusNotFound || resp.Status == http.StatusGone:
 		e := mk(KindInvalid, firstNonEmpty(message, "栖影资源不存在或已下架"))
 		if e.Code == "" {

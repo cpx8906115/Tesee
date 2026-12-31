@@ -2,6 +2,7 @@ package drives
 
 import (
 	"context"
+	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
@@ -61,22 +62,36 @@ func PersistGuangyaTokens(store SecretStore, expectedRefresh string) func(access
 		defer cancel()
 		if expectedRefresh != "" {
 			stored, err := store.Get(ctx, KeyGuangyaRefreshToken, "")
-			if err == nil {
-				stored = strings.TrimSpace(stored)
-				if stored != "" && stored != expectedRefresh && stored != refresh {
-					return // re-login / newer rotation wins
-				}
+			if err != nil {
+				// Cannot verify staleness: writing could
+				// clobber a newer login. Skip + log (A3 —
+				// this used to fail silently and strand the
+				// account at the next expiry).
+				slog.Default().Warn("guangya token rotation: 读取已存刷新令牌失败，未落盘", "err", err)
+				return
+			}
+			stored = strings.TrimSpace(stored)
+			if stored != "" && stored != expectedRefresh && stored != refresh {
+				return // re-login / newer rotation wins
 			}
 		}
-		if access != "" {
-			_ = store.SetSecret(ctx, KeyGuangyaAccessToken, access)
-		}
+		// Refresh first: if the access write then fails, the
+		// stored pair is old-access + new-refresh, which can
+		// still mint a fresh access token. The reverse order
+		// could strand new-access + invalidated-old-refresh.
 		if refresh != "" {
-			if err := store.SetSecret(ctx, KeyGuangyaRefreshToken, refresh); err == nil {
-				// This client now holds the new token: its
-				// next rotation must expect it, not the
-				// construction-time one.
-				expectedRefresh = refresh
+			if err := store.SetSecret(ctx, KeyGuangyaRefreshToken, refresh); err != nil {
+				slog.Default().Warn("guangya token rotation: 刷新令牌落盘失败，登录态将在过期后失效", "err", err)
+				return
+			}
+			// This client now holds the new token: its
+			// next rotation must expect it, not the
+			// construction-time one.
+			expectedRefresh = refresh
+		}
+		if access != "" {
+			if err := store.SetSecret(ctx, KeyGuangyaAccessToken, access); err != nil {
+				slog.Default().Warn("guangya token rotation: 访问令牌落盘失败", "err", err)
 			}
 		}
 	}

@@ -27,8 +27,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 	st, dsn := openStore(t)
 	ctx := context.Background()
 	v, err := st.SchemaVersion(ctx)
-	if err != nil || v != 51 {
-		t.Fatalf("schema version = %d, %v; want 51", v, err)
+	if err != nil || v != 57 {
+		t.Fatalf("schema version = %d, %v; want 57", v, err)
 	}
 	// Reopening the same database must not re-apply migrations.
 	st2, err := store.Open(ctx, dsn, 2)
@@ -36,7 +36,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v2, _ := st2.SchemaVersion(ctx); v2 != 51 {
+	if v2, _ := st2.SchemaVersion(ctx); v2 != 57 {
 		t.Fatalf("schema version after reopen = %d", v2)
 	}
 	// v22 dropped direct_url_cache / sso_used_tokens; v43
@@ -73,8 +73,42 @@ SELECT count(*) FROM settings WHERE key IN (
 	}
 	var n int
 	if err := st.Pool().QueryRow(ctx,
-		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 51 {
+		"SELECT COUNT(*) FROM schema_migrations").Scan(&n); err != nil || n != 57 {
 		t.Fatalf("schema_migrations rows = %d, %v", n, err)
+	}
+	// v55 B1/B3 columns: naming_templates JSONB on tasks,
+	// source_path/task_id provenance on records, with the
+	// additive defaults old rows adopt.
+	var namingType, sourceType, taskType string
+	if err := st.Pool().QueryRow(ctx, `
+SELECT (SELECT data_type FROM information_schema.columns
+         WHERE table_name='archive_tasks' AND column_name='naming_templates'),
+       (SELECT data_type FROM information_schema.columns
+         WHERE table_name='archive_records' AND column_name='source_path'),
+       (SELECT data_type FROM information_schema.columns
+         WHERE table_name='archive_records' AND column_name='task_id')`).
+		Scan(&namingType, &sourceType, &taskType); err != nil ||
+		namingType != "jsonb" || sourceType != "text" || taskType != "bigint" {
+		t.Fatalf("v55 columns %q/%q/%q err=%v", namingType, sourceType, taskType, err)
+	}
+	if _, err := st.Pool().Exec(ctx, `
+INSERT INTO archive_tasks(name,drive,watch_dir,target_root)
+VALUES('v55','local','/w','/t');
+INSERT INTO archive_records(source,title,status) VALUES('poll','x.mkv','failed')`); err != nil {
+		t.Fatal(err)
+	}
+	var naming string
+	var srcPath string
+	var taskID int64
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT naming_templates::text FROM archive_tasks WHERE name='v55'`).
+		Scan(&naming); err != nil || naming != "{}" {
+		t.Fatalf("naming default %q err=%v", naming, err)
+	}
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT source_path, task_id FROM archive_records WHERE title='x.mkv'`).
+		Scan(&srcPath, &taskID); err != nil || srcPath != "" || taskID != 0 {
+		t.Fatalf("provenance defaults %q/%d err=%v", srcPath, taskID, err)
 	}
 }
 
@@ -440,7 +474,7 @@ VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,$9) RETURNING id`,
 		}
 	}
 	if _, err := st.Pool().Exec(ctx,
-		`DELETE FROM schema_migrations WHERE version IN (49,50,51)`); err != nil {
+		`DELETE FROM schema_migrations WHERE version IN (49,50,51,52,53,54,55,56,57)`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -449,8 +483,8 @@ VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,$9) RETURNING id`,
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v, _ := st2.SchemaVersion(ctx); v != 51 {
-		t.Fatalf("schema version after v49 rerun = %d, want 51", v)
+	if v, _ := st2.SchemaVersion(ctx); v != 57 {
+		t.Fatalf("schema version after v49 rerun = %d, want 57", v)
 	}
 	for i, c := range cases {
 		var got string
@@ -493,7 +527,7 @@ VALUES($1,'tmdb',$2)`, c.name, c.tmdb); err != nil {
 		}
 	}
 	if _, err := st.Pool().Exec(ctx,
-		`DELETE FROM schema_migrations WHERE version IN (50,51)`); err != nil {
+		`DELETE FROM schema_migrations WHERE version IN (50,51,52,53,54,55,56,57)`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -502,8 +536,8 @@ VALUES($1,'tmdb',$2)`, c.name, c.tmdb); err != nil {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if v, _ := st2.SchemaVersion(ctx); v != 51 {
-		t.Fatalf("schema version after v50 rerun = %d, want 51", v)
+	if v, _ := st2.SchemaVersion(ctx); v != 57 {
+		t.Fatalf("schema version after v50 rerun = %d, want 57", v)
 	}
 	want := map[int64]struct {
 		collapse bool
@@ -543,7 +577,7 @@ ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`); err != nil {
 	}
 	if _, err := st.Pool().Exec(ctx, `
 DELETE FROM settings WHERE key='tg_watch_enabled';
-DELETE FROM schema_migrations WHERE version=51`); err != nil {
+DELETE FROM schema_migrations WHERE version IN (51,52,53,54,55,56,57)`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -556,5 +590,72 @@ DELETE FROM schema_migrations WHERE version=51`); err != nil {
 	if err := st2.Pool().QueryRow(ctx,
 		`SELECT value FROM settings WHERE key='tg_watch_enabled'`).Scan(&got); err != nil || got != "1" {
 		t.Fatalf("tg_watch_enabled = %q, %v; want seeded 1", got, err)
+	}
+}
+
+// v52 (2026-12-26 设置架构优化 A/B): key merges preserve
+// values (AND merge, any explicit off wins), media_url is
+// deleted, the discover rating key is renamed, and an existing
+// install relying on unlock_max_points_per_item=0=unlimited is
+// seeded unlock_max_points_unlimited='1' (B1 equal-value).
+func TestMigrationV52SettingsMerge(t *testing.T) {
+	st, dsn := openStore(t)
+	ctx := context.Background()
+	seed := map[string]string{
+		"media_url":                      "http://example:8320",
+		"hot_auto_subscribe_min_rating":  "7.0",
+		"collection_auto_backfill":       "1",
+		"media_runtime_backfill_enabled": "0",
+		"scan_warm_115_cache":            "1",
+		"scan_warm_guangya_cache":        "1",
+		"archive_api_115":                "0",
+		"unlock_max_points_per_item":     "0",
+		"auto_unlock":                    "1",
+	}
+	for k, v := range seed {
+		if _, err := st.Pool().Exec(ctx, `
+INSERT INTO settings(key,value) VALUES($1,$2)
+ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Pool().Exec(ctx, `
+DELETE FROM settings WHERE key IN ('discover_hot_min_rating',
+  'metadata_auto_backfill_enabled','scan_warm_cache_enabled',
+  'archive_api_enabled','unlock_max_points_unlimited');
+DELETE FROM schema_migrations WHERE version IN (52,53,54,55,56,57)`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st2, err := store.Open(ctx, dsn, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	get := func(key string) (string, bool) {
+		var v string
+		err := st2.Pool().QueryRow(ctx,
+			`SELECT value FROM settings WHERE key=$1`, key).Scan(&v)
+		return v, err == nil
+	}
+	for key, want := range map[string]string{
+		"discover_hot_min_rating":        "7.0",
+		"metadata_auto_backfill_enabled": "0", // runtime was off
+		"scan_warm_cache_enabled":        "1",
+		"archive_api_enabled":            "0", // 115 was off
+		"unlock_max_points_unlimited":    "1", // B1 equal-value seed
+		"unlock_max_points_per_item":     "0",
+	} {
+		if got, ok := get(key); !ok || got != want {
+			t.Errorf("%s = %q,%v; want %q", key, got, ok, want)
+		}
+	}
+	for _, key := range []string{"media_url",
+		"hot_auto_subscribe_min_rating", "collection_auto_backfill",
+		"media_runtime_backfill_enabled", "scan_warm_115_cache",
+		"scan_warm_guangya_cache", "archive_api_115"} {
+		if _, ok := get(key); ok {
+			t.Errorf("legacy key %s must be deleted", key)
+		}
 	}
 }

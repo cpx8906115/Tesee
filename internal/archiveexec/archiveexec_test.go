@@ -266,7 +266,7 @@ func (f *fakeTMDB) CandidateDetails(_ context.Context, mediaType string, id int6
 
 func testConfig(drivesMap map[string]cloudDrive, tmdb tmdbSearcher) *config {
 	return &config{
-		archiveAPI115: true, archiveAPIGuangy: true,
+		archiveAPI: true, p115Cookie: "test", gyAccess: "test",
 		p115Prefixes: []string{"/media/115open", "/CloudNAS/115open"},
 		p115Bases:    map[string]string{"/media/115open": "媒体", "/CloudNAS/115open": ""},
 		gyPrefixes:   []string{"/media/光鸭云盘", "/CloudNAS/光鸭云盘"},

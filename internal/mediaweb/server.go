@@ -32,6 +32,30 @@ import (
 //go:embed static
 var staticFS embed.FS
 
+// webStaticFingerprint / webStaticPrecompress configure the
+// :8320 static layer (core/httpx StaticAssets). Fingerprint
+// order is historical (app.js, app.css, index.html) with
+// music.html appended (B组): /static/music.html is reachable
+// on this port too, and its ETag/immutable validator must
+// cover its own content, not just the other three files.
+// Both shells are precompressed so a direct /static/*.html
+// hit gets the same gzip+ETag treatment as app.js/app.css
+// instead of a per-request middleware compression pass.
+var (
+	webStaticFingerprint = []string{
+		"static/app.js", "static/app.css",
+		"static/index.html", "static/music.html",
+		// C3: PWA icons shared with 8220/8360; an icon change
+		// must bust the 8320 shell/static validators too.
+		"static/icons/favicon-32.png", "static/icons/apple-touch-icon.png",
+		"static/icons/icon-192.png", "static/icons/icon-512.png",
+		"static/icons/icon-maskable-512.png",
+	}
+	webStaticPrecompress = []string{
+		"app.js", "app.css", "index.html", "music.html",
+	}
+)
+
 type Deps struct {
 	Version  string
 	Store    *store.Store
@@ -42,6 +66,13 @@ type Deps struct {
 	// LoginLimiter is the shared failed-login budget (same
 	// instance as web + Emby) for the music password paths.
 	LoginLimiter *loginlimit.Limiter
+	// OnLoginSuccess, when set, fires after a successful
+	// Navidrome /auth/login (new-IP TG reminder, wired in
+	// main). Must not block. Nil = no hook. Subsonic
+	// per-request password auth deliberately does not fire
+	// it: that is not a login event and would write per
+	// request.
+	OnLoginSuccess func(r *http.Request, u *store.User, surface string)
 	// subKVOverride is a test seam for Subsonic playlist/queue
 	// storage; nil in production (Settings is used).
 	subKVOverride subKV
@@ -57,6 +88,13 @@ func logRowsClose(what string, rows pgx.Rows) {
 
 func fillURLs(items []mediaserver.Item) {
 	mediaserver.FillImageURLs(items)
+}
+
+// notFound is the B4 unified 404 for this package's ends.
+func (d Deps) notFound(surface string, port int) http.HandlerFunc {
+	return httpx.NotFound(surface, port, func(r *http.Request) string {
+		return d.adminURLSetting(r.Context())
+	})
 }
 
 func uid(r *http.Request) int64 {
@@ -133,13 +171,9 @@ func WebHandler(d Deps) http.Handler {
 		httpx.WriteJSON(w, 200, map[string]string{"name": "Tesea", "version": d.Version})
 	})
 	// Appearance theme (not sensitive): lets an open 8320 tab
-	// pick up a theme change made on :8220 when it regains focus.
-	mux.HandleFunc("GET /api/theme", func(w http.ResponseWriter, r *http.Request) {
-		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
-		httpx.WriteJSON(w, 200, map[string]string{
-			"mode": mode, "darkStyle": darkStyle, "colorStyle": colorStyle,
-		})
-	})
+	// pick up a theme change made on :8220 when it regains
+	// focus. ETag/304 revalidation in serveTheme (shell.go).
+	mux.HandleFunc("GET /api/theme", d.serveTheme)
 	mux.HandleFunc("GET /api/auth/status", d.Auth.HandleStatus)
 	mux.HandleFunc("POST /api/auth/setup", d.Auth.HandleSetup)
 	mux.HandleFunc("POST /api/auth/login", d.Auth.HandleLogin)
@@ -165,8 +199,9 @@ func WebHandler(d Deps) http.Handler {
 	if d.Store != nil {
 		accountadmin.Deps{Store: d.Store}.Register(mux, d.Auth.RequireAdmin)
 	}
-	// 只读日志合并 (admin).
+	// 日志合并 + 清空 (admin, same semantics as :8220).
 	mux.Handle("GET /api/logs", d.Auth.RequireAdmin(http.HandlerFunc(d.logs)))
+	mux.Handle("POST /api/logs/clear", d.Auth.RequireAdmin(http.HandlerFunc(d.clearLogs)))
 
 	reg("GET /api/home", d.home)
 	reg("GET /api/stats", d.stats)
@@ -200,9 +235,7 @@ func WebHandler(d Deps) http.Handler {
 	// path, e.g. POST /api/libraries; a method-less "/api/"
 	// pattern would conflict with the SPA's "GET /").
 	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
-		mux.HandleFunc(method+" /api/", func(w http.ResponseWriter, r *http.Request) {
-			http.NotFound(w, r)
-		})
+		mux.Handle(method+" /api/", d.notFound("媒体 8320", 8320))
 	}
 
 	// Static SPA: shared static layer (core/httpx, same as the
@@ -212,8 +245,7 @@ func WebHandler(d Deps) http.Handler {
 	// immutable caching for fingerprinted requests and ETag/304
 	// revalidation for unversioned ones.
 	staticAssets := httpx.NewStaticAssets(staticFS,
-		[]string{"static/app.js", "static/app.css", "static/index.html"},
-		[]string{"app.js", "app.css"})
+		webStaticFingerprint, webStaticPrecompress)
 	assetV := staticAssets.Version
 	mux.Handle("GET /static/", staticAssets.Handler())
 	indexHTML, _ := staticFS.ReadFile("static/index.html")
@@ -221,23 +253,30 @@ func WebHandler(d Deps) http.Handler {
 		`"/static/app.css"`, `"/static/app.css?v=`+assetV+`"`,
 		`"/static/app.js"`, `"/static/app.js?v=`+assetV+`"`,
 	).Replace(string(indexHTML)))
+	// Themed shell variants (shell.go): rendered+precompressed
+	// once per theme combination, ETag/304 on revalidation.
+	// The fingerprint covers app.js/app.css/index.html, so an
+	// asset-only change also busts the shell validator.
+	var shell *themedShell
+	if indexHTML != nil {
+		shell = newThemedShell("8320", assetV, indexHTML)
+		shell.version = d.Version
+	}
+	mux.HandleFunc("GET /manifest.webmanifest",
+		d.pwaManifest("Tesea 媒体", "电影、剧集与合集观看"))
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			http.NotFound(w, r)
+		// B4: the SPA shell lives at / only (hash routing);
+		// any other path is the unified 404, not a silent
+		// shell that boots to home and hides the bad link.
+		if r.URL.Path != "/" {
+			d.notFound("媒体 8320", 8320)(w, r)
 			return
 		}
-		if indexHTML == nil {
+		if shell == nil {
 			http.Error(w, "ui not built", 500)
 			return
 		}
-		// Inject the saved appearance theme into the first
-		// frame (enum-validated values only, safe to inline).
-		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
-		page := strings.Replace(string(indexHTML), "/*__TESEA_THEME__*/",
-			`window.__teseaTheme={mode:"`+mode+`",darkStyle:"`+darkStyle+`",colorStyle:"`+colorStyle+`"};`, 1)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write([]byte(page))
+		shell.serve(w, r, d)
 	})
 	return httpx.Chain(d.Log, httpx.CSRFGuard(auth.CookieName, mux))
 }
@@ -500,7 +539,7 @@ func (d Deps) buildHomeCache(ctx context.Context, userID int64, viewer mediaserv
 // warmHomeImages prewarms the image cache for the home
 // hero backdrops (w1280) and recent posters (w342) in the
 // background at bounded concurrency (thumbnail decode on the
-// 0.95-core cap must not starve playback): the first poster
+// 1.05-core cap must not starve playback): the first poster
 // wall paint then serves from cache instead of generating
 // ~20 thumbnails inline (B4, 2026-12-25). Already-cached
 // variants are a stat inside imagex.Warm.

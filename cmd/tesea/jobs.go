@@ -66,7 +66,7 @@ func (a *app) registerJobs() {
 			subsInterval = n
 		}
 	}
-	addJob(a.sched, a.log, scheduler.Job{Name: "subs-run",
+	addJob(a.sched, a.log, scheduler.Job{Name: "subs-run", Lane: scheduler.LaneSlow,
 		Interval: time.Duration(subsInterval) * time.Second, Timeout: 10 * time.Minute,
 		Run: func(ctx context.Context) error { _, err := a.subs.RunOnce(ctx); return err }})
 	// Radar poll (radar_poll_interval_sec, Tesee default 1200s;
@@ -84,7 +84,24 @@ func (a *app) registerJobs() {
 	addJob(a.sched, a.log, scheduler.Job{Name: "radar",
 		Interval: time.Duration(radarInterval) * time.Second, Timeout: 10 * time.Minute,
 		Run: func(ctx context.Context) error { _, err := a.radar.RunOnce(ctx, false); return err }})
-	// 热播榜单为手动订阅（2026-12-17 用户 定）：无每日自动建单任务。
+	// 全自动追更 (2026-12-31 用户批准，推翻旧手动订阅):
+	// 热播剧每日自动订阅 (08:10, 默认≤3部/天) + 库内缺集/
+	// 未完结剧每日补建追更 (08:20, 默认≤20部/天错峰)。
+	// 只建订阅只追缺集；解锁仍走预算门控 (单条≤5分)。
+	addJob(a.sched, a.log, scheduler.Job{Name: "hot-auto-subscribe", Lane: scheduler.LaneSlow,
+		DailyAt: "08:10", Timeout: 10 * time.Minute,
+		Enabled: settingOn("hot_auto_subscribe_enabled"),
+		Run: func(ctx context.Context) error {
+			_, err := a.subs.HotAutoSubscribe(ctx)
+			return err
+		}})
+	addJob(a.sched, a.log, scheduler.Job{Name: "library-auto-follow", Lane: scheduler.LaneSlow,
+		DailyAt: "08:20", Timeout: 10 * time.Minute,
+		Enabled: settingOn("library_auto_follow_enabled"),
+		Run: func(ctx context.Context) error {
+			_, err := a.subs.LibraryAutoFollow(ctx)
+			return err
+		}})
 	addJob(a.sched, a.log, scheduler.Job{Name: "subs-brief", DailyAt: "09:00",
 		DailyAtFunc: dailyAt("daily_briefing_time", "09:00"), Timeout: 2 * time.Minute,
 		Enabled: settingOn("tg_notify_daily_briefing"),
@@ -98,7 +115,7 @@ func (a *app) registerJobs() {
 	checkinEnabled := func(ctx context.Context) bool {
 		return a.cloud.WriteEnabled(ctx) && settingOff("checkin_enabled")(ctx)
 	}
-	addJob(a.sched, a.log, scheduler.Job{Name: "checkin", DailyAt: "06:30",
+	addJob(a.sched, a.log, scheduler.Job{Name: "checkin", Lane: scheduler.LaneSlow, DailyAt: "06:30",
 		DailyAtFunc: dailyAt("checkin_time", "06:30"), Timeout: 15 * time.Minute,
 		Enabled: checkinEnabled,
 		Run:     func(ctx context.Context) error { _, err := a.checkin.Run(ctx); return err }})
@@ -121,7 +138,7 @@ func (a *app) registerJobs() {
 			}
 			return err
 		}})
-	addJob(a.sched, a.log, scheduler.Job{Name: "pt-checkin", DailyAt: "07:30",
+	addJob(a.sched, a.log, scheduler.Job{Name: "pt-checkin", Lane: scheduler.LaneSlow, DailyAt: "07:30",
 		DailyAtFunc: dailyAt("pt_checkin_time", "07:30"), Timeout: 15 * time.Minute,
 		Enabled: func(ctx context.Context) bool {
 			return a.cloud.WriteEnabled(ctx) && a.pt.Enabled(ctx)
@@ -129,6 +146,27 @@ func (a *app) registerJobs() {
 		Run: func(ctx context.Context) error {
 			_, err := a.pt.CheckinAll(ctx, a.cloud.WriteEnabled(ctx))
 			return err
+		}})
+	// A-round reliability reconciler (5m): pending transfers
+	// are checked against target dir + archive records and
+	// marked ok when landed (never whole-pack re-transfer),
+	// and archive orphans older than 30m are auto-repaired.
+	// Login loss fails the job explicitly (A6).
+	addJob(a.sched, a.log, scheduler.Job{Name: "transfer-reconcile", Lane: scheduler.LaneSlow,
+		Interval: 5 * time.Minute, Timeout: 10 * time.Minute, QuietSuccess: true,
+		FailureInterval: 15 * time.Minute,
+		Enabled:         a.cloud.WriteEnabled,
+		Run: func(ctx context.Context) error {
+			var firstErr error
+			if a.bot != nil {
+				if _, err := a.bot.LinkService().ReconcilePendingTransfers(ctx); err != nil {
+					firstErr = err
+				}
+			}
+			if _, err := archiveexec.ReconcileOrphans(ctx, a.st, a.settings); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			return firstErr
 		}})
 	// Daily housekeeping: retention for unbounded tables. Local DB
 	// only, independent of the cloud write gate.
@@ -143,7 +181,7 @@ func (a *app) registerJobs() {
 			scanHours = n
 		}
 	}
-	addJob(a.sched, a.log, scheduler.Job{Name: "media-scan",
+	addJob(a.sched, a.log, scheduler.Job{Name: "media-scan", Lane: scheduler.LaneSlow,
 		Interval: time.Duration(scanHours) * time.Hour, Timeout: 6 * time.Hour,
 		// 0 = off (UI label), checked per tick so toggling the
 		// setting works without a restart; the old code read
@@ -239,6 +277,17 @@ func (a *app) registerJobs() {
 			}
 			return a.subs.SyncSubscriptionTotals(ctx)
 		}})
+	// B2: following-subscription TMDB totals every 6h, small
+	// batch; total growth wakes the subscription immediately.
+	addJob(a.sched, a.log, scheduler.Job{Name: "subs-tmdb-following",
+		Interval: 6 * time.Hour, Timeout: 5 * time.Minute,
+		Run: func(ctx context.Context) error {
+			_, errs, err := a.subs.RefreshFollowingTotals(ctx, 20)
+			if len(errs) > 0 {
+				a.log.Warn("subs-tmdb-following partial", "errs", errs)
+			}
+			return err
+		}})
 	addJob(a.sched, a.log, scheduler.Job{Name: "housekeeping", DailyAt: "04:30", Timeout: 10 * time.Minute,
 		Run: a.housekeeping})
 	// 通用配置「规则自动更新 Cron」(search_rules_cron, default
@@ -262,6 +311,8 @@ func (a *app) registerJobs() {
 			}
 			return err
 		}})
+	// D2: former free-running loops, now slow-lane jobs.
+	a.registerBackfillJobs()
 }
 
 // housekeeping is the daily retention/zombie sweep (04:30).
@@ -314,6 +365,22 @@ DELETE FROM job_runs WHERE started_at < $1
 		for table, n := range counts {
 			if n > 0 {
 				a.log.Info("housekeeping: 保留清理", "table", table, "rows", n)
+			}
+		}
+	}
+	// 全自动清理: zombie paid-confirmations + failure-inbox
+	// noise hide themselves (records only, files untouched).
+	if n, err := a.subs.CleanupZombiePaid(ctx); err != nil {
+		fail("zombie paid cleanup", err)
+	} else if n > 0 {
+		a.log.Info("housekeeping: 僵尸待确认已作废", "count", n)
+	}
+	if counts, err := archiveexec.CleanupInboxNoise(ctx, a.st.Pool()); err != nil {
+		fail("inbox noise cleanup", err)
+	} else {
+		for kind, n := range counts {
+			if n > 0 {
+				a.log.Info("housekeeping: 收件箱噪声已隐藏", "kind", kind, "rows", n)
 			}
 		}
 	}

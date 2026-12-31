@@ -9,6 +9,7 @@ package cloudsvc
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,12 +41,15 @@ func TestDriveHealthUnconfiguredNoProbe(t *testing.T) {
 
 func TestDriveHealthOKCachedFiveMinutes(t *testing.T) {
 	resetDriveHealth(t)
-	now := time.Date(2026, 12, 19, 17, 0, 0, 0, time.Local)
-	probes := 0
+	base := time.Date(2026, 12, 19, 17, 0, 0, 0, time.Local)
+	var offsetMin atomic.Int64
+	var probes atomic.Int64
 	svc := &Service{
-		healthNow: func() time.Time { return now },
+		healthNow: func() time.Time {
+			return base.Add(time.Duration(offsetMin.Load()) * time.Minute)
+		},
 		probeOverride: func(context.Context, string) drives.AccountStatus {
-			probes++
+			probes.Add(1)
 			return drives.AccountStatus{OK: true, Configured: true, Message: "115 已登录"}
 		},
 	}
@@ -53,13 +57,22 @@ func TestDriveHealthOKCachedFiveMinutes(t *testing.T) {
 	if view := svc.driveHealth(ctx, "p115", true); view.State != driveHealthOK {
 		t.Fatalf("view=%+v, want ok", view)
 	}
-	now = now.Add(4 * time.Minute)
-	if view := svc.driveHealth(ctx, "p115", true); view.State != driveHealthOK || probes != 1 {
-		t.Fatalf("cached view=%+v probes=%d, want ok from cache", view, probes)
+	offsetMin.Store(4)
+	if view := svc.driveHealth(ctx, "p115", true); view.State != driveHealthOK || probes.Load() != 1 {
+		t.Fatalf("cached view=%+v probes=%d, want ok from cache", view, probes.Load())
 	}
-	now = now.Add(2 * time.Minute) // past the ~5m success cache
-	if view := svc.driveHealth(ctx, "p115", true); view.State != driveHealthOK || probes != 2 {
-		t.Fatalf("view=%+v probes=%d, want re-probe after cache expiry", view, probes)
+	offsetMin.Store(6) // past the ~5m success cache
+	// SWR (2026-12-27): stale judgement answers immediately,
+	// the re-probe runs in the background.
+	if view := svc.driveHealth(ctx, "p115", true); view.State != driveHealthOK {
+		t.Fatalf("view=%+v, want stale ok without blocking", view)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for probes.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("probes=%d, want background re-probe after cache expiry", probes.Load())
 	}
 	if snap := drives.LoginHealthSnapshot("p115"); snap.Consecutive != 0 || snap.LastOK.IsZero() {
 		t.Fatalf("snapshot=%+v, want success recorded", snap)
@@ -127,12 +140,15 @@ func (e errText) Error() string { return string(e) }
 // streak, and are cached only briefly.
 func TestDriveHealthDegradedNonAuth(t *testing.T) {
 	resetDriveHealth(t)
-	now := time.Date(2026, 12, 19, 17, 0, 0, 0, time.Local)
-	probes := 0
+	base := time.Date(2026, 12, 19, 17, 0, 0, 0, time.Local)
+	var offsetSec atomic.Int64
+	var probes atomic.Int64
 	svc := &Service{
-		healthNow: func() time.Time { return now },
+		healthNow: func() time.Time {
+			return base.Add(time.Duration(offsetSec.Load()) * time.Second)
+		},
 		probeOverride: func(context.Context, string) drives.AccountStatus {
-			probes++
+			probes.Add(1)
 			return drives.AccountStatus{Configured: true, NeedsManual: true,
 				Message: "115 需要安全验证"}
 		},
@@ -142,13 +158,17 @@ func TestDriveHealthDegradedNonAuth(t *testing.T) {
 	if view.State != driveHealthDegraded || view.ConsecutiveFailures != 0 {
 		t.Fatalf("view=%+v, want degraded/0", view)
 	}
-	if view = svc.driveHealth(ctx, "p115", true); probes != 1 {
-		t.Fatalf("probes=%d, want degraded result briefly cached", probes)
+	if view = svc.driveHealth(ctx, "p115", true); probes.Load() != 1 {
+		t.Fatalf("probes=%d, want degraded result briefly cached", probes.Load())
 	}
-	now = now.Add(probeDegradedTTL + time.Second)
-	_ = svc.driveHealth(ctx, "p115", true)
-	if probes != 2 {
-		t.Fatalf("probes=%d, want re-probe after degraded cache expiry", probes)
+	offsetSec.Store(int64((probeDegradedTTL + time.Second) / time.Second))
+	_ = svc.driveHealth(ctx, "p115", true) // SWR: stale now, re-probe in background
+	deadline := time.Now().Add(2 * time.Second)
+	for probes.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("probes=%d, want re-probe after degraded cache expiry", probes.Load())
 	}
 	if snap := drives.LoginHealthSnapshot("p115"); snap.Consecutive != 0 {
 		t.Fatalf("snapshot=%+v, non-auth failure must not record", snap)

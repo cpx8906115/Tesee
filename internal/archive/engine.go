@@ -120,15 +120,15 @@ func (e Engine) ArchiveLocalPlan(ctx context.Context, task Task, source string, 
 				// Copy landed, source remains: both exist.
 				orphan.Kind = OrphanSourceNotRemoved
 				orphan.Detail = err.Error()
-				_ = e.Orphans.MarkOpen(ctx, orphan)
+				MarkOpenOrReport(ctx, e.Orphans, orphan, &res)
 			} else if _, statErr := os.Stat(target); statErr != nil {
 				// Nothing landed; the source is still in the
 				// watch dir for the throttled retry.
-				_ = e.Orphans.CloseIntent(ctx, source, target, strmTarget)
+				CloseIntentOrReport(ctx, e.Orphans, source, target, strmTarget, &res)
 			} else {
 				orphan.Kind = OrphanMoveUncertain
 				orphan.Detail = err.Error()
-				_ = e.Orphans.MarkOpen(ctx, orphan)
+				MarkOpenOrReport(ctx, e.Orphans, orphan, &res)
 			}
 		}
 		return res
@@ -142,7 +142,7 @@ func (e Engine) ArchiveLocalPlan(ctx context.Context, task Task, source string, 
 				// surface this for repair.
 				orphan.Kind = OrphanMovedStrmMissing
 				orphan.Detail = err.Error()
-				_ = e.Orphans.MarkOpen(ctx, orphan)
+				MarkOpenOrReport(ctx, e.Orphans, orphan, &res)
 			}
 			return res
 		}

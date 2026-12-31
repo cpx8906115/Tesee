@@ -36,9 +36,18 @@ func (s *Service) saveP115Cookie(w http.ResponseWriter, r *http.Request, cookie 
 	}
 	drives.ResetLoginHealth("p115")
 	s.clearProbeCache("p115")
-	_ = s.settings.Set(ctx, "p115_login_at", time.Now().Format("2006-01-02 15:04:05"))
-	_ = s.settings.Set(ctx, "p115_check_ok", "1")
-	_ = s.settings.Set(ctx, "p115_app_slot", "web")
+	metaErr := s.settings.Set(ctx, "p115_login_at", time.Now().Format("2006-01-02 15:04:05"))
+	if metaErr == nil {
+		metaErr = s.settings.Set(ctx, "p115_check_ok", "1")
+	}
+	if metaErr == nil {
+		metaErr = s.settings.Set(ctx, "p115_app_slot", "web")
+	}
+	if metaErr != nil {
+		httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "115 登录态已保存，但状态记录失败，请刷新页面确认"})
+		return
+	}
 	if st, err := drives.NewP115(drives.P115Config{
 		Cookie: cookie, Bases: s.qrBases}).CheckLogin(ctx); err == nil && st.UID != "" {
 		_ = s.settings.Set(ctx, "p115_userid", st.UID)

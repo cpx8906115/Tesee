@@ -484,12 +484,82 @@ WHERE t.tmdb_id IS NULL OR t.fetched_at < now()-interval '7 days'
 	return fetched, remaining, errs, err
 }
 
+// RefreshFollowingTotals (B2) refreshes TMDB totals for
+// following subscriptions in small batches every 6h (job
+// cadence), so next_episode/total growth is seen the same
+// day instead of at the daily gap refresh. Sync wakes subs
+// whose total grew.
+func (e *Engine) RefreshFollowingTotals(ctx context.Context, limit int) (int, []string, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := e.pool.Query(ctx, `
+SELECT DISTINCT s.tmdb_id FROM subscriptions s
+LEFT JOIN tmdb_tv_totals t ON t.tmdb_id=s.tmdb_id
+WHERE s.status='following' AND s.media_type='tv' AND s.tmdb_id>0
+  AND (t.tmdb_id IS NULL OR t.fetched_at < now()-interval '6 hours')
+ORDER BY s.tmdb_id LIMIT $1`, limit)
+	if err != nil {
+		return 0, nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, nil, err
+	}
+	if len(ids) == 0 {
+		// Still reconcile totals (a previous fetch may have
+		// landed new totals without a successful sync).
+		return 0, nil, e.SyncSubscriptionTotals(ctx)
+	}
+	client := tmdb.FromSettings(ctx, e.settings)
+	if client == nil {
+		return 0, nil, fmt.Errorf("%w: TMDB 未配置", ErrInvalid)
+	}
+	fetched := 0
+	var errs []string
+	for _, id := range ids {
+		var oldNext int
+		_ = e.pool.QueryRow(ctx,
+			`SELECT next_episode_no FROM tmdb_tv_totals WHERE tmdb_id=$1`, id).Scan(&oldNext)
+		meta, derr := client.Details(ctx, "tv", id)
+		if derr != nil {
+			if errors.Is(derr, tmdb.ErrNotFound) {
+				continue
+			}
+			errs = append(errs, fmt.Sprintf("tmdb %d: %v", id, derr))
+			continue
+		}
+		e.cacheTVTotals(ctx, id, meta)
+		// A3: per-episode airdates for the calendar
+		// (followed + next season, best effort).
+		e.cacheAirdatesForSeries(ctx, client, id, meta.NextEpisodeSeason)
+		fetched++
+		if meta.NextEpisodeNumber > oldNext && oldNext > 0 {
+			_ = e.WakeByTMDB(ctx, id, meta.NextEpisodeSeason)
+		}
+	}
+	if serr := e.SyncSubscriptionTotals(ctx); serr != nil {
+		errs = append(errs, "sync subscription totals: "+serr.Error())
+	}
+	return fetched, errs, nil
+}
+
 // SubscribeGapOptions controls a bulk gap subscription.
 type SubscribeGapOptions struct {
 	Limit              int           // 0 = all selected
 	BatchPerWindow     int           // <=0 = 20
 	Window             time.Duration // <=0 = 12h
 	IncludeWholeSeason bool          // also subscribe have=0 seasons
+	Origin             string        // subscription origin marker; "" = manual
 }
 
 // selectGapRows picks subscribable rows: eligible (>=50% in
@@ -646,11 +716,11 @@ WHERE status='following' AND next_check_at > $1`, now)
 		// must not gain a duplicate following row.
 		tag, err := tx.Exec(ctx, `
 INSERT INTO subscriptions(title,tmdb_id,media_type,year,season,
-  total_episodes,status,next_check_at)
-SELECT $1,$2,'tv',$3,$4,$5,'following',$6
+  total_episodes,status,next_check_at,origin)
+SELECT $1,$2,'tv',$3,$4,$5,'following',$6,$7
 WHERE NOT EXISTS (SELECT 1 FROM subscriptions
   WHERE tmdb_id=$2 AND season=$4 AND media_type='tv')`,
-			r.Title, r.TmdbID, r.Year, r.Season, r.Total, next)
+			r.Title, r.TmdbID, r.Year, r.Season, r.Total, next, originOrManual(opts.Origin))
 		if err != nil {
 			return created, rows, err
 		}
@@ -719,9 +789,12 @@ WHERE s.media_type='tv' AND s.status IN ('following','done')`)
 		switch r.status {
 		case StatusFollowing:
 			if total != r.total {
+				// B2: total growth wakes the subscription now.
 				if _, err := e.pool.Exec(ctx, `
-UPDATE subscriptions SET total_episodes=$2, updated_at=now()
-WHERE id=$1 AND status='following'`, r.id, total); err != nil {
+UPDATE subscriptions SET total_episodes=$2, updated_at=now(),
+  next_check_at=CASE WHEN $2::int>$3::int THEN $4 ELSE next_check_at END,
+  wait_streak=CASE WHEN $2::int>$3::int THEN 0 ELSE wait_streak END
+WHERE id=$1 AND status='following'`, r.id, total, r.total, now); err != nil {
 					return err
 				}
 			}
@@ -761,7 +834,7 @@ WHERE id=$1 AND status='following'
 UPDATE subscriptions SET total_episodes=$2, status='following',
   fail_streak=0, next_check_at=$3, updated_at=now()
 WHERE id=$1 AND status='done'`, r.id, total,
-					now.Add(time.Duration(r.id%12)*time.Hour)); err != nil {
+					now); err != nil { // B2 reopen wakes now
 					return err
 				}
 			}
@@ -792,4 +865,11 @@ WHERE s.tmdb_id=$1 AND e.season_no=$2 AND e.type='episode'
 		eps = append(eps, ep)
 	}
 	return eps, rows.Err()
+}
+
+func originOrManual(o string) string {
+	if o == "" {
+		return "manual"
+	}
+	return o
 }

@@ -328,9 +328,11 @@ func TestFullFlow115TwoStageArchiveScanNotify(t *testing.T) {
 			env.scanner.scanCount(), env.notifier.count())
 	}
 
-	// Sylink cleanup leg (recycle side): old junk + empty dir are
-	// deleted (into the drive recycle bin in production), a fresh
-	// video stays. The fresh video is only stability-registered.
+	// Sylink cleanup leg (recycle side): empty dir is deleted
+	// (into the drive recycle bin in production), a fresh video
+	// stays. Junk with an old mtime but no first-seen record
+	// also stays (A4: cleanup age is real first-seen, never
+	// mtime; aged-junk deletion is covered by TestCleanupSylink).
 	junk := env.mock.addPath("sylink/readme.txt", false, 10)
 	env.mock.nodes[junk].entry.Modified = time.Now().Add(-48 * time.Hour).Unix()
 	env.mock.addPath("sylink/空目录", true, 0)
@@ -338,8 +340,11 @@ func TestFullFlow115TwoStageArchiveScanNotify(t *testing.T) {
 	env.mock.nodes[fresh].entry.Modified = time.Now().Unix()
 	deletes := env.mock.deletes
 	sum = env.run(t)
-	if env.mock.hasPath("sylink/readme.txt") || env.mock.hasPath("sylink/空目录") {
-		t.Fatal("old junk/empty dir not cleaned from sylink")
+	if !env.mock.hasPath("sylink/readme.txt") {
+		t.Fatal("junk with old mtime but no first-seen deleted (A4)")
+	}
+	if env.mock.hasPath("sylink/空目录") {
+		t.Fatal("empty dir not cleaned from sylink")
 	}
 	if !env.mock.hasPath("sylink/示例剧 S01E03 2160p.mkv") {
 		t.Fatal("fresh video deleted by sylink cleanup")
@@ -512,11 +517,15 @@ func TestFullFlowUnlockGates(t *testing.T) {
 	if d := unlock.EvaluateGateForPrice(cfg, exhausted, false, 0); !d.Allowed {
 		t.Fatalf("daily exhausted free = %+v, want allowed", d)
 	}
-	// …but the per-run cap still applies to free unlocks, and a
-	// manual unlock bypasses per-run only, never the daily cap.
+	// C4: free unlocks exempt from per-run too; paid still
+	// blocked, manual bypasses per-run only, never daily cap.
 	if d := unlock.EvaluateGateForPrice(cfg,
-		unlock.Usage{Today: 2, ThisRun: 1}, false, 0); d.Allowed {
-		t.Fatalf("per-run exhausted free = %+v, want blocked", d)
+		unlock.Usage{Today: 2, ThisRun: 1}, false, 0); !d.Allowed {
+		t.Fatalf("per-run exhausted free = %+v, want allowed (C4)", d)
+	}
+	if d := unlock.EvaluateGateForPrice(cfg,
+		unlock.Usage{Today: 0, ThisRun: 1}, false, 3); d.Allowed {
+		t.Fatalf("per-run exhausted paid = %+v, want blocked", d)
 	}
 	if d := unlock.EvaluateGateForPrice(cfg,
 		unlock.Usage{Today: 0, ThisRun: 1}, true, 3); !d.Allowed {

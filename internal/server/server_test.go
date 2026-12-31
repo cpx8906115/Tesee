@@ -160,7 +160,7 @@ func TestSetupLoginMeFlow(t *testing.T) {
 			t.Fatalf("PUT %s: %d", key, r.StatusCode)
 		}
 	}
-	put("cloud_write_enabled", `{"value":"true"}`)
+	put("cloud_write_enabled", `{"value":"true","confirm":true}`) // B2 危险方向需服务端确认
 	if v, _ := settings.Get(ctx, "cloud_write_enabled", ""); v != "1" {
 		t.Fatalf("bool normalize: %q", v)
 	}

@@ -405,23 +405,38 @@ func (c *Guangya) TransferShare(ctx context.Context, link, targetDir string) (Tr
 	}
 	// Exists means same name AND (when both sizes are known)
 	// same size: a same-name different-size file is a different
-	// version and must not suppress the transfer.
-	allExist := len(expectedNames) > 0
-	for _, n := range expectedNames {
-		have, ok := snapshotByName[n]
-		if !ok || (have.Size > 0 && shareByName[n].Size > 0 && have.Size != shareByName[n].Size) {
-			allExist = false
-			break
+	// version and must not suppress the transfer. Already-present
+	// entries are filtered OUT of the restore request (like the
+	// 115 paths): re-restoring them duplicates files in the
+	// target dir on every retry.
+	var alreadyNames, pendingIDs []string
+	for _, e := range shareFiles {
+		have, ok := snapshotByName[e.Name]
+		exists := e.Name != "" && ok &&
+			!(have.Size > 0 && e.Size > 0 && have.Size != e.Size)
+		if exists {
+			alreadyNames = append(alreadyNames, e.Name)
+		} else if e.ID != "" {
+			pendingIDs = append(pendingIDs, e.ID)
 		}
 	}
-	if allExist {
+	if len(pendingIDs) == 0 {
 		return TransferResult{OK: true, Status: "exists", Detail: "目标目录已有同名文件，跳过转存",
-			TargetDir: targetText, LandedNames: expectedNames}, nil
+			TargetDir: targetText, LandedNames: expectedNames,
+			ExpectedNames: expectedNames}, nil
+	}
+	pending := func(detail string, landed []string) TransferResult {
+		return TransferResult{OK: false, Status: "pending", Detail: detail,
+			TargetDir: targetText, LandedNames: landed,
+			ExpectedNames: expectedNames}
 	}
 	payload, err := c.apiPost(ctx, "/nd.bizuserres.s/v1/restore_share", guangyaRestoreShareRequest{
-		AccessToken: accessToken, FileIDs: fileIDs, ParentID: targetID,
+		AccessToken: accessToken, FileIDs: pendingIDs, ParentID: targetID,
 	}, guangyaAPIOptions{auth: true, retryAuth: true, priority: PriorityBatch})
 	if err != nil {
+		if transferUncertain(err) {
+			return pending("光鸭转存请求异常、结果不确定，落地确认中，请勿重复转存："+err.Error(), alreadyNames), nil
+		}
 		return TransferResult{}, err
 	}
 	taskID := ""
@@ -436,7 +451,9 @@ func (c *Guangya) TransferShare(ctx context.Context, link, targetDir string) (Tr
 		}
 		taskState, err = c.pollTask(ctx, taskID, timeout)
 		if err != nil {
-			return TransferResult{}, err
+			// restore_share was accepted; a poll failure says
+			// nothing about landing.
+			return pending("光鸭已受理转存，任务状态查询异常，落地确认中，请勿重复转存："+err.Error(), alreadyNames), nil
 		}
 		if taskState == "failed" {
 			return TransferResult{}, newError("guangya", KindUnknown, "光鸭转存任务失败（可重试）")
@@ -450,44 +467,53 @@ func (c *Guangya) TransferShare(ctx context.Context, link, targetDir string) (Tr
 	if diffRetries <= 0 {
 		diffRetries = 15
 	}
+	alreadySet := map[string]bool{}
+	for _, n := range alreadyNames {
+		alreadySet[n] = true
+	}
 	var landed []string
 	for attempt := 0; attempt < diffRetries; attempt++ {
 		current, err := c.ListDir(ctx, targetID, PriorityBatch)
 		if err != nil {
-			return TransferResult{}, err
+			return pending("光鸭已受理转存，目标目录列举异常，落地确认中，请勿重复转存："+err.Error(),
+				append(alreadyNames, landed...)), nil
 		}
 		newNames := map[string]bool{}
+		presentNames := map[string]bool{}
 		for _, e := range current {
+			presentNames[e.Name] = true
 			if !snapshotIDs[e.ID] {
 				newNames[e.Name] = true
 			}
 		}
 		landed = landed[:0]
 		for _, n := range expectedNames {
-			if newNames[n] {
+			if newNames[n] || (alreadySet[n] && presentNames[n]) {
 				landed = append(landed, n)
 			}
 		}
 		if len(expectedNames) > 0 && len(landed) == len(expectedNames) {
 			return TransferResult{OK: true, Status: "ok", Detail: "转存成功",
-				TargetDir: targetText, LandedNames: landed}, nil
+				TargetDir: targetText, LandedNames: landed,
+				ExpectedNames: expectedNames}, nil
 		}
 		if attempt < diffRetries-1 {
 			if err := c.sleep(ctx, diffInterval); err != nil {
-				return TransferResult{}, err
+				return pending("光鸭已受理转存，落地确认中断，请勿重复转存", landed), nil
 			}
 		}
 	}
+	// Accepted upstream but not (fully) visible: pending for the
+	// reconciler, never failed — failed would invite a whole-pack
+	// re-transfer (A-round: four paths share pending semantics).
 	if len(landed) > 0 {
-		return TransferResult{OK: false, Status: "failed",
-			Detail:      fmt.Sprintf("部分文件已落盘（%d/%d）", len(landed), len(expectedNames)),
-			TargetDir:   targetText,
-			LandedNames: landed}, nil
+		return pending(fmt.Sprintf("光鸭已受理转存，部分文件已落盘（%d/%d），其余落地确认中，请勿重复转存",
+			len(landed), len(expectedNames)), landed), nil
 	}
 	if taskState == "timeout" {
-		return TransferResult{}, newError("guangya", KindUnknown, "光鸭转存任务超时且未确认落盘（可重试）")
+		return pending("光鸭转存任务超时、尚未确认落盘，落地确认中，请勿重复转存", alreadyNames), nil
 	}
-	return TransferResult{}, newError("guangya", KindUnknown, "光鸭转存后未在目标目录找到文件（可重试）")
+	return pending("光鸭已受理转存，文件尚未在目标目录出现，落地确认中，请勿重复转存", alreadyNames), nil
 }
 
 // CloudAddResult is a cloud-add (offline) task creation result.
@@ -589,7 +615,7 @@ func (c *Guangya) Status(ctx context.Context) AccountStatus {
 			msg += fmt.Sprintf("，已用 %.1fGB / %.1fGB",
 				float64(used)/float64(1<<30), float64(total)/float64(1<<30))
 		}
-		return AccountStatus{OK: true, Configured: true, Message: msg}
+		return AccountStatus{OK: true, Configured: true, Message: msg, UsedBytes: used, TotalBytes: total}
 	}
 	if KindOf(err) == KindAuth {
 		return AccountStatus{Configured: true, Message: "光鸭登录已失效：" + err.Error(), NeedsLogin: true}

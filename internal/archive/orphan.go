@@ -19,6 +19,7 @@ package archive
 
 import (
 	"context"
+	"log/slog"
 	"time"
 )
 
@@ -86,11 +87,59 @@ type OrphanSink interface {
 	// recreates the invisible-orphan hole.
 	BeginIntent(ctx context.Context, o Orphan) error
 	// MarkOpen flips the intent row to open with a specific kind
-	// after a post-move failure. Best-effort at call sites (the
-	// inflight row remains as evidence if this write fails).
+	// after a post-move failure. Call sites must surface a
+	// failure via MarkOpenOrReport (A7: never swallowed — the
+	// inflight row remains as evidence, but the operator must
+	// see that the ledger write itself failed).
 	MarkOpen(ctx context.Context, o Orphan) error
 	// CloseIntent deletes the inflight row when the archive is
 	// known complete without going through RecordArchive
 	// (already-landed idempotent success, pre-move abort).
 	CloseIntent(ctx context.Context, sourcePath, targetPath, strmPath string) error
+}
+
+// MarkOpenOrReport calls sink.MarkOpen and, on failure, logs a
+// warning and appends the ledger error to res (Error, or Detail
+// on an otherwise-successful result) instead of swallowing it.
+func MarkOpenOrReport(ctx context.Context, sink OrphanSink, o Orphan, res *Result) {
+	if sink == nil {
+		return
+	}
+	if err := sink.MarkOpen(ctx, o); err != nil {
+		slog.Default().Warn("orphan ledger MarkOpen failed",
+			"kind", o.Kind, "source", o.SourcePath,
+			"target", o.TargetPath, "err", err)
+		note := "孤儿台账 MarkOpen 写入失败（inflight 行仍在，待对账）：" + err.Error()
+		if res != nil {
+			if res.Error != "" {
+				res.Error += "；" + note
+			} else if res.Detail != "" {
+				res.Detail += "；" + note
+			} else {
+				res.Detail = note
+			}
+		}
+	}
+}
+
+// CloseIntentOrReport is MarkOpenOrReport for CloseIntent.
+func CloseIntentOrReport(ctx context.Context, sink OrphanSink,
+	sourcePath, targetPath, strmPath string, res *Result) {
+	if sink == nil {
+		return
+	}
+	if err := sink.CloseIntent(ctx, sourcePath, targetPath, strmPath); err != nil {
+		slog.Default().Warn("orphan ledger CloseIntent failed",
+			"source", sourcePath, "target", targetPath, "err", err)
+		note := "孤儿台账 CloseIntent 写入失败（inflight 行仍在，待对账）：" + err.Error()
+		if res != nil {
+			if res.Error != "" {
+				res.Error += "；" + note
+			} else if res.Detail != "" {
+				res.Detail += "；" + note
+			} else {
+				res.Detail = note
+			}
+		}
+	}
 }

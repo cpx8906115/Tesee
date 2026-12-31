@@ -15,8 +15,8 @@ package tools
 //     (free account 20/day when the
 //     username/password secrets are configured).
 //   - Execution: one item, or a batch of at most MaxSubtitleBatch
-//     (20) further capped by the subtitle_daily_max budget
-//     (default 20, 0 = paused) minus today's fills. Every attempt
+//     (15) further capped by the subtitle_daily_max budget
+//     (default 15, 0 = paused) minus today's fills. Every attempt
 //     lands in subtitle_completion_records (ok/not_found/failed);
 //     a success also writes the subtitle file (beside the media /
 //     .strm when writable, else the data-dir fallback) and indexes
@@ -303,7 +303,7 @@ SELECT count(*) FILTER (WHERE type='movie'),
 		"username_configured": s.setting(ctx, KeyOpenSubtitlesUser, "") != "",
 		"password_configured": s.setting(ctx, KeyOpenSubtitlesPass, "") != "",
 		"languages":           s.desiredLanguages(ctx),
-		"daily_max":           s.settingInt(ctx, KeySubtitleDailyMax, 20),
+		"daily_max":           s.settingInt(ctx, KeySubtitleDailyMax, 15),
 		"filled_today":        s.filledToday(ctx),
 		"batch_max":           MaxSubtitleBatch,
 		"cloud_write":         s.WriteEnabled(ctx),
@@ -678,7 +678,7 @@ func (s *Service) subtitleFillBatch(w http.ResponseWriter, r *http.Request) {
 			"configured": false})
 		return
 	}
-	dailyMax := s.settingInt(ctx, KeySubtitleDailyMax, 20)
+	dailyMax := s.settingInt(ctx, KeySubtitleDailyMax, 15)
 	if dailyMax <= 0 {
 		writeErr(w, 409, "subtitle_daily_max=0（暂停），未运行")
 		return

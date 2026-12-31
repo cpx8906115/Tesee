@@ -62,6 +62,7 @@ func buildSources(cfg *config, tasks []Task) []archive.WatchSource {
 			entries: map[string]drives.Entry{}, dirIndex: map[string]string{}}
 		ws := archive.WatchSource{
 			Name:    src.name(),
+			TaskID:  task.ID,
 			List:    src.list,
 			Archive: src.archiveOne,
 		}
@@ -121,6 +122,32 @@ func (s *taskSource) subtitleOnly(ctx context.Context) bool {
 	return s.cfg.settings != nil && archive.SubtitleOnlyEnabled(ctx, s.cfg.settings)
 }
 
+// skipWarn throttles the visible warning for a silently-skipped
+// source (manual-verification pause / auth backoff / missing
+// watch dir): first occurrence and then hourly per task+reason,
+// so a stuck source is visible in the log without spamming
+// every 5-minute cycle. These used to be Debug-only, which made
+// a paused source indistinguishable from an idle success.
+var (
+	skipWarnMu   sync.Mutex
+	skipWarnLast = map[string]time.Time{}
+)
+
+func (s *taskSource) skipWarn(reason string, args ...any) {
+	key := fmt.Sprintf("%d/%s", s.task.ID, reason)
+	now := time.Now()
+	skipWarnMu.Lock()
+	last, ok := skipWarnLast[key]
+	if ok && now.Sub(last) < time.Hour {
+		skipWarnMu.Unlock()
+		s.cfg.log().Debug("archive poll skipped: "+reason, args...)
+		return
+	}
+	skipWarnLast[key] = now
+	skipWarnMu.Unlock()
+	s.cfg.log().Warn("archive poll skipped: "+reason, args...)
+}
+
 func (s *taskSource) name() string {
 	display := map[string]string{
 		DriveP115: "115", DriveGuangya: "光鸭", DriveLocal: "本地",
@@ -136,11 +163,17 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 	// repeated 911 re-pauses and re-alerts at most per 6h.
 	if s.kind == DriveP115 && drives.ManualVerificationPaused(s.kind) {
 		snap := drives.LoginHealthSnapshot(s.kind)
-		s.cfg.log().Debug("archive poll skipped: 115 manual verification pause",
+		s.skipWarn("115 manual verification pause",
 			"task", s.task.label(),
 			"since", snap.ManualSince.Format("2006-01-02 15:04:05"),
 			"recheck_at", snap.ManualRecheckAt.Format("2006-01-02 15:04:05"))
-		return nil, nil
+		// Explicit failure, never a silent success (A6): the
+		// job records failed until the operator verifies or
+		// the hourly recheck succeeds. No cloud call is made.
+		err := fmt.Errorf("115 需要人工安全验证，归档轮询暂停（任务 %s，复检 %s）",
+			s.task.label(), snap.ManualRecheckAt.Format("01-02 15:04"))
+		s.cfg.observeLoginError(ctx, s.kind, err)
+		return nil, err
 	}
 	if s.kind == DriveP115 || s.kind == DriveGuangya {
 		// Auth-failure backoff (core/drives/health.go): a
@@ -154,12 +187,21 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 		// a skipped cycle does not consume the task interval.
 		if !drives.ShouldProbeLogin(s.kind) {
 			snap := drives.LoginHealthSnapshot(s.kind)
-			s.cfg.log().Debug("archive poll skipped: drive login in auth backoff",
+			s.skipWarn("drive login in auth backoff",
 				"drive", s.kind, "task", s.task.label(),
 				"consecutive_failures", snap.Consecutive,
 				"expired", snap.Expired,
 				"next_probe", snap.NextProbe.Format("2006-01-02 15:04:05"))
-			return nil, nil
+			// Explicit failure + TG alert (deduped 6h), never
+			// a silent success (A6). Still no cloud call until
+			// NextProbe, so 风控/backoff behaviour is unchanged;
+			// only the job outcome stops lying.
+			label := map[string]string{DriveP115: "115", DriveGuangya: "光鸭"}[s.kind]
+			err := fmt.Errorf("%s 登录已失效，请重新登录（任务 %s，连续失败 %d 次，下次复检 %s）：%s",
+				label, s.task.label(), snap.Consecutive,
+				snap.NextProbe.Format("01-02 15:04"), snap.LastError)
+			s.cfg.observeLoginError(ctx, s.kind, err)
+			return nil, err
 		}
 	}
 	// An unfinished audio sync (checkpoint present) resumes
@@ -182,10 +224,13 @@ func (s *taskSource) list(ctx context.Context) ([]archive.FileObs, error) {
 		}
 		if obs == nil {
 			if _, statErr := os.Stat(s.task.WatchDir); statErr != nil {
-				s.cfg.log().Warn("archive watch dir missing, skipping",
+				s.skipWarn("local watch dir missing",
 					"task", s.task.label(), "watch", s.task.WatchDir)
 			}
 		}
+		s.cfg.log().Info("archive poll listed",
+			"task", s.task.label(), "drive", s.kind,
+			"watch", s.task.WatchDir, "candidates", len(obs))
 		return obs, nil
 	}
 	obs, err := s.listCloud(ctx)
@@ -255,8 +300,9 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 			return nil, ctx.Err()
 		}
 		if drives.KindOf(err) == drives.KindNotFound {
-			s.cfg.log().Info("archive watch dir not present yet",
-				"task", s.task.label(), "watch", s.task.WatchDir)
+			s.skipWarn("watch dir not present",
+				"task", s.task.label(), "watch", s.task.WatchDir,
+				"api_path", watchAPI)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("定位 watch 目录失败（%s）: %w", s.task.WatchDir, err)
@@ -312,9 +358,9 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 			obs = append(obs, o)
 		}
 	}
-	if isSylinkTask(s.task) {
-		// 清理 sylink 旧文件 (empty dirs / old junk / stale
-		// processed videos) before this round archives.
+	if isSylinkTask(s.task) || isLandingTask(s.task) {
+		// 清理 sylink/落地目录旧文件 (empty dirs / old junk /
+		// stale processed videos) before this round archives.
 		if s.cleanupSylink(ctx, drv, entries, dirIndex, watchLogical, time.Now()) > 0 {
 			obs = obs[:0]
 			for logical, e := range entries {
@@ -330,6 +376,13 @@ func (s *taskSource) listCloud(ctx context.Context) ([]archive.FileObs, error) {
 	s.mu.Lock()
 	s.entries, s.dirIndex = entries, dirIndex
 	s.mu.Unlock()
+	// Per-source listing counts every round: "poll success but
+	// nothing archived" must be diagnosable from the log alone
+	// (dirs/files seen vs candidates handed to the monitor).
+	s.cfg.log().Info("archive poll listed",
+		"task", s.task.label(), "drive", s.kind,
+		"watch", s.task.WatchDir,
+		"dirs", dirs, "files", scanned, "candidates", len(obs))
 	return obs, nil
 }
 
@@ -410,12 +463,25 @@ func (s *taskSource) audioPlan(obsPath string) archive.Plan {
 
 // recognize routes fixed-mapping tasks (schema v29) to the
 // pinned work; everything else keeps normal recognition.
-func (s *taskSource) recognize(ctx context.Context, p string) Outcome {
+func (s *taskSource) recognize(ctx context.Context, obs archive.FileObs) Outcome {
+	p := obs.Path
 	if s.task.FixedTMDBID > 0 {
 		return s.cfg.recognizerFor().RecognizeFixed(ctx, p,
 			s.task.FixedTMDBID, s.task.FixedMediaType, s.task.FixedSeason)
 	}
-	return s.cfg.recognizerFor().RecognizeTask(ctx, p, s.task.UseAI)
+	// Siblings from this round's listing: bare-number episode
+	// packs (01.mkv..08.mkv) must not search as movie titles.
+	dir := path.Dir(p)
+	var siblings []string
+	s.mu.Lock()
+	for logical := range s.entries {
+		if path.Dir(logical) == dir {
+			siblings = append(siblings, path.Base(logical))
+		}
+	}
+	s.mu.Unlock()
+	return s.cfg.recognizerFor().RecognizeTaskContext(ctx, p, s.task.UseAI,
+		RecognizeContext{FileSize: obs.Size, Siblings: siblings})
 }
 
 // alreadyInLibrary reports whether this recognition's episode
@@ -473,7 +539,7 @@ func (s *taskSource) archiveLocal(ctx context.Context, obs archive.FileObs) (arc
 			Orphans: s.cfg.orphanSink(), Drive: DriveLocal, TaskID: s.task.ID}
 		return engine.ArchiveLocalPlan(ctx, s.task.archiveTask(), obs.Path, plan), Outcome{}
 	}
-	out := s.recognize(ctx, obs.Path)
+	out := s.recognize(ctx, obs)
 	if s.subtitleOnly(ctx) {
 		engine := archive.Engine{Enabled: true, Planner: s.task.planner(),
 			Orphans: s.cfg.orphanSink(), Drive: DriveLocal, TaskID: s.task.ID}
@@ -518,7 +584,7 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 	if archive.IsAudio(obs.Path) && isAudioTask(s.task) {
 		plan = s.audioPlan(obs.Path)
 	} else {
-		out = s.recognize(ctx, obs.Path)
+		out = s.recognize(ctx, obs)
 		plan = s.task.planner().PlanTarget(s.task.archiveTask(),
 			path.Base(obs.Path), out.Recognition)
 	}
@@ -595,19 +661,19 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 			if err := writeStrmIfConfigured(plan); err != nil {
 				res.Error = "写 STRM 失败：" + err.Error()
 				if sink := s.cfg.orphanSink(); sink != nil {
-					_ = sink.MarkOpen(ctx, archive.Orphan{
+					archive.MarkOpenOrReport(ctx, sink, archive.Orphan{
 						Kind:  archive.OrphanMovedStrmMissing,
 						Drive: s.kind, TaskID: s.task.ID,
 						SourcePath: obs.Path, TargetPath: plan.TargetPath,
 						StrmPath: plan.StrmPath, FileID: entry.ID,
 						Size: entry.Size, Detail: err.Error(),
-					})
+					}, &res)
 				}
 				return res, out
 			}
 			if sink := s.cfg.orphanSink(); sink != nil {
-				_ = sink.CloseIntent(ctx, obs.Path,
-					plan.TargetPath, plan.StrmPath)
+				archive.CloseIntentOrReport(ctx, sink, obs.Path,
+					plan.TargetPath, plan.StrmPath, &res)
 			}
 			res.Status = archive.StatusSuccess
 			if staging {
@@ -696,8 +762,8 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 			res.Error = "写 STRM 失败：" + err.Error()
 			if sink != nil {
 				// Nothing moved yet; source stays for retry.
-				_ = sink.CloseIntent(ctx, obs.Path,
-					plan.TargetPath, plan.StrmPath)
+				archive.CloseIntentOrReport(ctx, sink, obs.Path,
+					plan.TargetPath, plan.StrmPath, &res)
 			}
 			return res, out
 		}
@@ -707,7 +773,7 @@ func (s *taskSource) archiveCloud(ctx context.Context, obs archive.FileObs) (arc
 		if sink != nil {
 			orphan.Kind = kind
 			orphan.Detail = res.Error
-			_ = sink.MarkOpen(ctx, orphan)
+			archive.MarkOpenOrReport(ctx, sink, orphan, &res)
 		} else if plan.StrmPath != "" && !strmPreExisted {
 			_ = os.Remove(plan.StrmPath)
 		}

@@ -43,9 +43,21 @@ func (d Deps) registerSettingsParity(mux *http.ServeMux) {
 			username = "guest"
 		}
 		// Rename: retire the old guest row first, or it stays
-		// able to log in under the previous name.
-		if old, _ := d.Settings.Get(r.Context(), "guest_username", ""); old != "" && old != username {
-			_ = d.Auth.EnsureGuest(r.Context(), old, "", false)
+		// able to log in under the previous name. Failures
+		// abort (A3): silently continuing could leave the old
+		// guest able to log in while reporting success.
+		old, err := d.Settings.Get(r.Context(), "guest_username", "")
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "读取访客设置失败，未做任何修改"})
+			return
+		}
+		if old != "" && old != username {
+			if err := d.Auth.EnsureGuest(r.Context(), old, "", false); err != nil {
+				httpx.WriteJSON(w, http.StatusInternalServerError,
+					map[string]string{"error": "停用旧访客账号失败，未做任何修改：" + err.Error()})
+				return
+			}
 		}
 		if err := d.Auth.EnsureGuest(r.Context(), username, body.Password, body.Enabled); err != nil {
 			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -58,8 +70,20 @@ func (d Deps) registerSettingsParity(mux *http.ServeMux) {
 		if body.Enabled {
 			enabled = "1"
 		}
-		_ = d.Settings.Set(r.Context(), "guest_enabled", enabled)
-		_ = d.Settings.Set(r.Context(), "guest_username", username)
+		// Persist errors must surface (A3): the account was
+		// already reconciled, so say exactly that instead of
+		// reporting success while the page reload shows the
+		// old toggle/name.
+		if err := d.Settings.Set(r.Context(), "guest_enabled", enabled); err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "访客账号已调整，但开关保存失败，请重试保存"})
+			return
+		}
+		if err := d.Settings.Set(r.Context(), "guest_username", username); err != nil {
+			httpx.WriteJSON(w, http.StatusInternalServerError,
+				map[string]string{"error": "访客账号已调整，但用户名保存失败，请重试保存"})
+			return
+		}
 		msg := "访客用户已关闭"
 		if body.Enabled {
 			msg = "访客用户已启用（只读）"

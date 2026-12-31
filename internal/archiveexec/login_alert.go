@@ -99,7 +99,7 @@ func isLoginExpiredText(msg string) bool {
 // for a human security check demand (115 errno 911). The
 // typed signal is drives.KindManual.
 var manualVerificationHints = []string{
-	"需要安全验证", "完成验证码", "人机验证", "安全验证后重试",
+	"需要安全验证", "人工安全验证", "完成验证码", "人机验证", "安全验证后重试",
 }
 
 // isManualVerificationError reports whether err is a

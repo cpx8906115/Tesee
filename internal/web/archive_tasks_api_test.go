@@ -89,6 +89,34 @@ func TestArchiveTasksCRUDAPI(t *testing.T) {
 		out["code"] != "confirm_required" {
 		t.Fatalf("live create unconfirmed: %d %v", code, out)
 	}
+	// v55 naming_templates: create-default is {}, a template
+	// change is dangerous (409 without confirm, stored value
+	// unmoved), confirmed save persists normalized, invalid
+	// template is a 400, omitted PUT keeps it.
+	if nt, _ := created["naming_templates"].(map[string]any); len(nt) != 0 {
+		t.Fatalf("create naming_templates: %v", created["naming_templates"])
+	}
+	if code, out := do("PUT", path,
+		`{"naming_templates":{"season":"S{season2}"}}`); code != 409 ||
+		out["code"] != "confirm_required" {
+		t.Fatalf("naming unconfirmed: %d %v, want 409", code, out)
+	}
+	if code, out := do("PUT", path,
+		`{"naming_templates":{"season":"S{season2}","folder":"{title}{?year: ({year})} {tmdb_tag}"},"confirm":true}`); code != 200 {
+		t.Fatalf("naming confirmed: %d %v", code, out)
+	} else if nt, _ := out["naming_templates"].(map[string]any); len(nt) != 1 ||
+		nt["season"] != "S{season2}" {
+		t.Fatalf("naming normalized store: %v", out["naming_templates"])
+	}
+	if code, out := do("PUT", path, `{"name":"再改名"}`); code != 200 {
+		t.Fatalf("rename keep naming: %d %v", code, out)
+	} else if nt, _ := out["naming_templates"].(map[string]any); nt["season"] != "S{season2}" {
+		t.Fatalf("omitted PUT must keep naming: %v", out["naming_templates"])
+	}
+	if code, out := do("PUT", path,
+		`{"naming_templates":{"folder":"{bogus}"},"confirm":true}`); code != 400 {
+		t.Fatalf("invalid naming: %d %v, want 400", code, out)
+	}
 	if code, _ := do("DELETE", path, ""); code != 200 {
 		t.Fatalf("delete: %d", code)
 	}
@@ -112,6 +140,7 @@ WHERE target_kind='archive_task' AND target_id=$1 ORDER BY id`,
 	defer rows.Close()
 	var actions []string
 	sawTargetDiff := false
+	sawNamingDiff := false
 	for rows.Next() {
 		var action, detail string
 		if err := rows.Scan(&action, &detail); err != nil {
@@ -123,13 +152,18 @@ WHERE target_kind='archive_task' AND target_id=$1 ORDER BY id`,
 			strings.Contains(detail, "/别处") {
 			sawTargetDiff = true
 		}
+		if action == "archive_task_update" &&
+			strings.Contains(detail, `"field": "naming_templates"`) &&
+			strings.Contains(detail, "S{season2}") {
+			sawNamingDiff = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := "archive_task_create,archive_task_update,archive_task_update,archive_task_delete"
-	if strings.Join(actions, ",") != want || !sawTargetDiff {
-		t.Fatalf("audit actions=%v sawTargetDiff=%v, want %s + target diff",
-			actions, sawTargetDiff, want)
+	want := "archive_task_create,archive_task_update,archive_task_update,archive_task_update,archive_task_update,archive_task_delete"
+	if strings.Join(actions, ",") != want || !sawTargetDiff || !sawNamingDiff {
+		t.Fatalf("audit actions=%v sawTargetDiff=%v sawNamingDiff=%v, want %s + diffs",
+			actions, sawTargetDiff, sawNamingDiff, want)
 	}
 }

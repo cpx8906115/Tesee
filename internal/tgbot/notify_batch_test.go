@@ -225,3 +225,58 @@ func TestNotifyBatchTruncatesOverlong(t *testing.T) {
 		t.Errorf("truncation must count omitted groups:\n%s", text)
 	}
 }
+
+// A4: a failed flush requeues with bounded attempts; the
+// retry timer then delivers. Exhaustion drops (no infinite
+// loop) — verified by attempt count stopping at the cap.
+func TestNotifyBatchRequeueOnFailure(t *testing.T) {
+	fake := &fakeTG{msgFail: 1}
+	bot, timer := batchBot(t, fake)
+	ctx := context.Background()
+	if err := bot.Notify(ctx, "雷达", "", "命中订阅 A"); err != nil {
+		t.Fatal(err)
+	}
+	timer.fire() // first flush fails (msgFail)
+	if got := len(bot.batcher().pending["雷达"]); got != 1 {
+		t.Fatalf("pending after failed flush = %d, want 1 (requeued)", got)
+	}
+	if timer.d != notifyRetryBase {
+		t.Fatalf("retry delay = %v, want %v", timer.d, notifyRetryBase)
+	}
+	timer.fire() // retry succeeds
+	_, messages, _ := fake.snapshot()
+	if len(messages) != 1 {
+		t.Fatalf("messages = %d, want 1 delivered on retry", len(messages))
+	}
+	if got := len(bot.batcher().pending["雷达"]); got != 0 {
+		t.Fatalf("pending after retry = %d, want 0", got)
+	}
+
+	// Exhaustion: always-failing send stops at the cap.
+	fake2 := &fakeTG{msgFail: 100}
+	bot2, timer2 := batchBot(t, fake2)
+	if err := bot2.Notify(ctx, "雷达", "", "命中订阅 B"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < notifyMaxAttempts+2; i++ {
+		timer2.fire()
+	}
+	if got := len(bot2.batcher().pending["雷达"]); got != 0 {
+		t.Fatalf("pending after exhaustion = %d, want 0 (dropped)", got)
+	}
+	_, messages2, _ := fake2.snapshot()
+	if len(messages2) != 0 {
+		t.Fatalf("messages2 = %d, want 0", len(messages2))
+	}
+	fake2.mu.Lock()
+	calls := 0
+	for _, c := range fake2.calls {
+		if c == "sendMessage" {
+			calls++
+		}
+	}
+	fake2.mu.Unlock()
+	if calls != notifyMaxAttempts {
+		t.Fatalf("sendMessage calls = %d, want cap %d", calls, notifyMaxAttempts)
+	}
+}

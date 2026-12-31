@@ -1007,6 +1007,9 @@ func (s *Service) scrapeArtistAvatars(ctx context.Context, limit int, cfg MusicS
 			VALUES ($1,$2,$3) ON CONFLICT (name) DO NOTHING`, a, avatar, source)
 		return avatar != ""
 	})
+	if len(artists) > 0 {
+		s.InvalidateMusicArtists() // new avatars visible now (D4)
+	}
 	return hit
 }
 
@@ -1093,13 +1096,11 @@ func (s *Service) MusicScrapeStats(ctx context.Context) MusicScrapeStats {
 	_ = s.pool.QueryRow(ctx, `
 		SELECT count(*),count(*) FILTER (WHERE synced<>'' OR plain<>'')
 		FROM music_lyrics`).Scan(&st.LyricsCached, &st.LyricsHit)
-	_ = s.pool.QueryRow(ctx, `
-		SELECT (SELECT count(*) FROM music_artists WHERE avatar_url<>''),
-		       (SELECT count(DISTINCT split_part(i.name,' - ',1))
-		        FROM items i JOIN libraries l ON l.id=i.library_id
-		        WHERE l.type='music' AND i.type='audio' AND i.name LIKE '% - %'
-		          AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists'))`).
-		Scan(&st.ArtistAvatar, &st.ArtistTotal)
+	_ = s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM music_artists WHERE avatar_url<>''`).
+		Scan(&st.ArtistAvatar)
+	// D4 shared cache (missing_rounds=0口径与歌手列表一致).
+	st.ArtistTotal = len(s.MusicArtists(ctx, 0))
 	return st
 }
 

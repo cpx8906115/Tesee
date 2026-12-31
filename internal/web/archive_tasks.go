@@ -13,7 +13,8 @@ package web
 //
 // 防误改 (2026-12-20 A组7): saves carry a field-level diff
 // (diffArchiveTask). Dangerous changes — drive/watch/target/
-// strm/category_rules/interval/fixed mapping, enabling, leaving
+// strm/category_rules/naming_templates/interval/fixed mapping,
+// enabling, leaving
 // dry-run, turning on delete-empty-dir; on create, going live
 // (enabled && !dry_run) — are refused with 409 confirm_required
 // plus the diff unless the body sets confirm:true, so a stray
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
+	"github.com/cpx8906115/Tesee/internal/archive"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/scheduler"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -42,13 +44,16 @@ import (
 
 // archiveTaskRow is the wire shape of one archive_tasks row.
 type archiveTaskRow struct {
-	ID              int64           `json:"id"`
-	Name            string          `json:"name"`
-	Drive           string          `json:"drive"`
-	WatchDir        string          `json:"watch_dir"`
-	TargetRoot      string          `json:"target_root"`
-	StrmRoot        string          `json:"strm_root"`
-	CategoryRules   json.RawMessage `json:"category_rules"`
+	ID            int64           `json:"id"`
+	Name          string          `json:"name"`
+	Drive         string          `json:"drive"`
+	WatchDir      string          `json:"watch_dir"`
+	TargetRoot    string          `json:"target_root"`
+	StrmRoot      string          `json:"strm_root"`
+	CategoryRules json.RawMessage `json:"category_rules"`
+	// NamingTemplates (v55): '{}' = default naming; only
+	// non-default components are stored (Normalized).
+	NamingTemplates json.RawMessage `json:"naming_templates"`
 	Enabled         bool            `json:"enabled"`
 	UseAI           bool            `json:"use_ai"`
 	DryRun          bool            `json:"dry_run"`
@@ -67,12 +72,15 @@ type archiveTaskRow struct {
 // pointer so PUT can merge and POST can tell "explicit" from
 // "omitted" for the safe defaults.
 type archiveTaskInput struct {
-	Name            *string         `json:"name"`
-	Drive           *string         `json:"drive"`
-	WatchDir        *string         `json:"watch_dir"`
-	TargetRoot      *string         `json:"target_root"`
-	StrmRoot        *string         `json:"strm_root"`
-	CategoryRules   json.RawMessage `json:"category_rules"`
+	Name          *string         `json:"name"`
+	Drive         *string         `json:"drive"`
+	WatchDir      *string         `json:"watch_dir"`
+	TargetRoot    *string         `json:"target_root"`
+	StrmRoot      *string         `json:"strm_root"`
+	CategoryRules json.RawMessage `json:"category_rules"`
+	// NamingTemplates: omitted = keep stored; explicit null
+	// or {} = back to default naming.
+	NamingTemplates json.RawMessage `json:"naming_templates"`
 	Enabled         *bool           `json:"enabled"`
 	UseAI           *bool           `json:"use_ai"`
 	DryRun          *bool           `json:"dry_run"`
@@ -114,11 +122,31 @@ func canonicalRules(raw json.RawMessage) string {
 	return string(b)
 }
 
+// canonicalNaming normalizes naming_templates JSON for diff /
+// storage: parse, drop default-equal components, re-marshal.
+// Invalid JSON returns the raw text (validation rejects it on
+// save before diffing; stored rows are always valid).
+func canonicalNaming(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "{}"
+	}
+	var t archive.NamingTemplates
+	if json.Unmarshal(raw, &t) != nil {
+		return string(raw)
+	}
+	b, err := json.Marshal(t.Normalized())
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
+}
+
 // archiveTaskCreateBase is the safe-default row a create diffs
 // against (mirrors mergeArchiveTaskInput's create defaults).
 func archiveTaskCreateBase() archiveTaskRow {
 	return archiveTaskRow{Drive: "local", CategoryRules: json.RawMessage("[]"),
-		Enabled: false, UseAI: true, DryRun: true, DeleteEmptyDir: true,
+		NamingTemplates: json.RawMessage("{}"),
+		Enabled:         false, UseAI: true, DryRun: true, DeleteEmptyDir: true,
 		IntervalMinutes: 5}
 }
 
@@ -156,6 +184,9 @@ func diffArchiveTask(base, next archiveTaskRow, create bool) []archiveTaskChange
 		"之后 STRM 写到新根目录下")
 	add("category_rules", "分类规则", canonicalRules(base.CategoryRules),
 		canonicalRules(next.CategoryRules), true, "分类落点子目录随之改变")
+	add("naming_templates", "命名模板", canonicalNaming(base.NamingTemplates),
+		canonicalNaming(next.NamingTemplates), true,
+		"之后归档的目录/文件名按新模板生成（已归档文件不改名）")
 	add("enabled", "启用", archiveTaskBool(base.Enabled),
 		archiveTaskBool(next.Enabled), !base.Enabled && next.Enabled,
 		"启用后按间隔自动运行")
@@ -232,6 +263,7 @@ func auditArchiveTask(ctx context.Context, tx pgx.Tx, actor, action string,
 		"task_id": t.ID, "name": t.Name, "drive": t.Drive,
 		"watch_dir": t.WatchDir, "target_root": t.TargetRoot,
 		"enabled": t.Enabled, "dry_run": t.DryRun,
+		"naming_templates": json.RawMessage(canonicalNaming(t.NamingTemplates)),
 	}
 	if len(changes) > 0 {
 		detail["changes"] = changes
@@ -241,15 +273,16 @@ func auditArchiveTask(ctx context.Context, tx pgx.Tx, actor, action string,
 }
 
 const archiveTaskCols = `id, name, drive, watch_dir, target_root, strm_root,
-	category_rules, enabled, use_ai, dry_run, delete_empty_dir,
-	interval_minutes, fixed_tmdb_id, fixed_media_type, fixed_season,
-	skip_existing, last_trigger_at, created_at, updated_at`
+	category_rules, naming_templates, enabled, use_ai, dry_run,
+	delete_empty_dir, interval_minutes, fixed_tmdb_id,
+	fixed_media_type, fixed_season, skip_existing,
+	last_trigger_at, created_at, updated_at`
 
 func scanArchiveTask(row pgx.Row) (archiveTaskRow, error) {
 	var t archiveTaskRow
-	var rules []byte
+	var rules, naming []byte
 	err := row.Scan(&t.ID, &t.Name, &t.Drive, &t.WatchDir, &t.TargetRoot,
-		&t.StrmRoot, &rules, &t.Enabled, &t.UseAI, &t.DryRun,
+		&t.StrmRoot, &rules, &naming, &t.Enabled, &t.UseAI, &t.DryRun,
 		&t.DeleteEmptyDir, &t.IntervalMinutes, &t.FixedTMDBID,
 		&t.FixedMediaType, &t.FixedSeason, &t.SkipExisting,
 		&t.LastTriggerAt, &t.CreatedAt, &t.UpdatedAt)
@@ -260,6 +293,10 @@ func scanArchiveTask(row pgx.Row) (archiveTaskRow, error) {
 		rules = []byte("[]")
 	}
 	t.CategoryRules = json.RawMessage(rules)
+	if len(naming) == 0 {
+		naming = []byte("{}")
+	}
+	t.NamingTemplates = json.RawMessage(naming)
 	return t, nil
 }
 
@@ -271,6 +308,7 @@ func mergeArchiveTaskInput(base archiveTaskRow, in archiveTaskInput, create bool
 		// Safe defaults; explicit fields below override.
 		t.Drive = "local"
 		t.CategoryRules = json.RawMessage("[]")
+		t.NamingTemplates = json.RawMessage("{}")
 		t.Enabled = false
 		t.UseAI = true
 		t.DryRun = true
@@ -297,6 +335,13 @@ func mergeArchiveTaskInput(base archiveTaskRow, in archiveTaskInput, create bool
 			return t, err
 		}
 		t.CategoryRules = in.CategoryRules
+	}
+	if len(in.NamingTemplates) > 0 {
+		normalized, err := validateNamingTemplates(in.NamingTemplates)
+		if err != nil {
+			return t, err
+		}
+		t.NamingTemplates = normalized
 	}
 	if in.Enabled != nil {
 		t.Enabled = *in.Enabled
@@ -329,6 +374,45 @@ func mergeArchiveTaskInput(base archiveTaskRow, in archiveTaskInput, create bool
 		return t, err
 	}
 	return t, nil
+}
+
+// validateNamingTemplates parses + statically validates a
+// naming_templates body and returns the normalized JSON to
+// store (default-equal components dropped, '{}' = default).
+// Explicit null clears to default. Unknown keys / non-string
+// values / overlong components are rejected, never stored.
+func validateNamingTemplates(raw json.RawMessage) (json.RawMessage, error) {
+	if string(raw) == "null" {
+		return json.RawMessage("{}"), nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, fmt.Errorf("naming_templates 必须是模板对象")
+	}
+	for k := range fields {
+		switch k {
+		case "folder", "season", "tv_file", "movie_file":
+		default:
+			return nil, fmt.Errorf("naming_templates 含未知字段 %s", k)
+		}
+	}
+	var t archive.NamingTemplates
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return nil, fmt.Errorf("naming_templates 各组件必须是字符串")
+	}
+	for _, v := range []string{t.Folder, t.Season, t.TVFile, t.MovieFile} {
+		if len([]rune(v)) > 500 {
+			return nil, fmt.Errorf("naming_templates 单个模板不能超过 500 字")
+		}
+	}
+	if errs := archive.ValidateNamingTemplates(t); len(errs) > 0 {
+		return nil, fmt.Errorf("命名模板无效：%s", strings.Join(errs, "；"))
+	}
+	b, err := json.Marshal(t.Normalized())
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(b), nil
 }
 
 func validateArchiveTask(t archiveTaskRow) error {
@@ -460,13 +544,14 @@ func (d Deps) createArchiveTask(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	created, err := scanArchiveTask(tx.QueryRow(r.Context(), `
 INSERT INTO archive_tasks(name, drive, watch_dir, target_root, strm_root,
-	category_rules, enabled, use_ai, dry_run, delete_empty_dir,
-	interval_minutes, fixed_tmdb_id, fixed_media_type, fixed_season,
-	skip_existing)
-VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+	category_rules, naming_templates, enabled, use_ai, dry_run,
+	delete_empty_dir, interval_minutes, fixed_tmdb_id,
+	fixed_media_type, fixed_season, skip_existing)
+VALUES($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 RETURNING `+archiveTaskCols,
 		t.Name, t.Drive, t.WatchDir, t.TargetRoot, t.StrmRoot,
-		string(t.CategoryRules), t.Enabled, t.UseAI, t.DryRun,
+		string(t.CategoryRules), canonicalNaming(t.NamingTemplates),
+		t.Enabled, t.UseAI, t.DryRun,
 		t.DeleteEmptyDir, t.IntervalMinutes, t.FixedTMDBID,
 		t.FixedMediaType, t.FixedSeason, t.SkipExisting))
 	if err != nil {
@@ -536,13 +621,15 @@ func (d Deps) updateArchiveTask(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 	updated, err := scanArchiveTask(tx.QueryRow(r.Context(), `
 UPDATE archive_tasks SET name=$2, drive=$3, watch_dir=$4, target_root=$5,
-	strm_root=$6, category_rules=$7::jsonb, enabled=$8, use_ai=$9,
-	dry_run=$10, delete_empty_dir=$11, interval_minutes=$12,
-	fixed_tmdb_id=$13, fixed_media_type=$14, fixed_season=$15,
-	skip_existing=$16, updated_at=now()
+	strm_root=$6, category_rules=$7::jsonb,
+	naming_templates=$8::jsonb, enabled=$9, use_ai=$10,
+	dry_run=$11, delete_empty_dir=$12, interval_minutes=$13,
+	fixed_tmdb_id=$14, fixed_media_type=$15, fixed_season=$16,
+	skip_existing=$17, updated_at=now()
 WHERE id=$1 RETURNING `+archiveTaskCols,
 		id, t.Name, t.Drive, t.WatchDir, t.TargetRoot, t.StrmRoot,
-		string(t.CategoryRules), t.Enabled, t.UseAI, t.DryRun,
+		string(t.CategoryRules), canonicalNaming(t.NamingTemplates),
+		t.Enabled, t.UseAI, t.DryRun,
 		t.DeleteEmptyDir, t.IntervalMinutes, t.FixedTMDBID,
 		t.FixedMediaType, t.FixedSeason, t.SkipExisting))
 	if errors.Is(err, pgx.ErrNoRows) {

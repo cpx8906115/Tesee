@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -143,9 +144,11 @@ func (d Deps) envCheckMode(ctx context.Context, quick bool) envCheckReport {
 		add(driveCheckItem("drive_guangya", "光鸭登录", health["guangya"]))
 	} else {
 		add(envCheckItem{ID: "drive_p115", Name: "115 登录", Status: checkWarn,
-			Detail: "网盘服务未配置", Hint: "在设置→网盘账号完成登录"})
+			Detail: "网盘服务未配置", Hint: "在设置→网盘账号完成登录",
+			Extra: map[string]any{"state": "unconfigured"}})
 		add(envCheckItem{ID: "drive_guangya", Name: "光鸭登录", Status: checkWarn,
-			Detail: "网盘服务未配置", Hint: "在设置→网盘账号完成登录"})
+			Detail: "网盘服务未配置", Hint: "在设置→网盘账号完成登录",
+			Extra: map[string]any{"state": "unconfigured"}})
 	}
 
 	// 7. System time vs database clock.
@@ -164,6 +167,12 @@ func (d Deps) envCheckMode(ctx context.Context, quick bool) envCheckReport {
 	if !quick {
 		add(d.checkMediaCoverage(ctx, dbOK))
 	}
+
+	// 12/13. Backup freshness + secret.key (D2): on-demand
+	// 体检 items only — deliberately NOT a resident 健康总览
+	// (removed 0.10.89 at the user's word; do not resurrect).
+	add(checkBackupFreshness(d.dataDir(), time.Now()))
+	add(checkSecretKey(d.dataDir()))
 
 	counts := map[string]int{checkOK: 0, checkWarn: 0, checkError: 0}
 	overall := checkOK
@@ -211,8 +220,11 @@ func (d Deps) queryPaths(ctx context.Context, query string) []string {
 func checkPaths(id, name string, paths []string, mode uint32,
 	emptyDetail, hint string) envCheckItem {
 	if len(paths) == 0 {
+		// extra.state=unconfigured tells "not set up" from a
+		// real warning in the diagnostics payload.
 		return envCheckItem{ID: id, Name: name, Status: checkWarn,
-			Detail: emptyDetail, Hint: hint}
+			Detail: emptyDetail, Hint: hint,
+			Extra: map[string]any{"state": "unconfigured"}}
 	}
 	var bad []string
 	for _, p := range paths {
@@ -601,4 +613,124 @@ WHERE i.type IN ('movie','episode') AND i.missing_rounds = 0`).
 	return envCheckItem{ID: id, Name: name, Status: checkWarn,
 		Detail: detail, Extra: extra,
 		Hint: "未探流条目播放不探流（只用 media_streams 缓存），海报标徽靠文件名兜底；无需批量探流"}
+}
+
+// checkBackupFreshness (D2) reports the newest in-app backup
+// under <data>/backups (+ permanent/) by mtime: <=48h green,
+// >48h yellow, >7d (or none at all) red. Host-side backups
+// (e.g. the host 04:20 cron dump outside the container) are
+// invisible from here, so the detail/hint say exactly what
+// was looked at instead of claiming "no backup exists".
+func checkBackupFreshness(dataDir string, now time.Time) envCheckItem {
+	const id, name = "backup_freshness", "备份新鲜度"
+	var newest time.Time
+	newestName := ""
+	count := 0
+	for _, sub := range []string{"backups", filepath.Join("backups", "permanent")} {
+		entries, err := os.ReadDir(filepath.Join(dataDir, sub))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			n := strings.ToLower(e.Name())
+			if !strings.HasSuffix(n, ".sql") && !strings.HasSuffix(n, ".sql.gz") {
+				continue // manifests / .sha256 sidecars are not backups
+			}
+			info, err := e.Info()
+			if err != nil || info.Size() == 0 {
+				continue
+			}
+			count++
+			if info.ModTime().After(newest) {
+				newest, newestName = info.ModTime(), e.Name()
+			}
+		}
+	}
+	hint := "到备份页手动备份一次；宿主机每日备份在容器外、此项看不到，以宿主机备份目录为准"
+	if count == 0 {
+		return envCheckItem{ID: id, Name: name, Status: checkError,
+			Detail: "应用内备份目录（data/backups）无备份文件", Hint: hint,
+			Extra: map[string]any{"count": 0}}
+	}
+	age := now.Sub(newest)
+	if age < 0 {
+		age = 0
+	}
+	extra := map[string]any{"count": count, "newest": newestName,
+		"newest_at": newest.Format(time.RFC3339),
+		"age_hours": age.Hours()}
+	detail := fmt.Sprintf("应用内最新备份 %s，%s（共 %d 份，含永久备份）",
+		newestName, humanAge(age), count)
+	switch {
+	case age > 7*24*time.Hour:
+		return envCheckItem{ID: id, Name: name, Status: checkError,
+			Detail: detail, Hint: hint, Extra: extra}
+	case age > 48*time.Hour:
+		return envCheckItem{ID: id, Name: name, Status: checkWarn,
+			Detail: detail, Hint: hint, Extra: extra}
+	default:
+		return envCheckItem{ID: id, Name: name, Status: checkOK,
+			Detail: detail, Extra: extra}
+	}
+}
+
+func humanAge(d time.Duration) string {
+	switch {
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%.1f 小时前", d.Hours())
+	default:
+		return fmt.Sprintf("%.1f 天前", d.Hours()/24)
+	}
+}
+
+// checkSecretKey (D2) verifies the settings-encryption key
+// source without ever reading the key: TESEA_SECRET_KEY env
+// wins; otherwise data/secret.key must exist, be a non-empty
+// regular file, and not be group/world-readable (0600).
+// Losing/rotating it makes every enc: setting (drive logins,
+// tokens) undecryptable, and backups deliberately exclude it.
+func checkSecretKey(dataDir string) envCheckItem {
+	const id, name = "secret_key", "加密密钥 secret.key"
+	if os.Getenv("TESEA_SECRET_KEY") != "" {
+		return envCheckItem{ID: id, Name: name, Status: checkOK,
+			Detail: "由环境变量 TESEA_SECRET_KEY 提供（不落盘）",
+			Extra:  map[string]any{"source": "env"}}
+	}
+	path := filepath.Join(dataDir, "secret.key")
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return envCheckItem{ID: id, Name: name, Status: checkError,
+			Detail: "未找到 " + path + "，且未设置 TESEA_SECRET_KEY",
+			Hint:   "恢复备份时必须带回原 secret.key，否则网盘登录等加密设置全部解不开；新装会自动生成",
+			Extra:  map[string]any{"source": "missing"}}
+	}
+	extra := map[string]any{"source": "file",
+		"perm": fmt.Sprintf("%04o", fi.Mode().Perm()), "size": fi.Size()}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		return envCheckItem{ID: id, Name: name, Status: checkWarn,
+			Detail: path + " 是符号链接，确认指向的密钥文件可信且已单独备份",
+			Hint:   "密钥丢失=加密设置全废，备份时单独保管 secret.key（不要和数据库备份放一起）",
+			Extra:  extra}
+	case !fi.Mode().IsRegular() || fi.Size() == 0:
+		return envCheckItem{ID: id, Name: name, Status: checkError,
+			Detail: path + " 不是非空普通文件，加密设置将解不开",
+			Hint:   "从旧数据目录恢复原 secret.key 后重启",
+			Extra:  extra}
+	case fi.Mode().Perm()&0o077 != 0:
+		return envCheckItem{ID: id, Name: name, Status: checkWarn,
+			Detail: fmt.Sprintf("%s 权限 %04o 过宽，应为 0600", path, fi.Mode().Perm()),
+			Hint:   "chmod 600 secret.key；能读它的人能解开全部网盘登录与令牌",
+			Extra:  extra}
+	default:
+		return envCheckItem{ID: id, Name: name, Status: checkOK,
+			Detail: fmt.Sprintf("%s 存在，权限 %04o（内容未读取）", path, fi.Mode().Perm()),
+			Hint:   "单独备份它：数据库备份不含密钥，丢了加密设置全废",
+			Extra:  extra}
+	}
 }

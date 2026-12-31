@@ -95,6 +95,38 @@ func TestP115TransferShareRecent(t *testing.T) {
 	}
 }
 
+// Receive accepted but the pack lands minutes later (115 async):
+// pending, not failed — archive poll ingests it when it appears.
+func TestP115TransferShareAcceptedNotYetLandedPending(t *testing.T) {
+	mock := newMock(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		switch r.URL.Path {
+		case "/share/snap":
+			writeJSON(w, 200, `{"state":true,"data":{"count":1,"shareinfo":{},"list":[
+				{"cid":"d1","n":"big pack (2026)","s":999}]}}`)
+		case "/files":
+			if r.URL.Query().Get("cid") == "0" {
+				writeJSON(w, 200, `{"state":true,"count":1,"data":[{"cid":"recentcid","n":"最近接收","fc":0}]}`)
+			} else {
+				writeJSON(w, 200, `{"state":true,"count":0,"data":[]}`)
+			}
+		case "/share/receive":
+			writeJSON(w, 200, `{"state":true}`)
+		default:
+			writeJSON(w, 404, `{}`)
+		}
+	})
+	c := newTestP115(mock.URL)
+	c.cfg.VerifyDelay = time.Millisecond
+	res, err := c.TransferShare(context.Background(),
+		"https://115.com/s/swfake123?password=abcd", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OK || res.Status != "pending" || res.TargetDir != "最近接收" {
+		t.Fatalf("transfer = %+v, want pending", res)
+	}
+}
+
 func TestP115ShareSnapInvalidVsUnknown(t *testing.T) {
 	for _, tc := range []struct {
 		msg  string

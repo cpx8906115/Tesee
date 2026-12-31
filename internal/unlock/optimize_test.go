@@ -36,7 +36,7 @@ func TestBudgetClaimAtomicConcurrent(t *testing.T) {
 	// since P1-1 the subscription path obeys the direct cap.
 	svc := &Service{Ledger: ledger, Gate: GateConfig{
 		AutoUnlock: true, DailyMax: 2, PerRunMax: 10,
-		HDHavenDirectMaxPoints: 8}}
+		HDHavenDirectMaxPoints: 8, MaxPointsUnlimited: true}}
 	client := &countingClient{}
 	var wg sync.WaitGroup
 	var okCount, gateCount atomic.Int32
@@ -125,5 +125,8 @@ func TestIsCooldownRestrictionNarrow(t *testing.T) {
 	}
 	if IsCooldownRestriction(newError(SourceHDHaven, KindAuth, "登录已失效")) {
 		t.Fatal("auth failure must not start cooldown")
+	}
+	if IsCooldownRestriction(newError(SourceHDHaven, KindAuth, "令牌已失效，账号受限")) {
+		t.Fatal("auth failure must not start cooldown even with restriction wording")
 	}
 }

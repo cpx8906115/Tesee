@@ -18,9 +18,13 @@ type recognizeFakeTMDB struct {
 	byTitle     map[string][]mediaserver.TMDBCandidate
 	byKey       map[string]mediaserver.TMDBCandidate
 	detailCalls []string
+	searchErr   error
 }
 
 func (f *recognizeFakeTMDB) SearchCandidates(_ context.Context, mediaType, title string, _ int) ([]mediaserver.TMDBCandidate, error) {
+	if f.searchErr != nil {
+		return nil, f.searchErr
+	}
 	src := f.byTitle[title]
 	if star, ok := f.byTitle["*"]; ok {
 		src = star
@@ -220,7 +224,7 @@ func TestLocalLookupYearValidation(t *testing.T) {
 		},
 	}
 	r := NewRecognizer(fake, 0)
-	r.LocalLookup = func(_ context.Context, title string, episode bool) (int64, string, bool) {
+	r.LocalLookup = func(_ context.Context, title string, episode bool, _ int) (int64, string, bool) {
 		if title == "重拍片" && !episode {
 			return 1, "movie", true
 		}
@@ -237,7 +241,7 @@ func TestLocalLookupYearValidation(t *testing.T) {
 		"tv/888": {ID: 888, Title: "遮天", Year: 2023, MediaType: "tv"},
 	}}
 	r = NewRecognizer(fake, 0)
-	r.LocalLookup = func(_ context.Context, title string, episode bool) (int64, string, bool) {
+	r.LocalLookup = func(_ context.Context, title string, episode bool, _ int) (int64, string, bool) {
 		if title == "遮天" && episode {
 			return 888, "tv", true
 		}
@@ -254,7 +258,7 @@ func TestLocalLookupYearValidation(t *testing.T) {
 		"movie/202": {ID: 202, Title: "示例电影", Year: 2023, MediaType: "movie"},
 	}}
 	r = NewRecognizer(fake, 0)
-	r.LocalLookup = func(_ context.Context, title string, episode bool) (int64, string, bool) {
+	r.LocalLookup = func(_ context.Context, title string, episode bool, _ int) (int64, string, bool) {
 		return 202, "movie", true
 	}
 	out = r.Recognize(ctx, "/x/示例电影 (2023).mkv")
@@ -492,4 +496,120 @@ func TestYearOnlyEpisodeTitleFromParent(t *testing.T) {
 		{ID: 530915, Title: "1917", Year: 2019, MediaType: "movie"}}
 	out = NewRecognizer(fake, 0).Recognize(ctx, "/x/电影/1917 (2019).mkv")
 	expectMatch(t, out, 530915)
+}
+
+// 2026-12-30 明日乐园聚影包：01.mkv..08.mkv 裸数字集号包被当
+// 电影名搜索整包误配。连续编号 >=3 不搜索；父目录年份参与否决；
+// 时长/大小矛盾否决；单个数字电影名不误伤。
+func TestBareNumberPackGuard(t *testing.T) {
+	ctx := context.Background()
+	fake := &recognizeFakeTMDB{
+		byTitle: map[string][]mediaserver.TMDBCandidate{
+			"02": {{ID: 918713, Title: "02", Year: 2006, MediaType: "movie"}},
+		},
+		byKey: map[string]mediaserver.TMDBCandidate{
+			"movie/918713": {ID: 918713, Title: "02", Year: 2006, MediaType: "movie", RuntimeMin: 4},
+		},
+	}
+	r := NewRecognizer(fake, 0)
+	sibs := []string{"01.mkv", "02.mkv", "03.mkv", "04.mkv", "05.mkv", "06.mkv", "07.mkv", "08.mkv"}
+	out := r.RecognizeTaskContext(ctx,
+		"/CloudNAS/光鸭云盘/来自：分享/乱码園 (2026)/02.mkv", true,
+		RecognizeContext{FileSize: 982574645, Siblings: sibs})
+	expectUnmatched(t, out, "裸数字文件名")
+	if out.Parsed.Year != 2026 {
+		t.Fatalf("parsed year = %d, want parent year 2026", out.Parsed.Year)
+	}
+	// No siblings: parent year (2026) vs candidate 2006 vetoes.
+	out = r.RecognizeTaskContext(ctx,
+		"/CloudNAS/光鸭云盘/来自：分享/乱码園 (2026)/02.mkv", false,
+		RecognizeContext{FileSize: 982574645})
+	expectUnmatched(t, out, "年份不合")
+	// No parent year either: duration/size veto (982MB vs 4min).
+	out = r.RecognizeTaskContext(ctx, "/x/02.mkv", false,
+		RecognizeContext{FileSize: 982574645})
+	expectUnmatched(t, out, "时长与文件大小矛盾")
+	// Single numeric movie title with sane size still matches.
+	fake.byTitle["1917"] = []mediaserver.TMDBCandidate{
+		{ID: 530915, Title: "1917", Year: 2019, MediaType: "movie"}}
+	out = r.RecognizeTaskContext(ctx, "/x/电影/1917 (2019).mkv", false,
+		RecognizeContext{FileSize: 2 << 30, Siblings: []string{"1917 (2019).mkv"}})
+	expectMatch(t, out, 530915)
+}
+
+// 2026-12-30 凡人修仙传： share-pack folder "[tmdbid=106449]"
+// (square brackets, no braces) + parent year 2020 must direct
+// to the anime, never be captured by the same-title 2025
+// live-action series via local lookup.
+func TestSquareBracketHintAndParentYear(t *testing.T) {
+	ctx := context.Background()
+	fake := &recognizeFakeTMDB{byKey: map[string]mediaserver.TMDBCandidate{
+		"tv/106449": {ID: 106449, Title: "凡人修仙传", Year: 2020, MediaType: "tv"},
+		"tv/243224": {ID: 243224, Title: "凡人修仙传", Year: 2025, MediaType: "tv"},
+	}}
+	r := NewRecognizer(fake, 0)
+	r.LocalLookup = func(_ context.Context, _ string, _ bool, _ int) (int64, string, bool) {
+		return 243224, "tv", true // wrong shell would capture
+	}
+	out := r.Recognize(ctx, "/最近接收/凡人修仙传 (2020) [tmdbid=106449]/Season 01/凡人修仙传 - S01E01 - 风起天南1：七玄门.mp4")
+	expectMatch(t, out, 106449)
+	if out.Parsed.Year != 2020 {
+		t.Fatalf("parent year not propagated: %+v", out.Parsed)
+	}
+	// Without hint, parent year vetoes the live-action local hit.
+	out = r.Recognize(ctx, "/最近接收/凡人修仙传 (2020)/Season 01/凡人修仙传 - S01E01 - 风起天南1.mp4")
+	if out.Recognition.Match != nil && out.Recognition.Match.ID == 243224 {
+		t.Fatalf("live-action captured anime pack: %+v note=%s", out.Recognition.Match, out.Recognition.Note)
+	}
+}
+
+// A3: TMDB transient failure => retryable unmatched; a
+// deterministic no-result => terminal unmatched. TMDB key
+// unconfigured => retryable without consuming the cap.
+func TestTransientUnmatchedMarking(t *testing.T) {
+	ctx := context.Background()
+	fake := &recognizeFakeTMDB{searchErr: errors.New("tmdb 503")}
+	out := NewRecognizer(fake, 0).Recognize(ctx, "/x/示例剧 S01E01.mkv")
+	expectUnmatched(t, out, "待重试")
+	if !out.Recognition.Transient || out.Recognition.TransientNoCap {
+		t.Fatalf("search-error transient=%v nocap=%v, want true,false",
+			out.Recognition.Transient, out.Recognition.TransientNoCap)
+	}
+	fake = &recognizeFakeTMDB{byTitle: map[string][]mediaserver.TMDBCandidate{}}
+	out = NewRecognizer(fake, 0).Recognize(ctx, "/x/查无此剧 S01E01.mkv")
+	expectUnmatched(t, out, "无搜索结果")
+	if out.Recognition.Transient {
+		t.Fatal("deterministic no-result marked transient")
+	}
+	out = NewRecognizer(nil, 0).Recognize(ctx, "/x/示例剧 S01E01.mkv")
+	expectUnmatched(t, out, "未配置")
+	if !out.Recognition.Transient || !out.Recognition.TransientNoCap {
+		t.Fatalf("no-key transient=%v nocap=%v, want true,true",
+			out.Recognition.Transient, out.Recognition.TransientNoCap)
+	}
+	// Fixed task details failure is transient too.
+	fake = &recognizeFakeTMDB{byKey: map[string]mediaserver.TMDBCandidate{}}
+	out = NewRecognizer(fake, 0).RecognizeFixed(ctx, "/x/01.mkv", 101, "tv", 1)
+	expectUnmatched(t, out, "待重试")
+	if !out.Recognition.Transient {
+		t.Fatal("fixed details failure not transient")
+	}
+}
+
+// A5: bare-number guard at >=2 siblings, including 跳号 packs.
+func TestBareNumberGuardTwoAndSkipped(t *testing.T) {
+	ctx := context.Background()
+	fake := &recognizeFakeTMDB{
+		byTitle: map[string][]mediaserver.TMDBCandidate{
+			"02": {{ID: 918713, Title: "02", Year: 2006, MediaType: "movie"}},
+			"05": {{ID: 918714, Title: "05", Year: 2006, MediaType: "movie"}},
+		},
+	}
+	r := NewRecognizer(fake, 0)
+	out := r.RecognizeTaskContext(ctx, "/x/包/02.mkv", false,
+		RecognizeContext{Siblings: []string{"01.mkv", "02.mkv"}})
+	expectUnmatched(t, out, "裸数字文件名")
+	out = r.RecognizeTaskContext(ctx, "/x/包/05.mkv", false,
+		RecognizeContext{Siblings: []string{"01.mkv", "03.mkv", "05.mkv", "09.mkv"}})
+	expectUnmatched(t, out, "裸数字文件名")
 }

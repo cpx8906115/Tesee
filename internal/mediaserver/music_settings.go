@@ -139,12 +139,14 @@ func (s *Service) ClearMusicCache(ctx context.Context, kind string) (int64, erro
 		if err != nil {
 			return 0, err
 		}
+		s.InvalidateMusicArtists()
 		return tag.RowsAffected(), nil
 	case "avatar_all":
 		tag, err := s.pool.Exec(ctx, `DELETE FROM music_artists`)
 		if err != nil {
 			return 0, err
 		}
+		s.InvalidateMusicArtists()
 		return tag.RowsAffected(), nil
 	}
 	return 0, errUnknownMusicCache
@@ -394,12 +396,7 @@ func (s *Service) MusicLibraryStats(ctx context.Context) MusicLibraryStats {
 		SELECT count(*) FROM items i JOIN libraries l ON l.id=i.library_id
 		WHERE l.type='music' AND i.type='album' AND i.missing_rounds=0
 		  AND `+CompilationSQL()).Scan(&st.Compilations)
-	_ = s.pool.QueryRow(ctx, `
-		SELECT count(DISTINCT split_part(i.name,' - ',1))
-		FROM items i JOIN libraries l ON l.id=i.library_id
-		WHERE l.type='music' AND i.type='audio' AND i.missing_rounds=0
-		  AND i.name LIKE '% - %'
-		  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')`).Scan(&st.Artists)
+	st.Artists = len(s.MusicArtists(ctx, 0)) // D4 shared cache
 	_ = s.pool.QueryRow(ctx, `
 		SELECT count(*) FROM play_states ps
 		JOIN items i ON i.id=ps.item_id

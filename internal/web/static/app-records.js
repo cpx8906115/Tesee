@@ -156,7 +156,7 @@ async function pendingCard(body){
  let data;try{data=await api('/api/pending');list.innerHTML=''}
  catch(e){list.innerHTML='';list.append(errorState(e.message,()=>location.reload()));return}
  const items=data.items||[];
- if(!items.length){list.innerHTML=emptyState('暂无待处理');return}
+ if(!items.length){list.innerHTML=emptyState('暂无待处理',false,'登录过期、风控冷却、失败与待解锁会汇总到这里。');return}
  items.forEach(it=>{
   const go=el('a','btn btn-sm btn-primary','去处理');go.href=it.link||'/logs';
   list.append(recCard(it.title||'待处理',
@@ -246,7 +246,7 @@ async function logsPage(){
   catch(e){if(logSeq.current(my)&&!quiet){list.innerHTML='';list.append(errorState(e.message,()=>load()))}return}
   if(!logSeq.current(my))return;
   list.innerHTML='';
-  if(!rows.length){list.innerHTML=emptyState('暂无日志');return}
+  if(!rows.length){list.innerHTML=emptyState('暂无日志',false,'任务运行后，日志会出现在这里。');return}
   rows.forEach(r=>{
    const level=logLevelOfStatus(r.status);
    const title=r.kind==='job'?(JOB_LABEL[r.title]||'任务')

@@ -310,6 +310,10 @@ type Candidate struct {
 	// without a second TMDB round trip.
 	PosterPath string
 	Overview   string
+	// RuntimeMin is detail-only (movie runtime / TV episode
+	// runtime); search results leave it 0. The archive
+	// recognizer uses it for the duration/size veto.
+	RuntimeMin int
 }
 
 // SearchCandidates is Search with exported results.
@@ -354,6 +358,8 @@ func (c *Client) CandidateDetails(ctx context.Context, mediaType string, id int6
 		ProductionCountries []struct {
 			ISO string `json:"iso_3166_1"`
 		} `json:"production_countries"`
+		Runtime        int   `json:"runtime"`
+		EpisodeRunTime []int `json:"episode_run_time"`
 	}
 	if err := c.get(ctx, fmt.Sprintf("/%s/%d", mediaType, id), nil, &raw); err != nil {
 		return nil, err
@@ -380,6 +386,10 @@ func (c *Client) CandidateDetails(ctx context.Context, mediaType string, id int6
 	}
 	if len(d) >= 4 {
 		cand.Year, _ = strconv.Atoi(d[:4])
+	}
+	cand.RuntimeMin = raw.Runtime
+	if cand.RuntimeMin == 0 && len(raw.EpisodeRunTime) > 0 {
+		cand.RuntimeMin = raw.EpisodeRunTime[0]
 	}
 	for _, g := range raw.Genres {
 		if g.ID != 0 {
@@ -714,6 +724,10 @@ type EpisodeMeta struct {
 	EpisodeNumber int
 	RuntimeMin    int
 	Name          string
+	// AirDate is the per-episode air_date (YYYY-MM-DD, "" when
+	// TMDB has none) — the subscription calendar's real air
+	// events, cached in tmdb_episode_airdates (schema v55).
+	AirDate string
 }
 
 // SeasonEpisodes fetches /tv/{id}/season/{n}: the episode list
@@ -728,6 +742,7 @@ func (c *Client) SeasonEpisodes(ctx context.Context, tvID int64, season int) ([]
 			EpisodeNumber int    `json:"episode_number"`
 			Runtime       int    `json:"runtime"`
 			Name          string `json:"name"`
+			AirDate       string `json:"air_date"`
 		} `json:"episodes"`
 	}
 	if err := c.get(ctx, fmt.Sprintf("/tv/%d/season/%d", tvID, season), nil, &raw); err != nil {
@@ -742,6 +757,7 @@ func (c *Client) SeasonEpisodes(ctx context.Context, tvID int64, season int) ([]
 		out = append(out, EpisodeMeta{
 			SeasonNumber: sn, EpisodeNumber: ep.EpisodeNumber,
 			RuntimeMin: ep.Runtime, Name: ep.Name,
+			AirDate: strings.TrimSpace(ep.AirDate),
 		})
 	}
 	return out, nil

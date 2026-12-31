@@ -81,8 +81,19 @@ func episodeUniverse(sub Subscription, have []int, cands []Candidate) (lo, hi in
 			}
 		}
 	}
+	// A1: cap the universe at aired episodes (pre-release
+	// landed episodes in have still show).
+	if capEp := airedCap(sub); capEp >= 0 && hi > capEp {
+		hi = capEp
+		for _, ep := range have {
+			if ep > hi && ep >= lo &&
+				(sub.EpisodeTo <= 0 || ep <= sub.EpisodeTo) {
+				hi = ep
+			}
+		}
+	}
 	if hi < lo {
-		hi = lo
+		return lo, lo - 1 // nothing aired in range yet: empty universe
 	}
 	if hi-lo > 2000 {
 		hi = lo + 2000
@@ -96,6 +107,9 @@ func episodeUniverse(sub Subscription, have []int, cands []Candidate) (lo, hi in
 // blocks ranged offers) > missing with a stuck reason.
 func buildEpisodeStates(sub Subscription, have, missing []int, cands []Candidate, now time.Time) []EpisodeState {
 	lo, hi := episodeUniverse(sub, have, cands)
+	if hi < lo {
+		return nil
+	}
 	present := map[int]bool{}
 	for _, ep := range have {
 		if ep > 0 {
@@ -256,6 +270,14 @@ func (e *Engine) syncEpisodeStates(ctx context.Context, sub Subscription, have, 
 		return nil
 	}
 	states := buildEpisodeStates(sub, have, missing, cands, e.now())
+	// A1: unaired episode rows are deleted, not abandoned —
+	// they re-enter the universe when they air.
+	if capEp := airedCap(sub); capEp >= 0 {
+		_, _ = e.pool.Exec(ctx, `
+DELETE FROM sub_episodes WHERE sub_id=$1 AND episode>$2
+  AND episode NOT IN (SELECT unnest($3::int[]))`,
+			sub.ID, capEp, have)
+	}
 	if len(states) == 0 {
 		return states
 	}
@@ -408,46 +430,4 @@ func coverageValue(c Candidate, newEps int, missingCount int, health map[string]
 		v /= float64(1 + c.FailCount)
 	}
 	return v
-}
-
-// capNextCheckByAirDate pulls the next check in to shortly
-// after the next episode airs (TMDB next_episode_to_air,
-// cached in tmdb_tv_totals): a waiting/backoff subscription
-// must not sleep through a release. No cached date = no cap
-// (never fabricated). Ended shows have no next date and are
-// judged by the full missing set as before.
-func (e *Engine) capNextCheckByAirDate(ctx context.Context, sub Subscription, proposed time.Time) time.Time {
-	if sub.MediaType != MediaTV || sub.TmdbID <= 0 {
-		return proposed
-	}
-	var airDate string
-	var seasonNo int
-	if err := e.pool.QueryRow(ctx,
-		`SELECT next_air_date, next_season_no FROM tmdb_tv_totals WHERE tmdb_id=$1`,
-		sub.TmdbID).Scan(&airDate, &seasonNo); err != nil || airDate == "" {
-		return proposed
-	}
-	if seasonNo > 0 && sub.Season > 0 && seasonNo != sub.Season {
-		return proposed
-	}
-	air, err := time.ParseInLocation("2006-01-02", airDate, e.now().Location())
-	if err != nil {
-		return proposed
-	}
-	// Pre-search one round ahead of the air date (air_date
-	// has no time-of-day; half a day early plus the normal
-	// check interval covers release day). If that moment
-	// already passed, aim just after air instead; never
-	// schedule in the past.
-	target := air.Add(-12 * time.Hour)
-	if target.Before(e.now().Add(15 * time.Minute)) {
-		target = air.Add(30 * time.Minute)
-	}
-	if target.Before(e.now().Add(15 * time.Minute)) {
-		return proposed
-	}
-	if proposed.After(target) {
-		return target
-	}
-	return proposed
 }

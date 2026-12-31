@@ -161,15 +161,25 @@ func (s *Service) finishP115QRLogin(w http.ResponseWriter, r *http.Request, toke
 	// cookie immediately instead of waiting out its backoff.
 	drives.ResetLoginHealth("p115")
 	s.clearProbeCache("p115")
-	_ = s.settings.Set(ctx, "p115_login_at", time.Now().Format("2006-01-02 15:04:05"))
-	_ = s.settings.Set(ctx, "p115_check_ok", "1")
-	_ = s.settings.Set(ctx, "p115_app_slot", "wechatmini")
-	// Best-effort identity record; cookie is already saved.
+	metaErr := s.settings.Set(ctx, "p115_login_at", time.Now().Format("2006-01-02 15:04:05"))
+	if metaErr == nil {
+		metaErr = s.settings.Set(ctx, "p115_check_ok", "1")
+	}
+	if metaErr == nil {
+		metaErr = s.settings.Set(ctx, "p115_app_slot", "wechatmini")
+	}
+	// Identity record is best-effort (upstream probe); the
+	// status stamps above are not — see metaErr below.
 	if st, err := drives.NewP115(drives.P115Config{
 		Cookie: cookie, Bases: s.qrBases}).CheckLogin(ctx); err == nil && st.UID != "" {
 		_ = s.settings.Set(ctx, "p115_userid", st.UID)
 	}
 	s.qrDrop(token)
+	if metaErr != nil {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{
+			"status": "error", "msg": "115 登录态已保存，但状态记录失败，请刷新页面确认"})
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{
 		"status": "done", "msg": "115 登录成功"})
 }

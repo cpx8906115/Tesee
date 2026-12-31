@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -251,9 +252,9 @@ func (s *Service) embyGenres(music bool) embyHandlerFunc {
 		// (facetQuery), cached 45s.
 		grouped := `
 SELECT g AS name, count(*) AS cnt, 0 AS extra
-FROM items i, jsonb_array_elements_text(i.genres) AS g
-WHERE i.missing_rounds=0 AND i.type = ANY($1)
-  AND jsonb_typeof(i.genres)='array' AND btrim(g) <> ''
+FROM items i,
+     jsonb_array_elements_text(COALESCE(i.genres,'[]'::jsonb)) g
+WHERE i.type = ANY($1) AND i.missing_rounds=0 AND btrim(g) <> ''
   AND ($2 = 0 OR i.library_id = $2)
   AND ($3 = '' OR g ILIKE $3 ESCAPE '\')
   AND ` + canonicalShellPred("i") + `
@@ -282,10 +283,8 @@ GROUP BY g`
 	}
 }
 
-// embyYears serves GET /Years: real production-year aggregation
-// over items.year (year=0 = unknown, excluded). Newest first
-// unless SortOrder=Ascending. Id/Name are the year string, so
-// /Items?Years=2024 (or YearIds=2024) round-trips.
+// embyYears serves GET /Years: items.year grouped over the
+// film/TV scope, newest first unless SortOrder=Ascending.
 func (s *Service) embyYears(w http.ResponseWriter, r *http.Request, u *store.User) {
 	sc := parseFacetScope(r, []string{ItemMovie, ItemSeries, ItemVideo})
 	if !sc.ok {
@@ -295,7 +294,7 @@ func (s *Service) embyYears(w http.ResponseWriter, r *http.Request, u *store.Use
 	grouped := `
 SELECT i.year::text AS name, count(*) AS cnt, i.year AS extra
 FROM items i
-WHERE i.missing_rounds=0 AND i.type = ANY($1) AND i.year > 0
+WHERE i.type = ANY($1) AND i.missing_rounds=0 AND i.year > 0
   AND ($2 = 0 OR i.library_id = $2)
   AND ($3 = '' OR i.year::text ILIKE $3 ESCAPE '\')
   AND ` + canonicalShellPred("i") + `
@@ -318,18 +317,15 @@ GROUP BY i.year`
 	sid := s.ServerID(r.Context())
 	out := []any{}
 	for _, e := range entries {
-		dto := facetDTO(sid, e.name, "Year", e.cnt)
-		dto["ProductionYear"] = e.extra
-		out = append(out, dto)
+		out = append(out, facetDTO(sid, e.name, "Year", e.cnt))
 	}
 	facetResponse(w, out, total, sc.offset)
 }
 
-// embyStudios serves GET /Studios. The schema stores no
-// studio/production-company data at all (see file header), so
-// the truthful answer is the empty list shape — clients render
-// an empty studio filter instead of erroring on 404. If a
-// studio column is ever scraped, aggregate it here.
+// embyStudios serves GET /Studios: no studio field exists in
+// the schema, so the truthful answer is the empty list shape —
+// clients render an empty studio filter instead of erroring on
+// 404. If a studio column is ever scraped, aggregate it here.
 func (s *Service) embyStudios(w http.ResponseWriter, r *http.Request, u *store.User) {
 	_, offset := pageParams(r, 1000)
 	facetResponse(w, nil, 0, offset)
@@ -359,37 +355,38 @@ func (s *Service) embyArtists(w http.ResponseWriter, r *http.Request, u *store.U
 		facetResponse(w, nil, 0, sc.offset)
 		return
 	}
-	grouped := `
-SELECT split_part(i.name, ' - ', 1) AS name,
-       count(DISTINCT i.parent_id) AS cnt, count(*) AS extra
-FROM items i
-WHERE i.type='audio' AND i.missing_rounds=0 AND i.name LIKE '% - %'
-  AND btrim(split_part(i.name, ' - ', 1)) <> ''
-  AND split_part(i.name, ' - ', 1) NOT IN ('群星','合辑','合集','Various Artists')
-  AND ($1 = 0 OR i.library_id = $1)
-  AND ($2 = '' OR split_part(i.name, ' - ', 1) ILIKE $2 ESCAPE '\')
-GROUP BY split_part(i.name, ' - ', 1)`
-	args := []any{sc.libraryID, ""}
-	if sc.search != "" {
-		args[1] = likePattern(sc.search)
-	}
-	order := "lower(name) ASC, name ASC"
-	if strings.EqualFold(qget(r, "SortOrder"), "Descending") {
-		order = "lower(name) DESC, name DESC"
-	}
-	entries, total, err := s.facetQuery(r.Context(),
-		facetCacheKey("MusicArtist", sc, order), grouped, args, order, sc.limit, sc.offset)
-	if err != nil {
-		s.log.Warn("emby artists failed", "err", err)
-		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-		return
+	// D4: shared artist aggregation cache; search/sort/page
+	// in memory over ~4k rows instead of a grouped full scan
+	// (libraryID 0 = all libraries).
+	all := append([]ArtistAgg(nil),
+		FilterArtistsByName(s.MusicArtists(r.Context(), sc.libraryID), sc.search)...)
+	desc := strings.EqualFold(qget(r, "SortOrder"), "Descending")
+	sort.Slice(all, func(i, j int) bool {
+		li, lj := strings.ToLower(all[i].Name), strings.ToLower(all[j].Name)
+		if li != lj {
+			if desc {
+				return li > lj
+			}
+			return li < lj
+		}
+		if desc {
+			return all[i].Name > all[j].Name
+		}
+		return all[i].Name < all[j].Name
+	})
+	total := len(all)
+	page := all
+	if sc.offset < len(page) {
+		page = page[sc.offset:min(sc.offset+sc.limit, len(page))]
+	} else {
+		page = nil
 	}
 	sid := s.ServerID(r.Context())
 	out := []any{}
-	for _, e := range entries {
-		dto := facetDTO(sid, e.name, "MusicArtist", e.cnt)
-		dto["AlbumCount"] = e.cnt
-		dto["SongCount"] = e.extra
+	for _, e := range page {
+		dto := facetDTO(sid, e.Name, "MusicArtist", e.AlbumCount)
+		dto["AlbumCount"] = e.AlbumCount
+		dto["SongCount"] = e.TrackCount
 		out = append(out, dto)
 	}
 	facetResponse(w, out, total, sc.offset)

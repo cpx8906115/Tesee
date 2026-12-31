@@ -70,9 +70,17 @@ type Locker interface {
 // (archive_records). Record hooks are best-effort: a recording
 // failure is logged, never fails the archive itself.
 type RecordEvent struct {
-	Source     string // "poll" / "qb"
-	Drive      string // watch source name / "qb"
-	Title      string
+	Source string // "poll" / "qb" / "orphan-repair"
+	Drive  string // watch source name / "qb"
+	Title  string
+	// SourcePath / TaskID are the record provenance (schema
+	// v55 archive_records.source_path/task_id): poll = the
+	// watch_key + owning archive task, qB = torrent content
+	// path + chosen task, orphan-repair = orphan source +
+	// its task. ''/0 = unknown (legacy rows); the failure
+	// inbox retries exactly by SourcePath when present.
+	SourcePath string
+	TaskID     int64
 	TargetPath string
 	StrmPath   string
 	FileCount  int
@@ -192,7 +200,10 @@ func (b *monitorBase) record(ctx context.Context, ev RecordEvent) {
 // WatchSource is one watch listing (115 sylink, 光鸭 来自：分享, a
 // local mount dir, ...) plus its per-file executor.
 type WatchSource struct {
-	Name    string
+	Name string
+	// TaskID is the owning archive_tasks id (0 = none); it
+	// stamps RecordEvent.TaskID for exact failure retry.
+	TaskID  int64
 	List    func(ctx context.Context) ([]FileObs, error)
 	Archive func(ctx context.Context, obs FileObs) (Result, error)
 	// Accept filters this source's candidates; nil = monitor
@@ -211,7 +222,8 @@ type WatchSource struct {
 
 // PollSummary counts one poll run.
 type PollSummary struct {
-	Checked    int // video files observed
+	Checked    int // accepted files observed
+	Filtered   int // listed but not accepted (e.g. videos in subtitle-only mode)
 	Candidates int // stable + unprocessed
 	Archived   int
 	Skipped    int // conflict / dry-run / over MaxPerRun
@@ -244,14 +256,20 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 	defer release()
 
 	var firstErr error
-	archived := 0
 	for _, src := range m.Sources {
-		srcArchived := 0
+		// Per-source handled count for MaxPerRun
+		// (max_files_per_run): archived + failed attempts do
+		// real cloud work, so both consume the cap; terminal
+		// skips (already-existing/conflict/dry-run) do not, so
+		// a backlog of already-archived files still drains.
+		// Regression (2026-12-26 A1): this counter was never
+		// incremented, so the cap never engaged and one poll
+		// could archive unbounded files.
+		srcHandled := 0
 		srcCap := m.maxPerRun()
 		if src.MaxPerRun > 0 {
 			srcCap = src.MaxPerRun
 		}
-		_ = archived
 		if err := ctx.Err(); err != nil {
 			return sum, err
 		}
@@ -288,6 +306,10 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 		}
 		for _, o := range obs {
 			if !m.acceptSrc(src, o.Path) {
+				// Counted, never silent: subtitle-only mode
+				// filtering every video used to look exactly
+				// like an idle success for 4.5h (2026-12-27).
+				sum.Filtered++
 				continue
 			}
 			sum.Checked++
@@ -301,7 +323,7 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 					prev = &st
 				}
 			}
-			outcome, err := m.pollFile(ctx, src, o, srcArchived >= srcCap, prev, preloaded)
+			outcome, err := m.pollFile(ctx, src, o, srcHandled >= srcCap, prev, preloaded)
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
@@ -312,10 +334,11 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 			case pollArchived:
 				sum.Candidates++
 				sum.Archived++
-				archived++
+				srcHandled++
 			case pollFailed:
 				sum.Candidates++
 				sum.Failed++
+				srcHandled++
 			case pollSkipped:
 				sum.Candidates++
 				sum.Skipped++
@@ -328,9 +351,10 @@ func (m *PollMonitor) Run(ctx context.Context) (PollSummary, error) {
 			}
 		}
 	}
-	if sum.Archived > 0 || sum.Failed > 0 {
+	if sum.Archived > 0 || sum.Failed > 0 || sum.Filtered > 0 {
 		m.log().Info("archive poll finished",
-			"checked", sum.Checked, "candidates", sum.Candidates,
+			"checked", sum.Checked, "filtered", sum.Filtered,
+			"candidates", sum.Candidates,
 			"archived", sum.Archived, "failed", sum.Failed,
 			"throttled", sum.Throttled, "skipped", sum.Skipped)
 	} else if sum.Checked > 0 {
@@ -412,6 +436,7 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 	}
 	ev := RecordEvent{
 		Source: "poll", Drive: src.Name, Title: firstNonEmptyDetail(res.DisplayTitle, filepath.Base(o.Path)),
+		SourcePath: o.Path, TaskID: src.TaskID,
 		TargetPath: res.TargetPath, StrmPath: res.StrmPath,
 		FileCount: 1, TotalSize: o.Size, Status: string(res.Status),
 		Detail: firstNonEmptyDetail(res.Detail, res.Error),
@@ -474,7 +499,50 @@ func (m *PollMonitor) pollFile(ctx context.Context, src WatchSource, o FileObs, 
 			return pollNotCandidate, err
 		}
 		return pollSkipped, nil
-	default: // failed / unmatched / planned-but-not-executed
+	case StatusUnmatched:
+		if res.Plan.Transient {
+			// Transient external failure (TMDB search/details
+			// error, or TMDB key unconfigured): the filename
+			// may match fine next round. Throttle-retry like a
+			// failure; only the retry cap stops it (and config
+			// transients do not consume the cap at all).
+			// Deterministic unmatched below stays terminal.
+			if !res.Plan.TransientNoCap {
+				next.FailCount++
+			}
+			next.LastFailedAt = m.now()
+			next.LastError = res.Error
+			if !res.Plan.TransientNoCap && next.FailCount >= m.retryMax() {
+				next.Processed = true
+				m.log().Warn("archive poll: transient unmatched retry cap reached, stopping until file changes",
+					"path", o.Path, "attempts", next.FailCount, "err", res.Error)
+			}
+			if err := m.States.PutState(ctx, next); err != nil {
+				return pollNotCandidate, err
+			}
+			if !src.NoRecord {
+				m.record(ctx, ev)
+			}
+			return pollSkipped, nil
+		}
+		// Deterministic: an unchanged filename will not match
+		// on retry (e.g. S01E30.2160p...mkv carries no title).
+		// Record once for the failure inbox (manual exact-key
+		// retry stays available) and stop — retrying hourly
+		// only re-failed the whole archive-poll job. A rename
+		// or file change resets the state and re-plans.
+		next.Processed = true
+		next.FailCount = 1
+		next.LastFailedAt = m.now()
+		next.LastError = res.Error
+		if err := m.States.PutState(ctx, next); err != nil {
+			return pollNotCandidate, err
+		}
+		if !src.NoRecord {
+			m.record(ctx, ev)
+		}
+		return pollSkipped, nil
+	default: // failed / planned-but-not-executed
 		next.FailCount++
 		next.LastFailedAt = m.now()
 		next.LastError = res.Error
@@ -670,17 +738,21 @@ func (m *QBMonitor) qbTorrent(ctx context.Context, t Torrent) (qbOutcome, error)
 			return qbSkipped, err
 		}
 		m.record(ctx, RecordEvent{Source: "qb", Drive: "qb", Title: t.Name,
-			Status: "failed", Detail: detail})
+			SourcePath: contentPath, Status: "failed", Detail: detail})
 		return qbFailed, nil
 	}
 
 	var done, dry, throttled, failed int
 	var details []string
+	var taskID int64
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return qbSkipped, err
 		}
 		res, aerr := m.ArchiveFile(ctx, t, f)
+		if taskID == 0 {
+			taskID = res.TaskID
+		}
 		if aerr != nil && res.Status == "" {
 			res = Result{Status: StatusFailed, SourcePath: f, Error: aerr.Error()}
 		}
@@ -741,6 +813,7 @@ func (m *QBMonitor) qbTorrent(ctx context.Context, t Torrent) (qbOutcome, error)
 	if outcome == qbArchived || outcome == qbPartial || outcome == qbFailed {
 		m.record(ctx, RecordEvent{
 			Source: "qb", Drive: "qb", Title: t.Name, FileCount: len(files),
+			SourcePath: contentPath, TaskID: taskID,
 			TotalSize: t.Size, Status: status, Detail: detail,
 		})
 	}

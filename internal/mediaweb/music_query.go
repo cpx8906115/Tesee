@@ -11,13 +11,11 @@ package mediaweb
 //     the full library sorts 141k rows per shuffle; sampling a
 //     few percent of pages then shuffling the sample is the
 //     same distribution for a playlist-sized pick at a
-//     fraction of the CPU (container cap is 0.95 core).
+//     fraction of the CPU (container cap is 1.05 cores).
 import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/pinyin"
@@ -79,37 +77,28 @@ func sampleClause(pct float64) string {
 // (pinyinSearch); artists get the same treatment here over
 // the ~4k distinct artist names, cached 5 minutes.
 
-var artistCache struct {
-	sync.Mutex
-	lib int64
-	at  time.Time
-	all []map[string]any
-}
-
 // pinyinArtists returns artist DTOs whose name initials match
 // the ASCII query (prefix matches first), or nil for
-// non-ASCII queries.
+// non-ASCII queries. D4: reads the shared MusicArtists
+// aggregation instead of its own private 5-minute cache.
 func (d Deps) pinyinArtists(ctx context.Context, sc *subCtx, query string) []map[string]any {
-	if !isASCIIletters(query) {
+	if !isASCIIletters(query) || d.Media == nil {
 		return nil
 	}
-	artistCache.Lock()
-	if artistCache.all == nil || artistCache.lib != sc.lib ||
-		time.Since(artistCache.at) > 5*time.Minute {
-		artistCache.all = d.subArtistsSQL(ctx, sc, "", 100000, 0)
-		artistCache.lib = sc.lib
-		artistCache.at = time.Now()
-	}
-	all := artistCache.all
-	artistCache.Unlock()
+	all := d.Media.MusicArtists(ctx, sc.lib)
 	q := strings.ToLower(query)
 	var prefix, substr []map[string]any
 	for _, a := range all {
-		switch pinyin.MatchPositions(pinyin.Positions(a["name"].(string)), q) {
+		m := map[string]any{"id": artistID(a.Name), "name": a.Name,
+			"albumCount": a.AlbumCount, "coverArt": artistID(a.Name)}
+		if a.AvatarURL != "" {
+			m["artistImageUrl"] = a.AvatarURL
+		}
+		switch pinyin.MatchPositions(pinyin.Positions(a.Name), q) {
 		case 2:
-			prefix = append(prefix, a)
+			prefix = append(prefix, m)
 		case 1:
-			substr = append(substr, a)
+			substr = append(substr, m)
 		}
 	}
 	return append(prefix, substr...)

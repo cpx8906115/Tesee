@@ -26,8 +26,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/cpx8906115/Tesee/core/httpx"
 )
 
 const (
@@ -36,7 +34,6 @@ const (
 )
 
 var remoteFetchSem = make(chan struct{}, 4)
-var remoteClient = httpx.NewClient(10 * time.Second)
 
 // ServeRemote serves rawURL's image from cache/origin.
 // Returns false when unavailable (caller serves placeholder).
@@ -102,7 +99,11 @@ func fetchRemote(ctx context.Context, rawURL, dst string) error {
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15")
 	req.Header.Set("Accept", "image/*")
-	resp, err := remoteClient.Do(req)
+	client, err := imageHTTPClient(rawURL, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

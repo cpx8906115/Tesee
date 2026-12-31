@@ -8,34 +8,19 @@ import (
 	"github.com/cpx8906115/Tesee/core/drives"
 )
 
-// KeyScanWarmGuangya gates scan-time warming of the persistent
-// Guangya path cache (scan_warm_guangya_cache, default ON).
-//
-// Default-on rationale: warming is read-only directory listing at
-// batch priority (the serial gate keeps the existing 0.35s batch
-// start spacing and playback preempts it; PageConcurrency is a
-// playback-only knob and is untouched), bounded per scan, and
-// skips paths already in the persistent cache, so a steady-state
-// scan costs ~zero Guangya requests. The payoff is first-play:
-// without it a restart/cold cache re-walks huge roots segment by
-// segment (~24s measured) on the play path. Turn it off only to
-// freeze all scan-triggered Guangya traffic (风控排查时).
-const KeyScanWarmGuangya = "scan_warm_guangya_cache"
-
-// KeyScanWarm115 gates scan-time warming of the persistent 115
-// path cache (scan_warm_115_cache, default ON, independent of
-// the Guangya switch so either drive's scan traffic can be
-// frozen alone during 风控排查).
-//
-// Same default-on rationale as Guangya, with tighter bounds for
-// 115风控: at most scanWarm115MaxResolve (50) directories per
-// run, batch priority only (the client's 0.8s default batch
-// start spacing is unchanged and playback preempts), Resolve
-// only — never a signed direct URL — and a resolved/cached
-// representative only counts when it carries a pickcode, the
-// field playback actually needs. Steady state skips cached
-// representatives, so a repeat scan costs ~zero 115 requests.
-const KeyScanWarm115 = "scan_warm_115_cache"
+// KeyScanWarmCache gates scan-time warming of both drives'
+// persistent path caches (scan_warm_cache_enabled, default ON;
+// A5 2026-12-26 merged the per-drive switches — which drive
+// actually warms is decided by its login state via the
+// warmConfig.configured checks, not by separate switches).
+// Default-on rationale: warming is read-only directory listing
+// at batch priority (the serial gate keeps the batch start
+// spacing and playback preempts it), bounded per scan, and
+// skips paths already in the persistent cache, so a
+// steady-state scan costs ~zero drive requests. The payoff is
+// first-play: without it a restart/cold cache re-walks huge
+// roots segment by segment (~24s measured) on the play path.
+const KeyScanWarmCache = "scan_warm_cache_enabled"
 
 const (
 	// scanWarmMaxResolve bounds Guangya directory resolves per
@@ -98,24 +83,18 @@ type warmConfig struct {
 	validCached func(e drives.Entry) bool
 }
 
-// ScanWarmEnabled reports the scan_warm_guangya_cache setting
-// (default on; see KeyScanWarmGuangya).
+// ScanWarmEnabled reports the unified scan_warm_cache_enabled
+// setting (default on; see KeyScanWarmCache). Per-drive
+// participation is login-state gated inside warmDrive.
 func (r *Resolver) ScanWarmEnabled(ctx context.Context) bool {
-	v := strings.TrimSpace(r.setting(ctx, KeyScanWarmGuangya, "1"))
+	v := strings.TrimSpace(r.setting(ctx, KeyScanWarmCache, "1"))
 	return boolx.Parse(v, true)
 }
 
-// ScanWarm115Enabled reports the scan_warm_115_cache setting
-// (default on; see KeyScanWarm115).
-func (r *Resolver) ScanWarm115Enabled(ctx context.Context) bool {
-	v := strings.TrimSpace(r.setting(ctx, KeyScanWarm115, "1"))
-	return boolx.Parse(v, true)
-}
-
-// ScanWarmAnyEnabled reports whether either drive's scan warm
-// is on (the scanner's launch gate).
+// ScanWarmAnyEnabled is the scanner's launch gate (same
+// unified switch).
 func (r *Resolver) ScanWarmAnyEnabled(ctx context.Context) bool {
-	return r.ScanWarmEnabled(ctx) || r.ScanWarm115Enabled(ctx)
+	return r.ScanWarmEnabled(ctx)
 }
 
 // WarmGuangya batch-warms the persistent Guangya path cache for
@@ -141,7 +120,7 @@ func (r *Resolver) WarmGuangya(ctx context.Context, sources []string) WarmStats 
 // URL, at most 50 directories per run, pickcode-validated, with
 // the tighter 115 circuit breaker. See warmDrive.
 func (r *Resolver) Warm115(ctx context.Context, sources []string) WarmStats {
-	if !r.ScanWarm115Enabled(ctx) {
+	if !r.ScanWarmEnabled(ctx) {
 		return WarmStats{}
 	}
 	return r.warmDrive(ctx, sources, warmConfig{

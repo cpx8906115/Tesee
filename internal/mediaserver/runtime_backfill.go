@@ -39,8 +39,8 @@ import (
 // a cancelled run simply resumes with the next batch —
 // reentrant and idempotent.
 //
-// Automatic runs are gated by the media_runtime_backfill_enabled
-// setting （设置开关「时长回填」, default on) and driven by the
+// Automatic runs are gated by the metadata_auto_backfill_enabled
+// setting （设置开关「元数据自动补齐」, default on) and driven by the
 // background loop in cmd/tesea plus a small batch after each
 // scraping scan; POST /api/media/runtime-backfill is the manual
 // trigger （手动触发「时长回填」) and runs regardless of the
@@ -52,7 +52,7 @@ const (
 	// switch and the manual trigger.
 	RuntimeBackfillLabel = "时长回填"
 
-	runtimeBackfillSetting = "media_runtime_backfill_enabled"
+	runtimeBackfillSetting = "metadata_auto_backfill_enabled"
 
 	runtimeTicksPerMinute = 60 * 10_000_000
 

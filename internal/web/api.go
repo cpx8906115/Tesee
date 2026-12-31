@@ -30,6 +30,7 @@ import (
 	"github.com/cpx8906115/Tesee/core/tmdb"
 	"github.com/cpx8906115/Tesee/internal/auth"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
+	"github.com/cpx8906115/Tesee/internal/subs"
 )
 
 // logRowsClose closes rows and logs a mid-iteration error
@@ -91,6 +92,7 @@ func (d Deps) registerAPI(mux *http.ServeMux) {
 	// internal/tools (execution backend) from web.Register.
 	reg("POST /api/recognize", d.recognize)
 	regAdmin("GET /api/playback/cache", d.playbackCache)
+	regAdmin("POST /api/playback/acceptance", d.playbackAcceptance)
 	// Manual unlock-pending recovery (recovery.go); archive
 	// orphan endpoints are registered by internal/archiveexec
 	// from web.Register.
@@ -238,8 +240,22 @@ func (d Deps) statusData(ctx context.Context) map[string]any {
 		return c.data
 	}
 	counts := map[string]int{}
+	statsErr := false
 	if d.Media != nil {
-		counts, _ = d.Media.Stats(ctx)
+		var err error
+		counts, err = d.Media.Stats(ctx)
+		if err != nil {
+			// A5: a failed Stats must not cache an empty
+			// map as a silent dashboard 0. Keep the
+			// previous counts (marked stale) and skip
+			// the cache write so the next poll retries.
+			statsErr = true
+			slog.Default().Warn("status stats query failed", "err", err)
+			counts = nil
+			if prev, ok := c.data["items"].(map[string]int); ok {
+				counts = prev
+			}
+		}
 	}
 	// One round trip for all badge counters; date predicates are
 	// ranges (index-friendly) instead of created_at::date casts.
@@ -278,6 +294,7 @@ SELECT
   (SELECT count(*) FROM transfer_records WHERE status='pending' AND NOT hidden)`).
 		Scan(&subsFollowing, &subsTotal, &ptSites, &unlocksToday, &todayPlay, &pendingTotal, &pendingArchive, &pendingSubs, &pendingLinks); err != nil {
 		slog.Default().Warn("status counters query failed", "err", err)
+		statsErr = true // degraded: do not cache zeroes
 	}
 	// pending_total is the unified 待处理 count: the ledger rows
 	// above plus the attention items (login expiry / 风控冷却 /
@@ -288,9 +305,10 @@ SELECT
 	pendingTotal += len(attention)
 	writeEnabled, _ := d.Settings.Get(ctx, "cloud_write_enabled", "0")
 	schema, _ := d.Store.SchemaVersion(ctx)
-	c.data = map[string]any{
+	data := map[string]any{
 		"schema":            schema,
 		"items":             counts,
+		"items_stale":       statsErr,
 		"subs_following":    subsFollowing,
 		"subs_total":        subsTotal,
 		"pt_sites":          ptSites,
@@ -303,8 +321,11 @@ SELECT
 		"pending_attention": len(attention),
 		"cloud_write":       boolx.Parse(writeEnabled, false),
 	}
-	c.at = time.Now()
-	return c.data
+	if !statsErr {
+		c.data = data
+		c.at = time.Now()
+	}
+	return data
 }
 
 func (d Deps) systemStatus(w http.ResponseWriter, r *http.Request) {
@@ -680,13 +701,67 @@ func mergeLogRows(rows []recordRow, limit int) []recordRow {
 	return order
 }
 
+// jobLabel is the plain-Chinese display name for scheduler
+// jobs (task bar / logs page; raw names stay in `name`).
+func jobLabel(name string) string {
+	switch name {
+	case "subs-run":
+		return "订阅轮询"
+	case "radar":
+		return "雷达监听"
+	case "subs-brief":
+		return "订阅简报"
+	case "pt-subs":
+		return "PT订阅"
+	case "checkin":
+		return "网盘签到"
+	case "checkin-retry":
+		return "签到重试"
+	case "pt-checkin":
+		return "PT签到"
+	case "media-scan":
+		return "媒体库扫描"
+	case "archive-poll":
+		return "归档轮询"
+	case "qb-archive":
+		return "qB归档"
+	case "link-sync":
+		return "链接同步"
+	case "recycle-clean":
+		return "回收站清理"
+	case "gap-totals-refresh":
+		return "剧集总数刷新"
+	case "housekeeping":
+		return "每日清理"
+	case "search-rules-refresh":
+		return "搜索规则刷新"
+	case "collection-backfill":
+		return "合集补齐"
+	case "runtime-backfill":
+		return "时长回填"
+	case "people-backfill":
+		return "演员表回填"
+	case "auto-classify":
+		return "自动归类"
+	case "music-scrape":
+		return "音乐刮削"
+	}
+	return name
+}
+
 // schedulerStatus lists registered jobs with last-success and
 // next-run times for the logs page. Last success is persisted
 // (sched_last_success_<job>), so it survives restarts.
 func (d Deps) schedulerStatus(w http.ResponseWriter, r *http.Request) {
 	type jobRow struct {
 		Name        string     `json:"name"`
+		Label       string     `json:"label,omitempty"`
 		Running     bool       `json:"running"`
+		Lane        string     `json:"lane,omitempty"`
+		Stage       string     `json:"stage,omitempty"`
+		StartedAt   *time.Time `json:"started_at,omitempty"`
+		ElapsedSec  int64      `json:"elapsed_sec,omitempty"`
+		WaitSec     int64      `json:"wait_sec,omitempty"` // E2 lane wait (live while queued, retained while running)
 		DailyAt     string     `json:"daily_at,omitempty"`
 		IntervalSec int64      `json:"interval_sec,omitempty"`
 		LastStatus  string     `json:"last_status,omitempty"`
@@ -697,9 +772,17 @@ func (d Deps) schedulerStatus(w http.ResponseWriter, r *http.Request) {
 	out := []jobRow{}
 	if d.Scheduler != nil {
 		for _, js := range d.Scheduler.Status() {
-			row := jobRow{Name: js.Name, Running: js.Running,
+			row := jobRow{Name: js.Name, Label: jobLabel(js.Name),
+				Running: js.Running, Lane: js.Lane, Stage: js.Stage,
 				DailyAt: js.DailyAt, LastStatus: js.LastStatus,
 				LastError: js.LastError}
+			if js.Running && !js.StartedAt.IsZero() {
+				row.StartedAt = &js.StartedAt
+				row.ElapsedSec = int64(time.Since(js.StartedAt).Seconds())
+			}
+			if js.Wait > 0 {
+				row.WaitSec = int64(js.Wait.Seconds())
+			}
 			if js.Interval > 0 {
 				row.IntervalSec = int64(js.Interval.Seconds())
 			}
@@ -783,10 +866,12 @@ func pendingLoginItems() []pendingItem {
 
 // parseCooldownSetting parses a persisted
 // source_cooldown_until_<source> value ("RFC3339|fingerprint|
-// reason", internal/subs). Expiry only: the fingerprint check
-// that clears a cooldown on re-login lives in subs and needs
-// rebuilt clients; here a stale row self-expires within the 6h
-// window and the detail says when it ends either way.
+// reason", internal/subs) for the reason text. Whether the row
+// is still live is decided by subs.SourceCooldownUntil, which
+// validates the fingerprint against current credentials — a
+// row bound to a dead token (re-bound since) must not nag
+// (2026-12-27: HDHaven re-bind succeeded yet 待处理 kept
+// showing 风控冷却 until the stale row expired).
 func parseCooldownSetting(v string, now time.Time) (until time.Time, reason string, ok bool) {
 	parts := strings.SplitN(strings.TrimSpace(v), "|", 3)
 	if len(parts) < 2 {
@@ -823,11 +908,16 @@ func (d Deps) pendingAttention(ctx context.Context) []pendingItem {
 		}
 		vals, _ := d.Settings.GetMany(ctx, keys)
 		now := time.Now()
+		clients := subs.NewUnlockClients(ctx, d.Settings)
 		for _, src := range pendingCooldownSources {
-			until, reason, ok := parseCooldownSetting(
+			_, reason, ok := parseCooldownSetting(
 				vals["source_cooldown_until_"+src.id], now)
 			if !ok {
 				continue
+			}
+			until := subs.SourceCooldownUntil(ctx, d.Settings, clients, src.id, nil)
+			if until.IsZero() {
+				continue // stale fingerprint (re-bound) or expired
 			}
 			// A plain 429 / personal-Key cooldown auto-recovers
 			// and needs no operator action; only an explicit risk
@@ -1073,7 +1163,10 @@ func (d Deps) pending(w http.ResponseWriter, r *http.Request) {
 // today's status source; deleting them could re-trigger today's
 // check-ins. Play records are never touched here.
 func clearLogTables(typ string) []struct{ name, cond string } {
-	jobCond, scanCond := "status <> 'running'", "status <> 'running'"
+	// Zombie running rows (>7h; longest job timeout is 6h) clear too;
+	// a genuinely running job is never touched.
+	jobCond, scanCond := "(status <> 'running' OR started_at < now() - interval '7 hours')",
+		"(status <> 'running' OR started_at < now() - interval '7 hours')"
 	// Before today, local date: today's rows always survive.
 	checkinCond := `date < (now() AT TIME ZONE 'Asia/Shanghai')::date`
 	switch typ {
@@ -1461,7 +1554,7 @@ func (d Deps) discoverResults(ctx context.Context, mediaType, list string, page 
 }
 
 func (d Deps) hotMinRating(ctx context.Context) float64 {
-	v, _ := d.Settings.Get(ctx, "hot_auto_subscribe_min_rating", "5.5")
+	v, _ := d.Settings.Get(ctx, "discover_hot_min_rating", "5.5")
 	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 	if err != nil {
 		return 5.5
@@ -1907,6 +2000,46 @@ SELECT id,name,type,year,tmdb_id FROM (
 		"tmdb_configured": tmdbConfigured,
 		"candidates_note": candidatesNote,
 	})
+}
+
+// playbackAcceptance is the C2 probe endpoint: {item_id} from
+// the detail page or {cache_key} from the cache page, exactly
+// one. It resolves + Range-probes ≤1KB and records no play
+// state; the signed URL never appears in the response (the
+// resolver result has no URL field by construction).
+func (d Deps) playbackAcceptance(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ItemID   int64  `json:"item_id"`
+		CacheKey string `json:"cache_key"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		httpx.WriteJSON(w, 400, map[string]string{"error": "请求无效"})
+		return
+	}
+	if (body.ItemID > 0) == (strings.TrimSpace(body.CacheKey) != "") {
+		httpx.WriteJSON(w, 400, map[string]string{"error": "item_id 与 cache_key 须二选一"})
+		return
+	}
+	if d.Media == nil {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "媒体服务未就绪"})
+		return
+	}
+	if body.ItemID > 0 {
+		res, err := d.Media.PlaybackAcceptance(r.Context(), body.ItemID, r.UserAgent())
+		if err != nil {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+			return
+		}
+		httpx.WriteJSON(w, 200, res)
+		return
+	}
+	resolver := d.Media.PlaybackResolver()
+	if resolver == nil {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "播放解析器未就绪"})
+		return
+	}
+	httpx.WriteJSON(w, 200,
+		resolver.AcceptanceCached(r.Context(), strings.TrimSpace(body.CacheKey), r.UserAgent()))
 }
 
 func (d Deps) playbackCache(w http.ResponseWriter, r *http.Request) {

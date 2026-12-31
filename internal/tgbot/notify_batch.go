@@ -14,11 +14,13 @@ package tgbot
 //     worst-case delay for any single notice is one window.
 //   - Enqueue never blocks the caller on the network and never
 //     waits for the window; the flush runs on a timer goroutine
-//     with its own background context. A send failure at flush time
-//     is logged (with the merged titles) — the caller already
-//     returned, so it cannot be reported synchronously. Config
-//     errors (no token / no admin chat) are still returned
-//     synchronously at enqueue time, preserving ErrNotConfigured.
+//     with its own background context. A send failure at flush
+//     time requeues the group with bounded attempts + backoff
+//     (A4 2026-12-26 — it used to be logged and lost); after
+//     the cap it is dropped with a warning naming the titles.
+//     Config errors (no token / no admin chat) are still
+//     returned synchronously at enqueue time, preserving
+//     ErrNotConfigured.
 //   - notify_template, when set, replaces the built-in layout for
 //     every batched message (archive and generic alike), rendered
 //     once per merged batch. Placeholders: {title} {titles}
@@ -74,6 +76,12 @@ const (
 	notifyTextLimit = 4096
 	// notifyFlushTimeout bounds one flush's sends.
 	notifyFlushTimeout = 30 * time.Second
+	// notifyMaxAttempts bounds one notice's total send tries
+	// (initial flush + requeued retries) before it is dropped.
+	notifyMaxAttempts = 4
+	// notifyRetryBase is the first requeue delay; it doubles
+	// per attempt (30s, 60s, 120s).
+	notifyRetryBase = 30 * time.Second
 )
 
 // NotifyKindArchive is the batching kind for archive notices.
@@ -88,6 +96,8 @@ type notifyItem struct {
 	text    string         // generic body (archive items leave it empty)
 	archive *ArchiveNotice // non-nil for NotifyKindArchive
 	at      time.Time
+	// attempts counts failed sends so far (requeue bound).
+	attempts int
 }
 
 // notifyBatcher accumulates notices per kind and flushes them as
@@ -201,23 +211,7 @@ func (nb *notifyBatcher) add(item notifyItem) {
 	nb.pending[item.kind] = append(nb.pending[item.kind], item)
 	full := len(nb.pending[item.kind]) >= notifyBatchMaxItems
 	if nb.timerStop == nil && !full {
-		nb.timerGen++
-		gen := nb.timerGen
-		nb.timerStop = nb.afterFunc(nb.windowDur(), func() {
-			defer logx.Recover(nil, "notify-batch-timer")
-			nb.mu.Lock()
-			if gen != nb.timerGen {
-				nb.mu.Unlock()
-				return // superseded by a manual/early flush
-			}
-			nb.timerStop = nil
-			nb.mu.Unlock()
-			ctx, cancel := context.WithTimeout(context.Background(), notifyFlushTimeout)
-			defer cancel()
-			if err := nb.bot.FlushNotifications(ctx); err != nil {
-				nb.bot.log().Warn("tgbot: 聚批通知发送失败", "error", err.Error())
-			}
-		})
+		nb.armTimerLocked(nb.windowDur())
 	}
 	nb.mu.Unlock()
 	if full {
@@ -232,6 +226,70 @@ func (nb *notifyBatcher) add(item notifyItem) {
 			}
 		}()
 	}
+}
+
+// armTimerLocked schedules a flush after d, invalidating any
+// previous timer callback. Caller holds nb.mu.
+func (nb *notifyBatcher) armTimerLocked(d time.Duration) {
+	if nb.timerStop != nil {
+		nb.timerStop()
+	}
+	nb.timerGen++
+	gen := nb.timerGen
+	nb.timerStop = nb.afterFunc(d, func() {
+		defer logx.Recover(nil, "notify-batch-timer")
+		nb.mu.Lock()
+		if gen != nb.timerGen {
+			nb.mu.Unlock()
+			return // superseded by a manual/early flush
+		}
+		nb.timerStop = nil
+		nb.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), notifyFlushTimeout)
+		defer cancel()
+		if err := nb.bot.FlushNotifications(ctx); err != nil {
+			nb.bot.log().Warn("tgbot: 聚批通知发送失败（已回队重试）", "error", err.Error())
+		}
+	})
+}
+
+// requeue puts failed items back at the head of their kind
+// queues (order preserved, ahead of newer notices) and arms
+// the retry timer with backoff from the highest attempt count.
+// Items that exhausted notifyMaxAttempts are dropped by the
+// caller before requeue; requeue itself never drops.
+func (nb *notifyBatcher) requeue(items []notifyItem) {
+	if len(items) == 0 {
+		return
+	}
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	if nb.pending == nil {
+		nb.pending = map[string][]notifyItem{}
+	}
+	maxAttempts := 0
+	byKind := map[string][]notifyItem{}
+	var kinds []string
+	for _, it := range items {
+		if _, seen := byKind[it.kind]; !seen {
+			kinds = append(kinds, it.kind)
+		}
+		byKind[it.kind] = append(byKind[it.kind], it)
+		if it.attempts > maxAttempts {
+			maxAttempts = it.attempts
+		}
+	}
+	for _, kind := range kinds {
+		if _, seen := nb.pending[kind]; !seen {
+			nb.order = append([]string{kind}, nb.order...)
+		}
+		nb.pending[kind] = append(byKind[kind], nb.pending[kind]...)
+	}
+	delay := notifyRetryBase << (maxAttempts - 1)
+	if delay <= 0 || delay > 5*time.Minute {
+		delay = 5 * time.Minute
+	}
+	nb.armTimerLocked(delay)
 }
 
 // drain atomically takes the queued notices (kind order preserved)
@@ -267,9 +325,11 @@ func (b *Bot) FlushNotifications(ctx context.Context) error {
 	}
 	cfg, err := b.Config(ctx)
 	if err != nil {
+		b.requeueFailed(items, err)
 		return err
 	}
 	if cfg.NotifyTarget() == 0 {
+		b.requeueFailed(items, ErrNotConfigured)
 		return ErrNotConfigured
 	}
 	tmpl := b.notifyTemplate(ctx)
@@ -280,12 +340,32 @@ func (b *Bot) FlushNotifications(ctx context.Context) error {
 			b.log().Warn("tgbot: 聚批通知发送失败",
 				"kind", group[0].kind, "count", len(group),
 				"titles", notifyTitles(group), "error", err.Error())
+			b.requeueFailed(group, err)
 			if firstErr == nil {
 				firstErr = err
 			}
 		}
 	}
 	return firstErr
+}
+
+// requeueFailed increments attempt counts and requeues items
+// still under the cap; exhausted items are dropped with a
+// warning naming kind/titles so the loss is visible, never
+// silent.
+func (b *Bot) requeueFailed(items []notifyItem, cause error) {
+	var retry []notifyItem
+	for _, it := range items {
+		it.attempts++
+		if it.attempts >= notifyMaxAttempts {
+			b.log().Warn("tgbot: 聚批通知多次发送失败，已丢弃",
+				"kind", it.kind, "title", it.title,
+				"attempts", it.attempts, "error", cause.Error())
+			continue
+		}
+		retry = append(retry, it)
+	}
+	b.batcher().requeue(retry)
 }
 
 // groupNotifyItems splits drained items into per-kind groups,

@@ -91,7 +91,7 @@ func TestPollMonitorFailureThrottleAndCap(t *testing.T) {
 	mon := &PollMonitor{
 		Sources: []WatchSource{pollSource(obs, func(FileObs) Result {
 			calls++
-			return Result{Status: StatusUnmatched, Error: "未匹配到 TMDB"}
+			return Result{Status: StatusFailed, Error: "云端暂时失败"}
 		})},
 		States: NewMemoryStateStore(),
 	}
@@ -298,5 +298,109 @@ func TestQBMonitorThrottledFilePersistsState(t *testing.T) {
 	if st := states.m["h1"]; st.Attempts != 1 || st.Status != "failed" ||
 		!st.LastAttempt.Equal(now) {
 		t.Fatalf("throttled state not persisted: %+v", st)
+	}
+}
+
+// A1 regression (2026-12-26): max_files_per_run never engaged
+// because the per-source counter was never incremented — one
+// poll archived every candidate. The cap must bound archived +
+// failed attempts per source per run and defer the rest.
+func TestPollMonitorMaxPerRunCap(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	mkObs := func(prefix string, n int) []FileObs {
+		obs := make([]FileObs, 0, n)
+		for i := 0; i < n; i++ {
+			obs = append(obs, FileObs{
+				Path:  "/watch/" + prefix + string(rune('a'+i)) + ".mkv",
+				Size:  100,
+				Mtime: now,
+			})
+		}
+		return obs
+	}
+	calls := 0
+	src := pollSource(mkObs("ep", 5), func(FileObs) Result {
+		calls++
+		return Result{Status: StatusSuccess}
+	})
+	src.SkipStability = true
+	mon := &PollMonitor{Sources: []WatchSource{src}, States: NewMemoryStateStore()}
+	mon.Enabled = enabled()
+	mon.MaxPerRun = 2
+	mon.Now = func() time.Time { return now }
+
+	sum, err := mon.Run(ctx)
+	if err != nil || sum.Archived != 2 || sum.Skipped != 3 || calls != 2 {
+		t.Fatalf("capped run sum=%+v err=%v calls=%d, want archived=2 skipped=3 calls=2", sum, err, calls)
+	}
+	// Deferred files archive on later runs, still capped.
+	sum, err = mon.Run(ctx)
+	if err != nil || sum.Archived != 2 || calls != 4 {
+		t.Fatalf("second run sum=%+v err=%v calls=%d, want archived=2 calls=4", sum, err, calls)
+	}
+	sum, err = mon.Run(ctx)
+	if err != nil || sum.Archived != 1 || calls != 5 {
+		t.Fatalf("third run sum=%+v err=%v calls=%d, want archived=1 calls=5", sum, err, calls)
+	}
+
+	// Failed attempts consume the cap too (real cloud work).
+	failCalls := 0
+	failSrc := pollSource(mkObs("bad", 4), func(FileObs) Result {
+		failCalls++
+		return Result{Status: StatusFailed, Error: "失败"}
+	})
+	failSrc.SkipStability = true
+	mon2 := &PollMonitor{Sources: []WatchSource{failSrc}, States: NewMemoryStateStore()}
+	mon2.Enabled = enabled()
+	mon2.MaxPerRun = 3
+	mon2.Now = func() time.Time { return now }
+	sum, _ = mon2.Run(ctx)
+	if sum.Failed != 3 || failCalls != 3 {
+		t.Fatalf("failed-cap run sum=%+v calls=%d, want failed=3 calls=3", sum, failCalls)
+	}
+
+	// Per-source override still wins over the monitor cap.
+	overCalls := 0
+	overSrc := pollSource(mkObs("ov", 5), func(FileObs) Result {
+		overCalls++
+		return Result{Status: StatusSuccess}
+	})
+	overSrc.SkipStability = true
+	overSrc.MaxPerRun = 4
+	mon3 := &PollMonitor{Sources: []WatchSource{overSrc}, States: NewMemoryStateStore()}
+	mon3.Enabled = enabled()
+	mon3.MaxPerRun = 2
+	mon3.Now = func() time.Time { return now }
+	sum, _ = mon3.Run(ctx)
+	if sum.Archived != 4 || overCalls != 4 {
+		t.Fatalf("override run sum=%+v calls=%d, want archived=4 calls=4", sum, overCalls)
+	}
+}
+
+// Unmatched is deterministic for an unchanged file: record once,
+// never retry, and never fail the whole poll job (2026-12-28:
+// S01E30.2160p...mkv with no title re-failed archive-poll hourly).
+func TestPollMonitorUnmatchedTerminal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 1, 40, 0, 0, time.UTC)
+	obs := []FileObs{{Path: "/watch/S01E30.2160p.mkv", Size: 1, Mtime: now}}
+	calls := 0
+	src := pollSource(obs, func(FileObs) Result {
+		calls++
+		return Result{Status: StatusUnmatched, Error: "文件名无法解析出标题，未匹配"}
+	})
+	src.SkipStability = true
+	mon := &PollMonitor{Sources: []WatchSource{src}, States: NewMemoryStateStore()}
+	mon.Enabled = enabled()
+	mon.Now = func() time.Time { return now }
+	sum, err := mon.Run(ctx)
+	if err != nil || sum.Failed != 0 || sum.Skipped != 1 || calls != 1 {
+		t.Fatalf("unmatched pass sum=%+v err=%v calls=%d", sum, err, calls)
+	}
+	now = now.Add(24 * time.Hour)
+	sum, err = mon.Run(ctx)
+	if err != nil || calls != 1 {
+		t.Fatalf("unmatched must not retry sum=%+v err=%v calls=%d", sum, err, calls)
 	}
 }

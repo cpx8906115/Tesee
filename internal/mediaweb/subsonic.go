@@ -450,6 +450,23 @@ func (d Deps) subArtistsSQL(ctx context.Context, sc *subCtx, q string, limit, of
 	if d.Store == nil {
 		return nil
 	}
+	if q == "" && d.Media != nil {
+		// D4: shared aggregation cache (name-asc order).
+		all := d.Media.MusicArtists(ctx, sc.lib)
+		if offset >= len(all) {
+			return nil
+		}
+		var out []map[string]any
+		for _, a := range all[offset:min(offset+limit, len(all))] {
+			m := map[string]any{"id": artistID(a.Name), "name": a.Name,
+				"albumCount": a.AlbumCount, "coverArt": artistID(a.Name)}
+			if a.AvatarURL != "" {
+				m["artistImageUrl"] = a.AvatarURL
+			}
+			out = append(out, m)
+		}
+		return out
+	}
 	cond, condArgs := artistSearchCond(q, 2)
 	args := append([]any{sc.lib}, condArgs...)
 	args = append(args, limit, offset)
@@ -490,6 +507,9 @@ func (d Deps) subArtistCount(ctx context.Context, sc *subCtx, q string) int {
 	}
 	if isASCIIletters(q) {
 		return len(d.pinyinArtists(ctx, sc, q))
+	}
+	if q == "" && d.Media != nil {
+		return len(d.Media.MusicArtists(ctx, sc.lib)) // D4 cache
 	}
 	cond, condArgs := artistSearchCond(q, 2)
 	args := append([]any{sc.lib}, condArgs...)

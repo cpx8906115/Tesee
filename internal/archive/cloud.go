@@ -149,6 +149,8 @@ type CloudFirst struct {
 	// so no intent row is needed before it.
 	Orphans OrphanSink
 	Drive   string
+	// TaskID stamps orphan rows + Result.TaskID (v55 provenance).
+	TaskID int64
 
 	RetryInterval  time.Duration // 0 = DefaultRetryInterval
 	VerifyAttempts int           // 0 = DefaultVerifyAttempts
@@ -224,7 +226,7 @@ func (c CloudFirst) strmWriter() StrmWriter {
 // StatusFailed. The source file is never moved or deleted.
 func (c CloudFirst) Archive(ctx context.Context, req CloudRequest) Result {
 	plan := c.Planner.PlanTarget(req.Task, filepath.Base(req.SourcePath), req.Recognition)
-	res := Result{Status: plan.Status, SourcePath: req.SourcePath, Plan: plan,
+	res := Result{Status: plan.Status, SourcePath: req.SourcePath, TaskID: c.TaskID, Plan: plan,
 		TargetPath: plan.TargetPath, StrmPath: plan.StrmPath, Error: plan.Error, Cloud: true}
 	if plan.Status != StatusPlanned {
 		return res
@@ -268,11 +270,11 @@ func (c CloudFirst) Archive(ctx context.Context, req CloudRequest) Result {
 				// Cloud copy landed, STRM missing. The retry
 				// ledger re-runs idempotently, but if its cap
 				// exhausts, only this row surfaces the file.
-				_ = c.Orphans.MarkOpen(ctx, Orphan{
-					Kind: OrphanMovedStrmMissing, Drive: c.Drive,
+				MarkOpenOrReport(ctx, c.Orphans, Orphan{
+					Kind: OrphanMovedStrmMissing, Drive: c.Drive, TaskID: c.TaskID,
 					SourcePath: req.SourcePath, TargetPath: plan.TargetPath,
 					StrmPath: plan.StrmPath, Size: size, Detail: err.Error(),
-				})
+				}, &res)
 			}
 			return c.failWithFallback(ctx, req, plan, key, prev,
 				fmt.Errorf("写 STRM 失败: %w", err), res)
@@ -281,7 +283,7 @@ func (c CloudFirst) Archive(ctx context.Context, req CloudRequest) Result {
 	// STRM in place: any earlier moved_strm_missing orphan for
 	// this target is resolved by this idempotent re-run.
 	if c.Orphans != nil {
-		_ = c.Orphans.CloseIntent(ctx, "", plan.TargetPath, plan.StrmPath)
+		CloseIntentOrReport(ctx, c.Orphans, "", plan.TargetPath, plan.StrmPath, &res)
 	}
 	// Delete the fallback copy a previous failed round retained —
 	// only the recorded one, never whatever sits at the target path.
@@ -292,11 +294,11 @@ func (c CloudFirst) Archive(ctx context.Context, req CloudRequest) Result {
 			// now unrecorded unless the orphan ledger keeps it
 			// (retry record is cleared below). Manual cleanup
 			// only — never auto-delete beyond this attempt.
-			_ = c.Orphans.MarkOpen(ctx, Orphan{
-				Kind: OrphanFallbackNotRemoved, Drive: c.Drive,
+			MarkOpenOrReport(ctx, c.Orphans, Orphan{
+				Kind: OrphanFallbackNotRemoved, Drive: c.Drive, TaskID: c.TaskID,
 				SourcePath: prev.FallbackPath, TargetPath: plan.TargetPath,
 				StrmPath: plan.StrmPath, Size: size, Detail: err.Error(),
-			})
+			}, &res)
 		}
 	}
 	if c.Retries != nil {

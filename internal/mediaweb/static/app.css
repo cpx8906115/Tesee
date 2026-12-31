@@ -419,7 +419,7 @@ body[data-route="collection"] #view{padding-top:0}
 /* ---------- player ---------- */
 #player{position:fixed;inset:0;z-index:100;background:#000}
 #player-video{width:100%;height:100%;display:block;background:#000}
-.player-bar{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:14px;
+.player-bar{position:absolute;z-index:5;top:0;left:0;right:0;display:flex;align-items:center;gap:14px;
   padding:16px 20px;background:linear-gradient(180deg,rgba(0,0,0,.74),transparent);
   opacity:1;transition:opacity .3s;pointer-events:none}
 #player.idle .player-bar{opacity:0;visibility:hidden}
@@ -430,7 +430,7 @@ body[data-route="collection"] #view{padding-top:0}
 .player-titles{min-width:0}
 #player-title{font-weight:800;font-size:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #player-sub{color:rgba(255,255,255,.8);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#player-error{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+#player-error{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;align-items:center;justify-content:center;
   gap:18px;background:rgba(0,0,0,.88);color:rgba(255,255,255,.88);padding:24px;text-align:center}
 
 /* ---------- toast ---------- */
@@ -1553,3 +1553,38 @@ body.audio-open #toast-wrap{top:calc(70px + env(safe-area-inset-top));bottom:aut
 @media(max-width:900px){
  .toolbar{top:calc(104px + env(safe-area-inset-top))}
 }
+
+/* C2 player buffering + recoverable error */
+#player-buffering{position:absolute;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;color:#fff;font-size:15px;pointer-events:none;z-index:3;text-shadow:0 1px 8px rgba(0,0,0,.8)}
+#player-buffering[hidden]{display:none}
+.player-spinner{width:44px;height:44px;border-radius:50%;border:4px solid rgba(255,255,255,.25);border-top-color:#fff;animation:player-spin .8s linear infinite}
+@keyframes player-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.player-spinner{animation-duration:2.4s}}
+.player-error-actions{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+
+/* 复查 2a (2026-12-27): 移动顶栏加端切换第二行后高约
+   105px（56 顶栏 + 胶囊行），详情返回钮旧 top:70px 被
+   胶囊行遮住一半且点不到。下移到顶栏之下（114px 起，
+   与 #view padding-top:118 同口径）；合集 hero 标题与
+   toast 同步避让。桌面侧栏胶囊不影响返回钮（top:100）。 */
+@media(max-width:900px){
+ .back-link{top:calc(114px + env(safe-area-inset-top));left:16px;z-index:6}
+ .col-hero-body{padding-top:calc(168px + env(safe-area-inset-top))}
+ #toast-wrap{top:calc(114px + env(safe-area-inset-top))}
+ body.audio-open #toast-wrap{top:calc(114px + env(safe-area-inset-top))}
+}
+/* C3 长季选集分页：加载更多按钮整行 */
+.ep-more{width:100%;margin-top:14px;min-height:48px}
+
+/* C4 说明收 i（同 8220 setting-hint / 8360 info-btn） */
+.info-btn{width:22px;height:22px;flex:none;border:1px solid var(--line2,rgba(255,255,255,.17));
+ border-radius:999px;background:transparent;color:var(--muted);
+ font:italic 700 12px/1 Georgia,serif;cursor:pointer;
+ display:inline-flex;align-items:center;justify-content:center;padding:0;
+ vertical-align:-4px;margin-left:6px}
+.info-btn[aria-expanded="true"]{color:var(--accent);border-color:var(--accent)}
+.info-note{display:block;color:var(--muted);font-size:12.5px;line-height:1.6;
+ font-weight:400;margin:6px 0 10px;overflow-wrap:anywhere}
+.info-note[hidden]{display:none}
+.page-head .info-note{flex-basis:100%}
+.icon-btn svg{width:17px;height:17px;display:block}

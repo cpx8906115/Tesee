@@ -15,10 +15,18 @@ type fakeKV struct {
 	mu      sync.Mutex
 	values  map[string]string
 	secrets map[string]bool
+	writes  map[string]int
 }
 
 func newFakeKV() *fakeKV {
-	return &fakeKV{values: map[string]string{}, secrets: map[string]bool{}}
+	return &fakeKV{values: map[string]string{}, secrets: map[string]bool{},
+		writes: map[string]int{}}
+}
+
+func (f *fakeKV) writeCount(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.writes[key]
 }
 
 func (f *fakeKV) Get(_ context.Context, key, def string) (string, error) {
@@ -35,6 +43,7 @@ func (f *fakeKV) Set(_ context.Context, key, value string) error {
 	defer f.mu.Unlock()
 	f.values[key] = value
 	f.secrets[key] = false
+	f.writes[key]++
 	return nil
 }
 
@@ -43,6 +52,7 @@ func (f *fakeKV) SetSecret(_ context.Context, key, value string) error {
 	defer f.mu.Unlock()
 	f.values[key] = value
 	f.secrets[key] = true
+	f.writes[key]++
 	return nil
 }
 
@@ -373,5 +383,271 @@ func TestRemoveGroup(t *testing.T) {
 		Text: "https://115.com/s/swabc123",
 	}); got != "ignored_peer" {
 		t.Fatalf("after remove = %s", got)
+	}
+}
+
+// A2: handler panic is recovered, job retries and succeeds;
+// worker stays alive for the next link.
+func TestQueuePanicRecoveryAndRetry(t *testing.T) {
+	kv := newFakeKV()
+	var mu sync.Mutex
+	calls := 0
+	svc := New(Options{KV: kv, Handle: func(_ context.Context, link tgbot.Link) (tgbot.LinkResult, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			panic("boom")
+		}
+		return tgbot.LinkResult{Status: tgbot.StatusTransferred, Kind: link.Kind}, nil
+	}})
+	svc.retryBase = 10 * time.Millisecond
+	ctx := context.Background()
+	if _, err := svc.upsertGroup(ctx, Group{ID: 111, Kind: "channel", Title: "资源群", Joined: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 1,
+		Text: "https://115.com/s/swpanic1",
+	}); got != "queued" {
+		t.Fatalf("outcome = %s", got)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := calls
+		mu.Unlock()
+		if n >= 2 && svc.Status(ctx).QueuePending == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2 (panic + retry)", calls)
+	}
+	if q := svc.Status(ctx).QueuePending; q != 0 {
+		t.Fatalf("queue pending = %d, want 0", q)
+	}
+	// Queue persisted encrypted while pending, drained after.
+	if !kv.secrets[KeyQueue] {
+		t.Fatal("queue must be stored as secret (share codes)")
+	}
+}
+
+// A2: retryable failure exhausts attempts -> seen unmarked,
+// admin notified, same link in a new message queues again.
+func TestQueueExhaustionUnmarksSeen(t *testing.T) {
+	kv := newFakeKV()
+	var mu sync.Mutex
+	calls := 0
+	var notices []string
+	svc := New(Options{KV: kv,
+		Handle: func(_ context.Context, link tgbot.Link) (tgbot.LinkResult, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return tgbot.LinkResult{Status: tgbot.StatusGateClosed, Kind: link.Kind}, nil
+		},
+		Notify: func(_ context.Context, text string) error {
+			mu.Lock()
+			notices = append(notices, text)
+			mu.Unlock()
+			return nil
+		}})
+	svc.retryBase = 5 * time.Millisecond
+	ctx := context.Background()
+	if _, err := svc.upsertGroup(ctx, Group{ID: 111, Kind: "channel", Title: "资源群", Joined: true}); err != nil {
+		t.Fatal(err)
+	}
+	link := "https://115.com/s/swgateclosed"
+	svc.ProcessMessage(ctx, IncomingMessage{PeerID: 111, PeerKind: "channel", MessageID: 1, Text: link})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n, nn := calls, len(notices)
+		mu.Unlock()
+		if n >= maxJobAttempts && nn >= 1 && svc.Status(ctx).QueuePending == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if calls != maxJobAttempts {
+		t.Fatalf("calls = %d, want %d", calls, maxJobAttempts)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "解除去重") {
+		t.Fatalf("notices = %v", notices)
+	}
+	mu.Unlock()
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 2, Text: link,
+	}); got != "queued" {
+		t.Fatalf("repost after exhaustion = %s, want queued", got)
+	}
+}
+
+// A2: a persisted queue from a previous process drains on
+// startup without waiting for a new message.
+func TestQueueRestartRecovery(t *testing.T) {
+	kv := newFakeKV()
+	raw, _ := json.Marshal([]pendingJob{{
+		Group:   Group{ID: 111, Kind: "channel", Title: "资源群"},
+		Link:    tgbot.Link{Kind: tgbot.Kind115, URL: "https://115.com/s/swrestart", ID: "swrestart"},
+		SeenKey: "l:115|swrestart",
+	}})
+	_ = kv.SetSecret(context.Background(), KeyQueue, string(raw))
+	chain := &mockChain{results: map[string]tgbot.LinkResult{}}
+	svc := New(Options{KV: kv, Handle: chain.handle, Notify: chain.notify})
+	waitHandled(t, chain, 1)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && svc.Status(context.Background()).QueuePending != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if q := svc.Status(context.Background()).QueuePending; q != 0 {
+		t.Fatalf("queue pending after recovery = %d", q)
+	}
+}
+
+// Keyword whitelist (2026-12-26): empty = forward all;
+// non-empty = text must contain a keyword, case-insensitive.
+func TestKeywordWhitelist(t *testing.T) {
+	if got := ParseKeywords(" 4K \n\n国漫\n4k\n Movie \n"); len(got) != 3 ||
+		got[0] != "4K" || got[1] != "国漫" || got[2] != "Movie" {
+		t.Fatalf("ParseKeywords = %v", got)
+	}
+	if !MatchKeywords("anything", nil) {
+		t.Fatal("empty whitelist must pass everything")
+	}
+	if !MatchKeywords("new MOVIE here", []string{"movie"}) {
+		t.Fatal("case-insensitive match failed")
+	}
+	if MatchKeywords("闲聊", []string{"国漫", "4K"}) {
+		t.Fatal("non-matching text must be filtered")
+	}
+
+	svc, kv, chain := newTestService(t)
+	ctx := context.Background()
+	link := "https://115.com/s/swkw123"
+	// Empty whitelist: forwards (pre-whitelist behaviour).
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 1, Text: "随便 " + link,
+	}); got != "queued" {
+		t.Fatalf("empty whitelist = %s, want queued", got)
+	}
+	waitHandled(t, chain, 1)
+
+	if _, err := svc.SetKeywords(ctx, []string{"国漫", "4K"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := svc.Status(ctx); len(st.Keywords) != 2 {
+		t.Fatalf("status keywords = %v", st.Keywords)
+	}
+	// No keyword in text: filtered, link not handled.
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 2,
+		Text: "真人剧 https://115.com/s/swkw456",
+	}); got != "keyword_filtered" {
+		t.Fatalf("filtered = %s", got)
+	}
+	// Keyword present (case-insensitive): forwards.
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 3,
+		Text: "国漫更新 4k https://115.com/s/swkw789",
+	}); got != "queued" {
+		t.Fatalf("matching = %s, want queued", got)
+	}
+	waitHandled(t, chain, 2)
+	if st := svc.Status(ctx); st.Counters.KeywordFiltered != 1 {
+		t.Fatalf("keyword_filtered = %d", st.Counters.KeywordFiltered)
+	}
+	// Filtered message was not seen-marked: clearing the
+	// whitelist and reposting the same message forwards it.
+	if _, err := svc.SetKeywords(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := kv.Get(ctx, KeyKeywords, "x"); v != "" {
+		t.Fatalf("cleared keywords stored = %q", v)
+	}
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 2,
+		Text: "真人剧 https://115.com/s/swkw456",
+	}); got != "queued" {
+		t.Fatalf("repost after clear = %s, want queued", got)
+	}
+	waitHandled(t, chain, 3)
+}
+
+// Item 6: link-less / keyword-filtered traffic must not write
+// the seen/state blobs per message; counters aggregate in
+// memory and flush throttled (batch or interval). A link
+// message still persists queue+seen immediately, and a
+// keyword-filtered message stays un-seen so widening the
+// whitelist + repost forwards it.
+func TestNoLinkTrafficDoesNotPersistPerMessage(t *testing.T) {
+	svc, kv, chain := newTestService(t)
+	ctx := context.Background()
+	baseSeen, baseState := kv.writeCount(KeySeen), kv.writeCount(KeyState)
+	for i := 0; i < 50; i++ {
+		if got := svc.ProcessMessage(ctx, IncomingMessage{
+			PeerID: 111, PeerKind: "channel", MessageID: 100 + i,
+			Text: "闲聊没有链接",
+		}); got != "no_link" {
+			t.Fatalf("msg %d = %s", i, got)
+		}
+	}
+	if n := kv.writeCount(KeySeen) - baseSeen; n != 0 {
+		t.Fatalf("no-link traffic wrote seen %d times, want 0", n)
+	}
+	if n := kv.writeCount(KeyState) - baseState; n != 0 {
+		t.Fatalf("no-link traffic wrote state %d times, want 0 (throttled)", n)
+	}
+	// Counters still exact in memory / status.
+	if st := svc.Status(ctx); st.Counters.MessagesSeen != 50 {
+		t.Fatalf("messages_seen = %d, want 50", st.Counters.MessagesSeen)
+	}
+	// Batch threshold flushes the aggregated state once.
+	for i := 50; i < statePersistBatch; i++ {
+		svc.ProcessMessage(ctx, IncomingMessage{
+			PeerID: 111, PeerKind: "channel", MessageID: 100 + i,
+			Text: "还是闲聊",
+		})
+	}
+	if n := kv.writeCount(KeyState) - baseState; n != 1 {
+		t.Fatalf("batch flush wrote state %d times, want 1", n)
+	}
+	if n := kv.writeCount(KeySeen) - baseSeen; n != 0 {
+		t.Fatalf("seen written %d times before any link, want 0", n)
+	}
+	// Keyword-filtered: no writes, not seen-marked.
+	if _, err := svc.SetKeywords(ctx, []string{"国漫"}); err != nil {
+		t.Fatal(err)
+	}
+	seenW, stateW := kv.writeCount(KeySeen), kv.writeCount(KeyState)
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 999,
+		Text: "真人剧 https://115.com/s/swthrottle1",
+	}); got != "keyword_filtered" {
+		t.Fatalf("filtered = %s", got)
+	}
+	if kv.writeCount(KeySeen) != seenW || kv.writeCount(KeyState) != stateW {
+		t.Fatal("keyword-filtered message persisted seen/state")
+	}
+	// Widen whitelist, repost same message: forwards, and the
+	// link path persists queue+seen immediately.
+	if _, err := svc.SetKeywords(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.ProcessMessage(ctx, IncomingMessage{
+		PeerID: 111, PeerKind: "channel", MessageID: 999,
+		Text: "真人剧 https://115.com/s/swthrottle1",
+	}); got != "queued" {
+		t.Fatalf("repost after widen = %s, want queued", got)
+	}
+	waitHandled(t, chain, 1)
+	if kv.writeCount(KeySeen) <= seenW {
+		t.Fatal("link message did not persist seen")
 	}
 }

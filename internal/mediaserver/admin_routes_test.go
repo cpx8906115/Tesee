@@ -35,6 +35,10 @@ func TestRegisterAdminRoutes(t *testing.T) {
 		{"GET", "/api/media/items/1", "auth"},
 		{"GET", "/api/media/items/1/poster", "auth"},
 		{"POST", "/api/media/items/1/scrape", "admin"},
+		{"POST", "/api/media/items/1/scrape/preview", "admin"},
+		{"POST", "/api/media/items/1/scrape/manual", "admin"},
+		{"POST", "/api/strm/audit/run", "admin"},
+		{"POST", "/api/strm/audit/fix", "admin"},
 	}
 	for _, rt := range routes {
 		rec := httptest.NewRecorder()
@@ -80,12 +84,16 @@ func TestRegisterWebRoutes(t *testing.T) {
 		{"GET", "/api/media/items/1", "auth"},
 		{"GET", "/api/media/items/1/similar", "auth"},
 		{"GET", "/api/media/items/1/versions", "auth"},
+		{"GET", "/api/media/items/1/next", "auth"},
 		{"GET", "/api/media/items/1/poster", "auth"},
 		{"GET", "/api/media/items/1/backdrop", "auth"},
 		{"GET", "/api/people/1", "auth"},
 		{"POST", "/api/media/items/1/scrape", "admin"},
 		{"GET", "/api/media/items/1/scrape/candidates", "admin"},
 		{"POST", "/api/media/items/1/scrape/manual", "admin"},
+		{"POST", "/api/media/items/1/scrape/preview", "admin"},
+		{"POST", "/api/strm/audit/run", "admin"},
+		{"POST", "/api/strm/audit/fix", "admin"},
 		{"GET", "/api/media/rule-libraries", "auth"},
 		{"POST", "/api/media/rule-libraries", "auth"},
 		{"PUT", "/api/media/rule-libraries/1", "auth"},

@@ -173,7 +173,18 @@ func (a *Service) TOTPVerifySetup(ctx context.Context, userID int64, code string
 	if u.TOTPSecret == "" {
 		return ErrTOTPNotEnabled
 	}
-	if !verifyTOTP(u.TOTPSecret, code, time.Now()) {
+	counter, ok := verifyTOTPCounter(u.TOTPSecret, code, time.Now())
+	if !ok {
+		return ErrTOTPInvalidCode
+	}
+	// Claim before enabling so the setup code cannot be
+	// replayed as the first login code; UpdateUserTOTP with
+	// enabled=true keeps the claimed counter.
+	fresh, err := a.store.ClaimTOTPCode(ctx, userID, counter)
+	if err != nil {
+		return err
+	}
+	if !fresh {
 		return ErrTOTPInvalidCode
 	}
 	return a.store.UpdateUserTOTP(ctx, userID, u.TOTPSecret, true)
@@ -191,7 +202,17 @@ func (a *Service) TOTPDisable(ctx context.Context, userID int64, currentPassword
 	if u.TOTPSecret == "" {
 		return ErrTOTPNotEnabled
 	}
-	if !verifyTOTP(u.TOTPSecret, code, time.Now()) {
+	counter, ok := verifyTOTPCounter(u.TOTPSecret, code, time.Now())
+	if !ok {
+		return ErrTOTPInvalidCode
+	}
+	// Single-use here too: a code that just logged in must
+	// not also disable the second factor.
+	fresh, err := a.store.ClaimTOTPCode(ctx, userID, counter)
+	if err != nil {
+		return err
+	}
+	if !fresh {
 		return ErrTOTPInvalidCode
 	}
 	return a.store.UpdateUserTOTP(ctx, userID, "", false)

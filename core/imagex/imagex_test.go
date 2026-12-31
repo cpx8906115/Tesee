@@ -156,6 +156,7 @@ func TestServeImageThumbnailVariants(t *testing.T) {
 }
 
 func TestServeImageTMDBProxiedAndCached(t *testing.T) {
+	t.Setenv("TESEA_IMAGE_ALLOW_PRIVATE", "1") // httptest origin is 127.0.0.1 (D4 guard)
 	testImageCache(t)
 	poster := filepath.Join(t.TempDir(), "abc.jpg")
 	orig := writeJPEG(t, poster, 342, 513)

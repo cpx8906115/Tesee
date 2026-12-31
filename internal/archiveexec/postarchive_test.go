@@ -399,3 +399,29 @@ func TestPollAndQBSuccessEmitHook(t *testing.T) {
 		t.Fatalf("target = %s", res.TargetPath)
 	}
 }
+
+// D3: post-archive scan touches only the root(s) the batch
+// landed in — a dual-root library's other drive is not
+// re-enumerated.
+func TestPostArchiveScansOnlyLandedRoots(t *testing.T) {
+	scanner := &mockScanner{libs: tvLib()}
+	p := &PostArchive{Scanner: scanner, Debounce: time.Hour}
+	ctx := context.Background()
+	// StrmPath lands under root 2 (/strm/国产剧) only.
+	p.Enqueue(ctx, epEvent(1))
+	p.Flush(ctx)
+	if len(scanner.opts) != 1 || len(scanner.opts[0].RootIDs) != 1 ||
+		scanner.opts[0].RootIDs[0] != 2 {
+		t.Fatalf("scan opts = %+v, want RootIDs=[2]", scanner.opts)
+	}
+	// Batch landing in both roots scans both, still one call.
+	ev := epEvent(2)
+	ev.StrmPath = ""
+	ev.TargetPath = "/CloudNAS/光鸭云盘/剧集/示例剧/Season 1/x.mkv"
+	p.Enqueue(ctx, epEvent(3))
+	p.Enqueue(ctx, ev)
+	p.Flush(ctx)
+	if len(scanner.opts) != 2 || len(scanner.opts[1].RootIDs) != 2 {
+		t.Fatalf("scan opts = %+v, want second call RootIDs len 2", scanner.opts)
+	}
+}

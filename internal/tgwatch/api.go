@@ -51,6 +51,21 @@ func (s *Service) RegisterAdmin(mux *http.ServeMux,
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+	reg("POST /api/tgwatch/keywords", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Keywords []string `json:"keywords"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		clean, err := s.SetKeywords(r.Context(), body.Keywords)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "keywords": clean})
+	})
 	reg("POST /api/tgwatch/login/phone", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Phone string `json:"phone"`

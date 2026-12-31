@@ -116,3 +116,22 @@ SELECT current_setting('lock_timeout'),
 		t.Fatalf("statement_timeout = %q, want 0 (unset globally)", stmtTimeout)
 	}
 }
+
+// A7: an old binary (fewer migrations) refuses to start on a
+// newer schema instead of silently running against it.
+func TestRefusesNewerSchema(t *testing.T) {
+	dsn := testdb.DSN(t)
+	ctx := context.Background()
+	pool, ver, err := storebase.OpenPoolWithHook(ctx, "TESEA", dsn, 2,
+		testMigrations, 424243, nil)
+	if err != nil || ver != 3 {
+		t.Fatalf("setup: ver=%d err=%v", ver, err)
+	}
+	pool.Close()
+	_, _, err = storebase.OpenPoolWithHook(ctx, "TESEA", dsn, 2,
+		testMigrations[:2], 424243, nil)
+	if err == nil || !strings.Contains(err.Error(), "拒绝启动") ||
+		!strings.Contains(err.Error(), "v3") {
+		t.Fatalf("newer-schema err = %v, want explicit refusal", err)
+	}
+}

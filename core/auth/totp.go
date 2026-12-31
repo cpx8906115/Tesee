@@ -77,18 +77,28 @@ func totpCodeAt(secret []byte, t time.Time) string {
 // clock skew. Comparison is constant-time; malformed codes and
 // undecodable secrets simply fail.
 func verifyTOTP(secretB32, code string, now time.Time) bool {
+	_, ok := verifyTOTPCounter(secretB32, code, now)
+	return ok
+}
+
+// verifyTOTPCounter is verifyTOTP plus the matched 30s counter.
+// The counter is the replay key: a code is single-use, so the
+// caller atomically claims the counter (Store.ClaimTOTPCode)
+// and a second presentation of the same code — same counter —
+// is refused even inside the ±1 step acceptance window.
+func verifyTOTPCounter(secretB32, code string, now time.Time) (int64, bool) {
 	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if len(code) != totpDigits {
-		return false
+		return 0, false
 	}
 	for _, c := range code {
 		if c < '0' || c > '9' {
-			return false
+			return 0, false
 		}
 	}
 	secret, err := decodeTOTPSecret(secretB32)
 	if err != nil || len(secret) == 0 {
-		return false
+		return 0, false
 	}
 	counter := now.Unix() / totpPeriod
 	for _, delta := range []int64{-1, 0, 1} {
@@ -97,8 +107,8 @@ func verifyTOTP(secretB32, code string, now time.Time) bool {
 		}
 		want := hotp(secret, uint64(counter+delta), totpDigits)
 		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			return true
+			return counter + delta, true
 		}
 	}
-	return false
+	return 0, false
 }

@@ -15,14 +15,20 @@ import "fmt"
 //     subscription path used to skip this cap, so a 20/30-point
 //     candidate auto-spent whenever MaxPointsPerItem was 0.)
 //   - MaxPointsPerItem (subscription path) is an additional cap on
-//     top of the per-source cap; there 0 means no per-item cap.
+//     top of the per-source cap. B1 (2026-12-26): 0 = paused for
+//     paid candidates, same as every other gate zero; the old
+//     "0 = unlimited" reading lives on only via the explicit
+//     MaxPointsUnlimited switch (unlock_max_points_unlimited),
+//     which the v52 migration seeds for existing installs that
+//     relied on 0=unlimited, so their behaviour is unchanged.
 type GateConfig struct {
 	AutoUnlock             bool
-	DailyMax               int // unlock_daily_max
-	PerRunMax              int // unlock_max_per_run
-	HDHavenDirectMaxPoints int // hdhaven_direct_max_points
-	MaxPointsPerItem       int // unlock_max_points_per_item (0 = no extra cap)
-	MinBalanceReserve      int // unlock_min_balance_reserve
+	DailyMax               int  // unlock_daily_max
+	PerRunMax              int  // unlock_max_per_run
+	HDHavenDirectMaxPoints int  // hdhaven_direct_max_points
+	MaxPointsPerItem       int  // unlock_max_points_per_item (0 = paid paused)
+	MaxPointsUnlimited     bool // unlock_max_points_unlimited (explicit no per-item cap)
+	MinBalanceReserve      int  // unlock_min_balance_reserve
 }
 
 // DefaultGateConfig returns the production defaults: auto-unlock
@@ -61,8 +67,10 @@ func EvaluateGate(cfg GateConfig, usage Usage, manual bool) Decision {
 // EvaluateGateForPrice is EvaluateGate for a candidate of known
 // price: a zero-point unlock does not consume the daily budget
 // (2026-12-17 用户: 0 分解锁不占每日名额), so an exhausted
-// daily budget does not block it. The paused configuration
-// (auto off / a max == 0) and the per-run budget still apply.
+// daily budget does not block it. C4 (2026-12-27): 0-point
+// candidates are also exempt from the per-run budget so
+// set-cover can fill disjoint gaps in one check. The paused
+// configuration (auto off / a max == 0) still applies.
 func EvaluateGateForPrice(cfg GateConfig, usage Usage, manual bool, price int) Decision {
 	if !cfg.AutoUnlock {
 		return Decision{Paused: true, Reason: "自动解锁已关闭"}
@@ -73,7 +81,7 @@ func EvaluateGateForPrice(cfg GateConfig, usage Usage, manual bool, price int) D
 	if cfg.DailyMax <= 0 {
 		return Decision{Paused: true, Reason: "每日解锁上限为 0"}
 	}
-	if !manual && usage.ThisRun >= cfg.PerRunMax {
+	if !manual && price > 0 && usage.ThisRun >= cfg.PerRunMax {
 		return Decision{Reason: "本轮解锁预算已满"}
 	}
 	if price > 0 && usage.Today >= cfg.DailyMax {
@@ -82,16 +90,15 @@ func EvaluateGateForPrice(cfg GateConfig, usage Usage, manual bool, price int) D
 	return Decision{Allowed: true}
 }
 
-// DirectMaxPoints returns the direct-unlock points cap for a source.
-// Sources without a direct cap setting (聚影) return 0 = free-only,
-// matching the conservative default.
+// DirectMaxPoints returns the auto-unlock points cap for a
+// source. 2026-12-31 全自动预算包 (用户批准单条≤5分自动):
+// the cap applies to every source (HDHaven + 聚影 alike) —
+// 聚影 previously had no cap setting and was free-only, so a
+// paid 聚影 candidate could never auto-unlock and had no
+// confirmation path either; it just stuck. The setting key
+// keeps its historical hdhaven_direct_max_points name.
 func (cfg GateConfig) DirectMaxPoints(source string) int {
-	switch source {
-	case SourceHDHaven:
-		return max0(cfg.HDHavenDirectMaxPoints)
-	default:
-		return 0
-	}
+	return max0(cfg.HDHavenDirectMaxPoints)
 }
 
 // PointsDecision is the pure points-cap verdict for one candidate.
@@ -120,16 +127,31 @@ func CheckDirectPoints(price, cap int, confirmed bool) PointsDecision {
 	return PointsDecision{Allowed: true, MaxPoints: max(price, cap)}
 }
 
-// CheckItemPoints applies the subscription per-item cap, where
-// maxPerItem == 0 means unlimited (unlike the gate maxes).
-func CheckItemPoints(price, maxPerItem int) PointsDecision {
-	if maxPerItem > 0 && price > maxPerItem {
+// CheckItemPoints applies the subscription per-item cap (B1):
+// unlimited is explicit; otherwise maxPerItem == 0 pauses paid
+// candidates (free ones still pass, same as the daily budget),
+// and price > maxPerItem is over cap.
+func CheckItemPoints(price, maxPerItem int, unlimited bool) PointsDecision {
+	price = max0(price)
+	if unlimited {
+		return PointsDecision{Allowed: true, MaxPoints: price}
+	}
+	if maxPerItem <= 0 {
+		if price > 0 {
+			return PointsDecision{
+				Reason:    "单条积分上限为 0（付费暂停；设上限或开「单条不限」后可解锁）",
+				MaxPoints: 0,
+			}
+		}
+		return PointsDecision{Allowed: true, MaxPoints: 0}
+	}
+	if price > maxPerItem {
 		return PointsDecision{
 			Reason:    fmt.Sprintf("积分超单条上限（需 %d，上限 %d）", price, maxPerItem),
 			MaxPoints: maxPerItem,
 		}
 	}
-	return PointsDecision{Allowed: true, MaxPoints: max0(price)}
+	return PointsDecision{Allowed: true, MaxPoints: price}
 }
 
 // CheckBalanceReserve verifies spending price keeps at least reserve

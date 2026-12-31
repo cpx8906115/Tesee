@@ -200,3 +200,54 @@ func TestGuangyaValidateShareAndStatus(t *testing.T) {
 		t.Fatalf("gone share ok=%v msg=%s", ok, msg)
 	}
 }
+
+// A2: 光鸭 whole-pack filters already-present entries out of
+// restore_share and reports pending (not failed/error) when
+// the accepted transfer has not fully landed.
+func TestGuangyaTransferShareFiltersExistingAndPending(t *testing.T) {
+	var restoreIDs []any
+	mock := newMock(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		switch r.URL.Path {
+		case "/userres/v1/file/get_file_list":
+			req := decodeBody(t, body)
+			switch req["parentId"] {
+			case "":
+				writeJSON(w, 200, `{"code":0,"data":{"total":1,"list":[
+					{"fileId":"share-dir","fileName":"来自：分享","resType":2}]}}`)
+			case "share-dir":
+				// a.mkv already there (same size); b.mkv never lands.
+				writeJSON(w, 200, `{"code":0,"data":{"total":1,"list":[
+					{"fileId":"old1","fileName":"a.mkv","resType":1,"fileSize":10}]}}`)
+			}
+		case "/nd.bizuserres.s/v1/get_share_access_token":
+			writeJSON(w, 200, `{"code":0,"data":{"accessToken":"share-token"}}`)
+		case "/nd.bizuserres.s/v1/get_share_page_files_list":
+			writeJSON(w, 200, `{"code":0,"data":{"total":2,"list":[
+				{"fid":"sf1","file_name":"a.mkv","resType":1,"fileSize":10},
+				{"fid":"sf2","file_name":"b.mkv","resType":1,"fileSize":20}]}}`)
+		case "/nd.bizuserres.s/v1/restore_share":
+			req := decodeBody(t, body)
+			restoreIDs, _ = req["fileIds"].([]any)
+			writeJSON(w, 200, `{"code":0,"data":{"taskId":"t1"}}`)
+		case "/nd.bizuserres.s/v1/get_task_status":
+			writeJSON(w, 200, `{"code":0,"data":{"status":2}}`)
+		default:
+			writeJSON(w, 404, `{}`)
+		}
+	})
+	res, err := newTestGuangya(mock.URL).TransferShare(context.Background(),
+		"https://www.guangyapan.com/s/AbC123xYz?pwd=wxyz", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OK || res.Status != "pending" {
+		t.Fatalf("transfer = %+v, want pending", res)
+	}
+	if len(restoreIDs) != 1 || restoreIDs[0] != "sf2" {
+		t.Fatalf("restore fileIds = %v, want only [sf2] (a.mkv filtered)", restoreIDs)
+	}
+	if len(res.ExpectedNames) != 2 || len(res.LandedNames) != 1 ||
+		res.LandedNames[0] != "a.mkv" {
+		t.Fatalf("expected/landed = %v/%v", res.ExpectedNames, res.LandedNames)
+	}
+}

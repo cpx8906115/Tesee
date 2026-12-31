@@ -190,9 +190,9 @@ func TestWarmGuangyaCapAndSwitchAndNotConfigured(t *testing.T) {
 		t.Fatalf("cap stats = %+v", stats)
 	}
 
-	settings.set(KeyScanWarmGuangya, "0")
+	settings.set(KeyScanWarmCache, "0")
 	if r.ScanWarmEnabled(context.Background()) {
-		t.Fatal("scan_warm_guangya_cache=0 must disable")
+		t.Fatal("scan_warm_cache_enabled=0 must disable")
 	}
 	before := warmer.callCount()
 	if stats := r.WarmGuangya(context.Background(), sources); stats != (WarmStats{}) {

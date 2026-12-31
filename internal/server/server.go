@@ -6,6 +6,8 @@ package server
 import (
 	"context"
 	"log/slog"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 	"net/http"
 	"time"
 
@@ -109,10 +111,39 @@ func AdminHandler(d Deps) http.Handler {
 		settingsapi.PutHandler(d.Settings, auth.GuestDisabler(d.Auth))))
 	// B4/B7: derived-value suggestions + saved-credential
 	// probes (settingsapi/discover.go), admin-only.
-	mux.Handle("GET /api/settings/discover", d.Auth.RequireAdmin(
-		settingsapi.DiscoverHandler(d.Settings)))
-	mux.Handle("POST /api/settings/probe", d.Auth.RequireAdmin(
-		settingsapi.ProbeHandler(d.Settings)))
+	{
+		var pool *pgxpool.Pool
+		if d.Store != nil {
+			pool = d.Store.Pool()
+		}
+		mux.Handle("GET /api/settings/discover", d.Auth.RequireAdmin(
+			settingsapi.DiscoverHandler(d.Settings, pool)))
+		mux.Handle("POST /api/settings/probe", d.Auth.RequireAdmin(
+			settingsapi.ProbeHandler(d.Settings)))
+		// C组 ext-status + D3 portability (2026-12-26).
+		var driveHealth settingsapi.DriveHealthFunc
+		if d.Cloud != nil {
+			driveHealth = func(ctx context.Context) map[string]settingsapi.DriveHealth {
+				out := map[string]settingsapi.DriveHealth{}
+				for k, v := range d.Cloud.ProbeDriveHealth(ctx) {
+					out[k] = settingsapi.DriveHealth{
+						State: v.State, Message: v.Message,
+						ConsecutiveFailures: v.ConsecutiveFailures,
+						LastOKAt:            v.LastOKAt, UsedBytes: v.UsedBytes,
+						TotalBytes: v.TotalBytes}
+				}
+				return out
+			}
+		}
+		mux.Handle("GET /api/settings/ext-status", d.Auth.RequireAdmin(
+			settingsapi.ExtStatusHandler(d.Settings, pool, driveHealth)))
+		mux.Handle("POST /api/settings/export", d.Auth.RequireAdmin(
+			settingsapi.ExportHandler(d.Settings)))
+		mux.Handle("POST /api/settings/import", d.Auth.RequireAdmin(
+			settingsapi.ImportHandler(d.Settings)))
+		mux.Handle("POST /api/settings/reset-group", d.Auth.RequireAdmin(
+			settingsapi.ResetGroupHandler(d.Settings)))
+	}
 
 	// Account management (users + API keys, admin-only) lives
 	// here on :8220 since the 8320 B组 split (:8320 is a pure
@@ -162,8 +193,14 @@ func AdminHandler(d Deps) http.Handler {
 	// Environment check (read-only diagnostics, admin).
 	d.registerEnvCheck(mux)
 
+	// On-demand slow-query sampling (E3, default off, admin).
+	d.registerSlowQueries(mux)
+
 	// Settings parity: notify test / guest / TOTP (admin).
 	d.registerSettingsParity(mux)
+
+	// HDHaven OAuth one-click rebind (admin).
+	d.registerHDHavenOAuth(mux)
 
 	// Open API (key-authenticated, disabled until open_api_key set).
 	d.registerOpenAPI(mux)
@@ -174,6 +211,10 @@ func AdminHandler(d Deps) http.Handler {
 		Media: d.Media, Scheduler: d.Scheduler,
 		Version: Version, Started: startedAt,
 	})
+
+	// B4 unified 404 (browsers get the end switcher, API
+	// paths keep JSON). Registered last; specific patterns win.
+	mux.Handle("/", httpx.NotFound("管理 8220", 8220, d.adminOrigin))
 
 	// CSRF: cookie-session writes need X-Tesea-Request: 1
 	// (Open API key calls carry no session cookie / carry
@@ -210,4 +251,14 @@ func NewHTTPServer(addr string, h http.Handler) *http.Server {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+}
+
+// adminOrigin is the public_url origin for cross-end links
+// (B2/B4); "" when unset, callers fall back to host+port.
+func (d Deps) adminOrigin(r *http.Request) string {
+	if d.Settings == nil {
+		return ""
+	}
+	v, _ := d.Settings.Get(r.Context(), "public_url", "")
+	return httpx.ParseAdminOrigin(v)
 }

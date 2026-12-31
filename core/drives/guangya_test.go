@@ -225,3 +225,29 @@ func TestGuangyaResolveEarlyStopAndPathCache(t *testing.T) {
 		t.Fatalf("calls after cache = %d, want 6", calls.Load())
 	}
 }
+
+func TestGuangyaModifiedAliases(t *testing.T) {
+	cases := []struct {
+		raw  jobj
+		want int64
+	}{
+		{jobj{"updateTime": json.Number("1700000000")}, 1700000000},
+		{jobj{"createTime": json.Number("1700000000000")}, 1700000000},
+		{jobj{"gmtCreate": "1700000000"}, 1700000000},
+		{jobj{"created_at": "2023-11-14T22:13:20Z"}, 1700000000},
+		{jobj{"uploadTime": "2023-11-14 22:13:20"}, 0}, // local tz, checked below
+		{jobj{"fileName": "x.mkv"}, 0},
+	}
+	for i, c := range cases {
+		got := guangyaModified(c.raw)
+		if i == 4 {
+			if got == 0 {
+				t.Fatalf("case %d: string date not parsed", i)
+			}
+			continue
+		}
+		if got != c.want {
+			t.Fatalf("case %d: got %d want %d", i, got, c.want)
+		}
+	}
+}

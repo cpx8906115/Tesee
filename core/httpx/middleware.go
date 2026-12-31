@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -16,14 +17,63 @@ import (
 	"time"
 )
 
-// SecurityHeaders sets baseline hardening headers on every
-// response. No CSP/HSTS: the UI ships inline boot script/styles
-// and is served over plain HTTP on the LAN, so a strict CSP would
-// break pages and HSTS would be meaningless; nosniff + frame +
-// referrer + permissions still close the cheap holes.
+// ContentSecurityPolicy is the single policy for all four
+// surfaces (8220 admin / 8240 Emby / 8320 media / 8360
+// music; native Emby/Subsonic clients ignore it). It is as
+// strict as the shipped UI allows, audited against the
+// embedded pages/scripts:
+//
+//   - script-src/style-src keep 'unsafe-inline': every shell
+//     has an inline theme-boot script, 8360 is one inline
+//     <style>+<script> page, and the UIs generate inline
+//     style=/onerror=/onload= attributes via innerHTML
+//     throughout. Removing it needs a nonce/hash migration
+//     of all three UIs, not a header change. No eval /
+//     new Function anywhere, so no 'unsafe-eval'.
+//   - img-src allows https: + data: besides 'self': poster/
+//     backdrop/person endpoints 302 to image.tmdb.org, manual
+//     -scrape candidates and artist avatars (Deezer/
+//     Wikipedia) are direct https URLs, the TG-login QR and
+//     the 8320 favicon are data: images. QR-code endpoints
+//     for the drives are same-origin.
+//   - media-src allows http:+https:: stream endpoints 302 to
+//     cloud direct links (115/光鸭 https) and user STRM
+//     targets may be plain http; CSP checks redirect targets,
+//     so 'self' alone would break playback.
+//   - connect-src 'self' only: all fetch/XHR is same-origin
+//     and no surface opens a WebSocket/EventSource (cross-
+//     port jumps are navigations, not fetches).
+//   - font-src 'self' data: (system fonts only today),
+//     worker-src/manifest-src 'self' (8220 PWA), no frames
+//     or plugins anywhere (frame-src/object-src 'none'),
+//     form-action/base-uri 'self', frame-ancestors 'self'
+//     matching X-Frame-Options SAMEORIGIN.
+//   - No upgrade-insecure-requests / HSTS: the app is served
+//     over plain HTTP on the LAN by design; either would
+//     break the http://host:port entry points.
+const ContentSecurityPolicy = "default-src 'self'; " +
+	"script-src 'self' 'unsafe-inline'; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: https:; " +
+	"media-src 'self' http: https:; " +
+	"connect-src 'self'; " +
+	"font-src 'self' data:; " +
+	"worker-src 'self'; " +
+	"manifest-src 'self'; " +
+	"frame-src 'none'; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'self'"
+
+// SecurityHeaders sets baseline hardening headers (incl.
+// the CSP above) on every response, errors and 302s
+// included: it runs before the handler, so panics recovered
+// by the outer Recover still carry them.
 func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
+		h.Set("Content-Security-Policy", ContentSecurityPolicy)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
 		h.Set("Referrer-Policy", "same-origin")
@@ -270,8 +320,7 @@ func (w *gzipWriter) finish() {
 // Emby Items JSON compresses while poster/stream bytes do not.
 func Gzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead ||
-			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
+		if r.Method == http.MethodHead || !AcceptsGzip(r) ||
 			r.Header.Get("Range") != "" {
 			next.ServeHTTP(w, r)
 			return
@@ -282,9 +331,59 @@ func Gzip(next http.Handler) http.Handler {
 	})
 }
 
+// FragmentRedirect rescues deep links whose #fragment was
+// percent-encoded into the path (%23) by the Feiniu in-app
+// browser on cross-port location.assign (2026-12-30: 8360
+// 「打开管理端·音乐组」 arrived as GET
+// /settings%23settings-group-media and 404'd on :8220).
+// A literal # can never be part of a real route here, so a
+// GET whose decoded path contains one redirects to the clean
+// path, translating the settings-group fragment into the
+// ?group= form the settings page parses. Cross-surface links
+// now emit ?group= directly; this covers cached old shells
+// and any other hash link the browser mangles.
+func FragmentRedirect(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// The mangled # lands in the path, or in the query
+			// when the link already had one
+			// (/settings?hdhaven=ok%23settings-group-sources).
+			path, rawQuery := r.URL.Path, r.URL.RawQuery
+			if i := strings.Index(rawQuery, "%23"); i >= 0 &&
+				!strings.Contains(path, "#") {
+				path += "#" + rawQuery[i+3:]
+				rawQuery = rawQuery[:i]
+			}
+			if i := strings.Index(path, "#"); i >= 0 {
+				clean, frag := path[:i], path[i+1:]
+				if clean == "" {
+					clean = "/"
+				}
+				q, _ := url.ParseQuery(rawQuery)
+				switch {
+				case strings.HasPrefix(frag, "settings-group-"):
+					q.Set("group", strings.TrimPrefix(frag, "settings-group-"))
+				case frag == "settings-extensions":
+					q.Set("group", "extensions")
+				case frag == "settings-danger":
+					q.Set("group", "danger")
+				}
+				target := clean
+				if enc := q.Encode(); enc != "" {
+					target += "?" + enc
+				}
+				http.Redirect(w, r, target, http.StatusFound)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Chain is the standard listener stack shared by all four
 // ports: Recover(SecurityHeaders(AccessLog(Gzip(mux)))).
 // Extracted so the four call sites cannot drift apart.
 func Chain(log *slog.Logger, next http.Handler) http.Handler {
-	return Recover(log, SecurityHeaders(AccessLog(log, Gzip(next))))
+	return Recover(log, SecurityHeaders(AccessLog(log,
+		FragmentRedirect(Gzip(next)))))
 }

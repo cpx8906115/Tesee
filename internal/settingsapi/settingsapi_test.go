@@ -18,9 +18,8 @@ func TestWhitelistCoverage(t *testing.T) {
 		"server_name", "p115_cookie", "guangya_access_token",
 		"guangya_refresh_token", "guangya_session", "mappings_json",
 		"ua_strategy", "ua_fixed", "url_cache_expire",
-		"prefetch_next_episode", "scan_warm_guangya_cache",
-		"scan_warm_115_cache",
-		"collection_auto_backfill",
+		"prefetch_next_episode", "scan_warm_cache_enabled",
+		"metadata_auto_backfill_enabled",
 		// :8220 settings UI groups + subs keys
 		"cloud_write_enabled", "auto_unlock", "unlock_daily_max",
 		"unlock_max_per_run", "hdhaven_direct_max_points",
@@ -30,9 +29,16 @@ func TestWhitelistCoverage(t *testing.T) {
 		"tg_notify_daily_briefing", "ai_base_url", "ai_model",
 		"ai_api_key",
 		"opensubtitles_api_key", "qb_url", "qb_username", "qb_password",
-		"qb_archive_enabled", "backup_keep", "media_url",
+		"qb_archive_enabled", "backup_keep",
 		"checkin_enabled", "p115_checkin_enabled",
-		"pt_enabled", "pt_free_first", "archive_api_115", "archive_api_guangya",
+		"pt_enabled", "pt_free_first", "archive_api_enabled",
+		"discover_hot_min_rating", "unlock_max_points_unlimited",
+		// 全自动追更 (2026-12-31): hot_auto_subscribe_min_rating
+		// 复活为自动订阅门槛键, 不再是死键。
+		"hot_auto_subscribe_enabled", "hot_auto_subscribe_daily_max",
+		"hot_auto_subscribe_min_rating", "hot_auto_subscribe_min_votes",
+		"library_auto_follow_enabled", "library_auto_follow_daily_max",
+		"candidate_wash_multi_version",
 		"candidate_score_weight_resolution", "candidate_source_priority",
 		"subs_poll_interval_sec", "radar_channels",
 		"radar_poll_interval_sec", "unlock_max_points_per_item",
@@ -66,6 +72,12 @@ func TestWhitelistCoverage(t *testing.T) {
 		"hdhaven_token", "juying_cookie", "hdhaven_cookie",
 		"tg_admin_ids", "subs_interval_sec", "radar_channel_names",
 		"pt_cookie_1", "",
+		// A1/A2/A4/A5 deleted/renamed/merged (2026-12-26)
+		"media_url",
+		"scan_warm_guangya_cache", "scan_warm_115_cache",
+		"archive_api_115", "archive_api_guangya",
+		"collection_auto_backfill", "media_runtime_backfill_enabled",
+		"media_people_backfill_enabled",
 	} {
 		if _, ok := lookup(key); ok {
 			t.Errorf("whitelist must not contain %q", key)
@@ -99,6 +111,11 @@ func TestValidators(t *testing.T) {
 		{"tmdb_base_url", "https://api.themoviedb.org/3", true},
 		{"tmdb_base_url", "ftp://x", false},
 		{"drive_min_interval_sec", "0.35", true},
+		{"drive_min_interval_sec", "0.1", false}, // B6 below clamp floor
+		{"drive_min_interval_sec", "6", false},   // B6 above clamp ceiling
+		{"drive_min_interval_sec", "", true},     // unset = provider defaults
+		{"unlock_daily_max", "1001", false},      // B3 hard cap
+		{"unlock_max_points_per_item", "10001", false},
 		{"mappings_json", `[{"a":1}]`, true},
 		{"mappings_json", `{"a":1}`, false},
 		{"ua_strategy", "fixed", true},

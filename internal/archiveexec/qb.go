@@ -117,9 +117,20 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 		res.Error = "未找到可用的 115 归档任务（qB 先上云再归档）：未做本地归档，请先创建/启用 115 归档任务后重试"
 		return res
 	}
-	out := cfg.recognizerFor().RecognizeTask(ctx, file, task.UseAI)
+	var rc RecognizeContext
+	if fi, err := os.Stat(file); err == nil {
+		rc.FileSize = fi.Size()
+	}
+	if ents, err := os.ReadDir(filepath.Dir(file)); err == nil {
+		for _, e := range ents {
+			if !e.IsDir() {
+				rc.Siblings = append(rc.Siblings, e.Name())
+			}
+		}
+	}
+	out := cfg.recognizerFor().RecognizeTaskContext(ctx, file, task.UseAI, rc)
 	if plan := task.planner().PlanTarget(task.archiveTask(), filepath.Base(file), out.Recognition); plan.Status == archive.StatusPlanned && !task.DryRun && !cfg.planCoveredByRoot(plan) {
-		return archive.Result{Status: archive.StatusFailed, SourcePath: file, Plan: plan,
+		return archive.Result{Status: archive.StatusFailed, SourcePath: file, TaskID: task.ID, Plan: plan,
 			TargetPath: plan.TargetPath, StrmPath: plan.StrmPath,
 			Error: "归档落点不在任何媒体库根目录内（检查 category_rules 与库根对齐），未上云：" + plan.StrmPath}
 	}
@@ -131,7 +142,7 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 			// correctly without a login.
 			plan := task.planner().PlanTarget(task.archiveTask(),
 				filepath.Base(file), out.Recognition)
-			res.Plan, res.TargetPath, res.StrmPath = plan, plan.TargetPath, plan.StrmPath
+			res.Plan, res.TargetPath, res.StrmPath, res.TaskID = plan, plan.TargetPath, plan.StrmPath, task.ID
 			if plan.Status != archive.StatusPlanned {
 				res.Status, res.Error = plan.Status, plan.Error
 				return res
@@ -151,6 +162,7 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 			Verifier: cloud,
 			Retries:  retries,
 			Drive:    kind,
+			TaskID:   task.ID,
 		}
 		// Local fallback only when target_root is a real local
 		// directory. Cloud-logical roots (/CloudNAS/115open/媒体)
@@ -173,8 +185,10 @@ func archiveQBFile(ctx context.Context, cfg *config, retries archive.RetryStore,
 		// fail explicitly rather than local-archiving if that
 		// invariant ever breaks.
 		res.Error = "归档任务不是 115 任务，未做本地归档（qB 先上云再归档）"
+		res.TaskID = task.ID
 		return res
 	}
+	res.TaskID = task.ID
 	if res.Status == archive.StatusSuccess {
 		var size int64
 		if info, err := os.Stat(file); err == nil {

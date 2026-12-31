@@ -60,7 +60,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/logx"
 	"image"
 	"image/color"
@@ -280,8 +279,6 @@ func isTMDBPath(path string) bool {
 	return imageExts[strings.ToLower(filepath.Ext(path))]
 }
 
-var tmdbClient = httpx.NewClient(15 * time.Second)
-
 // tmdbNegCacheTTL bounds how long a failed TMDB fetch suppresses
 // retries (the redirect fallback still serves the client).
 // Transient failures (network/5xx) retry soon; only a real
@@ -365,7 +362,11 @@ func fetchTMDB(ctx context.Context, url, dst string) error {
 		return err
 	}
 	httpReq.Header.Set("User-Agent", "Tesea image cache")
-	resp, err := tmdbClient.Do(httpReq)
+	client, err := imageHTTPClient(url, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return err
 	}
@@ -539,6 +540,26 @@ func serveThumb(w http.ResponseWriter, r *http.Request, thumbPath, etag, format 
 // for the same image generates once, without serializing distinct
 // images behind one global lock.
 var thumbLocks [64]sync.Mutex
+
+// decodeSem caps concurrent image decode+downscale+encode at 2
+// (E1): under the 1.05-core container cap a poster-wall burst of
+// uncached thumbnails otherwise timeshares the single core and
+// starves playback/API. Cache hits never touch it. A waiter
+// that cannot get a slot within decodeWaitTimeout gives up and
+// the caller serves the original — a slower poster beats a
+// queued connection pile-up.
+var decodeSem = make(chan struct{}, 2)
+
+const decodeWaitTimeout = 10 * time.Second
+
+func acquireDecode() (release func(), ok bool) {
+	select {
+	case decodeSem <- struct{}{}:
+		return func() { <-decodeSem }, true
+	case <-time.After(decodeWaitTimeout):
+		return nil, false
+	}
+}
 
 // thumbnail returns the cached thumbnail path for (source, req),
 // generating it on first use. ok=false means "serve the original"
@@ -742,6 +763,11 @@ func pruneThumbCache(dir string, maxBytes int64) {
 // generateThumb decodes src, downscales to tw×th and encodes to
 // dst atomically (temp file + rename in the cache dir).
 func generateThumb(srcPath, dstPath string, tw, th int, req SizeReq) error {
+	release, ok := acquireDecode()
+	if !ok {
+		return fmt.Errorf("thumbnail decode queue timeout")
+	}
+	defer release()
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return err

@@ -11,11 +11,13 @@
 //
 // Modes per task, mirroring Tesee:
 //   - watch_dir under a 115 mount prefix (/CloudNAS/115open,
-//     /media/115open) and archive_api_115 on: 115 API mode. The
+//     /media/115open) and archive_api_enabled on + 115 logged
+//     in: 115 API mode. The
 //     API root has no 115open folder: /CloudNAS/115open is the
 //     root (sylink at root level), /media/115open is 媒体/.
 //   - watch_dir under a 光鸭 mount prefix (/CloudNAS/光鸭云盘,
-//     /media/光鸭云盘) and archive_api_guangya on: 光鸭 API mode
+//     /media/光鸭云盘) and archive_api_enabled on + 光鸭 logged
+//     in: 光鸭 API mode
 //     (/media/光鸭云盘 = API media/, /CloudNAS/光鸭云盘 = root;
 //     transfers land in 来自：分享 at the root).
 //   - anything else: local filesystem mode (move + STRM).
@@ -88,6 +90,10 @@ type Task struct {
 	FixedMediaType string
 	FixedSeason    int
 	SkipExisting   bool
+	// NamingTemplates (schema v55 archive_tasks.naming_templates
+	// JSONB; zero = default naming). loadTasks fills it;
+	// planner() honours it via TemplateNamer.
+	NamingTemplates archive.NamingTemplates
 }
 
 // archiveTask converts to the planner's task shape.
@@ -100,12 +106,17 @@ func (t Task) archiveTask() archive.Task {
 }
 
 func (t Task) planner() archive.Planner {
-	if len(t.CategoryRules) == 0 {
-		return archive.Planner{}
+	p := archive.Planner{}
+	if len(t.CategoryRules) > 0 {
+		p.Categorizer = archive.RuleCategorizer{Rules: t.CategoryRules}
 	}
-	return archive.Planner{
-		Categorizer: archive.RuleCategorizer{Rules: t.CategoryRules},
+	if !t.NamingTemplates.IsZero() {
+		// TemplateNamer itself falls back to DefaultNamer on an
+		// invalid set, so a bad stored template can never render
+		// a broken cloud path.
+		p.Namer = archive.TemplateNamer{Templates: t.NamingTemplates}
 	}
+	return p
 }
 
 func (t Task) label() string {
@@ -121,7 +132,7 @@ func loadTasks(ctx context.Context, pool *pgxpool.Pool, enabledOnly bool) ([]Tas
 	q := `SELECT id, name, drive, watch_dir, target_root, strm_root,
        category_rules, enabled, use_ai, dry_run, delete_empty_dir,
        interval_minutes, fixed_tmdb_id, fixed_media_type,
-       fixed_season, skip_existing
+       fixed_season, skip_existing, naming_templates
 FROM archive_tasks`
 	if enabledOnly {
 		q += ` WHERE enabled`
@@ -135,15 +146,16 @@ FROM archive_tasks`
 	var tasks []Task
 	for rows.Next() {
 		var t Task
-		var rulesRaw []byte
+		var rulesRaw, namingRaw []byte
 		if err := rows.Scan(&t.ID, &t.Name, &t.Drive, &t.WatchDir,
 			&t.TargetRoot, &t.StrmRoot, &rulesRaw, &t.Enabled,
 			&t.UseAI, &t.DryRun, &t.DeleteEmptyDir,
 			&t.IntervalMin, &t.FixedTMDBID, &t.FixedMediaType,
-			&t.FixedSeason, &t.SkipExisting); err != nil {
+			&t.FixedSeason, &t.SkipExisting, &namingRaw); err != nil {
 			return nil, err
 		}
 		t.CategoryRules = parseCategoryRules(rulesRaw)
+		t.NamingTemplates = parseNamingTemplates(namingRaw)
 		tasks = append(tasks, t)
 	}
 	return tasks, rows.Err()
@@ -179,6 +191,18 @@ func parseCategoryRules(raw []byte) []archive.CategoryRule {
 	return rules
 }
 
+// parseNamingTemplates decodes archive_tasks.naming_templates
+// (v55 JSONB object); invalid/empty means default naming. The
+// CRUD validates on save, and TemplateNamer falls back on an
+// invalid set, so a hand-edited row can never break planning.
+func parseNamingTemplates(raw []byte) archive.NamingTemplates {
+	var t archive.NamingTemplates
+	if len(raw) == 0 || json.Unmarshal(raw, &t) != nil {
+		return archive.NamingTemplates{}
+	}
+	return t.Normalized()
+}
+
 func stringList(raw json.RawMessage) []string {
 	if len(raw) == 0 {
 		return nil
@@ -198,12 +222,11 @@ func stringList(raw json.RawMessage) []string {
 type config struct {
 	settings *store.Settings
 
-	archiveAPI115    bool
-	archiveAPIGuangy bool
-	p115Prefixes     []string
-	p115Bases        map[string]string
-	gyPrefixes       []string
-	gyBases          map[string]string
+	archiveAPI   bool // archive_api_enabled (A5 unified switch)
+	p115Prefixes []string
+	p115Bases    map[string]string
+	gyPrefixes   []string
+	gyBases      map[string]string
 
 	p115Cookie string
 	gyAccess   string
@@ -255,8 +278,7 @@ func loadConfig(ctx context.Context, settings *store.Settings) *config {
 		return strings.TrimSpace(v)
 	}
 	c := &config{settings: settings, threshold: DefaultThreshold}
-	c.archiveAPI115 = boolx.Parse(get("archive_api_115", "1"), true)
-	c.archiveAPIGuangy = boolx.Parse(get("archive_api_guangya", "1"), true)
+	c.archiveAPI = boolx.Parse(get("archive_api_enabled", "1"), true)
 	c.p115Prefixes = mountPrefixes(get("media_p115_mount_prefix", "/media/115open"),
 		"/media/115open", "/CloudNAS/115open")
 	c.p115Bases = apiBases(get("media_p115_api_bases", ""), map[string]string{
@@ -371,15 +393,21 @@ func matchPrefix(path string, prefixes []string) string {
 }
 
 // mode classifies a task: cloud API mode when its watch_dir sits
-// under the drive's mount prefix and the archive_api_* switch is
-// on (光鸭 checked first, as in Tesee's watcher); local otherwise.
+// under the drive's mount prefix, the unified archive_api_enabled
+// switch is on, AND that drive has login state (A5: per-drive
+// difference is login-state judged, not separate switches — a
+// drive without credentials falls back to local mode instead of
+// failing every poll against the API). 光鸭 checked first.
 func (c *config) mode(t Task) (kind, prefix string) {
-	if c.archiveAPIGuangy {
+	if !c.archiveAPI {
+		return DriveLocal, ""
+	}
+	if c.gyAccess != "" || c.gyRefresh != "" {
 		if p := matchPrefix(t.WatchDir, c.gyPrefixes); p != "" {
 			return DriveGuangya, p
 		}
 	}
-	if c.archiveAPI115 {
+	if c.p115Cookie != "" {
 		if p := matchPrefix(t.WatchDir, c.p115Prefixes); p != "" {
 			return DriveP115, p
 		}
@@ -475,20 +503,57 @@ func (c *config) recognizerFor() *Recognizer {
 	}
 	if c.pool != nil {
 		pool := c.pool
-		c.recognizer.LocalLookup = func(ctx context.Context, title string, episode bool) (int64, string, bool) {
+		c.recognizer.LocalLookup = func(ctx context.Context, title string, episode bool, year int) (int64, string, bool) {
 			typ, mediaType := "movie", "movie"
 			if episode {
 				typ, mediaType = "series", "tv"
 			}
-			var id int64
-			err := pool.QueryRow(ctx, `
-SELECT tmdb_id FROM items
-WHERE type=$1 AND name=$2 AND tmdb_id>0
-ORDER BY id LIMIT 1`, typ, title).Scan(&id)
-			if err != nil || id <= 0 {
+			// Same-title distinct works (anime vs live-action
+			// 凡人修仙传） must never resolve by lowest id: that
+			// captured a whole 206-episode pack into the wrong
+			// shell (2026-12-30). Multiple identities need a
+			// year that picks exactly one; otherwise ambiguous
+			// -> fall through to TMDB search / unmatched.
+			rows, err := pool.Query(ctx, `
+SELECT DISTINCT tmdb_id, year FROM items
+WHERE type=$1 AND name=$2 AND tmdb_id>0`, typ, title)
+			if err != nil {
 				return 0, "", false
 			}
-			return id, mediaType, true
+			defer rows.Close()
+			byID := map[int64]int{}
+			for rows.Next() {
+				var id int64
+				var y int
+				if rows.Scan(&id, &y) == nil && id > 0 {
+					if _, dup := byID[id]; !dup || (byID[id] == 0 && y > 0) {
+						byID[id] = y
+					}
+				}
+			}
+			if len(byID) == 0 {
+				return 0, "", false
+			}
+			if len(byID) == 1 {
+				for id := range byID {
+					return id, mediaType, true
+				}
+			}
+			if year > 0 {
+				var hit int64
+				for id, y := range byID {
+					if y > 0 && y >= year-1 && y <= year+1 {
+						if hit != 0 {
+							return 0, "", false // still ambiguous
+						}
+						hit = id
+					}
+				}
+				if hit > 0 {
+					return hit, mediaType, true
+				}
+			}
+			return 0, "", false
 		}
 	}
 	return c.recognizer

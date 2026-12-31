@@ -30,6 +30,12 @@ type Store struct {
 	// token-hash -> user snapshot without the password hash.
 	sessMu    sync.Mutex
 	sessCache map[string]sessionCacheEntry
+	// secretCipher is the settings AES-256-GCM cipher, attached
+	// by NewSettings; it encrypts users.totp_secret at rest
+	// (E2). Nil until NewSettings runs — TOTP writes then fail
+	// closed instead of landing plaintext (see users.go).
+	secretMu     sync.RWMutex
+	secretCipher *storebase.Settings
 }
 
 // migrations are applied in order; never edit a shipped migration,
@@ -518,7 +524,7 @@ CREATE INDEX idx_items_people_fetch ON items(type, tmdb_id)
 	// roots, category rules, enabled/dry_run/interval) plus a
 	// derived drive column (p115 / guangya / local, from the
 	// watch_dir mount prefix at import time; the executor
-	// re-derives the mode from prefix + archive_api_* settings
+	// re-derives the mode from prefix + archive_api_enabled
 	// every run, so the column is a hint, not the authority).
 	// Defaults are the safe ones: a freshly created or imported
 	// task is disabled and dry-run until the operator flips it.
@@ -1660,6 +1666,194 @@ WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='tg_watch_enabled')
   AND EXISTS (SELECT 1 FROM settings
               WHERE key IN ('tg_watch_api_id','tg_watch_session')
                 AND value <> '');
+`,
+	// v52 (2026-12-26 设置架构优化 A/B): settings key merge +
+	// gate semantics, all value-preserving for existing installs:
+	//   A1 media_url dead key deleted (media web address is
+	//      always same-host :8320 by construction).
+	//   A2 hot_auto_subscribe_min_rating -> discover_hot_min_rating
+	//      (it only ever filtered the discover hot list; discover
+	//      stays manual-subscribe, never auto).
+	//   A4 collection/runtime/people backfill switches merge
+	//      into metadata_auto_backfill_enabled = AND of the
+	//      three (any explicit off keeps the merged switch off;
+	//      no stored rows = default on, nothing materialized).
+	//   A5 scan_warm_115/guangya_cache -> scan_warm_cache_enabled
+	//      and archive_api_115/guangya -> archive_api_enabled,
+	//      same AND merge; per-drive participation is now judged
+	//      by login state in the readers.
+	//   B1 unlock_max_points_per_item 0 flips from "unlimited"
+	//      to "paid paused". Existing installs (users/settings
+	//      present) whose cap is unset or 0 relied on unlimited,
+	//      so seed unlock_max_points_unlimited='1' for exactly
+	//      those — behaviour identical. A finite cap needs no
+	//      seed. Fresh installs (no users, no settings yet when
+	//      migrations run) get the new safe default: 0 = paused,
+	//      unlimited off.
+	`
+DELETE FROM settings WHERE key='media_url';
+INSERT INTO settings(key,value)
+SELECT 'discover_hot_min_rating', value FROM settings
+WHERE key='hot_auto_subscribe_min_rating'
+  AND NOT EXISTS (SELECT 1 FROM settings WHERE key='discover_hot_min_rating');
+DELETE FROM settings WHERE key='hot_auto_subscribe_min_rating';
+INSERT INTO settings(key,value)
+SELECT 'metadata_auto_backfill_enabled',
+  CASE WHEN EXISTS (SELECT 1 FROM settings
+    WHERE key IN ('collection_auto_backfill',
+                  'media_runtime_backfill_enabled',
+                  'media_people_backfill_enabled') AND value='0')
+  THEN '0' ELSE '1' END
+WHERE EXISTS (SELECT 1 FROM settings
+    WHERE key IN ('collection_auto_backfill',
+                  'media_runtime_backfill_enabled',
+                  'media_people_backfill_enabled'))
+  AND NOT EXISTS (SELECT 1 FROM settings
+    WHERE key='metadata_auto_backfill_enabled');
+DELETE FROM settings WHERE key IN ('collection_auto_backfill',
+  'media_runtime_backfill_enabled','media_people_backfill_enabled');
+INSERT INTO settings(key,value)
+SELECT 'scan_warm_cache_enabled',
+  CASE WHEN EXISTS (SELECT 1 FROM settings
+    WHERE key IN ('scan_warm_115_cache','scan_warm_guangya_cache')
+      AND value='0')
+  THEN '0' ELSE '1' END
+WHERE EXISTS (SELECT 1 FROM settings
+    WHERE key IN ('scan_warm_115_cache','scan_warm_guangya_cache'))
+  AND NOT EXISTS (SELECT 1 FROM settings
+    WHERE key='scan_warm_cache_enabled');
+DELETE FROM settings WHERE key IN ('scan_warm_115_cache',
+  'scan_warm_guangya_cache');
+INSERT INTO settings(key,value)
+SELECT 'archive_api_enabled',
+  CASE WHEN EXISTS (SELECT 1 FROM settings
+    WHERE key IN ('archive_api_115','archive_api_guangya')
+      AND value='0')
+  THEN '0' ELSE '1' END
+WHERE EXISTS (SELECT 1 FROM settings
+    WHERE key IN ('archive_api_115','archive_api_guangya'))
+  AND NOT EXISTS (SELECT 1 FROM settings
+    WHERE key='archive_api_enabled');
+DELETE FROM settings WHERE key IN ('archive_api_115',
+  'archive_api_guangya');
+INSERT INTO settings(key,value)
+SELECT 'unlock_max_points_unlimited','1'
+WHERE NOT EXISTS (SELECT 1 FROM settings
+    WHERE key='unlock_max_points_unlimited')
+  AND NOT EXISTS (SELECT 1 FROM settings
+    WHERE key='unlock_max_points_per_item'
+      AND value ~ '^[0-9]+$' AND value::bigint > 0)
+  AND (EXISTS (SELECT 1 FROM users)
+       OR EXISTS (SELECT 1 FROM settings));
+`,
+	// v53 (2026-12-27 复查 E2): TOTP replay guard. The last
+	// accepted 30s counter per user; a code whose counter is
+	// not strictly greater is a replay and is refused. -1 =
+	// nothing claimed yet. (totp_secret encryption itself is
+	// app-side AES-GCM via the settings cipher — see
+	// users.go; plaintext rows from before this version are
+	// re-encrypted at startup by NewSettings and tolerated
+	// on read until then, so no SQL transform here.)
+	`
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last_counter BIGINT NOT NULL DEFAULT -1;
+`,
+	// v54 (2026-12-27 订阅追更 A+B+C): explicit waiting streak
+	// (recordWaiting no longer derives escalation from the
+	// previous scheduled interval, which air-date caps could
+	// distort) + paid-confirmation notification dedup stamp.
+	// Additive; previous binary ignores both columns.
+	`
+ALTER TABLE subscriptions
+  ADD COLUMN IF NOT EXISTS wait_streak INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sub_candidates
+  ADD COLUMN IF NOT EXISTS paid_notified_at TIMESTAMPTZ;
+`,
+	// v55 (2026-12-27 P0 A1+A3+B1+B3): per-subscription last
+	// check outcome (code + Chinese detail, surfaced on
+	// cards/detail) + per-source search health （逐源结构化
+	// 结果落库，源 chips) + per-episode TMDB airdate cache for
+	// the subscription calendar + per-task naming templates
+	// (B1, JSONB; '{}' = default naming) + archive record
+	// provenance (B3: source_path/task_id for exact failure
+	// retry; ''/0 = legacy row without provenance).
+	// Additive; previous binary ignores all of it.
+	`
+ALTER TABLE subscriptions
+  ADD COLUMN IF NOT EXISTS last_outcome_code TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS last_outcome_detail TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS last_outcome_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS source_search_health (
+    source               TEXT PRIMARY KEY,
+    status               TEXT NOT NULL DEFAULT '',
+    code                 TEXT NOT NULL DEFAULT '',
+    detail               TEXT NOT NULL DEFAULT '',
+    candidate_count      INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_ok_at           TIMESTAMPTZ,
+    last_fail_at         TIMESTAMPTZ,
+    cooldown_until       TIMESTAMPTZ,
+    last_checked_at      TIMESTAMPTZ,
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS tmdb_episode_airdates (
+    tmdb_id    BIGINT NOT NULL,
+    season     INTEGER NOT NULL,
+    episode    INTEGER NOT NULL,
+    air_date   TEXT NOT NULL DEFAULT '',
+    name       TEXT NOT NULL DEFAULT '',
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tmdb_id, season, episode)
+);
+CREATE INDEX IF NOT EXISTS idx_tmdb_episode_airdates_date
+  ON tmdb_episode_airdates(air_date) WHERE air_date <> '';
+ALTER TABLE archive_tasks
+  ADD COLUMN IF NOT EXISTS naming_templates JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE archive_records
+  ADD COLUMN IF NOT EXISTS source_path TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS task_id BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_archive_records_source_path
+  ON archive_records(source_path) WHERE source_path <> '';
+CREATE INDEX IF NOT EXISTS idx_archive_records_task
+  ON archive_records(task_id) WHERE task_id <> 0;
+`,
+	// v56 (2026-12-27 G 新 IP 登录提醒): per-user seen login
+	// IPs for the new-IP TG reminder (internal/loginwatch +
+	// store/login_ips.go). alert_accounted/notified_at carry
+	// the seed/suppress/cooldown claim accounting. Additive;
+	// previous binary ignores the table. Existing users have
+	// no history here, so their first login after upgrade
+	// seeds silently instead of alerting.
+	`
+CREATE TABLE IF NOT EXISTS user_login_ips (
+    user_id         BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip              TEXT NOT NULL,
+    first_seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_surface    TEXT NOT NULL DEFAULT '',
+    login_count     BIGINT NOT NULL DEFAULT 1,
+    alert_accounted BOOLEAN NOT NULL DEFAULT FALSE,
+    notified_at     TIMESTAMPTZ,
+    PRIMARY KEY (user_id, ip)
+);
+CREATE INDEX IF NOT EXISTS idx_user_login_ips_last_seen
+  ON user_login_ips(user_id, last_seen_at DESC);
+`,
+	// v57 (2026-12-31 全自动追更): subscription origin marker
+	// (manual|hot|library) + auto-subscribe seen ledger so a
+	// show the user deleted/paused is never auto-recreated the
+	// next day. Additive; previous binary ignores both.
+	`
+ALTER TABLE subscriptions
+  ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'manual';
+CREATE TABLE IF NOT EXISTS hot_auto_subscribe_seen (
+    tmdb_id    BIGINT NOT NULL,
+    media_type TEXT NOT NULL DEFAULT 'tv',
+    season     INTEGER NOT NULL DEFAULT 1,
+    title      TEXT NOT NULL DEFAULT '',
+    action     TEXT NOT NULL DEFAULT 'subscribed',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tmdb_id, media_type, season)
+);
 `,
 }
 

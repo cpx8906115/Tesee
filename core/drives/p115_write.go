@@ -472,7 +472,8 @@ func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (Trans
 	}
 	if len(pending) == 0 {
 		return TransferResult{OK: true, Status: "exists", Detail: "目标目录已有同名文件，跳过转存",
-			TargetDir: targetText, LandedNames: expectedNames}, nil
+			TargetDir: targetText, LandedNames: expectedNames,
+			ExpectedNames: expectedNames}, nil
 	}
 	ids := make([]string, len(pending))
 	for i, e := range pending {
@@ -487,18 +488,32 @@ func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (Trans
 	if err != nil {
 		// receive is not idempotent: check whether it landed anyway.
 		// Only a FULL identity-verified landing of the pending set
-		// counts as success; a partial landing is reported failed,
-		// never OK.
+		// counts as success; a partial landing is pending, never OK.
 		landed := c.verifyLanded(ctx, targetCID, pending)
 		if len(landed) == len(pending) && len(landed) > 0 {
 			return TransferResult{OK: true, Status: "ok", Detail: "转存成功（异常后核对确认）",
-				TargetDir: targetText, LandedNames: append(alreadyNames, landed...)}, nil
+				TargetDir: targetText, LandedNames: append(alreadyNames, landed...),
+				ExpectedNames: expectedNames}, nil
 		}
 		if len(landed) > 0 {
-			return TransferResult{OK: false, Status: "failed",
-				Detail:      fmt.Sprintf("转存异常且仅部分文件已落盘（%d/%d）：%v", len(landed), len(pending), err),
-				TargetDir:   targetText,
-				LandedNames: append(alreadyNames, landed...)}, nil
+			// Partial landing proves the receive was accepted;
+			// the rest may still be landing. Pending (reconciler
+			// marks ok), never failed (failed invites a whole-pack
+			// re-transfer).
+			return TransferResult{OK: false, Status: "pending",
+				Detail:        fmt.Sprintf("转存异常但部分文件已落盘（%d/%d），其余落地确认中，请勿重复转存：%v", len(landed), len(pending), err),
+				TargetDir:     targetText,
+				LandedNames:   append(alreadyNames, landed...),
+				ExpectedNames: expectedNames}, nil
+		}
+		if transferUncertain(err) {
+			// Nothing visible yet, but the receive may have
+			// been accepted before the transport died.
+			return TransferResult{OK: false, Status: "pending",
+				Detail:        "115 转存请求异常、结果不确定，落地确认中，请勿重复转存：" + err.Error(),
+				TargetDir:     targetText,
+				LandedNames:   alreadyNames,
+				ExpectedNames: expectedNames}, nil
 		}
 		return TransferResult{}, err
 	}
@@ -508,15 +523,27 @@ func (c *P115) TransferShare(ctx context.Context, link, targetDir string) (Trans
 	landed := c.verifyLanded(ctx, targetCID, pending)
 	if len(landed) == len(pending) && len(landed) > 0 {
 		return TransferResult{OK: true, Status: "ok", Detail: "转存成功",
-			TargetDir: targetText, LandedNames: append(alreadyNames, landed...)}, nil
+			TargetDir: targetText, LandedNames: append(alreadyNames, landed...),
+			ExpectedNames: expectedNames}, nil
 	}
 	if len(landed) > 0 {
-		return TransferResult{OK: false, Status: "failed",
-			Detail:      fmt.Sprintf("部分文件已落盘（%d/%d）", len(landed), len(pending)),
-			TargetDir:   targetText,
-			LandedNames: append(alreadyNames, landed...)}, nil
+		return TransferResult{OK: false, Status: "pending",
+			Detail: fmt.Sprintf("115 已受理转存，部分文件已落盘（%d/%d），其余落地确认中，归档轮询会自动入库，请勿重复转存",
+				len(landed), len(pending)),
+			TargetDir:     targetText,
+			LandedNames:   append(alreadyNames, landed...),
+			ExpectedNames: expectedNames}, nil
 	}
-	return TransferResult{}, newError("115", KindUnknown, "115 转存后未在目标目录确认到文件（可重试）")
+	// Receive was accepted (state OK) but nothing is visible yet:
+	// 115 lands large packs asynchronously (observed 2-7 min for a
+	// 110-episode folder, 2026-12-30), far beyond any sane verify
+	// window. Report pending, never failed: the archive poll picks
+	// the files up when they appear, and the ledger pending row
+	// blocks a duplicate transfer meanwhile.
+	return TransferResult{OK: false, Status: "pending",
+		Detail:    "115 已受理转存，文件尚未在目标目录出现（大包落地较慢），归档轮询会自动入库，请勿重复转存",
+		TargetDir: targetText, LandedNames: alreadyNames,
+		ExpectedNames: expectedNames}, nil
 }
 
 // landedMatch reports whether a target-dir entry IS the expected
@@ -542,7 +569,10 @@ func (c *P115) verifyLanded(ctx context.Context, targetCID string, expected []En
 		delay = 500 * time.Millisecond
 	}
 	var landed []string
-	for attempt := 0; attempt < 3; attempt++ {
+	// 6 attempts with doubling delay (0.5s→8s, ~15s of sleep):
+	// normal packs appear in 1-3s, slow ones get a longer window
+	// before the caller falls back to pending.
+	for attempt := 0; attempt < 6; attempt++ {
 		items, err := c.ListDir(ctx, targetCID, PriorityBatch)
 		if err == nil {
 			landed = landed[:0]
@@ -558,9 +588,12 @@ func (c *P115) verifyLanded(ctx context.Context, targetCID string, expected []En
 				return landed
 			}
 		}
-		if attempt < 2 {
+		if attempt < 5 {
 			if err := c.sleep(ctx, delay); err != nil {
 				break
+			}
+			if delay < 8*time.Second {
+				delay *= 2
 			}
 		}
 	}

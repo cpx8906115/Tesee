@@ -296,7 +296,9 @@ func (s *P115Source) Checkin(ctx context.Context) (Result, error) {
 		cookie = strings.TrimSpace(v)
 	}
 	if cookie == "" {
-		return Result{Skipped: true, Detail: "115 未登录，跳过"}, nil
+		// Sign-in is enabled but the login state is gone:
+		// explicit failure (A6), not a skipped success.
+		return Result{}, fmt.Errorf("115 登录态丢失（p115_cookie 为空），请重新扫码登录")
 	}
 	signURL := s.SignURL
 	if signURL == "" {

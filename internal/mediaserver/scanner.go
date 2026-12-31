@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,14 @@ type ScanOptions struct {
 	// STRM must be ingested even if the daily scan is mid-pass,
 	// because that pass may have enumerated before the STRM landed).
 	Wait bool
+	// RootIDs, when non-empty, restricts the scan to those
+	// roots of the library (D3 post-archive: only the root
+	// the archive landed in — the other drive's root is not
+	// re-enumerated). Each scanned root is still scanned
+	// whole, so missing/deletion accounting for that root
+	// keeps its full-root completeness; unscanned roots are
+	// untouched (no missing marks from a partial view).
+	RootIDs []int64
 }
 
 // ScanLibrary scans every enabled root of a library. Roots are
@@ -67,6 +76,9 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID int64, opts ScanOpt
 	var firstErr error
 	for _, root := range lib.Roots {
 		if !root.Enabled {
+			continue
+		}
+		if len(opts.RootIDs) > 0 && !slices.Contains(opts.RootIDs, root.ID) {
 			continue
 		}
 		enabled++
@@ -1025,8 +1037,8 @@ ON CONFLICT(root_id,path) DO UPDATE SET size=EXCLUDED.size,
 
 // scheduleScanWarm launches the background Guangya/115
 // path-cache warm runs for a scanned root (each drive gated by
-// its own switch: scan_warm_guangya_cache / scan_warm_115_cache,
-// both default on). No-op when playback resolution is disabled
+// the unified scan_warm_cache_enabled switch, default on;
+// per-drive participation follows login state). No-op when playback resolution is disabled
 // or both switches are off.
 func (s *Service) scheduleScanWarm(ctx context.Context, rootID int64, fresh []string) {
 	if s.playback == nil || !s.playback.ScanWarmAnyEnabled(ctx) {

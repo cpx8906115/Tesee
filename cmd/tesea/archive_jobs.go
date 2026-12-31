@@ -69,7 +69,7 @@ type archiveJobDeps struct {
 
 func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error {
 	if err := sched.Add(scheduler.Job{
-		Name: jobArchivePoll, Interval: archivePollInterval,
+		Name: jobArchivePoll, Interval: archivePollInterval, Lane: scheduler.LaneSlow,
 		QuietSuccess: true,
 		Timeout:      30 * time.Minute, RunImmediately: true,
 		FailureInterval: 15 * time.Minute,
@@ -85,7 +85,10 @@ func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error 
 		interval = time.Minute
 	}
 	if err := sched.Add(scheduler.Job{
-		Name: jobQBArchive, Interval: interval,
+		// Fast lane despite the 2h timeout: the monitor is a
+		// 60s poll that usually no-ops; it must not hold a
+		// slow slot (D2).
+		Name: jobQBArchive, Interval: interval, Lane: scheduler.LaneFast,
 		QuietSuccess: true,
 		// Cloud-first upload of a large file can take a while; the
 		// monitor is idempotent, so a timeout mid-upload just
@@ -105,7 +108,7 @@ func registerArchiveJobs(sched *scheduler.Scheduler, deps archiveJobDeps) error 
 			// directory budget per run): 15 minutes keeps new
 			// top-level packs fresh without re-listing the
 			// whole tree (2026-12-22 用户: 不要全数重扫）.
-			Name: jobLinkSync, Interval: 15 * time.Minute,
+			Name: jobLinkSync, Interval: 15 * time.Minute, Lane: scheduler.LaneSlow,
 			QuietSuccess:    true,
 			Timeout:         30 * time.Minute,
 			RunImmediately:  true,
@@ -172,14 +175,25 @@ func productionArchiveJobs(
 				States:  pg,
 			}
 			mon.Enabled = writeEnabled
-			if archive.SubtitleOnlyEnabled(ctx, settings) {
+			subtitleOnly := archive.SubtitleOnlyEnabled(ctx, settings)
+			if subtitleOnly {
 				mon.Accept = archive.IsSubtitle
+				// Never silent: this switch left on after a
+				// settings test stopped ALL video archiving
+				// for 4.5h while every poll reported success
+				// (2026-12-27 新聊斋 E27/E28).
+				log.Warn("archive poll: 仅字幕模式开启，视频文件不会归档（设置 archive_subtitle_only=1）")
 			}
 			mon.Locker = pg
 			mon.MaxPerRun = getInt(ctx, "max_files_per_run", archive.DefaultMaxPerRun)
 			mon.Logger = log
 			mon.Record = pg.RecordArchive
 			sum, err := mon.Run(ctx)
+			log.Info("archive poll summary",
+				"checked", sum.Checked, "filtered", sum.Filtered,
+				"candidates", sum.Candidates, "archived", sum.Archived,
+				"failed", sum.Failed, "skipped", sum.Skipped,
+				"throttled", sum.Throttled, "subtitle_only", subtitleOnly)
 			if err == nil && sum.Archived > 0 {
 				// 同步任务完成通知 (notify_event_sync,
 				// default off): one summary per poll round

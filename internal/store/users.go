@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -259,14 +261,53 @@ func (s *Store) DeleteGuestUser(ctx context.Context, username string) error {
 	return nil
 }
 
+// ErrTOTPCipherUnavailable reports a TOTP secret write before
+// NewSettings attached the settings cipher. Writes fail
+// closed: a second-factor secret must never land plaintext
+// (E2). Production wiring always runs NewSettings first.
+var ErrTOTPCipherUnavailable = errors.New("totp secret cipher unavailable")
+
+// totpCipher returns the attached settings cipher, if any.
+func (s *Store) totpCipher() *Settings {
+	s.secretMu.RLock()
+	defer s.secretMu.RUnlock()
+	return s.secretCipher
+}
+
 // UpdateUserTOTP stores the TOTP secret/enabled pair (pending
 // setup: secret+false; verified: secret+true; disabled: ""+false).
+// The secret is AES-256-GCM encrypted at rest with the
+// settings cipher (enc:v1: form, same as secret settings), so
+// database/backup dumps never carry it plaintext; callers
+// pass and read plaintext. A secret already in enc:v1: form
+// is stored as-is (no double encryption).
+//
+// Replay counter: a fresh pending secret or a disable resets
+// totp_last_counter; enabling (verified setup, same secret)
+// keeps it, so the setup code — claimed by TOTPVerifySetup —
+// cannot be replayed as the first login code.
+//
 // Session snapshots carry TOTPEnabled, so cached snapshots for
 // the user are dropped to pick the new flag up immediately.
 func (s *Store) UpdateUserTOTP(ctx context.Context, userID int64, secret string, enabled bool) error {
+	stored := secret
+	if secret != "" && !strings.HasPrefix(secret, "enc:v1:") {
+		cipher := s.totpCipher()
+		if cipher == nil {
+			return ErrTOTPCipherUnavailable
+		}
+		enc, err := cipher.EncryptValue(secret)
+		if err != nil {
+			return err
+		}
+		stored = enc
+	}
+	resetCounter := !enabled
 	tag, err := s.pool.Exec(ctx,
-		"UPDATE users SET totp_secret=$2, totp_enabled=$3 WHERE id=$1",
-		userID, secret, enabled)
+		`UPDATE users SET totp_secret=$2, totp_enabled=$3,
+		   totp_last_counter=CASE WHEN $4 THEN -1 ELSE totp_last_counter END
+		 WHERE id=$1`,
+		userID, stored, enabled, resetCounter)
 	if err != nil {
 		return err
 	}
@@ -277,21 +318,48 @@ func (s *Store) UpdateUserTOTP(ctx context.Context, userID int64, secret string,
 	return nil
 }
 
+// ClaimTOTPCode atomically records counter as the last
+// accepted TOTP step; it reports false when counter is not
+// strictly greater than the previously claimed one (replay
+// of an already-used code, including an older code presented
+// after a newer one). A missing user is ErrNotFound.
+func (s *Store) ClaimTOTPCode(ctx context.Context, userID, counter int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE users SET totp_last_counter=$2
+		 WHERE id=$1 AND totp_last_counter < $2`,
+		userID, counter)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 1 {
+		return true, nil
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx,
+		"SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)", userID).Scan(&exists); err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, ErrNotFound
+	}
+	return false, nil
+}
+
 // UserByName looks up an account by username. This and UserByID
 // are the only lookups that populate PasswordHash/TOTPSecret
 // (login + security checks); never serialise the result as-is.
 func (s *Store) UserByName(ctx context.Context, username string) (*User, error) {
-	return s.scanUser(s.pool.QueryRow(ctx,
+	return s.scanUser(ctx, s.pool.QueryRow(ctx,
 		"SELECT id, username, password_hash, is_admin, created_at, totp_secret, totp_enabled FROM users WHERE username=$1", username))
 }
 
 // UserByID looks up an account by id.
 func (s *Store) UserByID(ctx context.Context, id int64) (*User, error) {
-	return s.scanUser(s.pool.QueryRow(ctx,
+	return s.scanUser(ctx, s.pool.QueryRow(ctx,
 		"SELECT id, username, password_hash, is_admin, created_at, totp_secret, totp_enabled FROM users WHERE id=$1", id))
 }
 
-func (s *Store) scanUser(row pgx.Row) (*User, error) {
+func (s *Store) scanUser(ctx context.Context, row pgx.Row) (*User, error) {
 	var u User
 	err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.IsAdmin, &u.CreatedAt, &u.TOTPSecret, &u.TOTPEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -300,7 +368,48 @@ func (s *Store) scanUser(row pgx.Row) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.decryptTOTPSecret(ctx, &u); err != nil {
+		return nil, err
+	}
 	return &u, nil
+}
+
+// decryptTOTPSecret turns the stored form into the plaintext
+// secret callers verify against. enc:v1: values decrypt with
+// the settings cipher. A plaintext value (pre-E2 row, or a
+// restored old backup dump) is accepted as-is so login is
+// never locked out by the migration, and is re-encrypted in
+// place best-effort (compare-and-swap; a failed rewrite still
+// returns the usable secret — NewSettings retries the sweep
+// at next startup). An encrypted value with no cipher
+// attached, or one that fails to decrypt (wrong key), is an
+// error: returning ciphertext as the secret would only fail
+// verification opaquely.
+func (s *Store) decryptTOTPSecret(ctx context.Context, u *User) error {
+	stored := u.TOTPSecret
+	if stored == "" {
+		return nil
+	}
+	cipher := s.totpCipher()
+	if !strings.HasPrefix(stored, "enc:v1:") {
+		if cipher != nil {
+			if enc, err := cipher.EncryptValue(stored); err == nil {
+				_, _ = s.pool.Exec(ctx,
+					`UPDATE users SET totp_secret=$2 WHERE id=$1 AND totp_secret=$3`,
+					u.ID, enc, stored)
+			}
+		}
+		return nil
+	}
+	if cipher == nil {
+		return ErrTOTPCipherUnavailable
+	}
+	plain, err := cipher.DecryptValue(stored)
+	if err != nil {
+		return fmt.Errorf("decrypt totp secret: %w", err)
+	}
+	u.TOTPSecret = plain
+	return nil
 }
 
 // --- session cache ---------------------------------------------------

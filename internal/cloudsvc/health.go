@@ -63,6 +63,11 @@ type driveHealthView struct {
 	Message             string `json:"message"`
 	NextProbeAt         string `json:"next_probe_at,omitempty"`
 	LastOKAt            string `json:"last_ok_at,omitempty"`
+	// C2/C3: last error + space usage when the probe reports
+	// it （光鸭 assets; 115 unknown = 0).
+	LastError  string `json:"last_error,omitempty"`
+	UsedBytes  int64  `json:"used_bytes,omitempty"`
+	TotalBytes int64  `json:"total_bytes,omitempty"`
 }
 
 type probeCacheEntry struct {
@@ -172,6 +177,7 @@ func viewFromSnapshot(drive string, snap drives.LoginHealthState) driveHealthVie
 		State:               state,
 		ConsecutiveFailures: snap.Consecutive,
 		Message:             msg,
+		LastError:           msg,
 	}
 	if !snap.NextProbe.IsZero() {
 		view.NextProbeAt = snap.NextProbe.Format(time.RFC3339)
@@ -215,6 +221,44 @@ func (s *Service) probeHealth(ctx context.Context, drive string, present, force 
 		s.clearProbeCache(drive)
 	}
 	if present && !force {
+		// Stale-while-revalidate: a cached judgement past its
+		// TTL answers immediately and refreshes in the
+		// background (singleflight per drive), so /api/cloud/
+		// status never waits ~1.4s on drive probing when the
+		// settings page opens (2026-12-27 「设置打开很慢」).
+		// A changed credential fingerprint above already
+		// cleared the cache, so a fresh paste still probes
+		// synchronously; auth backoff below is untouched.
+		if entry, ok := s.cachedProbe(drive); ok &&
+			entry.view.State != "" && entry.ttl > 0 &&
+			now.Sub(entry.at) >= entry.ttl {
+			s.healthMu.Lock()
+			if s.healthRefreshing == nil {
+				s.healthRefreshing = map[string]bool{}
+			}
+			start := !s.healthRefreshing[drive]
+			if start {
+				s.healthRefreshing[drive] = true
+			}
+			s.healthMu.Unlock()
+			if start {
+				go func() {
+					defer func() {
+						s.healthMu.Lock()
+						delete(s.healthRefreshing, drive)
+						s.healthMu.Unlock()
+					}()
+					bg, cancel := context.WithTimeout(
+						context.Background(), 12*time.Second)
+					defer cancel()
+					// Re-enter through the probe lock; the
+					// refreshed entry is fresh by then or
+					// this call probes and records it.
+					s.refreshDriveHealth(bg, drive, present)
+				}()
+			}
+			return drives.AccountStatus{}, entry.view
+		}
 		snap := drives.LoginHealthSnapshot(drive)
 		if snap.Consecutive > 0 && !snap.NextProbe.IsZero() &&
 			now.Before(snap.NextProbe) {
@@ -239,6 +283,35 @@ func (s *Service) probeHealth(ctx context.Context, drive string, present, force 
 	return st, s.recordProbeResult(drive, st, fingerprint, now)
 }
 
+// refreshDriveHealth is the SWR background refresh: it takes
+// the per-drive probe lock (waiting out any foreground probe),
+// re-checks freshness/fingerprint, then probes and records.
+// It must not re-enter probeHealth, whose SWR branch would
+// just return the stale view again without probing.
+func (s *Service) refreshDriveHealth(ctx context.Context, drive string, present bool) {
+	lock := s.probeLock(drive)
+	lock.Lock()
+	defer lock.Unlock()
+	now := s.healthClock()
+	fingerprint := s.credentialFingerprint(ctx, drive)
+	if entry, ok := s.cachedProbe(drive); ok {
+		if entry.fingerprint != "" && fingerprint != "" &&
+			entry.fingerprint != fingerprint {
+			drives.ResetLoginHealth(drive)
+			s.clearProbeCache(drive)
+		} else if entry.view.State != "" && entry.ttl > 0 &&
+			now.Sub(entry.at) < entry.ttl {
+			return // a foreground probe already refreshed it
+		}
+	}
+	if snap := drives.LoginHealthSnapshot(drive); snap.Consecutive > 0 &&
+		!snap.NextProbe.IsZero() && now.Before(snap.NextProbe) {
+		return // auth backoff still gates upstream
+	}
+	st := s.probeDrive(ctx, drive)
+	s.recordProbeResult(drive, st, fingerprint, now)
+}
+
 // recordProbeResult folds one probe outcome into the shared
 // tracker + probe cache and returns the panel view. Only
 // auth-classified failures (NeedsLogin on a configured drive)
@@ -252,7 +325,8 @@ func (s *Service) recordProbeResult(drive string, st drives.AccountStatus, finge
 		if msg == "" {
 			msg = driveLabel(drive) + " 已登录"
 		}
-		view := driveHealthView{State: driveHealthOK, Message: msg}
+		view := driveHealthView{State: driveHealthOK, Message: msg,
+			UsedBytes: st.UsedBytes, TotalBytes: st.TotalBytes}
 		if !snap.LastOK.IsZero() {
 			view.LastOKAt = snap.LastOK.Format(time.RFC3339)
 		}
@@ -288,6 +362,7 @@ func (s *Service) recordProbeResult(drive string, st drives.AccountStatus, finge
 			State:               driveHealthDegraded,
 			ConsecutiveFailures: snap.Consecutive,
 			Message:             msg,
+			LastError:           msg,
 		}
 		if !snap.NextProbe.IsZero() && now.Before(snap.NextProbe) {
 			view.NextProbeAt = snap.NextProbe.Format(time.RFC3339)
@@ -401,4 +476,30 @@ func (s *Service) cachedDriveHealth(drive string, present bool) driveHealthView 
 		State:   driveHealthDegraded,
 		Message: driveLabel(drive) + " 登录状态待确认（尚未探活，打开设置页或点测试连接确认）",
 	}
+}
+
+// ProbeDriveHealth returns probe-judged health for both drives
+// (cached/backoff-gated, parallel) for the settings ext-status
+// cards (C组). Same judgement as /api/cloud/status.
+func (s *Service) ProbeDriveHealth(ctx context.Context) map[string]DriveHealthView {
+	present := s.LoginStatePresent(ctx)
+	out := map[string]DriveHealthView{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for drive, presentKey := range map[string]string{
+		"p115": "p115_cookie", "guangya": "guangya_session",
+	} {
+		wg.Add(1)
+		go func(drive, presentKey string) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			view := s.driveHealth(pctx, drive, present[presentKey])
+			mu.Lock()
+			out[drive] = view
+			mu.Unlock()
+		}(drive, presentKey)
+	}
+	wg.Wait()
+	return out
 }

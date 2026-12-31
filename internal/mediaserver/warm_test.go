@@ -6,7 +6,7 @@ package mediaserver_test
 // directory; siblings ride along), so first play hits the cache
 // instead of cold-walking huge roots. Failures never fail the
 // scan, cached paths are skipped on re-scan (idempotent), the
-// scan_warm_guangya_cache switch gates it, and warming never
+// scan_warm_cache_enabled switch gates it, and warming never
 // fetches a signed direct URL.
 
 import (
@@ -225,7 +225,7 @@ func TestScanWarmsGuangyaPathCache(t *testing.T) {
 	}
 
 	// Switch off: even with an empty cache, a scan warms nothing.
-	if err := settings.Set(ctx, playback.KeyScanWarmGuangya, "0"); err != nil {
+	if err := settings.Set(ctx, playback.KeyScanWarmCache, "0"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Pool().Exec(ctx, `DELETE FROM guangya_path_cache`); err != nil {
@@ -281,7 +281,7 @@ func (m *mockScanWarmer) snapshot() ([]string, int) {
 
 // A scan warms BOTH drives (one representative per directory
 // each), and the 115 switch gates only 115: with
-// scan_warm_115_cache=0 a re-scan still warms Guangya and makes
+// scan_warm_cache_enabled=0 a re-scan still warms Guangya and makes
 // no 115 resolve. Neither run fetches a direct URL.
 func TestScanWarms115AndGuangyaIndependentSwitches(t *testing.T) {
 	ctx := context.Background()
@@ -338,9 +338,8 @@ func TestScanWarms115AndGuangyaIndependentSwitches(t *testing.T) {
 		t.Fatalf("scan warm fetched direct URLs: guangya=%d 115=%d", gyURLs, p115URLs)
 	}
 
-	// 115 switch off: re-scan warms Guangya again (no persistent
-	// cache injected here) but makes no 115 resolve.
-	if err := settings.Set(ctx, playback.KeyScanWarm115, "0"); err != nil {
+	// Unified switch off (A5): re-scan warms neither drive.
+	if err := settings.Set(ctx, playback.KeyScanWarmCache, "0"); err != nil {
 		t.Fatal(err)
 	}
 	if runs, err := svc.ScanLibrary(ctx, lib.ID, mediaserver.ScanOptions{}); err != nil ||
@@ -350,10 +349,7 @@ func TestScanWarms115AndGuangyaIndependentSwitches(t *testing.T) {
 	svc.WaitScanWarm()
 	gyCalls, _ = gy.snapshot()
 	p115Calls, _ = p115.snapshot()
-	if len(p115Calls) != 1 {
-		t.Fatalf("115 switch off but warm calls = %v", p115Calls)
-	}
-	if len(gyCalls) != 2 {
-		t.Fatalf("guangya must keep warming with 115 off: calls=%v", gyCalls)
+	if len(p115Calls) != 1 || len(gyCalls) != 1 {
+		t.Fatalf("unified switch off but warm calls 115=%v gy=%v", p115Calls, gyCalls)
 	}
 }

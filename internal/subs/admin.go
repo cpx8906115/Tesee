@@ -1,7 +1,9 @@
 package subs
 
 import (
+	"encoding/json"
 	"errors"
+	"github.com/cpx8906115/Tesee/core/drives"
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/imagex"
 	"net/http"
@@ -117,13 +119,98 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 		}
 		httpx.WriteJSON(w, http.StatusOK, sub)
 	})
+	// 立即检查， optional source = 只重试此源 (cooldown /
+	// budget / unlock gates unchanged).
 	reg("POST /api/subs/{id}/check", func(w http.ResponseWriter, r *http.Request) {
-		sub, err := e.CheckOne(r.Context(), pathID(r))
+		source, ok := checkSourceParam(w, r)
+		if !ok {
+			return
+		}
+		sub, err := e.CheckOneSource(r.Context(), pathID(r), source)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, sub)
+	})
+	// Streamed check: NDJSON, one event per line — start,
+	// one source event per source as it settles, then
+	// done/error with the classified outcome.
+	reg("POST /api/subs/{id}/check/stream", func(w http.ResponseWriter, r *http.Request) {
+		source, ok := checkSourceParam(w, r)
+		if !ok {
+			return
+		}
+		flusher, _ := w.(http.Flusher)
+		wrote := false
+		enc := json.NewEncoder(w)
+		emit := func(ev CheckEvent) {
+			if !wrote {
+				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				wrote = true
+			}
+			_ = enc.Encode(ev)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		_, err := e.CheckOneStream(r.Context(), pathID(r), source, emit)
+		if err != nil && !wrote {
+			// Validation failed before the start event:
+			// answer with a real status code, not a stream.
+			writeErr(w, err)
+		}
+	})
+	// 源健康 chips: persisted per-source health + live
+	// configured/cooldown state.
+	reg("GET /api/subs/sources", func(w http.ResponseWriter, r *http.Request) {
+		health, err := e.SourceHealthList(r.Context())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"sources": health})
+	})
+	// 订阅日历： air (real per-episode airdates) / check /
+	// done events, distinguished by kind.
+	reg("GET /api/subs/calendar", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		events, err := e.Calendar(r.Context(), q.Get("from"), q.Get("to"))
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"events": events})
+	})
+	// 候选选集预览： annotated share tree; a paid candidate
+	// still waiting for unlock is 409 and leaks no link.
+	reg("POST /api/subs/candidates/{id}/preview", func(w http.ResponseWriter, r *http.Request) {
+		preview, err := e.PreviewCandidate(r.Context(), pathID(r))
+		if err != nil {
+			writeCandidateErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, preview)
+	})
+	reg("POST /api/subs/candidates/{id}/transfer-selected", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SelectedIDs []string `json:"selected_ids"`
+		}
+		if !httpx.DecodeJSON(w, r, &body) {
+			return
+		}
+		res, preview, err := e.TransferCandidateSelected(
+			r.Context(), pathID(r), body.SelectedIDs)
+		if err != nil {
+			writeCandidateErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"result": res, "candidate_id": preview.CandidateID,
+			"sub_id": preview.SubID,
+		})
 	})
 	// 热播 status/list/subscribe were removed 2026-12-20 (A组
 	// 孤儿API): 发现 (GET /api/discover) covers the same TMDB
@@ -191,6 +278,50 @@ func (e *Engine) RegisterAdmin(mux *http.ServeMux, requireAdmin func(http.Handle
 			"created": created, "rows": rows,
 		})
 	})
+}
+
+// checkSourceParam reads the optional single-source retry
+// parameter (query ?source= or JSON body {"source":...}).
+func checkSourceParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	if source == "" {
+		var body struct {
+			Source string `json:"source"`
+		}
+		if !httpx.DecodeJSONOptional(w, r, &body) {
+			return "", false
+		}
+		source = strings.TrimSpace(body.Source)
+	}
+	if source != "" && !ValidSearchSource(source) {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "未知来源（可选 hdhaven/jying）"})
+		return "", false
+	}
+	return source, true
+}
+
+// writeCandidateErr maps preview/selected errors: needs-unlock
+// is 409 with no link anywhere in the body.
+func writeCandidateErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrNeedsUnlock):
+		httpx.WriteJSON(w, http.StatusConflict, map[string]string{
+			"error": err.Error(), "code": "needs_unlock"})
+	case errors.Is(err, ErrPreviewUnavailable):
+		httpx.WriteJSON(w, http.StatusNotImplemented, map[string]string{
+			"error": "选集预览未配置（分享预览链未接线）"})
+	case errors.Is(err, ErrCandidateDeferredPreSpend):
+		httpx.WriteJSON(w, http.StatusConflict, map[string]string{
+			"error": trimErr(err), "code": "gate_closed"})
+	default:
+		if drives.KindOf(err) == drives.KindInvalid {
+			httpx.WriteJSON(w, http.StatusBadRequest,
+				map[string]string{"error": err.Error()})
+			return
+		}
+		writeErr(w, err)
+	}
 }
 
 func pathID(r *http.Request) int64 {

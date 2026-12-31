@@ -108,8 +108,44 @@ func etagSafeName(name string) bool {
 	return !strings.ContainsAny(name, "\"\\\r\n")
 }
 
-// ifNoneMatch reports whether the request's If-None-Match
+// AcceptsGzip reports whether Accept-Encoding permits a gzip
+// response: an explicit gzip token with q>0, or a * token with
+// q>0 and no explicit gzip;q=0 refusal. (A substring check
+// would gzip for "gzip;q=0" and for unrelated tokens that
+// merely contain the letters.)
+func AcceptsGzip(r *http.Request) bool {
+	star := false
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		token, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		q := 1.0
+		for _, p := range strings.Split(params, ";") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(p), "q="); ok {
+				if f, err := strconv.ParseFloat(v, 64); err == nil {
+					q = f
+				}
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(token)) {
+		case "gzip":
+			return q > 0
+		case "*":
+			star = q > 0
+		}
+	}
+	return star
+}
+
+// IfNoneMatch reports whether the request's If-None-Match
 // matches etag: exact, weak (W/) and list forms, plus *.
+// Exported for handlers that mint their own ETags (e.g. the
+// mediaweb /api/theme validator) so the matching rules cannot
+// drift from the static layer's.
+func IfNoneMatch(r *http.Request, etag string) bool {
+	return ifNoneMatch(r, etag)
+}
+
+// ifNoneMatch is IfNoneMatch (kept unexported for the call
+// sites below).
 func ifNoneMatch(r *http.Request, etag string) bool {
 	for _, part := range strings.Split(r.Header.Get("If-None-Match"), ",") {
 		part = strings.TrimSpace(part)
@@ -149,16 +185,25 @@ func (s *StaticAssets) Handler() http.Handler {
 			if ct := staticContentType(name); ct != "" {
 				w.Header().Set("Content-Type", ct)
 			}
-			if gz, ok := s.gz[name]; ok &&
-				strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Add("Vary", "Accept-Encoding")
+			// Range requests get the identity variant (the
+			// range itself is ignored, as before: a full 200
+			// is always a legal answer to Range, but byte
+			// offsets must never be read against gzip bytes
+			// the client asked to slice as identity).
+			if gz, ok := s.gz[name]; ok && len(gz) < len(raw) &&
+				r.Header.Get("Range") == "" && AcceptsGzip(r) {
 				w.Header().Set("Content-Encoding", "gzip")
-				w.Header().Add("Vary", "Accept-Encoding")
 				w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
-				_, _ = w.Write(gz)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(gz)
+				}
 				return
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-			_, _ = w.Write(raw)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(raw)
+			}
 			return
 		}
 		if s.files != nil {
@@ -183,4 +228,33 @@ func ServeETagged(w http.ResponseWriter, r *http.Request, etag, contentType, cac
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	_, _ = w.Write(body)
+}
+
+// ServeETaggedGzip is ServeETagged for a document held in both
+// identity and precompressed-gzip form (the :8320/:8360 themed
+// shells): ETag/304 revalidation first, then the gzip variant
+// for clients that accept it, so the surrounding gzip
+// middleware neither recompresses per request (it skips
+// already-encoded responses) nor is needed for the shell at
+// all. Range requests and a gzip variant that is not actually
+// smaller fall back to identity; HEAD sends headers only.
+func ServeETaggedGzip(w http.ResponseWriter, r *http.Request, etag, contentType, cacheControl string, raw, gz []byte) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("ETag", etag)
+	w.Header().Add("Vary", "Accept-Encoding")
+	if ifNoneMatch(r, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	body := raw
+	if len(gz) > 0 && len(gz) < len(raw) &&
+		r.Header.Get("Range") == "" && AcceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		body = gz
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
 }

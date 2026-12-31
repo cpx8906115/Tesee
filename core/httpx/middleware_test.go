@@ -98,3 +98,30 @@ func TestRecoverAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("late panic status: %d", rec.Code)
 	}
 }
+
+func TestFragmentRedirect(t *testing.T) {
+	h := FragmentRedirect(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	for path, want := range map[string]string{
+		"/settings%23settings-group-media":              "/settings?group=media",
+		"/settings%23settings-extensions":               "/settings?group=extensions",
+		"/settings%23settings-danger":                   "/settings?group=danger",
+		"/settings?hdhaven=ok%23settings-group-sources": "/settings?group=sources&hdhaven=ok",
+		"/foo%23bar": "/foo",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 302 || rec.Header().Get("Location") != want {
+			t.Fatalf("%s: %d Location=%q, want 302 %q",
+				path, rec.Code, rec.Header().Get("Location"), want)
+		}
+	}
+	// Clean paths and non-GET pass through untouched.
+	for _, tc := range [][2]string{{"GET", "/settings?group=media"}, {"POST", "/x%23y"}} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc[0], tc[1], nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s %s: %d, want passthrough 200", tc[0], tc[1], rec.Code)
+		}
+	}
+}

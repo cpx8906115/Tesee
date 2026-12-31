@@ -10,6 +10,7 @@ import (
 // Audit B: a dead TMDB poster is negative-cached so the poster
 // wall does not re-fetch (and wait) on every render.
 func TestTMDBNegativeCache(t *testing.T) {
+	t.Setenv("TESEA_IMAGE_ALLOW_PRIVATE", "1") // httptest origin is 127.0.0.1 (D4 guard)
 	testImageCache(t)
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(

@@ -6,10 +6,12 @@ package httpx
 // file-server fallback for non-precompressed assets.
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -131,4 +133,137 @@ func TestServeETagged(t *testing.T) {
 	if rec.Code != 304 || rec.Body.Len() != 0 {
 		t.Fatalf("revalidate: code=%d body=%d", rec.Code, rec.Body.Len())
 	}
+}
+
+// B组: precompressed shell serving — gzip variant, identity
+// fallbacks (no Accept-Encoding, gzip;q=0, Range), ETag/304,
+// HEAD headers-only, and a gzip variant that is not smaller
+// than identity never being sent.
+func TestServeETaggedGzip(t *testing.T) {
+	raw := []byte(strings.Repeat("<html>shell</html>\n", 200))
+	gz := gzipBytes(t, raw)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ServeETaggedGzip(w, r, `"8320-abc-dark"`,
+			"text/html; charset=utf-8", "no-cache", raw, gz)
+	})
+	get := func(method string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/", nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := get("GET", map[string]string{"Accept-Encoding": "gzip, deflate"})
+	if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "gzip" ||
+		rec.Header().Get("ETag") != `"8320-abc-dark"` ||
+		rec.Header().Get("Cache-Control") != "no-cache" ||
+		rec.Header().Get("Vary") != "Accept-Encoding" ||
+		rec.Body.Len() != len(gz) {
+		t.Fatalf("gzip shell: code=%d headers=%v body=%d want %d",
+			rec.Code, rec.Header(), rec.Body.Len(), len(gz))
+	}
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := io.ReadAll(zr)
+	if string(out) != string(raw) {
+		t.Fatal("gzip shell does not round-trip")
+	}
+
+	// Identity fallbacks: no AE, explicit refusal, Range.
+	for name, hdrs := range map[string]map[string]string{
+		"no-ae":   {},
+		"q0":      {"Accept-Encoding": "gzip;q=0"},
+		"range":   {"Accept-Encoding": "gzip", "Range": "bytes=0-99"},
+		"deflate": {"Accept-Encoding": "deflate"},
+	} {
+		rec := get("GET", hdrs)
+		if rec.Header().Get("Content-Encoding") != "" ||
+			rec.Body.String() != string(raw) {
+			t.Fatalf("%s: must serve identity, enc=%q body=%d",
+				name, rec.Header().Get("Content-Encoding"), rec.Body.Len())
+		}
+	}
+
+	// Revalidation: 304 with validators, no body, no encoding.
+	rec = get("GET", map[string]string{
+		"Accept-Encoding": "gzip", "If-None-Match": `"8320-abc-dark"`})
+	if rec.Code != 304 || rec.Body.Len() != 0 ||
+		rec.Header().Get("ETag") != `"8320-abc-dark"` ||
+		rec.Header().Get("Cache-Control") != "no-cache" ||
+		rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("304: code=%d headers=%v body=%d",
+			rec.Code, rec.Header(), rec.Body.Len())
+	}
+	if rec := get("GET", map[string]string{
+		"If-None-Match": `"stale"`}); rec.Code != 200 {
+		t.Fatalf("stale etag code=%d, want 200", rec.Code)
+	}
+
+	// HEAD: same headers as GET (gzip length), no body.
+	rec = get("HEAD", map[string]string{"Accept-Encoding": "gzip"})
+	if rec.Code != 200 || rec.Body.Len() != 0 ||
+		rec.Header().Get("Content-Encoding") != "gzip" ||
+		rec.Header().Get("Content-Length") != strconv.Itoa(len(gz)) {
+		t.Fatalf("HEAD: code=%d headers=%v body=%d",
+			rec.Code, rec.Header(), rec.Body.Len())
+	}
+
+	// A gzip variant no smaller than identity is never sent.
+	tiny := []byte("hi")
+	h2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ServeETaggedGzip(w, r, `"x"`, "text/html", "no-cache",
+			tiny, gzipBytes(t, tiny))
+	})
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req)
+	if rec2.Header().Get("Content-Encoding") != "" ||
+		rec2.Body.String() != "hi" {
+		t.Fatalf("tiny body must stay identity: %v %q",
+			rec2.Header(), rec2.Body)
+	}
+}
+
+func TestAcceptsGzip(t *testing.T) {
+	for ae, want := range map[string]bool{
+		"gzip":                true,
+		"gzip, deflate, br":   true,
+		"deflate, gzip;q=0.5": true,
+		"*":                   true,
+		"br, *;q=0.5":         true,
+		"":                    false,
+		"deflate":             false,
+		"gzip;q=0":            false,
+		"gzip;q=0, *;q=1":     false,
+		"*;q=0":               false,
+		"xgzip":               false,
+		"GZIP":                true,
+	} {
+		req := httptest.NewRequest("GET", "/", nil)
+		if ae != "" {
+			req.Header.Set("Accept-Encoding", ae)
+		}
+		if got := AcceptsGzip(req); got != want {
+			t.Errorf("Accept-Encoding %q: got %v want %v", ae, got, want)
+		}
+	}
+}
+
+func gzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if _, err := gz.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }

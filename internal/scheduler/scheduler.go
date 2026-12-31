@@ -138,7 +138,38 @@ type Job struct {
 	// 60s qB monitor must not hammer a down qBittorrent every
 	// minute). 0 = always re-arm with Interval.
 	FailureInterval time.Duration
-	Run             func(ctx context.Context) error
+	// Lane is the global concurrency tier (D2): LaneSlow jobs
+	// (scans, archive polls, backfills — minutes-long, CPU/IO
+	// heavy) share a small semaphore so they cannot crowd out
+	// LaneFast jobs (briefs, retries, housekeeping) under the
+	// 1.05-core container cap, and vice versa. Empty = auto:
+	// Timeout >= 30m counts as slow, everything else fast.
+	Lane string
+	Run  func(ctx context.Context) error
+}
+
+// Concurrency lanes (D2). Caps are deliberately small: the
+// container is capped at 1.05 CPU, so more parallel jobs only
+// timeshare the same core and stretch every run.
+const (
+	LaneFast = "fast"
+	LaneSlow = "slow"
+	// FastLaneCap / SlowLaneCap bound concurrently executing
+	// jobs per lane; excess due jobs wait (stage 排队等待）
+	// instead of piling onto the core.
+	FastLaneCap = 4
+	SlowLaneCap = 2
+)
+
+// LaneOf resolves a job's effective lane.
+func LaneOf(j Job) string {
+	if j.Lane == LaneSlow || j.Lane == LaneFast {
+		return j.Lane
+	}
+	if j.Timeout >= 30*time.Minute {
+		return LaneSlow
+	}
+	return LaneFast
 }
 
 // Options configures a Scheduler. Zero values get sane defaults.
@@ -168,6 +199,16 @@ type jobState struct {
 	minute   int
 	running  bool
 	initDone bool
+	// stage/startedAt feed the task bar (C5): honest phase
+	// text (排队等待/运行中） + elapsed, never a fabricated %.
+	stage     string
+	startedAt time.Time
+	// queuedAt/lastWait feed lane-wait visibility (E2): how
+	// long this run waited for a lane slot, live while queued
+	// and retained after it starts so the task bar can show
+	// 排队等了多久 instead of silently resetting the clock.
+	queuedAt time.Time
+	lastWait time.Duration
 	// Daily marker cache: isDue ticks every 10s and previously
 	// re-read sched_last_* from settings each tick. The marker
 	// only changes when this process records a success (updated
@@ -210,6 +251,8 @@ type Scheduler struct {
 	stopWait   time.Duration
 
 	mu       sync.Mutex
+	fastSem  chan struct{}
+	slowSem  chan struct{}
 	jobs     map[string]*jobState
 	order    []string
 	started  bool
@@ -228,6 +271,8 @@ func New(opts Options) *Scheduler {
 		tick:       opts.TickInterval,
 		dailyRetry: opts.DailyRetryInterval,
 		stopWait:   opts.StopTimeout,
+		fastSem:    make(chan struct{}, FastLaneCap),
+		slowSem:    make(chan struct{}, SlowLaneCap),
 		jobs:       map[string]*jobState{},
 	}
 	if s.settings == nil {
@@ -681,15 +726,24 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 		return ErrAlreadyRunning
 	}
 	st.running = true
+	st.stage = "排队等待"
+	st.startedAt = s.now()
+	st.queuedAt = st.startedAt
+	st.lastWait = 0
 	s.mu.Unlock()
 
 	// The mutex is released when the job goroutine actually exits, or
 	// by execute itself once it has the result — whichever first.
 	var releaseOnce sync.Once
+	var laneSem chan struct{}
 	release := func() {
 		releaseOnce.Do(func() {
+			if laneSem != nil {
+				<-laneSem
+			}
 			s.mu.Lock()
 			st.running = false
+			st.stage = ""
 			s.mu.Unlock()
 		})
 	}
@@ -724,6 +778,32 @@ func (s *Scheduler) execute(ctx context.Context, st *jobState, manual bool) erro
 	}
 	s.mu.Lock()
 	st.disabledLogged = false
+	s.mu.Unlock()
+
+	// D2 lane semaphore: wait for a slot in this job's tier.
+	// The per-job mutex is already held, so the same job never
+	// queues twice; ctx cancellation (shutdown) abandons the
+	// wait without bookkeeping — the job stays due.
+	laneSem = s.fastSem
+	if LaneOf(st.job) == LaneSlow {
+		laneSem = s.slowSem
+	}
+	select {
+	case laneSem <- struct{}{}:
+	case <-ctx.Done():
+		laneSem = nil
+		release()
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	st.stage = "运行中"
+	st.startedAt = s.now()
+	if !st.queuedAt.IsZero() {
+		st.lastWait = st.startedAt.Sub(st.queuedAt)
+		if st.lastWait < 0 {
+			st.lastWait = 0
+		}
+	}
 	s.mu.Unlock()
 
 	if st.job.Interval > 0 {
@@ -1072,6 +1152,11 @@ VALUES($1,$2,$3,$4,$5) RETURNING id`,
 type JobStatus struct {
 	Name        string
 	Running     bool
+	Lane        string
+	Stage       string        // 排队等待 / 运行中 (C5 task bar)
+	StartedAt   time.Time     // current run start (zero if idle)
+	QueuedAt    time.Time     // lane-queue entry of current run (E2)
+	Wait        time.Duration // live queue wait, or last wait once running (E2)
 	Interval    time.Duration
 	DailyAt     string
 	Cron        string
@@ -1080,6 +1165,19 @@ type JobStatus struct {
 	LastError   string
 	LastSuccess time.Time // persisted; zero if never succeeded
 	NextRun     time.Time // zero when not yet established
+}
+
+// laneWait is the E2 wait figure for a job state: while
+// queued it grows live from queuedAt; once running it is the
+// finished wait; idle jobs report their last wait.
+func laneWait(st *jobState, now time.Time) time.Duration {
+	if st.running && st.stage == "排队等待" && !st.queuedAt.IsZero() {
+		if w := now.Sub(st.queuedAt); w > 0 {
+			return w
+		}
+		return 0
+	}
+	return st.lastWait
 }
 
 // Status snapshots all jobs in registration order.
@@ -1120,6 +1218,11 @@ func (s *Scheduler) Status() []JobStatus {
 		js := JobStatus{
 			Name:        st.job.Name,
 			Running:     st.running,
+			Lane:        LaneOf(st.job),
+			Stage:       st.stage,
+			StartedAt:   st.startedAt,
+			QueuedAt:    st.queuedAt,
+			Wait:        laneWait(st, now),
 			Interval:    st.job.Interval,
 			DailyAt:     st.job.DailyAt,
 			LastRun:     st.lastRun,

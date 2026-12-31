@@ -118,8 +118,8 @@ func TestEnvCheckReportShape(t *testing.T) {
 	dialPort = func(string) error { return nil }
 	d := Deps{DataDir: t.TempDir()}
 	rep := d.envCheck(context.Background())
-	if len(rep.Items) != 11 {
-		t.Fatalf("items=%d, want 11: %+v", len(rep.Items), rep.Items)
+	if len(rep.Items) != 13 { // 11 + D2 backup_freshness/secret_key
+		t.Fatalf("items=%d, want 13: %+v", len(rep.Items), rep.Items)
 	}
 	sum := 0
 	for _, n := range rep.Counts {

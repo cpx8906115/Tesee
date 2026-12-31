@@ -161,17 +161,36 @@ func (s *Service) finishGuangyaQRLogin(w http.ResponseWriter, r *http.Request, t
 		return
 	}
 	if refresh != "" {
-		_ = s.settings.SetSecret(ctx, drives.KeyGuangyaRefreshToken, refresh)
+		if err := s.settings.SetSecret(ctx, drives.KeyGuangyaRefreshToken, refresh); err != nil {
+			// A3: access token alone dies at expiry; never
+			// report a clean login without the refresh half.
+			s.guangyaQRDrop(token)
+			httpx.WriteJSON(w, http.StatusOK, map[string]string{
+				"status": "error", "msg": "保存光鸭刷新令牌失败，登录态不完整，请重新扫码"})
+			return
+		}
 	}
 	// Fresh login: forget the old credential's failure streak
 	// and probe cache so panel + archive polling judge the new
 	// tokens immediately instead of waiting out its backoff.
 	drives.ResetLoginHealth("guangya")
 	s.clearProbeCache("guangya")
-	_ = s.settings.SetSecret(ctx, "guangya_session", "")
-	_ = s.settings.Set(ctx, "guangya_login_at", time.Now().Format("2006-01-02 15:04:05"))
-	_ = s.settings.Set(ctx, "guangya_check_ok", "1")
+	// Legacy-session clear + status stamps: failures surface
+	// (a stale session JSON could resurrect the old login;
+	// missing stamps leave the panel showing the old state).
+	metaErr := s.settings.SetSecret(ctx, "guangya_session", "")
+	if metaErr == nil {
+		metaErr = s.settings.Set(ctx, "guangya_login_at", time.Now().Format("2006-01-02 15:04:05"))
+	}
+	if metaErr == nil {
+		metaErr = s.settings.Set(ctx, "guangya_check_ok", "1")
+	}
 	s.guangyaQRDrop(token)
+	if metaErr != nil {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{
+			"status": "error", "msg": "光鸭令牌已保存，但登录状态记录失败，请刷新页面确认，异常时重新扫码"})
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{
 		"status": "done", "msg": "光鸭登录成功"})
 }

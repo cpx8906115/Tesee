@@ -19,8 +19,8 @@ const SHELL = ['/', '/login', '/static/app.css?v=__ASSET_V__',
   '/static/app-media.js?v=__ASSET_V__', '/static/app-subs.js?v=__ASSET_V__',
   '/static/app-records.js?v=__ASSET_V__', '/static/app-settings.js?v=__ASSET_V__',
   '/static/app-tools.js?v=__ASSET_V__', '/static/app-router.js?v=__ASSET_V__',
-  '/manifest.webmanifest', '/static/icons/icon-192.png?v=__ASSET_V__',
-  '/static/icons/icon-512.png?v=__ASSET_V__'];
+  '/manifest.webmanifest', '/static/icons/icon-192.png?v=__TESEA_VERSION__',
+  '/static/icons/icon-512.png?v=__TESEA_VERSION__'];
 /* Only these page shells may be cached / served offline
    (mirrors the pages map in internal/web/web.go). Unknown
    paths get an explicit offline page instead of some other

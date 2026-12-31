@@ -290,7 +290,11 @@ type Service struct {
 	// instance as web login, wired in main). Nil lazily creates
 	// a private one (tests / unwired embeddings).
 	LoginLimiter *loginlimit.Limiter
-	loginMu      sync.Mutex
+	// OnLoginSuccess, when set, fires after a successful
+	// Emby AuthenticateByName (new-IP TG reminder, wired in
+	// main). Must not block. Nil = no hook.
+	OnLoginSuccess func(r *http.Request, u *store.User, surface string)
+	loginMu        sync.Mutex
 	// scanMu serializes scans per root: concurrent passes over the
 	// same root would corrupt missing accounting. Each root lock is
 	// a 1-slot channel so a waiter can abandon on context cancel
@@ -348,6 +352,11 @@ type Service struct {
 	coverCache map[int64]coverCacheEntry
 	facetMu    sync.Mutex
 	facetCache map[string]facetCacheEntry
+	// artistMu guards artistCache, the shared music-artist
+	// aggregation (artist_agg.go, D4) and doubles as its
+	// singleflight gate.
+	artistMu    sync.Mutex
+	artistCache map[int64]artistAggEntry
 }
 
 type subExistEntry struct {
@@ -364,6 +373,8 @@ func (s *Service) invalidateLibStats() {
 	s.statsMu.Lock()
 	s.statsCache, s.statsCacheAt = nil, time.Time{}
 	s.statsMu.Unlock()
+	// Scan finish also refreshes the artist aggregation (D4).
+	s.InvalidateMusicArtists()
 }
 
 // acquireRootLock takes the per-root scan lock. With wait=false it
@@ -859,6 +870,12 @@ type ItemFilter struct {
 	// counts the whole filtered set.
 	Cursor string
 	Resume bool // in progress, not played
+	// IDs, when non-empty, restricts to these item ids.
+	// ListItems fills it for Resume from play_states so the
+	// list query drives off the handful of in-progress rows
+	// instead of ranking the whole library (Resume 500s at
+	// the client's 30s timeout, 2026-12-27 SenPlayer).
+	IDs []int64
 	// ExcludeResume drops in-progress items (IsResumable=false).
 	ExcludeResume bool
 	Played        *bool
@@ -1116,6 +1133,9 @@ func buildListQueryParts(f ItemFilter) (listQueryParts, error) {
 		// BoxSet card back in (collapse.go). Count and page
 		// share the predicate via both().
 		both(collapseMemberExclusionSQL(f.ExcludeBoxSetMembers))
+	}
+	if len(f.IDs) > 0 {
+		add("i.id = ANY($%d)", f.IDs)
 	}
 	if f.LibraryID > 0 {
 		add("i.library_id=$%d", f.LibraryID)
@@ -1410,6 +1430,17 @@ func buildListQueryParts(f ItemFilter) (listQueryParts, error) {
 	}
 	whereSQL := strings.Join(where, " AND ")
 	order := listOrder(f.Sort)
+	if f.Resume && f.Sort == "played_desc" && f.Cursor == "" {
+		// Sort by the in-progress copy's last-played, not the
+		// presented copy's: a canonical movie card whose
+		// sibling holds the position sorted NULLS LAST.
+		order = `(SELECT MAX(pso.last_played_at) FROM play_states pso
+			JOIN items g ON g.id=pso.item_id
+			WHERE pso.user_id=$1 AND pso.position_ticks>0 AND NOT pso.played
+			AND (g.id=i.id OR (i.type='movie' AND i.identity_key<>''
+				AND g.type='movie' AND ` + identityGroupMatch("i", "g") + `)))
+			DESC NULLS LAST, i.added_at DESC, i.id DESC`
+	}
 	countArgs = append([]any{}, args...)
 
 	// The keyset predicate is page-only: total counts the
@@ -1535,6 +1566,23 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 	if f.Offset < 0 {
 		f.Offset = 0
 	}
+	if f.Resume && len(f.IDs) == 0 {
+		// Drive Resume off play_states (tens of rows): the
+		// in-progress items plus their movie merge-group
+		// siblings (the canonical card may be the sibling,
+		// resumeCond). Without this the dedupe predicates
+		// ranked every episode/movie in the library and
+		// SenPlayer's continue-watching timed out at 30s
+		// into a 500 (2026-12-27).
+		ids, err := s.resumeCandidateIDs(ctx, f.UserID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(ids) == 0 {
+			return []Item{}, 0, nil
+		}
+		f.IDs = ids
+	}
 	if f.InjectBoxSets != CollapseNone || f.ExcludeBoxSetMembers != CollapseNone {
 		if !collapseEligible(f) {
 			// Children/resume/type-restricted listings keep
@@ -1592,6 +1640,35 @@ func (s *Service) ListItems(ctx context.Context, f ItemFilter) ([]Item, int, err
 	}
 	s.canonicalizePresentation(ctx, items)
 	return items, total, nil
+}
+
+// resumeCandidateIDs returns the item ids a Resume list can
+// possibly present: in-progress rows for the user, plus movie
+// merge-group siblings of in-progress movies.
+func (s *Service) resumeCandidateIDs(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := s.pool.Query(ctx, `
+SELECT ps.item_id FROM play_states ps
+WHERE ps.user_id=$1 AND ps.position_ticks>0 AND NOT ps.played
+UNION
+SELECT g.id FROM play_states ps
+JOIN items m ON m.id=ps.item_id AND m.type='movie'
+  AND m.identity_key<>'' AND m.missing_rounds=0
+JOIN items g ON g.type='movie' AND g.missing_rounds=0
+  AND `+identityGroupMatch("m", "g")+`
+WHERE ps.user_id=$1 AND ps.position_ticks>0 AND NOT ps.played`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // randomSamplePct picks a TABLESAMPLE SYSTEM percentage
@@ -1822,6 +1899,19 @@ func (s *Service) Stats(ctx context.Context) (map[string]int, error) {
 	}
 	out, err := s.stats(ctx)
 	if err != nil {
+		// A5: never cache a partial result (a failed
+		// sub-count used to read as a silent 0 on the
+		// dashboard for the whole TTL). Serve the last
+		// good cache when one exists; otherwise surface
+		// the error so callers can say "unavailable".
+		s.log.Warn("stats query failed", "err", err)
+		if s.statsCache != nil {
+			cp := make(map[string]int, len(s.statsCache))
+			for k, v := range s.statsCache {
+				cp[k] = v
+			}
+			return cp, nil
+		}
 		return nil, err
 	}
 	s.statsCache, s.statsCacheAt = out, time.Now()
@@ -1875,7 +1965,9 @@ SELECT COUNT(*) FROM (
 	SELECT DISTINCT 0, m.id::text
 	FROM items m
 	WHERE m.type='movie' AND m.identity_key=''
-	  AND m.missing_rounds=0) d`).Scan(&n); err == nil {
+	  AND m.missing_rounds=0) d`).Scan(&n); err != nil {
+		return nil, err
+	} else {
 		out[ItemMovie] = n
 	}
 	// Series: distinct (library, identity) groups holding at
@@ -1900,7 +1992,9 @@ SELECT COUNT(*) FROM (
 	  AND s.missing_rounds=0
 	  AND EXISTS (SELECT 1 FROM items e
 	    WHERE e.series_id=s.id AND e.type='episode'
-	      AND e.missing_rounds=0)) d`).Scan(&n); err == nil {
+	      AND e.missing_rounds=0)) d`).Scan(&n); err != nil {
+		return nil, err
+	} else {
 		out[ItemSeries] = n
 	}
 	// Season total = distinct presentation keys, exactly what
@@ -1914,7 +2008,9 @@ LEFT JOIN items sr ON sr.id=i.series_id
 WHERE i.type='season' AND i.missing_rounds=0
   AND (par.type='series' OR EXISTS (SELECT 1 FROM items e
        WHERE e.parent_id=i.id AND e.type='episode'
-         AND e.missing_rounds=0))) d`).Scan(&n); err == nil {
+         AND e.missing_rounds=0))) d`).Scan(&n); err != nil {
+		return nil, err
+	} else {
 		out[ItemSeason] = n
 	}
 	if err := s.pool.QueryRow(ctx, `
@@ -1931,11 +2027,14 @@ SELECT COUNT(*) FROM (
 	} else {
 		// Never advertise EpisodeCount=0 (SenPlayer home
 		// stats) on a distinct-count failure: log + raw count.
+		// If the raw count also fails, propagate (A5) instead
+		// of caching a missing episode total as 0.
 		s.log.Warn("episode distinct count failed", "err", err)
 		if err := s.pool.QueryRow(ctx,
-			`SELECT COUNT(*) FROM items WHERE type='episode' AND missing_rounds=0`).Scan(&n); err == nil {
-			out[ItemEpisode] = n
+			`SELECT COUNT(*) FROM items WHERE type='episode' AND missing_rounds=0`).Scan(&n); err != nil {
+			return nil, err
 		}
+		out[ItemEpisode] = n
 	}
 	return out, nil
 }

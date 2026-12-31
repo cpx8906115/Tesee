@@ -180,3 +180,43 @@ func TestOrphanRepairAndCleanupLocal(t *testing.T) {
 		t.Fatalf("orphan audit rows = %d err=%v, want 2", audits, err)
 	}
 }
+
+// A7: automatic reconciliation repairs stale orphans without an
+// operator click; fresh rows and operator-decision kinds wait.
+func TestOrphanAutoReconcile(t *testing.T) {
+	mock := newMockDrive()
+	fileID := mock.addPath("媒体/电影/示例电影 (2023) {tmdb-202}/示例电影 (2023).mkv", false, 500)
+	strmRoot := t.TempDir()
+	cfg := testConfig(map[string]cloudDrive{DriveP115: mock}, showTMDB())
+	s := openOrphanService(t, cfg)
+	ctx := context.Background()
+	target := "/CloudNAS/115open/媒体/电影/示例电影 (2023) {tmdb-202}/示例电影(2023).mkv"
+	strm := filepath.Join(strmRoot, "示例电影(2023).strm")
+	id := seedOrphan(t, s, archive.Orphan{
+		Kind: archive.OrphanMovedUnverified, Drive: DriveP115, TaskID: 1,
+		SourcePath: "/CloudNAS/115open/sylink/示例电影 (2023).mkv",
+		TargetPath: target, StrmPath: strm, FileID: fileID, Size: 500,
+	})
+	// Fresh row: auto-reconcile leaves it alone.
+	if n, err := reconcileOrphans(ctx, s); err != nil || n != 0 {
+		t.Fatalf("fresh reconcile n=%d err=%v, want 0,nil", n, err)
+	}
+	// Backdate past 30m: repaired automatically.
+	if _, err := s.st.Pool().Exec(ctx,
+		`UPDATE archive_orphans SET updated_at=now()-interval '31 minutes' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := reconcileOrphans(ctx, s); err != nil || n != 1 {
+		t.Fatalf("stale reconcile n=%d err=%v, want 1,nil", n, err)
+	}
+	rows, _ := s.pg.ListOrphans(ctx, 10)
+	if len(rows) != 0 {
+		t.Fatalf("orphan still open after auto-reconcile: %+v", rows)
+	}
+	if _, err := os.Stat(strm); err != nil {
+		t.Fatalf("strm not written by auto-reconcile: %v", err)
+	}
+	if mock.deletes != 0 {
+		t.Fatalf("cloud deletes = %d, want 0", mock.deletes)
+	}
+}

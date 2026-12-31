@@ -138,8 +138,9 @@ type DebugOptions struct {
 	// Nil disables direct-cap reasons entirely.
 	PointsCaps map[string]int
 	// MaxPointsPerItem is unlock_max_points_per_item
-	// (0 = no per-item cap).
-	MaxPointsPerItem int
+	// (0 = paid paused unless MaxPointsUnlimited).
+	MaxPointsPerItem   int
+	MaxPointsUnlimited bool
 	// Have lists episodes already in the library, used to tell
 	// 已入库 apart from 未覆盖缺集. HaveKnown=false means the
 	// caller does not know, and the reason stays generic.
@@ -210,7 +211,8 @@ func (e *Engine) DebugSubscription(ctx context.Context, id int64) (SubscriptionD
 			return SubscriptionDebug{}, fmt.Errorf("library episodes: %w", err)
 		}
 	}
-	missing := MissingEpisodes(sub, have)
+	e.loadAiring(ctx, &sub)
+	missing := capMissingToAired(sub, have, MissingEpisodes(sub, have))
 	pool, err := e.ListCandidates(ctx, id, true)
 	if err != nil {
 		return SubscriptionDebug{}, err
@@ -286,6 +288,7 @@ func (e *Engine) debugOptions(ctx context.Context) DebugOptions {
 		unlock.SourceJying:   cfg.DirectMaxPoints(unlock.SourceJying),
 	}
 	opts.MaxPointsPerItem = cfg.MaxPointsPerItem
+	opts.MaxPointsUnlimited = cfg.MaxPointsUnlimited
 	return opts
 }
 
@@ -640,11 +643,15 @@ func pointsReasons(in CandidateInput, opts DebugOptions) ([]DebugReason, bool) {
 		})
 		needsConfirm = true
 	}
-	if opts.MaxPointsPerItem > 0 && in.Points > opts.MaxPointsPerItem {
+	if !opts.MaxPointsUnlimited && in.Points > 0 &&
+		(opts.MaxPointsPerItem <= 0 || in.Points > opts.MaxPointsPerItem) {
+		msg := fmt.Sprintf("积分超限（需 %d 分，单条上限 %d 分）",
+			in.Points, opts.MaxPointsPerItem)
+		if opts.MaxPointsPerItem <= 0 {
+			msg = fmt.Sprintf("单条积分上限为 0（付费暂停，需 %d 分；设上限或开「单条不限」）", in.Points)
+		}
 		reasons = append(reasons, DebugReason{
-			Code: "points_over_item_cap", Blocking: true,
-			Message: fmt.Sprintf("积分超限（需 %d 分，单条上限 %d 分）",
-				in.Points, opts.MaxPointsPerItem),
+			Code: "points_over_item_cap", Blocking: true, Message: msg,
 		})
 		needsConfirm = true
 	}

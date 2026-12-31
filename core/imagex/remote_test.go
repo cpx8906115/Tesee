@@ -14,6 +14,7 @@ import (
 )
 
 func TestServeRemoteCachesAndLimits(t *testing.T) {
+	t.Setenv("TESEA_IMAGE_ALLOW_PRIVATE", "1") // httptest origin is 127.0.0.1 (D4 guard)
 	t.Setenv("TESEA_IMAGE_CACHE_DIR", t.TempDir())
 	imageCacheDirCache.Lock()
 	imageCacheDirCache.env, imageCacheDirCache.dir = "", ""

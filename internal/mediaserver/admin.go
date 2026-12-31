@@ -99,6 +99,24 @@ func (s *Service) RegisterWeb(mux *http.ServeMux, auth, adminAuth func(http.Hand
 		s.AttachQualityBadges(r.Context(), vs)
 		httpx.WriteJSON(w, 200, vs)
 	})
+	// Next episode for the 8320 player (C3): same handler
+	// semantics as :8220 (internal/web nextEpisode) over the
+	// cross-season, cross-shell NextEpisode — season finale
+	// advances to the next season's first episode. 404 when
+	// there is no next episode.
+	reg("GET /api/media/items/{id}/next", func(w http.ResponseWriter, r *http.Request) {
+		it, err := s.GetItem(r.Context(), pathID(r, "id"), 0)
+		if err != nil {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+			return
+		}
+		next, err := s.NextEpisode(r.Context(), it)
+		if err != nil {
+			httpx.WriteJSON(w, 404, map[string]string{"error": "no next episode"})
+			return
+		}
+		httpx.WriteJSON(w, 200, next)
+	})
 }
 
 func (s *Service) registerLibraryRead(reg routeReg) {
@@ -471,8 +489,22 @@ func (s *Service) registerItemRead(reg routeReg, collapse bool) {
 // registerItemAdmin is the :8220-only scrape half: automatic
 // scrape trigger + manual scrape （手动刮削）.
 func (s *Service) registerItemAdmin(regAdmin routeReg) {
+	s.registerSTRMAuditAdmin(regAdmin)
 	regAdmin("POST /api/media/items/{id}/scrape", func(w http.ResponseWriter, r *http.Request) {
 		id := pathID(r, "id")
+		// Optional optimistic-lock token from a scrape preview
+		// (B3): a stale preview must not trigger a rescrape over
+		// a row that changed since. Body may be empty (old clients).
+		var body struct {
+			ExpectedTmdbID    int64  `json:"expected_tmdb_id"`
+			ExpectedUpdatedAt string `json:"expected_updated_at"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+		exp := &scrapeExpected{TmdbID: body.ExpectedTmdbID, UpdatedAt: body.ExpectedUpdatedAt}
+		if err := s.checkScrapeExpected(r.Context(), id, exp); err != nil {
+			writeScrapeErr(w, err)
+			return
+		}
 		if err := s.ScrapeItem(r.Context(), id); err != nil {
 			httpx.WriteJSON(w, 502, map[string]string{"error": err.Error()})
 			return
@@ -500,26 +532,41 @@ func (s *Service) registerItemAdmin(regAdmin routeReg) {
 		}
 		httpx.WriteJSON(w, 200, out)
 	})
-	regAdmin("POST /api/media/items/{id}/scrape/manual", func(w http.ResponseWriter, r *http.Request) {
+	// Read-only diff preview (B3): candidate vs stored row plus
+	// the optimistic-lock token apply carries back.
+	regAdmin("POST /api/media/items/{id}/scrape/preview", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			TmdbID    int64  `json:"tmdb_id"`
 			MediaType string `json:"media_type"`
 		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+		out, err := s.PreviewManualScrape(r.Context(), pathID(r, "id"),
+			body.TmdbID, body.MediaType)
+		if err != nil {
+			writeScrapeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, 200, out)
+	})
+	regAdmin("POST /api/media/items/{id}/scrape/manual", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			TmdbID            int64  `json:"tmdb_id"`
+			MediaType         string `json:"media_type"`
+			ExpectedTmdbID    int64  `json:"expected_tmdb_id"`
+			ExpectedUpdatedAt string `json:"expected_updated_at"`
+		}
 		if !httpx.DecodeJSON(w, r, &body) {
 			return
 		}
-		it, err := s.ApplyManualScrape(r.Context(), pathID(r, "id"),
-			body.TmdbID, body.MediaType)
+		exp := &scrapeExpected{TmdbID: body.ExpectedTmdbID, UpdatedAt: body.ExpectedUpdatedAt}
+		it, err := s.ApplyManualScrapeExpected(r.Context(), pathID(r, "id"),
+			body.TmdbID, body.MediaType, exp)
 		if errors.Is(err, ErrNotFound) {
 			httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
 			return
 		}
-		if errors.Is(err, errManualScrapeBadRequest) {
-			httpx.WriteJSON(w, 400, map[string]string{"error": manualScrapeErrText(err)})
-			return
-		}
 		if err != nil {
-			httpx.WriteJSON(w, 502, map[string]string{"error": err.Error()})
+			writeScrapeErr(w, err)
 			return
 		}
 		if it.PosterPath != "" || it.SeriesID > 0 {
@@ -527,6 +574,22 @@ func (s *Service) registerItemAdmin(regAdmin routeReg) {
 		}
 		httpx.WriteJSON(w, 200, it)
 	})
+}
+
+// writeScrapeErr maps scrape errors: not-found 404, caller
+// errors 400, optimistic-lock conflict 409, upstream/DB 502.
+func writeScrapeErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		httpx.WriteJSON(w, 404, map[string]string{"error": "条目不存在"})
+	case errors.Is(err, errScrapeConflict):
+		httpx.WriteJSON(w, 409, map[string]any{
+			"error": err.Error(), "code": "scrape_conflict"})
+	case errors.Is(err, errManualScrapeBadRequest):
+		httpx.WriteJSON(w, 400, map[string]string{"error": manualScrapeErrText(err)})
+	default:
+		httpx.WriteJSON(w, 502, map[string]string{"error": err.Error()})
+	}
 }
 
 // slimListItems strips detail-only fields from poster-wall list

@@ -22,7 +22,7 @@ import (
 // DEFAULT_CONFIDENCE_THRESHOLD): below it the file is unmatched
 // and never archived — a wrong move into the library is worse
 // than a file waiting in the watch dir.
-const DefaultThreshold = 0.6
+const DefaultThreshold = 0.75
 
 // ambiguityMargin: two distinct candidates whose scores (and
 // title similarities) land within this gap are ambiguous — the
@@ -88,7 +88,7 @@ type Recognizer struct {
 	// id (wired from the items table): a new episode of a show
 	// already in the library must not depend on TMDB search
 	// ranking (遮天 E194 lost to 遮天剧场版 on year filtering).
-	LocalLookup func(ctx context.Context, title string, episode bool) (int64, string, bool)
+	LocalLookup func(ctx context.Context, title string, episode bool, year int) (int64, string, bool)
 	// AI is the assistant identifier (nil = AI fallback off).
 	AI interface {
 		Identify(ctx context.Context, req ai.IdentifyRequest) (ai.IdentifyResult, error)
@@ -105,6 +105,9 @@ type aiCacheEntry struct {
 	match *archive.Match // nil = AI did not confirm
 	conf  float64
 	note  string
+	// transient: the AI call itself failed (network/model
+	// error); unmatched is retryable, not deterministic.
+	transient bool
 }
 
 // NewRecognizer builds a recognizer; tmdb may be nil (no API key:
@@ -125,6 +128,16 @@ type SearchCacheStore interface {
 	Put(ctx context.Context, key string, cands []mediaserver.TMDBCandidate)
 }
 
+// RecognizeContext carries the file facts the path alone does
+// not: size (duration/size veto) and sibling names in the same
+// directory (bare-number episode packs: 01.mkv..08.mkv must
+// never be searched as movie titles "01".."08" — 2026-12-30
+// 明日乐园聚影包整包误配).
+type RecognizeContext struct {
+	FileSize int64
+	Siblings []string // basenames in the same directory, incl. self
+}
+
 // Outcome is one recognition attempt.
 type Outcome struct {
 	Recognition archive.Recognition
@@ -135,6 +148,12 @@ type Outcome struct {
 var (
 	reHintBracket = regexp.MustCompile(`(?i)\{\[tmdbid=([^\]]+)\]\}`)
 	reHintSimple  = regexp.MustCompile(`(?i)\{tmdb-(\d+)\}`)
+	// Share-pack folder markers without braces:
+	// "凡人修仙传 (2020) [tmdbid=106449]" / "[tmdbid-106449]".
+	// Missing this dropped the explicit identity and the whole
+	// 206-episode anime pack was captured by the same-title
+	// live-action series (2026-12-30).
+	reHintSquare = regexp.MustCompile(`(?i)\[tmdb(?:id)?[-=](\d+)\]`)
 )
 
 type tmdbHint struct {
@@ -172,6 +191,12 @@ func extractHint(sourcePath string) *tmdbHint {
 		}
 		return nil
 	}
+	if m := reHintSquare.FindStringSubmatch(sourcePath); m != nil {
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if id > 0 {
+			return &tmdbHint{id: id}
+		}
+	}
 	if m := reHintSimple.FindStringSubmatch(sourcePath); m != nil {
 		id, _ := strconv.ParseInt(m[1], 10, 64)
 		if id > 0 {
@@ -186,16 +211,22 @@ func extractHint(sourcePath string) *tmdbHint {
 // degrade to unmatched with a note, and the monitor's
 // throttle/cap bounds retries.
 func (r *Recognizer) Recognize(ctx context.Context, sourcePath string) Outcome {
-	return r.recognize(ctx, sourcePath, false)
+	return r.recognize(ctx, sourcePath, false, RecognizeContext{})
 }
 
 // RecognizeTask is Recognize plus the AI-assistant fallback for
 // rule-unmatched files when the task's use_ai is on.
 func (r *Recognizer) RecognizeTask(ctx context.Context, sourcePath string, useAI bool) Outcome {
-	return r.recognize(ctx, sourcePath, useAI)
+	return r.recognize(ctx, sourcePath, useAI, RecognizeContext{})
 }
 
-func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI bool) Outcome {
+// RecognizeTaskContext is RecognizeTask with file facts (size +
+// siblings) for the bare-number / duration guards.
+func (r *Recognizer) RecognizeTaskContext(ctx context.Context, sourcePath string, useAI bool, rc RecognizeContext) Outcome {
+	return r.recognize(ctx, sourcePath, useAI, rc)
+}
+
+func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI bool, rc RecognizeContext) Outcome {
 	slash := strings.ReplaceAll(sourcePath, "\\", "/")
 	name := path.Base(slash)
 	parsed := mediaserver.ParseName(name)
@@ -203,12 +234,15 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 	// title when the filename carries none, and an extra TMDB
 	// search / AI-candidate source when the filename title fails.
 	parentTitle := ""
+	parentYear := 0
 	{
 		dir := path.Dir(slash)
 		if mediaserver.SeasonDirNo(path.Base(dir)) >= 0 {
 			dir = path.Dir(dir)
 		}
-		if p := mediaserver.ParseName(path.Base(dir)); usableParentTitle(p.Title) {
+		p := mediaserver.ParseName(path.Base(dir))
+		parentYear = p.Year
+		if usableParentTitle(p.Title) {
 			parentTitle = stripReleaseTags(p.Title)
 		}
 	}
@@ -242,11 +276,38 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 		}
 	}
 	parsed.Title = stripReleaseTags(parsed.Title)
+	// Bare-number filename ("02.mkv") under a dated pack folder
+	// ("… (2026)"): the folder year is the work's year for the
+	// veto — without it "02" matched a 2006 short (2026-12-30).
+	if parsed.Year == 0 && parentYear > 0 && bareNumberStem(name) > 0 {
+		parsed.Year = parentYear
+	}
+	// Episode file with no year under a dated same-title pack
+	// folder ("凡人修仙传 (2020) [tmdbid=…]/Season 01/凡人修仙传
+	// - S01E01 - ….mp4"): the folder year is the work's year.
+	// Without it the year veto never fired and the same-title
+	// 2025 live-action series captured the 2020 anime pack
+	// (2026-12-30). Only when folder and file titles agree, so
+	// a dated collection folder cannot poison other works.
+	if parsed.Year == 0 && parentYear > 0 && looksTV(parsed) &&
+		parentTitle != "" &&
+		titlesim.NormalizePlain(parentTitle) == titlesim.NormalizePlain(parsed.Title) {
+		parsed.Year = parentYear
+	}
 	out := Outcome{Parsed: parsed}
 	season, episode := parsed.Season, parsed.Episode
+	// transient/transientNoCap mark an unmatched verdict caused
+	// by a transient external failure (A3); finish stamps them
+	// onto the Recognition so the monitor throttle-retries
+	// instead of terminally processing the file.
+	transient, transientNoCap := false, false
 	finish := func(match *archive.Match, conf float64, note string) Outcome {
 		out.Confidence = conf
 		out.Recognition = archive.Recognition{Match: match, Note: note}
+		if match == nil {
+			out.Recognition.Transient = transient
+			out.Recognition.TransientNoCap = transientNoCap
+		}
 		if match != nil && match.MediaType == "tv" {
 			if season > 0 {
 				s := season
@@ -260,7 +321,8 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 		return out
 	}
 	if r.tmdb == nil {
-		return finish(nil, 0, "TMDB API key 未配置，无法识别")
+		transient, transientNoCap = true, true
+		return finish(nil, 0, "TMDB API key 未配置，无法识别（配置后自动重试）")
 	}
 
 	// rejectNotes records why a direct path (hint / local) was
@@ -314,7 +376,11 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 			}
 		}
 		switch {
-		case err != nil || cand == nil:
+		case err != nil:
+			transient = true
+			rejectNotes = append(rejectNotes, fmt.Sprintf(
+				"路径 TMDB 标记 {tmdb-%d} 详情获取失败（待重试），未直达：%v", hint.id, err))
+		case cand == nil:
 			rejectNotes = append(rejectNotes, fmt.Sprintf(
 				"路径 TMDB 标记 {tmdb-%d} 在 %s 命名空间无此条目，未直达", hint.id, mediaType))
 		case vetoReason != "":
@@ -342,6 +408,18 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 		}
 	}
 
+	// Bare-number episode pack guard: "01.mkv".."08.mkv" in one
+	// directory are episode numbers, not movie titles. Searching
+	// TMDB for "02" exact-matches an unrelated short and the
+	// whole pack mis-archives (2026-12-30 明日乐园聚影包）.
+	// Explicit {tmdb-} hints already returned above; fixed
+	// tasks never reach here. Stay unmatched for manual/AI
+	// naming instead of guessing.
+	if n := bareNumberStem(name); n > 0 && bareNumberSiblings(name, rc.Siblings) >= 2 {
+		return finish(nil, 0, fmt.Sprintf(
+			"裸数字文件名 %s 与同目录裸数字编号文件构成集号包（含跳号），不按电影名搜索 TMDB，未匹配（待人工确认剧名）%s",
+			name, noteSuffix()))
+	}
 	if strings.TrimSpace(parsed.Title) == "" {
 		return finish(nil, 0, "文件名无法解析出标题，未匹配"+noteSuffix())
 	}
@@ -354,7 +432,7 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 	// (TV season-year exception applies, see candidateVeto).
 	if r.LocalLookup != nil {
 		for _, variant := range titleVariants(parsed.Title) {
-			id, mediaType, ok := r.LocalLookup(ctx, variant, parsed.IsEpisode)
+			id, mediaType, ok := r.LocalLookup(ctx, variant, parsed.IsEpisode, parsed.Year)
 			if !ok || id <= 0 {
 				continue
 			}
@@ -365,7 +443,11 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 				}
 			}
 			cand, err := r.tmdb.CandidateDetails(ctx, mediaType, id)
-			if err != nil || cand == nil {
+			if err != nil {
+				transient = true
+				continue
+			}
+			if cand == nil {
 				continue
 			}
 			if reason := candidateVeto(*cand, parsed, true); reason != "" {
@@ -399,6 +481,7 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 			found, err = r.search(ctx, parentTitle, 0)
 		}
 		if err != nil {
+			transient = true
 			return nil
 		}
 		return found
@@ -410,8 +493,10 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 	}
 	if len(candidates) == 0 {
 		if searchErr != nil {
-			// Transient TMDB failure: retry next round, do not
-			// spend an AI call on an empty candidate list.
+			// Transient TMDB failure: throttle-retry next
+			// rounds, do not spend an AI call on an empty
+			// candidate list, and never terminally process.
+			transient = true
 			return finish(nil, 0, "TMDB 搜索失败，未匹配（待重试）："+searchErr.Error()+noteSuffix())
 		}
 		note := "TMDB 无搜索结果，未匹配" + noteSuffix()
@@ -419,6 +504,29 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 			return r.aiFallback(ctx, slash, parsed, nil, 0, note, finish)
 		}
 		return finish(nil, 0, note)
+	}
+	// Duration/size veto on an otherwise-acceptable pick: a
+	// ~1GB file cannot be a 4-minute short (2026-12-30 "02"
+	// 982MB vs TMDB runtime 4min, "04:05" 1.4GB vs 4min).
+	durationVeto := func(c *mediaserver.TMDBCandidate) string {
+		if c == nil || rc.FileSize < 300<<20 {
+			return ""
+		}
+		runtime := c.RuntimeMin
+		if runtime == 0 {
+			if det, err := r.tmdb.CandidateDetails(ctx, c.MediaType, c.ID); err == nil && det != nil {
+				runtime = det.RuntimeMin
+			}
+		}
+		if runtime <= 0 {
+			return ""
+		}
+		mbps := float64(rc.FileSize) * 8 / float64(runtime*60) / 1e6
+		if (runtime <= 10 && rc.FileSize >= 800<<20) || (runtime < 30 && mbps > 40) {
+			return fmt.Sprintf("时长与文件大小矛盾（候选《%s》时长 %d 分钟，文件 %.1fGB，隐含码率 %.0fMbps），否决",
+				c.Title, runtime, float64(rc.FileSize)/(1<<30), mbps)
+		}
+		return ""
 	}
 	pick := pickBest(candidates, parsed, r.threshold)
 	acceptable := func(p pickResult) bool {
@@ -438,11 +546,17 @@ func (r *Recognizer) recognize(ctx context.Context, sourcePath string, useAI boo
 		}
 	}
 	if acceptable(pick) {
+		if reason := durationVeto(pick.best); reason != "" {
+			return finish(nil, pick.score, "TMDB 候选被防错规则否决，未匹配："+reason+noteSuffix())
+		}
 		return finish(matchOf(*pick.best), pick.score, "TMDB 规则搜索命中"+noteSuffix())
 	}
 	if found := searchParent(); len(found) > 0 {
 		candidates = mergeCandidates(candidates, found)
 		if pp := pickBest(found, parentParsed, r.threshold); acceptable(pp) {
+			if reason := durationVeto(pp.best); reason != "" {
+				return finish(nil, pp.score, "TMDB 候选被防错规则否决，未匹配："+reason+noteSuffix())
+			}
 			return finish(matchOf(*pp.best), pp.score,
 				"TMDB 父目录标题搜索命中"+noteSuffix())
 		}
@@ -510,7 +624,11 @@ func (r *Recognizer) aiFallback(ctx context.Context, filename string, parsed med
 				return finish(cached.match, cached.conf, cached.note)
 			}
 		}
-		return finish(nil, ruleScore, ruleNote+"；"+cached.note)
+		out := finish(nil, ruleScore, ruleNote+"；"+cached.note)
+		if cached.transient {
+			out.Recognition.Transient = true
+		}
+		return out
 	}
 	entry := r.aiIdentify(ctx, filename, parsed, candidates)
 	r.mu.Lock()
@@ -522,7 +640,11 @@ func (r *Recognizer) aiFallback(ctx context.Context, filename string, parsed med
 	if entry.match != nil {
 		return finish(entry.match, entry.conf, entry.note+"；规则未命中："+ruleNote)
 	}
-	return finish(nil, ruleScore, ruleNote+"；"+entry.note)
+	out := finish(nil, ruleScore, ruleNote+"；"+entry.note)
+	if entry.transient {
+		out.Recognition.Transient = true
+	}
+	return out
 }
 
 // aiIdentify runs the model round(s) and validates the verdict.
@@ -578,7 +700,7 @@ func (r *Recognizer) aiIdentify(ctx context.Context, filename string, parsed med
 
 	res, err := ask(candidates)
 	if err != nil {
-		return aiCacheEntry{note: "AI助手识别失败，未归档：" + err.Error()}
+		return aiCacheEntry{note: "AI助手识别失败，未归档（待重试）：" + err.Error(), transient: true}
 	}
 	if entry := validate(res, candidates); entry.match != nil || res.TMDBID > 0 {
 		return entry
@@ -606,7 +728,7 @@ func (r *Recognizer) aiIdentify(ctx context.Context, filename string, parsed med
 	all := mergeCandidates(candidates, extra)
 	res2, err := ask(all)
 	if err != nil {
-		return aiCacheEntry{note: "AI助手识别失败，未归档：" + err.Error()}
+		return aiCacheEntry{note: "AI助手识别失败，未归档（待重试）：" + err.Error(), transient: true}
 	}
 	return validate(res2, all)
 }
@@ -931,6 +1053,46 @@ func titleNeedsParent(parsed mediaserver.Parsed) bool {
 	return true
 }
 
+// bareNumberStem returns n for a purely numeric filename stem
+// of 1-3 digits ("02.mkv" -> 2), else 0. Four-digit stems are
+// years / numeric movie titles ("1917.mkv") and stay searchable.
+func bareNumberStem(name string) int {
+	stem := strings.TrimSuffix(path.Base(name), path.Ext(name))
+	if len(stem) == 0 || len(stem) > 3 {
+		return 0
+	}
+	for _, r := range stem {
+		if r < '0' || r > '9' {
+			return 0
+		}
+	}
+	n, err := strconv.Atoi(stem)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// bareNumberSiblings counts distinct bare-number files in the
+// directory including self. >=2 means an episode pack — also
+// for 跳号 packs (01,03,05… / 02,05…) where a consecutive-run
+// count saw only isolated numbers and let each search TMDB as
+// a movie title (A5). A lone "02.mkv" stays searchable (the
+// duration/size veto still guards it).
+func bareNumberSiblings(name string, siblings []string) int {
+	self := bareNumberStem(name)
+	if self <= 0 {
+		return 0
+	}
+	nums := map[int]bool{self: true}
+	for _, s := range siblings {
+		if n := bareNumberStem(s); n > 0 {
+			nums[n] = true
+		}
+	}
+	return len(nums)
+}
+
 // genericParentDirs are staging/category folders that must never
 // become a search title when a file sits directly inside them.
 var genericParentDirs = map[string]bool{
@@ -1048,12 +1210,19 @@ func (r *Recognizer) RecognizeFixed(ctx context.Context, sourcePath string,
 		return finish(nil, 0, "固定映射任务：文件名无法解析集号，未归档（不猜测集号）")
 	}
 	if r.tmdb == nil {
-		return finish(nil, 0, "TMDB API key 未配置，无法识别")
+		out := finish(nil, 0, "TMDB API key 未配置，无法识别（配置后自动重试）")
+		out.Recognition.Transient = true
+		out.Recognition.TransientNoCap = true
+		return out
 	}
 	cand, err := r.tmdb.CandidateDetails(ctx, mediaType, tmdbID)
 	if err != nil || cand == nil {
-		return finish(nil, 0, fmt.Sprintf(
+		out := finish(nil, 0, fmt.Sprintf(
 			"固定映射 tmdb-%d（%s）详情获取失败，未归档（待重试）", tmdbID, mediaType))
+		if err != nil {
+			out.Recognition.Transient = true
+		}
+		return out
 	}
 	return finish(matchOf(*cand), 1.0, fmt.Sprintf(
 		"固定映射直达《%s》{tmdb-%d}（目录名不可读，人工确认）", cand.Title, tmdbID))

@@ -123,11 +123,17 @@ func TestPointsCaps(t *testing.T) {
 	if d := CheckDirectPoints(9, 8, false); !d.NeedsConfirm {
 		t.Errorf("over cap needs confirm: %+v", d)
 	}
-	// Per-item cap 0 = unlimited (the exception).
-	if d := CheckItemPoints(999, 0); !d.Allowed {
-		t.Errorf("per-item 0 unlimited: %+v", d)
+	// B1: per-item cap 0 = paid paused; unlimited is explicit.
+	if d := CheckItemPoints(999, 0, false); d.Allowed {
+		t.Errorf("per-item 0 must pause paid: %+v", d)
 	}
-	if d := CheckItemPoints(9, 8); d.Allowed {
+	if d := CheckItemPoints(0, 0, false); !d.Allowed {
+		t.Errorf("per-item 0 must pass free: %+v", d)
+	}
+	if d := CheckItemPoints(999, 0, true); !d.Allowed {
+		t.Errorf("explicit unlimited: %+v", d)
+	}
+	if d := CheckItemPoints(9, 8, false); d.Allowed {
 		t.Errorf("per-item over cap: %+v", d)
 	}
 	// Reserve.
@@ -143,8 +149,9 @@ func TestPointsCaps(t *testing.T) {
 	if cfg.DirectMaxPoints(SourceHDHaven) != 8 {
 		t.Errorf("source caps wrong")
 	}
-	if cfg.DirectMaxPoints(SourceJying) != 0 {
-		t.Errorf("jying direct cap defaults free-only")
+	// 2026-12-31 budget package: the auto cap covers 聚影 too.
+	if cfg.DirectMaxPoints(SourceJying) != 8 {
+		t.Errorf("jying direct cap must share the auto budget cap")
 	}
 }
 
@@ -185,7 +192,7 @@ func (f *fakeClient) Unlock(ctx context.Context, cand Candidate, maxPoints int) 
 
 func openGate() GateConfig {
 	return GateConfig{AutoUnlock: true, DailyMax: 10, PerRunMax: 5,
-		HDHavenDirectMaxPoints: 0}
+		HDHavenDirectMaxPoints: 0, MaxPointsUnlimited: true}
 }
 
 func TestLedgerReuseNoDoubleSpend(t *testing.T) {
@@ -549,9 +556,12 @@ func TestGateZeroPointExemptFromDailyBudget(t *testing.T) {
 	if dec := EvaluateGateForPrice(paused, Usage{}, false, 0); dec.Allowed || !dec.Paused {
 		t.Fatalf("zero-point must stay paused when daily max is 0: %+v", dec)
 	}
-	// Per-run budget still applies to zero-point auto unlocks.
-	if dec := EvaluateGateForPrice(open, Usage{ThisRun: 1}, false, 0); dec.Allowed {
-		t.Fatalf("zero-point bypassed per-run budget: %+v", dec)
+	// C4: zero-point exempt from per-run budget too; paid is not.
+	if dec := EvaluateGateForPrice(open, Usage{ThisRun: 1}, false, 0); !dec.Allowed {
+		t.Fatalf("zero-point blocked by per-run budget: %+v", dec)
+	}
+	if dec := EvaluateGateForPrice(open, Usage{ThisRun: 1}, false, 5); dec.Allowed {
+		t.Fatalf("paid bypassed per-run budget: %+v", dec)
 	}
 }
 

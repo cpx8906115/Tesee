@@ -222,3 +222,74 @@ func TestArchiveTaskConfirmGate(t *testing.T) {
 		t.Fatal("safe save must pass without confirm")
 	}
 }
+
+// v55 naming_templates: stored normalized (defaults dropped),
+// validated on save, diffed as a dangerous change, omitted on
+// update keeps the stored value, explicit null clears.
+func TestArchiveTaskNamingTemplates(t *testing.T) {
+	base := archiveTaskInput{
+		Drive: strp("local"), WatchDir: strp("/w"), TargetRoot: strp("/t"),
+	}
+	// All-default form values normalize to {} (no phantom diff).
+	in := base
+	in.NamingTemplates = json.RawMessage(
+		`{"folder":"{title}{?year: ({year})} {tmdb_tag}","season":"Season {season}"}`)
+	task, err := mergeArchiveTaskInput(archiveTaskRow{}, in, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(task.NamingTemplates) != "{}" {
+		t.Fatalf("defaults must normalize to {}: %s", task.NamingTemplates)
+	}
+	if ch := diffArchiveTask(archiveTaskCreateBase(), task, true); len(ch) != 0 {
+		// drive/watch/target differ from create base; naming must not.
+		for _, c := range ch {
+			if c.Field == "naming_templates" {
+				t.Fatalf("phantom naming diff: %+v", ch)
+			}
+		}
+	}
+	// Custom component stored, defaults dropped.
+	in.NamingTemplates = json.RawMessage(
+		`{"season":"S{season2}","tv_file":"{title}.{season_episode}{ext}"}`)
+	task, err = mergeArchiveTaskInput(archiveTaskRow{}, in, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(task.NamingTemplates) != `{"season":"S{season2}"}` {
+		t.Fatalf("normalized store: %s", task.NamingTemplates)
+	}
+	// Invalid template / unknown key / non-string rejected.
+	for _, raw := range []string{
+		`{"folder":"{title} {bogus} {tmdb_tag}"}`,
+		`{"bogus":"x"}`,
+		`{"season":3}`,
+		`["season"]`,
+	} {
+		in.NamingTemplates = json.RawMessage(raw)
+		if _, err := mergeArchiveTaskInput(archiveTaskRow{}, in, true); err == nil {
+			t.Errorf("%s: expected validation error", raw)
+		}
+	}
+	// Update: omitted keeps, diff is dangerous, null clears.
+	stored := task
+	stored.ID = 9
+	kept, err := mergeArchiveTaskInput(stored,
+		archiveTaskInput{Name: strp("改名")}, false)
+	if err != nil || string(kept.NamingTemplates) != `{"season":"S{season2}"}` {
+		t.Fatalf("omitted must keep: %s err=%v", kept.NamingTemplates, err)
+	}
+	cleared, err := mergeArchiveTaskInput(stored, archiveTaskInput{
+		NamingTemplates: json.RawMessage("null")}, false)
+	if err != nil || string(cleared.NamingTemplates) != "{}" {
+		t.Fatalf("null must clear: %s err=%v", cleared.NamingTemplates, err)
+	}
+	changes := diffArchiveTask(stored, cleared, false)
+	if len(changes) != 1 || changes[0].Field != "naming_templates" ||
+		!changes[0].Dangerous || changes[0].Impact == "" {
+		t.Fatalf("naming diff must be one dangerous change: %+v", changes)
+	}
+	if !archiveTaskNeedsConfirm(changes) {
+		t.Fatal("naming change must need confirm")
+	}
+}

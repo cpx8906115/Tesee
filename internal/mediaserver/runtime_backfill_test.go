@@ -218,7 +218,7 @@ func TestRuntimeBackfillSwitchAndManualEndpoint(t *testing.T) {
 	_ = f.settings.SetSecret(ctx, "tmdb_api_key", "test-key")
 	_ = f.settings.Set(ctx, "tmdb_base_url", srv.URL)
 	_ = f.settings.Set(ctx, "tmdb_rate_ms", "0")
-	_ = f.settings.Set(ctx, "media_runtime_backfill_enabled", "0")
+	_ = f.settings.Set(ctx, "metadata_auto_backfill_enabled", "0")
 
 	s1 := f.insertRuntimeItem(t, ItemSeries, "国漫甲", 1001, 0, 0, 0, 0)
 	e11 := f.insertRuntimeItem(t, ItemEpisode, "E1", 0, s1, 1, 1, 0)

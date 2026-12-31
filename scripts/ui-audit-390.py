@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tesea 390px 全页 UI 审计（A组第1项，2026-12-20）。
+"""Tesea 390px 三端 UI 审计（A组第1项 2026-12-20；C5 2026-12-30 扩 8320/8360+跨端链接断言）。
 
 本地 mock 隔离实例：直接 serve 源码静态资源
 (internal/web/static + templates/shell.html) + 种子 API，
@@ -248,7 +248,8 @@ def settings_seed(static: Path):
                 "candidate_score_weight_source": "25",
                 "candidate_source_priority": "hdhaven,jying,radar",
                 "media_auto_scan_hours": "24", "cloud_write_enabled": "1",
-                "archive_api_115": "1", "archive_api_guangya": "1",
+                "archive_api_enabled": "1", "scan_warm_cache_enabled": "1",
+                "metadata_auto_backfill_enabled": "1", "unlock_max_points_unlimited": "1",
                 "archive_confidence_threshold": "0.8", "qb_archive_enabled": "1",
                 "qb_poll_interval_sec": "60", "qb_archive_retry_max": "3",
                 "qb_download_dir": "/downloads", "guangya_target_dir": "来自：分享",
@@ -260,7 +261,7 @@ def settings_seed(static: Path):
                 "hdhaven_direct_max_points": "0", "checkin_enabled": "1",
                 "p115_checkin_enabled": "1",
                 "tg_notify_enabled": "1", "tg_notify_daily_briefing": "1",
-                "tg_poll_enabled": "1", "daily_briefing_time": "09:00",
+                "tg_poll_enabled": "1", "tg_watch_keywords": "国漫\n4K", "daily_briefing_time": "09:00",
                 "checkin_time": "06:30", "pt_checkin_time": "07:30",
                 "subs_poll_interval_sec": "1800", "backup_keep": "7",
                 "log_retention_days": "30", "qb_url": "http://127.0.0.1:8080",
@@ -269,15 +270,15 @@ def settings_seed(static: Path):
                 "subtitle_interval_sec": "60", "url_cache_expire": "259200",
                 "drive_min_interval_sec": "0.35", "ui_theme": "dark"}
     secret = ("password", "token", "cookie", "secret", "api_key", "session")
-    no_value = {"opensubtitles_api_key", "opensubtitles_password", "media_url"}
+    no_value = {"opensubtitles_api_key", "opensubtitles_password"}
     out = []
-    for k in sorted(set(keys + extra + list(registry))):
+    for k in sorted(set(keys + extra + list(registry) + list(stored))):
         dv = registry.get(k, "")
         has = k in stored or (k in registry and k not in no_value)
         out.append({"key": k,
                     "value": stored.get(k, dv if k not in no_value else ""),
                     "has_value": k in stored,
-                    "secret": any(x in k for x in secret),
+                    "secret": k != "search_tokenized" and any(x in k for x in secret),
                     "default_value": dv,
                     "is_default": k not in stored})
     return out
@@ -295,11 +296,70 @@ def build_api(static: Path, version: str):
             "subs_following": 3, "subs_total": 6, "pt_sites": 3,
             "unlocks_today": 1, "today_play": 3, "pending_total": 3,
             "cloud_write": True},
-        "/api/system/env-check": {"ok": True, "checked_at": NOW, "items": [
-            {"name": "数据库", "status": "ok", "detail": "PostgreSQL 17 · schema v31"},
-            {"name": "媒体根目录", "status": "ok", "detail": "/media 可写"},
-            {"name": "115 登录", "status": "warn", "detail": "种子：登录态待探活"},
-            {"name": "光鸭登录", "status": "ok", "detail": "种子：已登录"}]},
+        # envCheckReport 真实形状（envcheck.go）：version/checked_at/
+        # overall/counts/items[{id,name,status,detail,hint,extra}]。
+        "/api/system/env-check": {"version": version, "checked_at": NOW,
+            "overall": "warn", "counts": {"ok": 3, "warn": 1, "error": 0},
+            "items": [
+            {"id": "database", "name": "数据库连通", "status": "ok",
+             "detail": "连接正常，schema v54", "extra": {"schema": 54}},
+            {"id": "library_roots", "name": "媒体库根可读", "status": "ok",
+             "detail": "2 个目录正常：/media/115open、/media/光鸭云盘"},
+            {"id": "drive_p115", "name": "115 登录", "status": "warn",
+             "detail": "种子：登录状态待确认（尚未探活）",
+             "hint": "打开设置页查看，或点测试连接确认",
+             "extra": {"state": "degraded", "consecutive_failures": 0}},
+            {"id": "drive_guangya", "name": "光鸭登录", "status": "ok",
+             "detail": "种子：光鸭已登录",
+             "extra": {"state": "ok", "consecutive_failures": 0}}]},
+        # P0 D2 健康总览异常态种子：4 条异常验仪表盘卡 ≤3 条+
+        # 「还有 N 项」；counts 与 env/ext/scheduler 分段自洽，
+        # 未配置/待探活各 1（不拉黄）。空态见 EMPTYABLE 分支。
+        "/api/system/health-overview": {"version": version,
+            "checked_at": NOW, "stale": False, "cache_age_sec": 0,
+            "overall": "error", "anomaly_total": 4,
+            "counts": {"ok": 9, "warn": 4, "error": 1,
+                       "unconfigured": 1, "unprobed": 1, "total": 16},
+            "anomalies": [
+            {"id": "jying", "name": "聚影", "status": "error",
+             "detail": "聚影登录已过期，请重新登录（种子）",
+             "source": "ext", "href": "/settings#settings-group-sources"},
+            {"id": "drive_p115", "name": "115 登录", "status": "warn",
+             "detail": "种子：登录状态待确认（尚未探活）",
+             "hint": "打开设置页查看，或点测试连接确认",
+             "source": "env", "href": "/settings#settings-group-general"},
+            {"id": "disk", "name": "磁盘余量", "status": "warn",
+             "detail": "/data 可用 4.2 GiB（6%）（种子）",
+             "hint": "清理旧备份/日志/镜像，或扩容数据卷",
+             "source": "env", "href": "/settings#settings-group-system"},
+            {"id": "scheduler", "name": "定时任务", "status": "warn",
+             "detail": "archive-poll（failed）：种子失败原因",
+             "hint": "在日志页查看任务最近一次运行记录",
+             "source": "scheduler", "href": "/logs"}],
+            "env": {"overall": "warn",
+                    "counts": {"ok": 6, "warn": 2, "error": 0,
+                               "unconfigured": 1, "unprobed": 0, "total": 9},
+                    "items": [
+                    {"id": "database", "name": "数据库连通", "status": "ok",
+                     "detail": "连接正常，schema v54"}]},
+            "ext": {"overall": "error",
+                    "counts": {"ok": 3, "warn": 1, "error": 1,
+                               "unconfigured": 0, "unprobed": 1, "total": 6},
+                    "rows": [
+                    {"kind": "jying", "name": "聚影", "state": "expired",
+                     "message": "聚影登录已过期，请重新登录（种子）",
+                     "anchor": "sources", "cached": True,
+                     "checked_at": NOW, "last_ok_at": days(-1),
+                     "consecutive_failures": 3},
+                    {"kind": "tg", "name": "Telegram 机器人",
+                     "state": "unknown", "anchor": "notify",
+                     "message": "Telegram 机器人 尚未探活（点手动刷新探活或打开设置页后显示）"}]},
+            "scheduler": {"status": "warn", "total": 12, "running": 2,
+                          "failed": 1, "failed_jobs": [
+                          {"name": "archive-poll",
+                           "last_status": "failed",
+                           "last_error": "种子失败原因",
+                           "last_run": NOW}]}},
         "/api/settings": settings_seed(static),
         "/api/users": [
             {"id": 1, "username": "admin", "is_admin": True,
@@ -334,6 +394,63 @@ def build_api(static: Path, version: str):
                                 "total": 59, "missing": 36},
                                {"title": "牧神记", "season": 1, "have": 40,
                                 "total": 52, "missing": 12}]},
+        # P0 A1 源健康（subs/outcome.go SourceHealth）：knownSources
+        # 恒两行；与 ext-status 种子自洽（HDHaven 正常/聚影登录失效
+        # 连败 3），omitempty 字段（code/cooldown_until 等）缺省不发。
+        "/api/subs/sources": {"sources": [
+            {"source": "hdhaven", "label": "HDHaven", "configured": True,
+             "status": "ok", "message": "HDHaven 正常", "candidate_count": 12,
+             "consecutive_failures": 0, "last_ok_at": NOW,
+             "last_checked_at": NOW},
+            {"source": "jying", "label": "聚影", "configured": True,
+             "status": "auth_expired",
+             "message": "聚影登录已过期，请重新登录", "candidate_count": 0,
+             "consecutive_failures": 3, "last_ok_at": days(-1),
+             "last_fail_at": NOW, "last_checked_at": NOW}]},
+        # P0 A3 订阅日历（subs/calendar.go CalendarEvent）：air/check/
+        # done 三类，date 为本地 YYYY-MM-DD；与 SUBS 种子对齐
+        # （大夏今日播出+检查、金关今日完成、牧神记明日播出+检查），
+        # 电影 done 无 season（omitempty）。
+        "/api/subs/calendar": {"events": [
+            {"date": NOW_DT.strftime("%Y-%m-%d"), "kind": "air",
+             "kind_label": "播出", "sub_id": 1, "title": "大夏守墓人",
+             "media_type": "tv", "season": 1, "episode": 24,
+             "episode_name": "第二十四集", "poster": poster("大夏守墓人", 220),
+             "status": "following", "missing_count": 36,
+             "next_season_no": 1, "next_episode_no": 24,
+             "next_air_date": NOW_DT.strftime("%Y-%m-%d"),
+             "detail": "S1E24 播出"},
+            {"date": NOW_DT.strftime("%Y-%m-%d"), "kind": "check",
+             "kind_label": "下次检查", "sub_id": 1, "title": "大夏守墓人",
+             "media_type": "tv", "season": 1,
+             "poster": poster("大夏守墓人", 220), "status": "following",
+             "missing_count": 36, "next_season_no": 1, "next_episode_no": 24,
+             "next_air_date": NOW_DT.strftime("%Y-%m-%d"),
+             "detail": f"下次检查 {NOW_DT.strftime('%m-%d')} 11:30"},
+            {"date": NOW_DT.strftime("%Y-%m-%d"), "kind": "done",
+             "kind_label": "已完成", "sub_id": 5, "title": "金关",
+             "media_type": "tv", "season": 1, "poster": poster("金关", 45),
+             "status": "done", "detail": "已完成入库"},
+            {"date": (NOW_DT + timedelta(days=1)).strftime("%Y-%m-%d"),
+             "kind": "air", "kind_label": "播出", "sub_id": 2,
+             "title": "牧神记", "media_type": "tv", "season": 1,
+             "episode": 41, "poster": poster("牧神记", 150),
+             "status": "following", "missing_count": 12,
+             "next_season_no": 1, "next_episode_no": 41,
+             "next_air_date": (NOW_DT + timedelta(days=1)).strftime("%Y-%m-%d"),
+             "detail": "S1E41 播出"},
+            {"date": (NOW_DT + timedelta(days=1)).strftime("%Y-%m-%d"),
+             "kind": "check", "kind_label": "下次检查", "sub_id": 2,
+             "title": "牧神记", "media_type": "tv", "season": 1,
+             "poster": poster("牧神记", 150), "status": "following",
+             "missing_count": 12, "next_season_no": 1, "next_episode_no": 41,
+             "next_air_date": (NOW_DT + timedelta(days=1)).strftime("%Y-%m-%d"),
+             "detail": f"下次检查 {(NOW_DT + timedelta(days=1)).strftime('%m-%d')} 09:30"},
+            {"date": (NOW_DT - timedelta(days=2)).strftime("%Y-%m-%d"),
+             "kind": "done", "kind_label": "已完成", "sub_id": 6,
+             "title": "疾风劲草", "media_type": "movie",
+             "poster": poster("疾风", 90), "status": "done",
+             "detail": "已完成入库"}]},
         "/api/logs": LOGS,
         "/api/libraries": [
             {"id": 1, "name": "电影", "type": "movies", "item_count": 3200,
@@ -351,6 +468,50 @@ def build_api(static: Path, version: str):
              "target_path": "/CloudNAS/115open/媒体/电视剧/示例剧/Season 1/示例剧.S01E09.mkv",
              "strm_path": "/media/115open/电视剧/示例剧/Season 1/示例剧.S01E09.strm",
              "detail": "种子孤儿记录", "created_at": NOW}],
+        # P0 B3 归档失败收件箱（archiveexec/ops.go archiveFailures）：
+        # total/shown/truncated + by_reason/by_kind 计数与 items
+        # 自洽，record/orphan/stability/qb 四类各一，key 为精确
+        # 重试键，reason 按 classifyFailureReason 分桶，最新在前。
+        "/api/archive/failures": {"total": 4, "shown": 4,
+            "truncated": False,
+            "by_reason": {"其他失败": 1, "STRM 写入": 1,
+                          "识别未命中": 1, "网络异常": 1},
+            "by_kind": {"record": 1, "orphan": 1, "stability": 1, "qb": 1},
+            "items": [
+            {"key": "record:2", "kind": "record", "title": "金关 S01E25",
+             "status": "failed", "reason": "其他失败",
+             "detail": "不能移动至相同目录", "drive": "p115",
+             "target_path": "/CloudNAS/115open/媒体/电视剧/国漫/金关/Season 1/金关.S01E25.mkv",
+             "retryable": True,
+             "retry_note": "按记录的源路径精确重试（解除该文件节流）",
+             "updated_at": NOW,
+             "source_path": "/CloudNAS/115open/sylink/金关 (2026) {tmdb-1003}/Season 1/金关.S01E25.mkv",
+             "task_id": 1},
+            {"key": "orphan:1", "kind": "orphan",
+             "title": "示例剧.S01E09.mkv", "status": "open",
+             "reason": "STRM 写入", "detail": "种子孤儿记录：STRM 未补齐",
+             "drive": "p115",
+             "target_path": "/CloudNAS/115open/媒体/电视剧/示例剧/Season 1/示例剧.S01E09.mkv",
+             "attempts": 1, "retryable": True,
+             "retry_note": "孤儿对账修复（核实落点后补齐重命名/STRM/记录）",
+             "updated_at": days(0, 8),
+             "source_path": "/CloudNAS/115open/sylink/示例剧 S01E09.mkv",
+             "task_id": 1},
+            {"key": "stability:/CloudNAS/115open/sylink/未知剧集.S01E01.2160p.WEB-DL.mkv",
+             "kind": "stability", "title": "未知剧集.S01E01.2160p.WEB-DL.mkv",
+             "status": "failed", "reason": "识别未命中",
+             "detail": "未识别到匹配条目（置信度不足）", "attempts": 3,
+             "retryable": True,
+             "retry_note": "解除该文件的失败节流，下轮轮询立即重试",
+             "updated_at": days(0, 7),
+             "source_path": "/CloudNAS/115open/sylink/未知剧集.S01E01.2160p.WEB-DL.mkv"},
+            {"key": "qb:h3", "kind": "qb",
+             "title": "[国语].诛仙 最终季.Jade.Dynasty.4.S04.2026.2160p.WEB-DL.H.265.AAC2.0-CSWEB",
+             "status": "failed", "reason": "网络异常",
+             "detail": "上云失败待重试：网络超时", "drive": "qb",
+             "attempts": 3, "retryable": True,
+             "retry_note": "重置该种子的重试计数与节流，下轮 qB 轮询重试",
+             "updated_at": days(-1)}]},
         "/api/archive/tasks": ARCHIVE_TASKS,
         "/api/archive-tasks": [
             {"kind": "transfer", "title": "牧神记 S01E41", "status": "pending",
@@ -384,7 +545,55 @@ def build_api(static: Path, version: str):
             "gates": {"hdhaven_direct_max_points": 0,
                       "unlock_paused": False, "unlock_daily_max": 2,
                       "unlock_max_per_run": 1, "write_enabled": True},
-            "unlocks_today": 1},
+            "unlocks_today": 1,
+            "drive_health": {
+                "p115": {"state": "ok", "message": "115 已登录",
+                         "consecutive_failures": 0, "last_ok_at": NOW},
+                "guangya": {"state": "ok", "message": "光鸭已登录",
+                            "consecutive_failures": 0, "last_ok_at": NOW,
+                            "used_bytes": 107374182400,
+                            "total_bytes": 214748364800}}},
+        "/api/settings/discover": {
+            "origin": "http://127.0.0.1:8220",
+            "public_url": "http://127.0.0.1:8220",
+            "defaults": {"media_p115_mount_prefix": "/media/115open",
+                         "media_guangya_mount_prefix": "/media/光鸭云盘",
+                         "file_manager_root": "/media",
+                         "hdhaven_api_base": "https://hdhaven.com/api/openapi/v1",
+                         "jying_host": "https://www.jying.top",
+                         "tmdb_base_url": "https://api.themoviedb.org/3"},
+            "overridden": {"public_url": False, "qb_url": True}},
+        "/api/settings/ext-status": {"rows": [
+            {"kind": "jying", "name": "聚影", "state": "expired",
+             "message": "聚影登录已过期，请重新登录", "anchor": "sources",
+             "consecutive_failures": 3, "last_error": "聚影登录已过期",
+             "last_ok_at": days(-1), "spent_today": 0},
+            {"kind": "opensubtitles", "name": "OpenSubtitles",
+             "state": "unconfigured", "anchor": "media",
+             "message": "OpenSubtitles 下载未配置（试搜免登录）",
+             "usage_today": 2, "usage_max": 15},
+            {"kind": "p115", "name": "115 网盘", "state": "ok",
+             "message": "115 已登录", "anchor": "general",
+             "last_ok_at": NOW},
+            {"kind": "guangya", "name": "光鸭云盘", "state": "ok",
+             "message": "光鸭已登录", "anchor": "general",
+             "last_ok_at": NOW, "used_bytes": 107374182400,
+             "total_bytes": 214748364800},
+            {"kind": "hdhaven", "name": "HDHaven", "state": "ok",
+             "message": "HDHaven 已登录，余额 128 分", "anchor": "sources",
+             "balance": 128, "spent_today": 3, "last_ok_at": NOW},
+            {"kind": "tmdb", "name": "TMDB", "state": "ok",
+             "message": "TMDB API Key 可用", "anchor": "media",
+             "last_ok_at": NOW},
+            {"kind": "ai", "name": "AI 助手", "state": "ok",
+             "message": "AI 接口可用", "anchor": "media",
+             "last_ok_at": NOW},
+            {"kind": "qb", "name": "qBittorrent", "state": "ok",
+             "message": "qBittorrent v5.0.0 登录正常", "anchor": "cloud",
+             "last_ok_at": NOW},
+            {"kind": "tg", "name": "Telegram 机器人", "state": "ok",
+             "message": "机器人可用", "anchor": "notify",
+             "last_ok_at": NOW}]},
         "/api/downloads": [
             {"hash": "h1", "name": "大夏守墓人.S01E24.2160p.WEB-DL.H.265.mkv",
              "status": "archiving", "attempts": 1, "updated_at": NOW},
@@ -418,7 +627,8 @@ def build_api(static: Path, version: str):
             "group_count": 1, "last_message_at": 1766700000,
             "counters": {"messages_seen": 42, "links_found": 7,
                          "handled": 5, "deduped": 2, "rate_limited": 0,
-                         "dropped": 0}},
+                         "dropped": 0, "keyword_filtered": 3},
+            "keywords": ["国漫", "4K"]},
         "/api/rapid/tasks": {"tasks": [
             {"id": 1, "name": "封神第二部.2160p.mkv", "status": "success",
              "detail": "秒传完成", "created_at": NOW},
@@ -447,7 +657,17 @@ def build_api(static: Path, version: str):
              "created_at": days(0, 6), "updated_at": days(0, 6)}],
         "/api/radar": {"channels": CHANNELS},
         "/api/radar/search": RADAR_HITS,
-        "/api/scheduler": [],
+        "/api/scheduler": [
+            # C5 任务条种子：一个运行中慢任务，截图可见
+            {"name": "media-scan", "label": "媒体库扫描",
+             "running": True, "lane": "slow", "stage": "运行中",
+             "elapsed_sec": 754, "last_status": "success"},
+            {"name": "archive-poll", "label": "归档轮询",
+             "running": True, "lane": "slow", "stage": "排队等待",
+             "elapsed_sec": 95, "last_status": "success"},
+            {"name": "subs-brief", "label": "订阅简报",
+             "running": False, "lane": "fast",
+             "last_status": "success"}],
         "/api/pending": {"total": 3, "items": [
             {"type": "unlock_pending", "title": "大夏守墓人 S01E24",
              "detail": "解锁结果待确认（种子）", "link": "/records?kind=unlock",
@@ -470,7 +690,8 @@ EMPTYABLE = {"/api/subs", "/api/logs", "/api/libraries", "/api/scan-runs",
              "/api/checkin/records", "/api/files", "/api/playback/cache",
              "/api/rapid/tasks", "/api/radar", "/api/radar/search",
              "/api/subs/gaps", "/api/media/items", "/api/discover",
-             "/api/pending",
+             "/api/pending", "/api/system/health-overview",
+             "/api/archive/failures", "/api/subs/calendar",
              "/api/discover/douban", "/api/records"}
 
 # ---------------------------------------------------------------- server
@@ -656,8 +877,30 @@ class AuditServer:
                     return send(200, {"hits": [], "errors": []})
                 if p == "/api/subs/gaps":
                     return send(200, {"summary": {}, "rows": []})
+                if p == "/api/archive/failures":
+                    return send(200, {"total": 0, "shown": 0,
+                                      "truncated": False, "by_reason": {},
+                                      "by_kind": {}, "items": []})
+                if p == "/api/subs/calendar":
+                    return send(200, {"events": []})
                 if p == "/api/pending":
                     return send(200, {"total": 0, "items": []})
+                if p == "/api/system/health-overview":
+                    # 健康总览空态：同形状全零，卡片显示暂无数据。
+                    zero = {"ok": 0, "warn": 0, "error": 0,
+                            "unconfigured": 0, "unprobed": 0, "total": 0}
+                    return send(200, {
+                        "version": self.version, "checked_at": NOW,
+                        "stale": False, "cache_age_sec": 0,
+                        "overall": "ok", "counts": zero,
+                        "anomaly_total": 0, "anomalies": [],
+                        "env": {"overall": "ok", "counts": zero,
+                                "items": []},
+                        "ext": {"overall": "ok", "counts": zero,
+                                "rows": []},
+                        "scheduler": {"status": "unknown", "total": 0,
+                                      "running": 0, "failed": 0,
+                                      "failed_jobs": []}})
             return send(200, self.api[p])
         if p.startswith("/api/media/items/"):
             return send(404, {"error": "条目不存在"})
@@ -665,6 +908,242 @@ class AuditServer:
         # can render; the report separates these from page bugs.
         self.unknown.append(f"{h.command} {p}")
         return send(200, {})
+
+
+# ---------------------------------------------------------------- C5 三端
+# 8320/8360 mock 隔离实例（同 8220 原则：源码静态资源+种子 API，
+# 不碰生产/真实账号/上游）。跨端断言：端切换胶囊四端口齐全、
+# 当前端高亮、href 同 hostname 换端口、无新标签、点击同页落到
+# 目标端口（route stub 落点）；PWA 断言：manifest/apple 图标
+# 链接在场且图标 ?v=<Version> 三端统一（真实 handler 由
+# mediaweb c_round_test 覆盖，这里验前端引用与渲染）。
+class SurfaceServer:
+    """One mock surface: shell + static + seeded API dict."""
+
+    def __init__(self, repo, version, shell_rel, static_rel, api,
+                 manifest_name, manifest_desc):
+        self.repo, self.version = repo, version
+        self.shell = (repo / shell_rel).read_text()
+        self.static = repo / static_rel
+        self.api = api
+        self.unknown = []
+        self.manifest_name, self.manifest_desc = manifest_name, manifest_desc
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _send(self, code, body, ctype="application/json"):
+                if isinstance(body, (dict, list)):
+                    body = json.dumps(body, ensure_ascii=False).encode()
+                elif isinstance(body, str):
+                    body = body.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_GET(self): outer.handle(self)
+            do_POST = do_GET
+            do_PUT = do_GET
+            do_DELETE = do_GET
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def shell_html(self):
+        html = self.shell.replace("/*__TESEA_THEME__*/",
+            'window.__teseaTheme={mode:"dark",darkStyle:"deepblack",'
+            'colorStyle:"amber"};window.__teseaAdminURL="";')
+        return html.replace("__TESEA_VERSION__", self.version)
+
+    def handle(self, h):
+        u = urlparse(h.path); p = u.path; send = h._send
+        if p == "/manifest.webmanifest":
+            icon = lambda f, s, pur: {
+                "src": f"/static/icons/{f}?v={self.version}",
+                "sizes": s, "type": "image/png", "purpose": pur}
+            return send(200, {
+                "name": self.manifest_name, "short_name": self.manifest_name,
+                "description": self.manifest_desc, "lang": "zh-CN",
+                "start_url": "/", "scope": "/", "display": "standalone",
+                "background_color": "#0a0c10", "theme_color": "#0a0c10",
+                "icons": [icon("icon-192.png", "192x192", "any"),
+                          icon("icon-512.png", "512x512", "any"),
+                          icon("icon-maskable-512.png", "512x512", "maskable")]},
+                "application/manifest+json")
+        if p.startswith("/static/"):
+            f = self.static / p[len("/static/"):]
+            if f.is_file() and self.static in f.resolve().parents:
+                ct = ("text/css" if p.endswith(".css") else
+                      "image/png" if p.endswith(".png") else
+                      "text/javascript")
+                return send(200, f.read_bytes(), ct)
+            return send(404, {"error": "not found"})
+        if p in ("/poster.svg", "/backdrop.svg"):
+            return send(200, '<svg xmlns="http://www.w3.org/2000/svg" '
+                        'width="400" height="600"><rect width="100%" '
+                        'height="100%" fill="#345"/></svg>', "image/svg+xml")
+        if p.startswith("/api/"):
+            if p in self.api:
+                v = self.api[p]
+                return send(200, v() if callable(v) else v)
+            for prefix, v in self.api.items():
+                if prefix.endswith("*") and p.startswith(prefix[:-1]):
+                    return send(200, v() if callable(v) else v)
+            self.unknown.append(f"{h.command} {p}")
+            return send(200, {})
+        return send(200, self.shell_html(), "text/html; charset=utf-8")
+
+
+def media_api():
+    libs = [{"id": 1, "name": "电影", "type": "movie", "item_count": 12},
+            {"id": 2, "name": "剧集", "type": "tvshows", "item_count": 5}]
+    return {
+        "/api/theme": {"mode": "dark", "darkStyle": "deepblack",
+                       "colorStyle": "amber"},
+        "/api/auth/me": {"username": "audit-temp", "is_admin": True},
+        "/api/auth/status": {"setup_required": False,
+                             "authenticated": True,
+                             "username": "audit-temp", "is_admin": True},
+        "/api/prefs": {},
+        "/api/libraries": libs,
+        "/api/home": {"libraries": libs, "hero": ITEMS[:2],
+                      "resume": [], "recent": ITEMS[:8],
+                      "recent_audio": [], "shelves": []},
+        "/api/collections": {"items": [], "total": 0},
+        "/api/media/items": {"items": ITEMS, "total": len(ITEMS)},
+        "/api/favorites": {"items": ITEMS[:3], "total": 3},
+        "/api/history": {"items": ITEMS[:3], "total": 3},
+        "/api/search/hot": {"recent": [], "hot": ["遮天", "完美世界"]},
+        "/api/search": {"items": ITEMS[:4], "total": 4, "people": []},
+        "/api/missing": {"total": 0, "items": []},
+        "/api/media/rule-libraries": [],
+        "/api/media/rule-templates": {"items": []},
+        "/api/logs": [],
+        "/api/scan-runs": [],
+        "/api/users": {"items": [{"id": 1, "username": "audit-temp",
+                                  "is_admin": True}]},
+        "/api/api-keys": {"items": []},
+    }
+
+
+def music_api():
+    albums = [{"id": i + 1, "name": f"审计专辑{i+1}", "child_count": 10,
+               "poster_url": "", "added_at": days(-i), "compilation": False}
+              for i in range(6)]
+    tracks = [{"id": 100 + i, "name": f"审计单曲{i+1}",
+               "album_name": "审计专辑1", "album_id": 1,
+               "favorite": i == 0, "added_at": days(-i)} for i in range(8)]
+    scrape = {"album_cover": 5, "album_total": 6, "track_duration": 8,
+              "track_total": 8, "lyrics_cached": 6, "lyrics_hit": 4,
+              "artist_avatar": 2, "artist_total": 3,
+              "compilation_albums": 0}
+    return {
+        "/api/theme": {"mode": "dark", "darkStyle": "deepblack",
+                       "colorStyle": "amber"},
+        "/api/auth/me": {"username": "audit-temp", "is_admin": True},
+        "/api/music/overview": {"albums": 6, "tracks": 8, "artists": 3,
+                                "scrape": scrape, "recent_albums": albums},
+        "/api/music/albums": {"items": albums, "total": len(albums)},
+        "/api/music/albums/1": {"album": albums[0], "tracks": tracks,
+                                "total": len(tracks)},
+        "/api/music/artists": {"items": [
+            {"name": "审计歌手", "count": 8, "avatar_url": "",
+             "compilation": False}], "total": 1},
+        "/api/music/tracks": {"items": tracks, "total": len(tracks)},
+        "/api/music/settings": {
+            "scrape": scrape,
+            "stats": {"albums": 6, "tracks": 8, "artists": 3,
+                      "compilations": 0, "favorites": 1,
+                      "duration_hours": 2, "year_covered": 6,
+                      "track_covered": 8, "missing_albums": 0,
+                      "missing_tracks": 0, "cover_pending": 1,
+                      "cover_miss": 0, "cover_miss2": 0,
+                      "lyrics_miss": 2, "search_cache": 0,
+                      "avatar_miss": 1, "lyrics_hit": 4,
+                      "avatar_hit": 2},
+            "log": [], "run": None},
+    }
+
+
+# (name, path) per surface; hash routes ride the shell at /.
+MEDIA_VISITS = [
+    ("media8320-home", "/"), ("media8320-favorites", "/#/favorites"),
+    ("media8320-history", "/#/history"),
+    ("media8320-collections", "/#/collections"),
+    ("media8320-search", "/#/search"),
+    ("media8320-settings", "/#/settings"),
+    ("media8320-missing", "/#/missing"),
+    ("media8320-rules", "/#/rules"),
+    ("media8320-admin-settings", "/#/admin/settings"),
+]
+MUSIC_VISITS = [
+    ("music8360-home", "/"), ("music8360-albums", "/?tab=albums"),
+    ("music8360-artists", "/?tab=artists"),
+    ("music8360-tracks", "/?tab=tracks"),
+    ("music8360-fav", "/?tab=fav"),
+    ("music8360-settings", "/?tab=settings"),
+    ("music8360-album", "/?album=1"),
+]
+
+CROSS_END_JS = r"""() => {
+  const pills = [...document.querySelectorAll('.end-pill')];
+  const byPort = {};
+  for (const a of pills) {
+    let port = '';
+    try { port = new URL(a.href).port; } catch (e) {}
+    if (port && !(port in byPort)) byPort[port] = {
+      href: a.href, active: a.classList.contains('is-active'),
+      target: a.getAttribute('target') || '',
+      text: a.innerText.trim().replace(/\s+/g, '')};
+  }
+  const head = {
+    manifest: (document.querySelector('link[rel="manifest"]') || {}).href || '',
+    icon: (document.querySelector('link[rel="icon"]') || {}).href || '',
+    apple: (document.querySelector('link[rel="apple-touch-icon"]') || {}).href || '',
+    theme: (document.querySelector('meta[name="theme-color"]') || {}).content || '',
+  };
+  const visible = pills.filter(a => {
+    const r = a.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && a.offsetParent !== null;
+  }).length;
+  return {pills: byPort, head, visiblePills: visible,
+          loginWall: document.body.innerText.includes('登录后继续观看')};
+}"""
+
+
+def cross_end_failures(surface, own_port, version, info):
+    fails = []
+    pills = info.get("pills") or {}
+    for port in ("8220", "8320", "8360", "8420"):
+        p = pills.get(port)
+        if not p:
+            fails.append(f"{surface} 端切换缺 {port} 胶囊")
+            continue
+        if p["target"] == "_blank":
+            fails.append(f"{surface} {port} 胶囊新标签打开（须同页）")
+        if port not in p["text"]:
+            fails.append(f"{surface} {port} 胶囊未标端口: {p['text']}")
+    own = pills.get(str(own_port))
+    if own and not own["active"]:
+        fails.append(f"{surface} 当前端 {own_port} 未高亮")
+    for port, p in pills.items():
+        if port != str(own_port) and p["active"]:
+            fails.append(f"{surface} 非当前端 {port} 误高亮")
+    if info.get("loginWall"):
+        fails.append(f"{surface} 停在登录页，未进应用（mock 种子缺失）")
+    if (info.get("visiblePills") or 0) < 4:
+        fails.append(f"{surface} 可见端切换胶囊 "
+                     f"{info.get('visiblePills')} < 4")
+    head = info.get("head") or {}
+    if "/manifest.webmanifest" not in head.get("manifest", ""):
+        fails.append(f"{surface} 缺 manifest 链接")
+    for k in ("icon", "apple"):
+        if f"?v={version}" not in head.get(k, ""):
+            fails.append(f"{surface} {k} 图标版本未统一 ?v={version}: "
+                         f"{head.get(k)}")
+    return fails
 
 # ---------------------------------------------------------------- audit
 # Tab/query variants worth a screenshot each (base page must exist).
@@ -688,6 +1167,9 @@ VARIANTS = [
     ("pt-settings", "/pt?tab=settings"),
     ("settings-pan-p115", "/settings?pan=p115"),
     ("settings-pan-guangya", "/settings?pan=guangya"),
+    ("settings-deeplink-notify", "/settings#settings-group-notify"),
+    ("settings-deeplink-extensions", "/settings#settings-extensions"),
+    ("settings-deeplink-danger", "/settings#settings-danger"),
     ("rapid-account", "/rapid?tab=account"),
     ("item-series", "/item?id=2"),
     ("item-season", "/item?id=101"),
@@ -778,7 +1260,7 @@ async def run_audit(args):
         visits.append((name, path, path in FULL))
     seen_paths = {v[1] for v in visits}
     for name, path in VARIANTS:
-        if path.split("?")[0] in pages and path not in seen_paths:
+        if path.split("?")[0].split("#")[0] in pages and path not in seen_paths:
             visits.append((name, path, False))
             seen_paths.add(path)
     if args.only:
@@ -794,13 +1276,16 @@ async def run_audit(args):
         page = await ctx.new_page()
         # /media same-page jumps to the media web UI on :8320;
         # stub it locally so the audit never leaves the mock.
-        await page.route("**://127.0.0.1:8320/**", lambda route: route.fulfill(
-            status=200, content_type="text/html; charset=utf-8",
-            body='<meta name="viewport" content="width=device-width,'
-                 ' initial-scale=1"><h1>媒体库</h1>'
-                 '<p>8320 媒体端（审计 mock 跳转落点）</p>'))
+        for _port in (8220, 8320, 8360, 8420):
+            await page.route(f"**://127.0.0.1:{_port}/**",
+                lambda route, _port=_port: route.fulfill(
+                    status=200, content_type="text/html; charset=utf-8",
+                    body='<meta name="viewport" content="width=device-width,'
+                         f' initial-scale=1"><h1>{_port} 端</h1>'
+                         f'<p>{_port}（审计 mock 跨端落点）</p>'))
 
-        async def visit(name, path, full=False, action=None, shot=True):
+        async def visit(name, path, full=False, action=None, shot=True,
+                        base_override=None):
             errors, bad = [], []
             h1 = lambda e: errors.append(str(e)[:200])
             h2 = lambda m: errors.append(m.text[:200]) if m.type == "error" else None
@@ -811,7 +1296,8 @@ async def run_audit(args):
             info = {"name": name, "path": path}
             try:
                 try:
-                    await page.goto(base + path, wait_until="networkidle",
+                    await page.goto((base_override or base) + path,
+                                    wait_until="networkidle",
                                     timeout=12000)
                 except Exception:
                     # Polling pages may never go idle; measure what
@@ -891,13 +1377,13 @@ async def run_audit(args):
             await page.goto(base + "/settings", wait_until="networkidle")
             await page.wait_for_timeout(700)
             tab_names = await page.evaluate(
-                "() => [...document.querySelectorAll('.settings-anchor-bar a')]"
-                ".map(a => a.innerText.trim())")
+                "() => [...document.querySelectorAll('.settings-list-row')]"
+                ".map(a => a.querySelector('.settings-row-name').innerText.trim())")
             for i, tab in enumerate(tab_names):
                 async def click_tab(i=i):
                     await page.evaluate(
                         f"() => document.querySelectorAll("
-                        f"'.settings-anchor-bar a')[{i}]?.click()")
+                        f"'.settings-list-row')[{i}]?.click()")
                     await page.wait_for_timeout(350)
                 await visit(f"interact-settings-tab{i}-{tab}", "/settings",
                             action=click_tab, shot=(i == 0))
@@ -922,6 +1408,72 @@ async def run_audit(args):
                     await visit(name, path)
             finally:
                 srv.empty = False
+        # ---- C5: 8320/8360 surfaces + cross-end assertions ----
+        if not args.only or any(k in args.only for k in
+                                ("8320", "8360", "media", "music",
+                                 "cross", "pwa")):
+            media_srv = SurfaceServer(
+                repo, version, "internal/mediaweb/static/index.html",
+                "internal/mediaweb/static", media_api(),
+                "Tesea 媒体", "电影、剧集与合集观看")
+            music_srv = SurfaceServer(
+                repo, version, "internal/mediaweb/static/music.html",
+                "internal/mediaweb/static", music_api(),
+                "Tesea 音乐", "专辑、歌手与单曲播放")
+            media_base = f"http://127.0.0.1:{media_srv.port}"
+            music_base = f"http://127.0.0.1:{music_srv.port}"
+            for name, path in MEDIA_VISITS:
+                await visit(name, path, base_override=media_base)
+            for name, path in MUSIC_VISITS:
+                await visit(name, path, base_override=music_base)
+            # Cross-end + PWA assertions on each surface home.
+            for surface, own, url in (
+                    ("admin8220", 8220, base + "/"),
+                    ("media8320", 8320, media_base + "/"),
+                    ("music8360", 8360, music_base + "/")):
+                info = {"name": f"cross-{surface}", "path": url}
+                try:
+                    await page.goto(url, wait_until="networkidle",
+                                    timeout=12000)
+                except Exception:
+                    await page.wait_for_timeout(800)
+                await page.wait_for_timeout(500)
+                try:
+                    got = await page.evaluate(CROSS_END_JS)
+                    info.update(got)
+                    fails = cross_end_failures(surface, own, version, got)
+                    # Click a non-active pill: must land same-page
+                    # on that port (stub), never a new tab.
+                    target = 8360 if own != 8360 else 8320
+                    pages_before = len(ctx.pages)
+                    await page.evaluate(
+                        """(port) => {
+                          const a = [...document.querySelectorAll('.end-pill')]
+                            .find(x => { try {
+                              return new URL(x.href).port === String(port);
+                            } catch (e) { return false; } });
+                          if (a) a.click();
+                        }""", target)
+                    await page.wait_for_timeout(700)
+                    landed = urlparse(page.url).port
+                    if landed != target:
+                        fails.append(
+                            f"{surface} 点 {target} 胶囊落点端口={landed}")
+                    if len(ctx.pages) != pages_before:
+                        fails.append(f"{surface} 跨端跳转开了新标签")
+                    info["landed_port"] = landed
+                except Exception as e:  # noqa: BLE001
+                    fails = [f"跨端断言异常 {str(e)[:160]}"]
+                info["failures"] = fails
+                info["errors"] = []
+                info["bad"] = []
+                results.append(info)
+                mark = "FAIL" if fails else "ok  "
+                print(f"{mark} cross-{surface:22s} own={own} "
+                      f"pills={sorted((info.get('pills') or {}).keys())}"
+                      + (f" :: {'; '.join(fails)}" if fails else ""))
+            srv.unknown += media_srv.unknown + music_srv.unknown
+
         await browser.close()
 
     unknown = sorted(set(srv.unknown))

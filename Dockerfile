@@ -7,7 +7,7 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . ./
 # Icons ship as .b64 in git (binary-safe snapshot); decode if PNGs absent.
-RUN for f in internal/web/static/icons/*.png.b64; do [ -f "${f%.b64}" ] || base64 -d "$f" > "${f%.b64}"; done
+RUN for f in internal/web/static/icons/*.png.b64 internal/mediaweb/static/icons/*.png.b64; do [ -f "${f%.b64}" ] || base64 -d "$f" > "${f%.b64}"; done
 # dev placeholder on purpose: bare `docker build` must not
 # report a stale release number. Release builds pass
 # --build-arg VERSION=x.y.z (Makefile / CI).
@@ -46,9 +46,10 @@ RUN addgroup -g 70 -S postgres && adduser -u 70 -S -D -G postgres -H -s /bin/sh 
 COPY --from=build /out/tesea /tesea
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
-# GOMAXPROCS=1: single container quota is 0.95 cores; Go
+# GOMAXPROCS=1: single container quota is 1.05 cores; Go
 # defaulting to host CPUs (6) only adds scheduler/GC
-# contention. PG shares the quota.
+# contention. PG shares the quota (the headroom above
+# 1 core is mainly for PG alongside the Go process).
 ENV GOMAXPROCS=1 TESEA_DATA_DIR=/data/app \
     TESEA_DATABASE_URL=postgres://tesea@localhost:5432/tesea?sslmode=disable \
     PGDATA=/data/pgdata

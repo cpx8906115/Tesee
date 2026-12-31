@@ -24,16 +24,14 @@ var Defaults = map[string]string{
 	"auto_unlock":                      "0",
 	"tg_poll_enabled":                  "0",
 	"tg_watch_enabled":                 "0",
-	"scan_warm_guangya_cache":          "1",
-	"scan_warm_115_cache":              "1",
+	"scan_warm_cache_enabled":          "1",
 	"qb_archive_enabled":               "0",
 	"checkin_enabled":                  "0",
 	"p115_checkin_enabled":             "0",
 	"pt_enabled":                       "0",
 	"pt_free_first":                    "1",
 	"prefetch_next_episode":            "1",
-	"archive_api_115":                  "1",
-	"archive_api_guangya":              "1",
+	"archive_api_enabled":              "1",
 	"tg_notify_enabled":                "1",
 	"tg_notify_daily_briefing":         "1",
 	"wechat_notify_enabled":            "0",
@@ -44,12 +42,11 @@ var Defaults = map[string]string{
 	"guest_enabled":                    "0",
 	"media_missing_delete_paused":      "0",
 	"media_missing_integrity_gate":     "1",
-	"collection_auto_backfill":         "1",
-	"media_runtime_backfill_enabled":   "1",
-	"media_people_backfill_enabled":    "1",
+	"metadata_auto_backfill_enabled":   "1",
 	"emby_hide_music_library":          "1",
 	"candidate_wash_multi_version":     "1",
 	"login_alert_enabled":              "1",
+	"new_ip_login_alert_enabled":       "1",
 	"notify_batch_enabled":             "1",
 	"archive_subtitle_only":            "0",
 	"media_auto_classify_enabled":      "1",
@@ -71,11 +68,12 @@ var Defaults = map[string]string{
 	"search_tmdb_persist":              "0",
 
 	// Unlock gates (0 caps = paused, never unlimited).
-	"unlock_daily_max":           "0",
-	"unlock_max_per_run":         "1",
-	"unlock_max_points_per_item": "0",
-	"unlock_min_balance_reserve": "0",
-	"hdhaven_direct_max_points":  "0",
+	"unlock_daily_max":            "0",
+	"unlock_max_per_run":          "1",
+	"unlock_max_points_per_item":  "0", // B1: 0 = paid paused
+	"unlock_max_points_unlimited": "0",
+	"unlock_min_balance_reserve":  "0",
+	"hdhaven_direct_max_points":   "0",
 
 	// Candidate scoring / 权重洗版 (subs.defaultScoreWeights).
 	"candidate_score_weight_resolution":    "40",
@@ -98,10 +96,13 @@ var Defaults = map[string]string{
 	"startup_delay_sec":       "0",
 
 	// Transfer targets / drive pacing.
-	"p115_target_dir":        "最近接收",
-	"guangya_target_dir":     "来自：分享",
-	"drive_min_interval_sec": "0.35",
-	"tg_watch_rate_per_min":  "10",
+	"p115_target_dir":    "最近接收",
+	"guangya_target_dir": "来自：分享",
+	// drive_min_interval_sec: no registry default (B6) — unset
+	// means provider defaults (115 0.8s / 光鸭 0.35s); a stored
+	// value is clamped [0.3,5] by ParseMinInterval and the
+	// validator now matches that domain.
+	"tg_watch_rate_per_min": "10",
 
 	// Media server / missing-deletion guard.
 	"server_name":                        "Tesea",
@@ -110,19 +111,26 @@ var Defaults = map[string]string{
 	"media_missing_settle_hours":         "24",
 	"url_cache_expire":                   "259200",
 	"ua_strategy":                        "client",
-	"hot_auto_subscribe_min_rating":      "5.5",
-	"archive_confidence_threshold":       "0.6",
-	"search_cache_hours":                 "24",
-	"search_rules_cron":                  "30 2 * * *",
-	"media_p115_mount_prefix":            "/media/115open",
-	"media_guangya_mount_prefix":         "/media/光鸭云盘",
+	"discover_hot_min_rating":            "5.5",
+	// 全自动追更 (2026-12-31 用户批准全自动, 默认开)。
+	"hot_auto_subscribe_enabled":    "1",
+	"hot_auto_subscribe_daily_max":  "3",
+	"hot_auto_subscribe_min_rating": "6.5",
+	"hot_auto_subscribe_min_votes":  "30",
+	"library_auto_follow_enabled":   "1",
+	"library_auto_follow_daily_max": "20",
+	"archive_confidence_threshold":  "0.75", // B6
+	"search_cache_hours":            "24",
+	"search_rules_cron":             "30 2 * * *",
+	"media_p115_mount_prefix":       "/media/115open",
+	"media_guangya_mount_prefix":    "/media/光鸭云盘",
 
 	// TMDB / subtitles / PT / qB.
 	"tmdb_language":         "zh-CN",
 	"tmdb_rate_ms":          "250",
 	"subtitle_provider":     "opensubtitles",
 	"subtitle_languages":    "zh-CN,zh-TW,en",
-	"subtitle_daily_max":    "20",
+	"subtitle_daily_max":    "15", // B6
 	"subtitle_interval_sec": "3",
 	"pt_min_seeders":        "1",
 	"qb_poll_interval_sec":  "60",

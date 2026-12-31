@@ -627,14 +627,33 @@ func guangyaExtractList(payload jobj) []jobj {
 }
 
 func guangyaModified(raw jobj) int64 {
-	for _, k := range []string{"updateTime", "modifyTime", "lastModifyTime", "modifiedTime", "mtime", "update_time"} {
-		if v, ok := raw.get(k); ok {
-			n := asFloat(v)
+	// 光鸭 list entries carried none of the original keys in
+	// production (Modified was 0 for every entry, which silently
+	// disabled sylink leftover cleanup until 2026-12-28), so
+	// accept create/upload-time aliases and string dates too.
+	for _, k := range []string{
+		"updateTime", "modifyTime", "lastModifyTime", "modifiedTime",
+		"mtime", "update_time", "createTime", "createdAt", "gmtCreate",
+		"ctime", "create_time", "fileCreateTime", "uploadTime",
+		"created_time", "lastModified", "modified_at", "created_at",
+	} {
+		v, ok := raw.get(k)
+		if !ok {
+			continue
+		}
+		if n := asFloat(v); n > 0 {
 			if n > 1e12 {
 				n /= 1000
 			}
-			if n > 0 {
-				return int64(n)
+			return int64(n)
+		}
+		if s := strings.TrimSpace(asString(v)); s != "" {
+			for _, layout := range []string{
+				time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05",
+			} {
+				if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+					return t.Unix()
+				}
 			}
 		}
 	}
@@ -667,6 +686,7 @@ func guangyaEntryShare(raw jobj, parentID string) Entry {
 		Size:     raw.integer("fileSize", "size", "file_size"),
 		IsDir:    isDir,
 		ParentID: parentID,
+		Modified: guangyaModified(raw),
 	}
 }
 

@@ -9,7 +9,10 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"html/template"
 	"net/http"
 	"os"
@@ -208,7 +211,7 @@ func Register(mux *http.ServeMux, d Deps) {
 	// redirect to the settings 内置扩展 card). Keep old links
 	// working with a plain server redirect, no page/scripts.
 	mux.HandleFunc("GET /extensions", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/settings#settings-extensions", http.StatusFound)
+		http.Redirect(w, r, "/settings?group=extensions", http.StatusFound)
 	})
 	for path, title := range pages {
 		p := path
@@ -226,8 +229,29 @@ func Register(mux *http.ServeMux, d Deps) {
 		shellBytes := shell.Bytes()
 		shellETag := staticAssets.ETag("shell" + p)
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			httpx.ServeETagged(w, r, shellETag,
-				"text/html; charset=utf-8", "no-cache", shellBytes)
+			// B2: inject the public_url origin (__teseaAdminURL)
+			// so endBase() can derive sibling ends behind a
+			// reverse proxy, same as the 8320/8360 shells.
+			// ETag varies with it; settings reads are cached.
+			origin := ""
+			if d.Settings != nil {
+				v, _ := d.Settings.Get(r.Context(), "public_url", "")
+				origin = httpx.ParseAdminOrigin(v)
+			}
+			if origin == "" {
+				httpx.ServeETagged(w, r, shellETag,
+					"text/html; charset=utf-8", "no-cache", shellBytes)
+				return
+			}
+			originJSON, _ := json.Marshal(origin)
+			body := bytes.Replace(shellBytes,
+				[]byte(`window.__teseaAdminURL="";`),
+				[]byte("window.__teseaAdminURL="+string(originJSON)+";"), 1)
+			sum := sha256.Sum256([]byte(origin))
+			etag := strings.TrimSuffix(shellETag, `"`) + "-" +
+				hex.EncodeToString(sum[:])[:8] + `"`
+			httpx.ServeETagged(w, r, etag,
+				"text/html; charset=utf-8", "no-cache", body)
 		})
 	}
 	// PWA: manifest and service worker at root scope (the worker
@@ -244,10 +268,14 @@ func Register(mux *http.ServeMux, d Deps) {
 			if name == "sw.js" {
 				w.Header().Set("Service-Worker-Allowed", "/")
 				raw = []byte(strings.ReplaceAll(string(raw), "__ASSET_V__", assetV))
+				// C3: icon version unified ?v=<Version> on
+				// 8220/8320/8360 (JS/CSS keep the asset fingerprint).
+				raw = []byte(strings.ReplaceAll(string(raw),
+					"__TESEA_VERSION__", d.Version))
 			}
 			if name == "manifest.webmanifest" {
 				raw = []byte(strings.ReplaceAll(string(raw),
-					".png\"", ".png?v="+assetV+"\""))
+					".png\"", ".png?v="+d.Version+"\""))
 			}
 			_, _ = w.Write(raw)
 		}

@@ -157,7 +157,8 @@ GROUP BY sub_id`, subIDs)
 		for ep := range have {
 			eps = append(eps, ep)
 		}
-		if m := MissingEpisodes(*s, eps); m != nil {
+		e.loadAiring(ctx, s)
+		if m := capMissingToAired(*s, eps, MissingEpisodes(*s, eps)); m != nil {
 			s.MissingCount = len(m)
 		}
 		if at, ok := acceptedPack[s.ID]; ok && s.MediaType != MediaMovie {

@@ -132,14 +132,22 @@ func (d Deps) updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if passwordChanged {
+		// Revoke failures surface (A3): reporting success
+		// while old sessions stay valid defeats the reset.
+		var revokeErr error
 		if id == uid(r) {
 			keep := ""
 			if c, err := r.Cookie(auth.CookieName); err == nil {
 				keep = c.Value
 			}
-			_ = d.Store.DeleteOtherSessions(r.Context(), id, keep)
+			revokeErr = d.Store.DeleteOtherSessions(r.Context(), id, keep)
 		} else {
-			_ = d.Store.DeleteUserSessions(r.Context(), id)
+			revokeErr = d.Store.DeleteUserSessions(r.Context(), id)
+		}
+		if revokeErr != nil {
+			httpx.WriteJSON(w, 500, map[string]string{
+				"error": "密码已修改，但吊销其他登录会话失败，旧会话可能仍有效，请重试"})
+			return
 		}
 	}
 	httpx.WriteJSON(w, 200, toUserDTO(*u))

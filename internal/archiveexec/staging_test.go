@@ -69,7 +69,10 @@ func TestStagingThenArchive(t *testing.T) {
 	}
 }
 
-// Sylink cleanup: old junk + empty dirs go, fresh files stay.
+// Sylink cleanup: junk stuck past its first-seen age + empty
+// dirs go, fresh files stay. Age is real first-seen, never
+// mtime (A4): the junk's mtime is old but only its seeded
+// first-seen (48h ago) makes it eligible.
 func TestCleanupSylink(t *testing.T) {
 	ctx := context.Background()
 	mock := newMockDrive()
@@ -81,6 +84,13 @@ func TestCleanupSylink(t *testing.T) {
 	mock.addPath("sylink/空目录", true, 0)
 
 	cfg := testConfig(map[string]cloudDrive{DriveP115: mock}, showTMDB())
+	_ = openOrphanService(t, cfg) // wires cfg.pool to test PG
+	pg := &archive.PGStore{Pool: cfg.pool}
+	if err := pg.PutState(ctx, archive.FileState{
+		Path: "/CloudNAS/115open/sylink/readme.txt", Size: 10,
+		FirstSeenAt: time.Now().Add(-48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	task := Task{ID: 1, WatchDir: "/CloudNAS/115open/sylink",
 		TargetRoot: "/CloudNAS/115open/媒体", Enabled: true}
 	src := buildSources(cfg, []Task{task})[0]
@@ -96,5 +106,71 @@ func TestCleanupSylink(t *testing.T) {
 	}
 	if !mock.hasPath("sylink/示例剧 S01E01.mkv") {
 		t.Fatal("fresh video deleted")
+	}
+}
+
+// Landing-dir leftover cleanup with Modified=0 （光鸭 listing):
+// age falls back to the stability state's first-seen time, so a
+// processed conflict residual older than a week is removed while
+// a fresh processed file and an unprocessed file stay.
+func TestCleanupLandingNoModified(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockDrive()
+	oldID := mock.addPath("来自：分享/遮天/遮天.S01E107.mkv", false, 1000)
+	freshID := mock.addPath("来自：分享/新剧/新剧.S01E01.mkv", false, 1000)
+	pendingID := mock.addPath("来自：分享/待归档/待归档.S01E01.mkv", false, 1000)
+	junkID := mock.addPath("来自：分享/readme.txt", false, 10)
+	for _, id := range []string{oldID, freshID, pendingID, junkID} {
+		mock.nodes[id].entry.Modified = 0
+	}
+	cfg := testConfig(map[string]cloudDrive{DriveGuangya: mock}, showTMDB())
+	_ = openOrphanService(t, cfg) // wires cfg.pool to test PG
+	pg := &archive.PGStore{Pool: cfg.pool}
+	now := time.Now()
+	seed := func(p string, processed bool, firstSeen time.Time) {
+		if err := pg.PutState(ctx, archive.FileState{
+			Path: p, Size: 1000, Processed: processed,
+			FirstSeenAt: firstSeen}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("/CloudNAS/光鸭云盘/来自：分享/遮天/遮天.S01E107.mkv", true, now.Add(-8*24*time.Hour))
+	seed("/CloudNAS/光鸭云盘/来自：分享/新剧/新剧.S01E01.mkv", true, now.Add(-time.Hour))
+	seed("/CloudNAS/光鸭云盘/来自：分享/待归档/待归档.S01E01.mkv", false, now.Add(-30*24*time.Hour))
+
+	task := Task{ID: 6, Name: "光鸭来自分享→sylink",
+		WatchDir:   "/CloudNAS/光鸭云盘/来自：分享",
+		TargetRoot: "/CloudNAS/光鸭云盘/sylink", Enabled: true}
+	if !isLandingTask(task) {
+		t.Fatal("landing task not detected")
+	}
+	src := buildSources(cfg, []Task{task})[0]
+	if _, err := src.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if mock.hasPath("来自：分享/遮天/遮天.S01E107.mkv") {
+		t.Fatal("stale processed residual not cleaned")
+	}
+	if !mock.hasPath("来自：分享/新剧/新剧.S01E01.mkv") {
+		t.Fatal("fresh processed file deleted")
+	}
+	if !mock.hasPath("来自：分享/待归档/待归档.S01E01.mkv") {
+		t.Fatal("unprocessed file deleted")
+	}
+	// Junk had no state: first list only registers its
+	// first-seen marker; backdate it and list again.
+	if !mock.hasPath("来自：分享/readme.txt") {
+		t.Fatal("junk deleted before aging")
+	}
+	if err := pg.PutState(ctx, archive.FileState{
+		Path: "/CloudNAS/光鸭云盘/来自：分享/readme.txt", Size: 10,
+		FirstSeenAt: now.Add(-48 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.List(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if mock.hasPath("来自：分享/readme.txt") {
+		t.Fatal("aged junk not cleaned")
 	}
 }

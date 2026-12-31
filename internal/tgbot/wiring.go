@@ -151,8 +151,11 @@ type linkWiring struct {
 	log      *slog.Logger
 	now      func() time.Time
 	// Test overrides.
-	clientsOverride *subs.UnlockClients
-	transferFunc    func(ctx context.Context, pan, link string) (drives.TransferResult, error)
+	clientsOverride      *subs.UnlockClients
+	transferFunc         func(ctx context.Context, pan, link string) (drives.TransferResult, error)
+	previewFunc          func(ctx context.Context, pan, link string) (drives.ShareTree, error)
+	selectedTransferFunc func(ctx context.Context, pan, link string, selectedIDs []string) (drives.TransferResult, error)
+	listTargetNamesFunc  func(ctx context.Context, pan, target string) ([]string, error)
 }
 
 func newLinkWiring(st *store.Store, settings *store.Settings) *linkWiring {
@@ -447,6 +450,20 @@ func (w *linkWiring) unlockDirect(ctx context.Context, cand unlock.Candidate, op
 		base.TransferStatus = "failed"
 		b.WriteString("\n部分链接为不支持的网盘，未全部转存")
 	}
+	if base.OK && cand.SubCandidateID > 0 {
+		// Subscription candidate unlocked+transferred via the
+		// TG confirm path: write the row back to accepted so
+		// coverage/inflight reconcile sees it and the engine
+		// does not re-offer it (ledger reuse already prevented
+		// a second spend; the pending row was the bug).
+		if _, err := w.store.Pool().Exec(ctx, `
+UPDATE sub_candidates
+SET status='accepted', updated_at=now(), cooldown_until=NULL
+WHERE id=$1 AND status='pending'`, cand.SubCandidateID); err != nil {
+			w.log.Warn("tgbot: 候选回写 accepted 失败",
+				"cand", cand.SubCandidateID, "err", err)
+		}
+	}
 	base.Message = b.String() + ledgerWarn
 	return base, nil
 }
@@ -470,13 +487,30 @@ func pendingUnlockKey(chatID int64) string {
 	return KeyPendingUnlock + "_" + strconv.FormatInt(chatID, 10)
 }
 
+// StashPaidConfirm stashes a subscription paid candidate for
+// a TG 确认/取消 reply (C3, 24h TTL, never overwrites an
+// existing pending confirmation).
+func (s *LinkService) StashPaidConfirm(ctx context.Context, chatID int64, cand unlock.Candidate) bool {
+	if s == nil || s.w == nil || chatID == 0 {
+		return false
+	}
+	if raw, _ := s.w.settings.Get(ctx, pendingUnlockKey(chatID), ""); strings.TrimSpace(raw) != "" {
+		return false
+	}
+	return s.w.stashPendingTTL(ctx, chatID, cand, 24*time.Hour) == nil
+}
+
 func (w *linkWiring) stashPending(ctx context.Context, chatID int64, cand unlock.Candidate) error {
+	return w.stashPendingTTL(ctx, chatID, cand, pendingTTL)
+}
+
+func (w *linkWiring) stashPendingTTL(ctx context.Context, chatID int64, cand unlock.Candidate, ttl time.Duration) error {
 	if chatID == 0 {
 		return fmt.Errorf("待确认解锁缺少 chat id，未保存")
 	}
 	raw, err := json.Marshal(pendingUnlock{
 		Candidate: cand, ChatID: chatID,
-		ExpiresAt: w.now().Add(pendingTTL).Unix(),
+		ExpiresAt: w.now().Add(ttl).Unix(),
 	})
 	if err != nil {
 		return err
@@ -500,8 +534,13 @@ func (w *linkWiring) takePending(ctx context.Context, chatID int64) (unlock.Cand
 		return unlock.Candidate{}, false
 	}
 	// Clear first: a confirmation is consumed exactly once, even
-	// if the unlock then fails (re-send the link to retry).
-	_ = w.settings.Set(ctx, key, "")
+	// if the unlock then fails (re-send the link to retry). If
+	// the clear itself fails, do not consume — a replayed
+	// confirmation must never spend twice (A3).
+	if err := w.settings.Set(ctx, key, ""); err != nil {
+		w.log.Warn("tgbot: 待确认解锁清除失败，未消费确认", "err", err)
+		return unlock.Candidate{}, false
+	}
 	var p pendingUnlock
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return unlock.Candidate{}, false
@@ -631,13 +670,14 @@ func transferIdemKey(pan, link string) string {
 }
 
 type transferClaim struct {
-	id      int64
-	claimed bool
-	status  string
-	target  string
-	title   string
-	landed  []string
-	detail  string
+	id       int64
+	claimed  bool
+	status   string
+	target   string
+	title    string
+	landed   []string
+	expected []string
+	detail   string
 	// updatedAt is the claim generation token: finishTransfer
 	// only finalizes the row generation it claimed, so a
 	// straggler whose pending row was reclaimed cannot
@@ -655,24 +695,35 @@ type transferClaim struct {
 // would block the link forever.
 func (w *linkWiring) claimTransfer(ctx context.Context,
 	pan, link, title, recordSource string) (transferClaim, error) {
-	key := transferIdemKey(pan, link)
+	return w.claimTransferKey(ctx, transferIdemKey(pan, link),
+		pan, link, title, recordSource)
+}
+
+// claimTransferKey is claimTransfer with an explicit idempotency
+// key (选集转存 keys on share + selection hash).
+func (w *linkWiring) claimTransferKey(ctx context.Context, key,
+	pan, link, title, recordSource string) (transferClaim, error) {
 	var c transferClaim
-	// Surface a stale-pending reclaim before it happens: the
-	// original transfer may in fact have landed (crash after
-	// the upstream save, before finish), so re-executing can
-	// duplicate the share in the target dir. There is no
-	// generic landing check across 115/光鸭 here, so the
-	// reclaim is logged loudly instead of silent.
-	var prevStatus string
-	var prevUpdated time.Time
-	if err := w.store.Pool().QueryRow(ctx, `
-SELECT status, updated_at FROM transfer_records WHERE idem_key=$1`,
-		key).Scan(&prevStatus, &prevUpdated); err == nil &&
-		prevStatus == "pending" &&
-		time.Since(prevUpdated) > 30*time.Minute {
-		w.log.Warn("transfer: reclaiming stale pending row; original may have landed, re-execution may duplicate",
+	// Stale pending (>30m): reconcile BEFORE any reclaim. The
+	// original may have landed and been archived long ago;
+	// reclaiming blind re-transferred the whole pack (A1).
+	// Landed => row marked ok, return the existing result.
+	// Inconclusive (partial / listing or login failure /
+	// unknown expected set) => stay pending, never re-execute.
+	// Only positively-not-landed may be reclaimed below.
+	if prev, ok, _ := w.loadPendingRow(ctx, key); ok &&
+		time.Since(prev.updatedAt) > 30*time.Minute {
+		outcome, rerr := w.reconcileRow(ctx, prev)
+		if outcome != reconcileNotLanded {
+			if rerr != nil {
+				w.log.Warn("transfer: stale pending reconcile inconclusive; not re-transferring",
+					"pan", pan, "key", key, "err", rerr)
+			}
+			return w.existingClaim(ctx, key)
+		}
+		w.log.Warn("transfer: stale pending positively not landed; reclaiming",
 			"pan", pan, "key", key,
-			"pending_since", prevUpdated.Format("01-02 15:04"))
+			"pending_since", prev.updatedAt.Format("01-02 15:04"))
 	}
 	err := w.store.Pool().QueryRow(ctx, `
 INSERT INTO transfer_records(source, drive, resource_key, title,
@@ -694,19 +745,26 @@ RETURNING id, updated_at`, recordSource, pan, link, title, key).Scan(&c.id, &c.u
 	if err != pgx.ErrNoRows {
 		return c, err
 	}
+	return w.existingClaim(ctx, key)
+}
+
+// existingClaim loads the ledger row as an unclaimed result.
+func (w *linkWiring) existingClaim(ctx context.Context, key string) (transferClaim, error) {
+	var c transferClaim
 	var raw []byte
-	err = w.store.Pool().QueryRow(ctx, `
+	err := w.store.Pool().QueryRow(ctx, `
 SELECT id, status, target_path, title, detail, updated_at FROM transfer_records
 WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw, &c.updatedAt)
 	if err != nil {
 		return c, err
 	}
 	var d struct {
-		Detail string   `json:"detail"`
-		Landed []string `json:"landed"`
+		Detail   string   `json:"detail"`
+		Landed   []string `json:"landed"`
+		Expected []string `json:"expected"`
 	}
 	_ = json.Unmarshal(raw, &d)
-	c.detail, c.landed = d.Detail, d.Landed
+	c.detail, c.landed, c.expected = d.Detail, d.Landed, d.Expected
 	return c, nil
 }
 
@@ -717,7 +775,7 @@ WHERE idem_key=$1`, key).Scan(&c.id, &c.status, &c.target, &c.title, &raw, &c.up
 // status='pending' guard keeps a late finish from overwriting a
 // row another channel already finalized/reclaimed.
 func (w *linkWiring) finishTransfer(ctx context.Context, id int64,
-	claimUpdatedAt time.Time, target, status, detail string, landed []string) {
+	claimUpdatedAt time.Time, target, status, detail string, landed, expected []string) {
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -725,7 +783,7 @@ func (w *linkWiring) finishTransfer(ctx context.Context, id int64,
 UPDATE transfer_records SET status=$2, target_path=$3, detail=$4::jsonb,
   updated_at=now() WHERE id=$1 AND status='pending' AND updated_at=$5`,
 			id, status, target,
-			mustJSON(map[string]any{"detail": detail, "landed": landed}),
+			mustJSON(map[string]any{"detail": detail, "landed": landed, "expected": expected}),
 			claimUpdatedAt)
 		cancel()
 		if err == nil {
@@ -764,6 +822,11 @@ func (w *linkWiring) transfer(ctx context.Context, pan, link, title, recordSourc
 	detail := res.Detail
 	if err != nil {
 		status, detail = "failed", err.Error()
+	} else if res.Status == "pending" {
+		// Upstream accepted, landing not yet visible (115 large
+		// packs land minutes later): ledger stays pending so a
+		// duplicate submit is blocked, archive poll ingests it.
+		status = "pending"
 	} else if !res.OK {
 		status = "failed"
 		if detail == "" {
@@ -772,7 +835,7 @@ func (w *linkWiring) transfer(ctx context.Context, pan, link, title, recordSourc
 	}
 	if claim != nil {
 		w.finishTransfer(ctx, claim.id, claim.updatedAt, res.TargetDir,
-			status, detail, res.LandedNames)
+			status, detail, res.LandedNames, res.ExpectedNames)
 	}
 	out := LinkResult{Kind: pan, Title: title, Pan: pan,
 		TargetDir: res.TargetDir, LandedNames: res.LandedNames,
@@ -781,6 +844,11 @@ func (w *linkWiring) transfer(ctx context.Context, pan, link, title, recordSourc
 		out.Status = StatusTransferFailed
 		out.Message = err.Error()
 		return out, err
+	}
+	if res.Status == "pending" {
+		out.Status = StatusPending
+		out.Message = "⏳ " + detail
+		return out, nil
 	}
 	if !res.OK {
 		out.Status = StatusTransferFailed

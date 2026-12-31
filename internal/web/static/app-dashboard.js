@@ -91,6 +91,9 @@ async function dashboard(){
    mediaBody.append(big);
    const sub=el('div','dash-foot',`电影 ${it.movie||0} · 电视剧 ${it.series||0} · 平均每部 ${it.series?Math.round((it.episode||0)/it.series):0} 集`);
    mediaBody.append(sub);
+   if(s.items_stale){
+    mediaBody.append(el('div','dash-foot','⚠ 媒体计数刷新失败，显示上次数据，稍后自动重试'));
+   }
   }
   const actions=el('div','dash-actions');
   actions.innerHTML='<a class="btn btn-sm" href="/media">打开海报墙</a><a class="btn btn-sm" href="/libraries">媒体服务端面板</a>';
@@ -197,7 +200,7 @@ async function dashboard(){
    for(const it of items){if(seen.has(it.id))continue;seen.add(it.id);wall.append(posterCard(it))}
    offset+=items.length;
    if(offset>=(d.total||0)||!items.length){done=true;
-    if(!seen.size){wall.innerHTML=emptyState('媒体库暂无海报',true);
+    if(!seen.size){wall.innerHTML=emptyState('媒体库暂无海报',true,'影片入库并刮削海报后会出现在这里。');
      hero.innerHTML='<div class="dash-hero-empty">媒体库暂无海报</div>'}}
    setWallStatus(done&&seen.size?'已加载全部':'');
   }catch(e){setWallStatus('加载失败',true);
@@ -205,6 +208,12 @@ async function dashboard(){
   loading=false};
  wall.addEventListener('scroll',()=>{
   if(wall.scrollWidth-wall.scrollLeft-wall.clientWidth<600)loadMore()});
+ /* C1: 进详情前存海报墙状态（页滚动/墙横滑/已加载数），
+    返回仪表盘时恢复，不再跳回第一组。 */
+ const saveWallReturn=()=>{try{sessionStorage.setItem('tesea-dash-return',
+  JSON.stringify({y:window.scrollY,wall:wall.scrollLeft,loaded:offset,at:Date.now()}))}catch(e){}};
+ wall.addEventListener('click',e=>{if(e.target.closest('a'))saveWallReturn()},true);
+ hero.addEventListener('click',e=>{if(e.target.closest('a[href^="/item"]'))saveWallReturn()},true);
  wall.addEventListener('wheel',e=>{if(e.ctrlKey||Math.abs(e.deltaX)>Math.abs(e.deltaY))return;
   if(wall.scrollWidth<=wall.clientWidth)return;
   wall.scrollLeft+=e.deltaY;e.preventDefault()},{passive:false});
@@ -225,4 +234,19 @@ async function dashboard(){
  refresh();refreshTimer=setInterval(refresh,10000);
  document.addEventListener('visibilitychange',refreshVis);
  await loadMore();
+ /* C1 恢复：补齐已加载页数后还原横滑与页滚动（30 分钟内有效，一次性）。 */
+ try{
+  const raw=sessionStorage.getItem('tesea-dash-return');
+  if(raw){
+   sessionStorage.removeItem('tesea-dash-return');
+   const saved=JSON.parse(raw);
+   if(saved&&Date.now()-saved.at<30*60*1000){
+    while(offset<(saved.loaded||0)&&!done){
+     const before=offset;await loadMore();if(offset===before)break}
+    wall.scrollLeft=saved.wall||0;
+    if(saved.y>0){window.scrollTo(0,saved.y);
+     setTimeout(()=>window.scrollTo(0,saved.y),120)}
+   }
+  }
+ }catch(e){}
 }

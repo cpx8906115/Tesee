@@ -1215,7 +1215,7 @@ html[data-theme="light"][data-color-style="vivid"]{--accent:#2563eb;--accent-dar
 /* --- .seg 页签：条目别名（tabs/subnav/dash/plugin/theme/mw-view/
        cal/disc/log/anchor 共 8+ 套同一高度与圆角） --- */
 .seg-btn,.tabs .btn,.subnav .btn,.dash-seg-btn,.plugin-seg-btn,.theme-seg button,
-.mw-view-btn,.cal-tab,.disc-source-tab,.log-level-filter__btn,.settings-anchor-bar a{
+.mw-view-btn,.cal-tab,.disc-source-tab,.log-level-filter__btn{
  display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;
  min-height:var(--seg-h);padding:8px 16px;border-radius:var(--r-ctl);
  font-size:14px;font-weight:650;color:var(--muted);white-space:nowrap;cursor:pointer}
@@ -1225,12 +1225,11 @@ html[data-theme="light"][data-color-style="vivid"]{--accent:#2563eb;--accent-dar
    其 all/debug 已在原位换 accent） */
 .seg-btn.is-active,.seg-btn.active,.tabs .btn.is-active,.subnav .btn-primary,
 .dash-seg-btn.active,.plugin-seg-btn.is-active,.theme-seg button.is-active,
-.mw-view-btn.is-active,.cal-tab.is-active,.disc-source-tab.is-active,
-.settings-anchor-bar a.is-active{
+.mw-view-btn.is-active,.cal-tab.is-active,.disc-source-tab.is-active{
  background:var(--accent);border-color:transparent;color:var(--on-accent);
  box-shadow:none;font-weight:750}
 .tabs .btn.is-active:hover,.subnav .btn-primary:hover,.cal-tab.is-active:hover,
-.disc-source-tab.is-active:hover,.settings-anchor-bar a.is-active:hover{
+.disc-source-tab.is-active:hover{
  background:var(--accent);color:var(--on-accent);text-decoration:none}
 
 /* --- .chip 筛选：sy/cal/disc/plugin-cat/mw-attr 五套同一语义 --- */
@@ -1242,15 +1241,6 @@ html[data-theme="light"][data-color-style="vivid"]{--accent:#2563eb;--accent-dar
 .chip.is-active,.sy-chip.is-active,.cal-chip.is-active,.disc-chip.is-active,
 .plugin-cats .plugin-cat.is-active,.mw-attr-tab.is-active{
  background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:750}
-
-/* --- 设置锚点栏：原 14 处散定义合并为此处一处 --- */
-.settings-anchor-bar{position:sticky;top:116px;z-index:29;display:flex;gap:8px;
- overflow-x:auto;scrollbar-width:none;margin:0 0 4px;padding:12px 2px;
- background:linear-gradient(180deg,var(--bg) 74%,transparent)}
-.settings-anchor-bar::-webkit-scrollbar{display:none}
-.settings-anchor-bar a{border:1px solid var(--border-2);background:var(--card);text-decoration:none}
-.settings-anchor-bar a:hover{border-color:var(--accent);color:var(--accent);text-decoration:none}
-@media(max-width:860px){.settings-anchor-bar{top:112px}}
 
 /* --- 侧栏：桌面无折叠箭头视觉；状态点只 warn 显示（绿/灰点
        CSS 隐藏，JS 照常切 class）；Logo/分组居中细线对称 --- */
@@ -1492,7 +1482,7 @@ html[data-theme="light"]{--accent:#b96f04;--accent-strong:#b96f04;
 .rec .m,.media-card-meta,.disc-year,.small{font-size:var(--fs-body)}
 .badge,.tag,.media-count-badge,.media-quality-badge,.disc-badge,
 .tb-value,.subs-stat b,.dash-pill strong,.dash-net strong,
-.media-card-meta,.rec .m,.sub-progress,.settings-anchor-bar a{
+.media-card-meta,.rec .m,.sub-progress{
  font-variant-numeric:tabular-nums}
 .badge,.tag{font-size:var(--fs-cap)}
 /* A2 圆角四档收敛（控件12/卡16/hero·sheet20/胶囊999） */
@@ -1738,7 +1728,6 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
  /* 顶栏加胶囊行后吸顶偏移同步下移 */
  .disc-filters{top:calc(100px + env(safe-area-inset-top))}
  .settings-search{top:calc(106px + env(safe-area-inset-top))}
- .settings-anchor-bar{top:calc(156px + env(safe-area-inset-top))}
 }
 /* B5 结构化控件防溢出（2026-12-26 审计修复）：控件 div 在
    setting-row 内须可收缩，内部 select/说明文字不得以固有宽
@@ -1762,19 +1751,6 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
 
 /* 设置页美化（2026-12-26 截图反馈）：分组横滑渐隐、说明收进
    圆形 i、字段行对齐、卡片层级、吸底保存栏、端胶囊压行。 */
-.settings-anchor-wrap{position:sticky;top:116px;z-index:29}
-.settings-anchor-wrap .settings-anchor-bar{position:static;top:auto}
-.settings-anchor-wrap::before,.settings-anchor-wrap::after{
- content:"";position:absolute;top:0;bottom:0;width:34px;z-index:2;
- pointer-events:none;opacity:0;transition:opacity .2s}
-.settings-anchor-wrap::before{left:0;
- background:linear-gradient(90deg,var(--bg),transparent)}
-.settings-anchor-wrap::after{right:0;
- background:linear-gradient(270deg,var(--bg),transparent)}
-.settings-anchor-wrap.can-scroll-left::before{opacity:1}
-.settings-anchor-wrap.can-scroll-right::after{opacity:1}
-@media(max-width:860px){
- .settings-anchor-wrap{top:calc(156px + env(safe-area-inset-top))}}
 .setting-hint-btn{flex:none;width:22px;height:22px;border-radius:999px;
  border:1px solid var(--border-2);background:var(--tile-bg);
  color:var(--muted);font:italic 700 12px/1 Georgia,serif;cursor:pointer;
@@ -1811,3 +1787,57 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}
  .setting-row>.badge{order:5;margin-left:auto}
  .setting-auto{align-items:center}
 }
+/* 设置架构优化（2026-12-26):移动端输入 16px 防 iOS/WKWebView
+   聚焦缩放；高级/正常折叠与危险区紧凑排版，不用 backdrop-filter。 */
+@media(max-width:860px){
+ input,select,textarea{font-size:16px}
+ .advanced-fold,.ext-ok-fold{border-top:1px solid var(--border)}
+ .config-portability .btn-row{flex-wrap:wrap}
+}
+
+/* 设置 iOS 列表式导航（2026-12-27 用户选 C）：首页分区
+   列表（彩色图标+组名+状态摘要+›），二级页顶部返回条。
+   颜色走主题令牌，琥珀/蓝/浅色均跟随。 */
+.settings-list-sec{color:var(--muted);font-size:12.5px;font-weight:700;
+ padding:16px 6px 7px}
+.settings-list{background:var(--card);border:1px solid var(--border);
+ border-radius:var(--r-md,16px);overflow:hidden}
+.settings-list-row{display:flex;align-items:center;gap:11px;width:100%;
+ min-height:54px;padding:11px 13px;background:none;border:0;
+ border-bottom:1px solid var(--border);color:var(--text);
+ font-size:15px;text-align:left;cursor:pointer}
+.settings-list-row:last-child{border-bottom:0}
+.settings-list-row:hover{background:var(--tile-bg)}
+.settings-row-icon{width:32px;height:32px;flex:none;border-radius:9px;
+ display:grid;place-items:center}
+.settings-row-name{font-weight:650;white-space:nowrap}
+.settings-row-meta{margin-left:auto;color:var(--muted);font-size:12px;
+ text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;
+ white-space:nowrap}
+.settings-row-badge{background:#e11d48;color:#fff;border-radius:999px;
+ font-size:11px;font-weight:700;padding:1px 7px;flex:none}
+.settings-row-meta+.settings-row-badge{margin-left:0}
+.settings-row-badge:first-of-type{margin-left:auto}
+.settings-row-chev{color:var(--muted);font-size:20px;flex:none;
+ margin-left:2px}
+.settings-row-meta~.settings-row-chev{margin-left:0}
+.settings-detail-head{display:flex;align-items:center;gap:12px;
+ padding:6px 2px 12px}
+.settings-detail-head[hidden]{display:none}
+.settings-back-btn{background:none;border:0;color:var(--accent);
+ font-size:16px;font-weight:700;cursor:pointer;padding:6px 2px;
+ min-height:40px}
+.settings-detail-title{font-size:17px}
+
+/* C5 任务条：运行中任务跨页可见（阶段+已运行，不编造百分比） */
+.task-bar{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:64;display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;pointer-events:none}
+.task-bar::-webkit-scrollbar{display:none}
+.task-bar[hidden]{display:none}
+.task-chip{pointer-events:auto;display:inline-flex;align-items:center;gap:7px;flex:none;max-width:100%;padding:8px 12px;border:1px solid var(--border-2);border-radius:999px;background:var(--card);color:var(--text);font-size:12.5px;font-weight:600;box-shadow:var(--shadow-lg);white-space:nowrap}
+.task-chip .task-dot{width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none;animation:task-pulse 1.6s ease-in-out infinite}
+.task-chip .task-meta{color:var(--muted);font-weight:500}
+@keyframes task-pulse{0%,100%{opacity:1}50%{opacity:.35}}
+@media(max-width:860px){.task-bar{bottom:calc(72px + env(safe-area-inset-bottom))}}
+@media(prefers-reduced-motion:reduce){.task-chip .task-dot{animation:none}}
+
+.empty-state-sub{color:var(--muted);font-size:12.5px;margin:2px 0 0;line-height:1.6}

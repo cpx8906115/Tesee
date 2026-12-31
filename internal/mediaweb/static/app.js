@@ -37,30 +37,72 @@ const state = {
   routeSeq: 0, heroTimer: null, observer: null,
   items: new Map(), // id -> last seen item (favorite sync)
   prefs: null, prefsLoaded: false,
+  // C1 list-return: scroll per hash + library/favorites
+  // filter+loaded state, restored when returning from a
+  // detail page (in-memory; hash routing keeps the session).
+  scrollByHash: {}, prevRoute: '', returning: false,
+  libReturn: {}, favReturn: null, navigating: false,
 };
+const LIST_ROUTES = ['home', 'library', 'favorites', 'collections',
+  'search', 'history', 'missing', 'rules', 'rule'];
+let scrollSaveQueued = false;
+window.addEventListener('scroll', () => {
+  if (scrollSaveQueued) return;
+  scrollSaveQueued = true;
+  requestAnimationFrame(() => {
+    scrollSaveQueued = false;
+    /* 路由切换中浏览器会把滚动钳到 0 并触发 scroll，
+       此时记录会把已保存的返回位置冲掉，必须跳过。 */
+    if (!state.navigating && LIST_ROUTES.includes(parseRoute().name)) {
+      state.scrollByHash[location.hash] = window.scrollY;
+    }
+  });
+}, { passive: true });
 /* 8320 is the pure watching surface: management lives on
    :8220. Guests are read-only (favorite/progress/played writes
    are 403 server-side, so the UI never offers or sends them). */
 const isAdmin = () => !!(state.me && state.me.is_admin);
 const isGuest = () => !!(state.me && state.me.is_guest);
-/* Tesea 管理 entry: on the canonical :8320 port jump to the
-   same host's :8220; behind a reverse proxy (443 etc.) the
-   admin UI is same-origin, so keep the origin root instead of
-   hard-coding a wrong port. Same-page assign: the Feiniu
-   in-app browser swallows new-tab opens. */
-function adminURL() {
-  return location.port === '8320'
-    ? `${location.protocol}//${location.hostname}:8220/` : '/';
+/* B2 三端统一 endBase(port)（8220/8320/8360 同一规则）：
+   直连本端规范端口时同 protocol+hostname 换目标端口；
+   反代域名访问（无规范端口）时 hostname:端口是死链，改用
+   服务端注入的 public_url（__teseaAdminURL，8220 地址）的
+   protocol+hostname 换端口，8220 本身即该地址；未配置
+   public_url 才回退 hostname 推导。同页 location.assign
+   （飞牛内置浏览器吞新标签页）。 */
+function endBase(port) {
+  if (location.port === '8320')
+    return `${location.protocol}//${location.hostname}:${port}/`;
+  if (window.__teseaAdminURL) {
+    try {
+      const u = new URL(window.__teseaAdminURL);
+      if (port === 8220) return u.origin + '/';
+      return `${u.protocol}//${u.hostname}:${port}/`;
+    } catch (e) { /* fall through */ }
+  }
+  return `${location.protocol}//${location.hostname}:${port}/`;
 }
+function adminURL() { return endBase(8220); }
 function goAdmin() { location.assign(adminURL()); }
-function goMusic() {
-  location.assign(location.port === '8320'
-    ? `${location.protocol}//${location.hostname}:8360/` : '/');
-}
-/* A3 端切换胶囊（顶栏 + 侧栏各一处，桌面无顶栏靠侧栏）：
-   管理8220/媒体8320/音乐8360/容器8420，同页 location.assign
-   （飞牛 WKWebView 吞新标签），地址用当前 hostname+目标端口
-   推导，当前端（媒体）高亮。非管理员隐藏（同 Tesea 管理入口）。 */
+function goMusic() { location.assign(endBase(8360)); }
+/* B1 跨端深链 intake：8220 深链走 query（?route=/item/{id}
+   或 ?item={id}），禁跨端口 hash（飞牛浏览器把跨端口 # 编码
+   成 %23 致 404）。启动时校验白名单后换成本端 hash 路由，
+   登录过期重登后仍落原条目（hash 在本端保留）。 */
+(function intakeQueryRoute() {
+  const q = new URLSearchParams(location.search);
+  let route = q.get('route') || '';
+  if (!route && q.get('item')) route = '/item/' + q.get('item');
+  if (!route) return;
+  const ok = /^\/(favorites|collections|search|settings|rules|missing|history)$/.test(route) ||
+    /^\/(item|collection|person|library|rule|rule-edit)\/[\w-]+$/.test(route) ||
+    /^\/admin\/(libraries|settings|users)$/.test(route) || route === '/';
+  if (ok) history.replaceState(null, '', location.pathname + '#' + route);
+})();
+/* B6 端切换胶囊三端统一可见（顶栏 + 侧栏各一处）：管理8220/
+   媒体8320/音乐8360/容器8420，同页 location.assign，地址走
+   endBase，当前端（媒体）高亮；非管理员也可见（8220 对普通
+   用户只给媒体入口，8420 有自己的登录），不再整排隐藏。 */
 function buildEndSwitches() {
   document.querySelectorAll('[data-end-switch]').forEach((slot) => {
     slot.innerHTML = '';
@@ -72,7 +114,7 @@ function buildEndSwitches() {
         const a = document.createElement('a');
         a.className = 'end-pill' + (port === 8320 ? ' is-active' : '');
         a.innerHTML = `${label}<span class="end-port">${port}</span>`;
-        a.href = `${location.protocol}//${location.hostname}:${port}/`;
+        a.href = endBase(port);
         a.title = `${label} ${port}`;
         if (port === 8320) a.setAttribute('aria-current', 'page');
         a.addEventListener('click', (e) => {
@@ -86,6 +128,15 @@ function buildEndSwitches() {
   });
 }
 buildEndSwitches();
+/* Sidebar music link: real href (was href="#" dead link relying
+   on a view-scoped click handler that never sees the sidebar). */
+document.querySelectorAll('[data-music-link]').forEach((a) => {
+  a.href = endBase(8360);
+  a.addEventListener('click', (e) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault(); goMusic();
+  });
+});
 
 /* ---------------- icons (inline SVG, no emoji) ---------------- */
 const ICONS = {
@@ -102,6 +153,8 @@ const ICONS = {
   prev: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6zM20 5.5v13L9.5 12z"/></svg>',
   next: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2zM4 5.5v13L14.5 12z"/></svg>',
   close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>',
+  down: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>',
   detail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>',
 };
 const icon = (n) => ICONS[n] || '';
@@ -239,6 +292,19 @@ function loadingHTML() { return '<div class="skeleton-grid" aria-label="加载�
 function emptyHTML(title, sub) {
   return `<div class="state"><div class="state-icon">${icon('film')}</div><h2>${esc(title)}</h2><p>${esc(sub || '')}</p></div>`;
 }
+/* C4 说明收 i（与 8220 setting-hint / 8360 infoNote 同形）：
+   长说明默认折叠，点 i 展开；风险提示仍常显不收。 */
+function infoNote(text) {
+  return `<button type="button" class="info-btn" aria-expanded="false" aria-label="查看说明" title="查看说明">i</button><span class="info-note" hidden>${esc(text)}</span>`;
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('.info-btn');
+  if (!b) return;
+  const note = b.nextElementSibling;
+  if (!note || !note.classList.contains('info-note')) return;
+  note.hidden = !note.hidden;
+  b.setAttribute('aria-expanded', note.hidden ? 'false' : 'true');
+});
 function errorHTML(msg) {
   return `<div class="state"><div class="state-icon">${icon('refresh')}</div><h2>加载失败</h2><p>${esc(msg || '请检查网络后重试')}</p>
     <button class="btn btn-primary" data-action="retry">重试</button></div>`;
@@ -438,7 +504,7 @@ async function enterApp() {
   $('#side-username').textContent = me.username || '';
   const teseaLink = $('#tesea-link'); if (teseaLink) teseaLink.hidden = !me.is_admin;
   document.querySelectorAll('[data-end-switch]')
-    .forEach((slot) => { slot.hidden = !me.is_admin; });
+    .forEach((slot) => { slot.hidden = false; });
   const adminSec = $('#side-admin-sec'), adminNav = $('#side-admin-nav');
   if (adminSec) adminSec.hidden = !me.is_admin;
   if (adminNav) adminNav.hidden = !me.is_admin;
@@ -883,6 +949,10 @@ function goBack(fallback) {
 const backLinkHTML = (fallback) =>
   `<button class="back-link" type="button" data-back="${esc(fallback)}">${icon('back')}返回</button>`;
 function openCard(card) {
+  /* 进详情前显式存滚动：不依赖 scroll 事件时序 */
+  if (LIST_ROUTES.includes(parseRoute().name)) {
+    state.scrollByHash[location.hash] = window.scrollY;
+  }
   /* Collapsed set card opens the collection page (both parts). */
   if (card.dataset.col) { location.hash = `#/collection/${card.dataset.col}`; return; }
   /* Continue-watching cards resume playback directly; every
@@ -894,6 +964,10 @@ function openCard(card) {
   location.hash = `#/item/${card.dataset.item}`;
 }
 view.addEventListener('click', (e) => {
+  if (e.target.closest('a[href^="#/"]') &&
+      LIST_ROUTES.includes(parseRoute().name)) {
+    state.scrollByHash[location.hash] = window.scrollY;
+  }
   if (e.target.closest('[data-action="retry"]')) { route(); return; }
   const back = e.target.closest('[data-back]');
   if (back) { goBack(back.dataset.back); return; }
@@ -939,12 +1013,19 @@ function stopRouteEffects() {
 async function route() {
   if ($('#app').hidden) return;
   const seq = ++state.routeSeq;
+  state.navigating = true;
   stopRouteEffects(); closeSidebar(); closeSearch();
   document.title = 'Tesea';
-  document.body.dataset.route = parseRoute().name;
-  markActiveNav();
-  window.scrollTo(0, 0);
   const r = parseRoute();
+  document.body.dataset.route = r.name;
+  markActiveNav();
+  // C1: returning from detail/collection/person to a list
+  // restores scroll (+ filters, in the page functions)
+  // instead of jumping to the top with reset filters.
+  state.returning = ['item', 'collection', 'person'].includes(state.prevRoute) &&
+    LIST_ROUTES.includes(r.name);
+  state.prevRoute = r.name;
+  if (!state.returning) window.scrollTo(0, 0);
   const alive = () => seq === state.routeSeq;
   try {
     if (r.name === 'home') await pageHome(alive);
@@ -978,6 +1059,26 @@ async function route() {
   } catch (ex) {
     if (alive() && !$('#app').hidden) view.innerHTML = errorHTML(ex.message);
   }
+  if (alive() && state.returning) {
+    const y = state.scrollByHash[location.hash];
+    if (y > 0) {
+      /* 列表分页补载期间高度在长，单次 scrollTo 会被钳住；
+         1.5 秒内反复校正到目标，用户一滚就停。 */
+      let deadline = Date.now() + 4000;
+      const cancel = () => { deadline = 0; };
+      window.addEventListener('wheel', cancel, { once: true, passive: true });
+      window.addEventListener('touchstart', cancel, { once: true, passive: true });
+      const fix = () => {
+        if (!alive() || Date.now() > deadline) return;
+        if (Math.abs(window.scrollY - y) > 4) {
+          window.scrollTo(0, y);
+          setTimeout(fix, 150);
+        }
+      };
+      requestAnimationFrame(fix);
+    }
+  }
+  setTimeout(() => { if (seq === state.routeSeq) state.navigating = false; }, 4200);
 }
 window.addEventListener('hashchange', route);
 
@@ -1275,6 +1376,8 @@ async function pageLibrary(id, alive) {
   const emptyBox = $('#lib-empty');
   const LIMIT = 60;
   const filters = { sort: 'added_desc', genre: '', year_min: '', year_max: '', country: '', unplayed: false };
+  const savedLib = state.returning ? state.libReturn[String(id)] : null;
+  if (savedLib && savedLib.filters) Object.assign(filters, savedLib.filters);
   let offset = 0, total = Infinity, loading = false, done = false, cursor = '';
   let items = [];
   /* Sort/filter changes during a load invalidate the in-flight
@@ -1336,6 +1439,7 @@ async function pageLibrary(id, alive) {
       items = items.concat(batch);
       renderGrid();
       offset += batch.length;
+      state.libReturn[String(id)] = { filters: { ...filters }, loaded: offset };
       cursor = (data && data.next_cursor) || '';
       done = offset >= total || batch.length === 0 || !cursor;
       more.textContent = done ? (total > LIMIT ? `已显示全部 ${total} 项` : '') : '';
@@ -1365,6 +1469,9 @@ async function pageLibrary(id, alive) {
     $$('[data-lib-view]', view).forEach((b) => b.classList.toggle('on', b === btn));
     renderGrid();
   }));
+  const saveLibReturn = () => {
+    state.libReturn[String(id)] = { filters: { ...filters }, loaded: offset };
+  };
   const moreBtn = $('#lib-more-btn'), moreBox = $('#lib-more-box');
   const paintFilterCount = () => {
     const n = (filters.country ? 1 : 0) + (filters.genre ? 1 : 0) +
@@ -1376,19 +1483,44 @@ async function pageLibrary(id, alive) {
     moreBox.hidden = !moreBox.hidden;
     moreBtn.setAttribute('aria-expanded', moreBox.hidden ? 'false' : 'true');
   });
-  $('#lib-sort').addEventListener('change', (e) => { filters.sort = e.target.value; loadPage(true); });
-  $('#lib-country').addEventListener('change', (e) => { filters.country = e.target.value; paintFilterCount(); loadPage(true); });
-  $('#lib-unplayed').addEventListener('change', (e) => { filters.unplayed = e.target.checked; paintFilterCount(); loadPage(true); });
+  $('#lib-sort').addEventListener('change', (e) => { filters.sort = e.target.value; saveLibReturn(); loadPage(true); });
+  $('#lib-country').addEventListener('change', (e) => { filters.country = e.target.value; paintFilterCount(); saveLibReturn(); loadPage(true); });
+  $('#lib-unplayed').addEventListener('change', (e) => { filters.unplayed = e.target.checked; paintFilterCount(); saveLibReturn(); loadPage(true); });
   let filterTimer = null;
   const debounced = () => {
+    saveLibReturn();
     clearTimeout(filterTimer);
     filterTimer = setTimeout(() => loadPage(true), 450);
   };
   $('#lib-genre').addEventListener('input', (e) => { filters.genre = e.target.value.trim(); paintFilterCount(); debounced(); });
   $('#lib-year-min').addEventListener('input', (e) => { filters.year_min = e.target.value.trim(); paintFilterCount(); debounced(); });
   $('#lib-year-max').addEventListener('input', (e) => { filters.year_max = e.target.value.trim(); paintFilterCount(); debounced(); });
+  if (savedLib) {
+    $('#lib-sort').value = filters.sort;
+    $('#lib-country').value = filters.country;
+    $('#lib-genre').value = filters.genre;
+    $('#lib-year-min').value = filters.year_min;
+    $('#lib-year-max').value = filters.year_max;
+    $('#lib-unplayed').checked = !!filters.unplayed;
+    paintFilterCount();
+    if (filters.country || filters.genre || filters.year_min ||
+        filters.year_max || filters.unplayed) {
+      const box = $('#lib-more-box');
+      if (box) box.hidden = false;
+    }
+  }
   await loadPage(true);
   if (!alive()) return;
+  // C1: reload the pages the user had already scrolled
+  // through so the restored scroll position has content.
+  if (savedLib && savedLib.loaded > offset) {
+    while (alive() && offset < savedLib.loaded && !done) {
+      const before = offset;
+      await loadPage(false);
+      if (offset === before) break;
+    }
+    if (!alive()) return;
+  }
   const sentinel = $('#lib-sentinel');
   if (sentinel && 'IntersectionObserver' in window) {
     state.observer = new IntersectionObserver((entries) => {
@@ -1634,22 +1766,44 @@ async function renderChildren(it, alive) {
   const unplayedToggleHTML = `<label class="unplayed-toggle">
       <input type="checkbox" id="only-unplayed"><span>只看未看</span></label>`;
   const visibleEps = (eps) => onlyUnplayed ? eps.filter((ep) => !ep.played) : eps;
+  /* 长季分页（C3）：288 集国漫一季全量渲染 DOM 卡顿，
+     首屏 60 集 + 加载更多逐批追加；换季/筛选重置。 */
+  const EP_PAGE = 60;
+  let epShown = EP_PAGE;
   const epsHTML = (eps, emptyTitle) => {
     const list = visibleEps(eps);
-    if (list.length) return episodeListHTML(list);
+    if (list.length) {
+      const page = list.slice(0, epShown);
+      const more = list.length > epShown
+        ? `<button class="btn btn-ghost ep-more" type="button" data-ep-more>加载更多剧集（已显示 ${page.length} / ${list.length}）</button>`
+        : '';
+      return episodeListHTML(page) + more;
+    }
     return onlyUnplayed && eps.length
       ? emptyHTML('已全部看完', '关闭「只看未看」可查看全部剧集。')
-      : emptyHTML(emptyTitle, '');
+      : emptyHTML(emptyTitle, '剧集入库后，季与集会出现在这里。');
+  };
+  const bindEps = (root, rerender) => {
+    bindEpisodes(root);
+    const more = $('[data-ep-more]', root);
+    if (more) more.addEventListener('click', () => {
+      epShown += EP_PAGE;
+      rerender();
+    });
   };
   if (!seasons.length) {
+    const renderFlat = () => {
+      $('#season-episodes', box).innerHTML = epsHTML(episodes, '暂无剧集');
+      bindEps(box, renderFlat);
+    };
     box.innerHTML = `
       <div class="section-head"><h2>剧集</h2><span class="section-line"></span>${unplayedToggleHTML}</div>
       <div id="season-episodes">${epsHTML(episodes, '暂无剧集')}</div>`;
-    bindEpisodes(box);
+    bindEps(box, renderFlat);
     $('#only-unplayed', box).addEventListener('change', (e) => {
       onlyUnplayed = e.target.checked;
-      $('#season-episodes', box).innerHTML = epsHTML(episodes, '暂无剧集');
-      bindEpisodes(box);
+      epShown = EP_PAGE;
+      renderFlat();
     });
     return;
   }
@@ -1666,13 +1820,14 @@ async function renderChildren(it, alive) {
     <div id="season-episodes">${loadingHTML()}</div>`;
   $('#only-unplayed', box).addEventListener('change', (e) => {
     onlyUnplayed = e.target.checked;
-    if (cache.has(currentSeasonId)) {
-      const epBox = $('#season-episodes', box);
-      epBox.innerHTML = epsHTML(cache.get(currentSeasonId), '本季暂无剧集');
-      bindEpisodes(epBox);
-    }
+    epShown = EP_PAGE;
+    if (cache.has(currentSeasonId)) renderSeasonEps();
   });
   const epBox = $('#season-episodes');
+  function renderSeasonEps() {
+    epBox.innerHTML = epsHTML(cache.get(currentSeasonId), '本季暂无剧集');
+    bindEps(epBox, renderSeasonEps);
+  }
   /* Rapid tab switches: a slow earlier season must not
      overwrite the tab the user actually picked. */
   let seasonSeq = 0;
@@ -1692,8 +1847,8 @@ async function renderChildren(it, alive) {
     }
     if (!alive() || my !== seasonSeq) return;
     currentSeasonId = String(seasonId);
-    epBox.innerHTML = epsHTML(cache.get(seasonId), '本季暂无剧集');
-    bindEpisodes(epBox);
+    epShown = EP_PAGE;
+    renderSeasonEps();
   }
   $$('.season-tab', box).forEach((tab) => tab.addEventListener('click', () => {
     $$('.season-tab', box).forEach((t) => t.classList.toggle('on', t === tab));
@@ -1803,7 +1958,7 @@ async function pageFavorites(alive) {
   view.innerHTML = `<div class="page-head"><h1>我的收藏</h1></div>${loadingHTML()}`;
   const pageSize = 60;
   let offset = 0, total = 0, loading = false, cursor = '', loadError = '';
-  let onlyUnplayed = false;
+  let onlyUnplayed = !!(state.returning && state.favReturn && state.favReturn.onlyUnplayed);
   const items = [];
   const seen = new Set();
   async function loadMore() {
@@ -1820,6 +1975,7 @@ async function pageFavorites(alive) {
         if (!seen.has(String(it.id))) { seen.add(String(it.id)); items.push(it); added++; }
       });
       offset += batch.length; cursor = (data && data.next_cursor) || '';
+      state.favReturn = { onlyUnplayed, loaded: offset };
       /* No progress (empty page / all duplicates / no cursor)
          means the tail is unreachable: stop offering more. */
       if (!added || !cursor) total = Math.min(total || offset, offset);
@@ -1852,14 +2008,26 @@ async function pageFavorites(alive) {
         : emptyHTML('还没有收藏', '在影片详情页点「收藏」，就会出现在这里。'));
     const unplayedBox = $('#fav-unplayed', view);
     if (unplayedBox) unplayedBox.addEventListener('change', (e) => {
-      onlyUnplayed = e.target.checked; render();
+      onlyUnplayed = e.target.checked;
+      state.favReturn = { onlyUnplayed, loaded: offset };
+      render();
     });
     const btn = $('#fav-more', view);
     if (btn) btn.addEventListener('click', () => { btn.disabled = true; loadMore(); });
     const retry = $('#fav-retry', view);
     if (retry) retry.addEventListener('click', () => { retry.disabled = true; loadMore(); });
   }
+  const savedFavLoaded = state.returning && state.favReturn
+    ? state.favReturn.loaded : 0;
   await loadMore();
+  // C1: reload already-scrolled pages on return from detail.
+  if (savedFavLoaded > offset) {
+    while (alive() && offset < savedFavLoaded && offset < total) {
+      const before = offset;
+      await loadMore();
+      if (offset === before) break;
+    }
+  }
 }
 /* Backend collection.source is 'tmdb' (auto) or 'manual'. */
 function collectionSource(c) {
@@ -1976,7 +2144,7 @@ async function pageCollection(id, alive) {
     </div>` +
     (items.length
       ? `<div class="grid">${items.map((it) => cardHTML(it)).join('')}</div>`
-      : emptyHTML('合集是空的', ''));
+      : emptyHTML('合集是空的', '系列影片入库并归入合集后会出现在这里。'));
 }
 function searchChipsHTML(title, words) {
   const list = (words || []).map((w) => String(w && w.term != null ? w.term : w)).filter(Boolean);
@@ -2001,8 +2169,7 @@ async function pageSearch(q, alive) {
       ? hot.recent : prefs().recent_searches;
     const chips = searchChipsHTML('最近搜索', recent) +
       searchChipsHTML('热门搜索', hot && hot.hot);
-    view.innerHTML = `<div class="page-head"><h1>搜索</h1></div>
-      <p class="set-note" style="margin:0 0 22px">在顶部输入影片、剧集、专辑、有声书、拼音首字母或演员名。</p>` +
+    view.innerHTML = `<div class="page-head"><h1>搜索</h1>${infoNote('在顶部输入影片、剧集、专辑、有声书、拼音首字母或演员名。')}</div>` +
       (chips || emptyHTML('暂无搜索记录', '搜过的内容与热门词会出现在这里。'));
     bindSearchChips(view);
     return;
@@ -2127,16 +2294,15 @@ async function pageAccount(alive) {
              </form>`}
       </section>
       <section class="set-card">
-        <h2>首页货架</h2>
+        <h2>首页货架${guest ? infoNote('访客的货架与主题设置只保存在本机。') : ''}</h2>
         <div class="seg" role="group" aria-label="货架风格" id="shelf-style">
           <button type="button" class="seg-btn ${prefs().home.style === 'poster' ? 'on' : ''}" data-shelf-style="poster">海报墙</button>
           <button type="button" class="seg-btn ${prefs().home.style === 'compact' ? 'on' : ''}" data-shelf-style="compact">横版小卡</button>
         </div>
         <div id="shelf-list"><p class="set-note">加载货架中…</p></div>
-        ${guest ? '<p class="set-note">访客的货架与主题设置只保存在本机。</p>' : ''}
       </section>
       <section class="set-card">
-        <h2>外观</h2>
+        <h2>外观${infoNote('本地选择优先于管理端主题；选「跟随管理端」恢复 8220 设置跟随。流畅档关闭动画与阴影。')}</h2>
         <div class="theme-group"><span>主题</span>
           <div class="seg" role="group" aria-label="主题" id="theme-mode">
             ${[['', '跟随管理端'], ['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']]
@@ -2155,18 +2321,16 @@ async function pageAccount(alive) {
               .map(([v, t]) => `<button type="button" class="seg-btn ${(prefs().theme.perf || 'rich') === v ? 'on' : ''}" data-theme-perf="${v}">${t}</button>`).join('')}
           </div>
         </div>
-        <p class="set-note">本地选择优先于管理端主题；选「跟随管理端」恢复 8220 设置跟随。流畅档关闭动画与阴影。</p>
       </section>
       ${isAdmin() ? `<section class="set-card">
-        <h2>管理</h2>
+        <h2>管理${infoNote('订阅、归档、网盘等完整管理仍在 Tesea 管理（8220）。')}</h2>
         <div class="entry-list">
           <a class="entry-row" href="#/admin/libraries"><span>媒体库管理</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/rules"><span>规则库</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/missing"><span>缺集巡检</span><span class="entry-arrow">›</span></a>
-          <a class="entry-row" href="#/admin/settings"><span>通用设置</span><span class="entry-arrow">›</span></a>
+          <a class="entry-row" href="#/admin/settings"><span>设置中心（管理端 8220）</span><span class="entry-arrow">›</span></a>
           <a class="entry-row" href="#/admin/users"><span>用户与密钥</span><span class="entry-arrow">›</span></a>
         </div>
-        <p class="set-note">订阅、归档、网盘等完整管理仍在 Tesea 管理（8220）。</p>
         <div class="set-actions">
           <button class="btn btn-sm" type="button" data-admin-link>打开 Tesea 管理</button>
         </div>
@@ -2381,6 +2545,54 @@ window.addEventListener('beforeunload', () => {
 const playerEl = $('#player'), video = $('#player-video');
 let playing = null, progressTimer = null, idleTimer = null, seekDone = false, endedReported = false;
 let nextEpisode = null;
+/* C2 recoverable player: buffering indicator + bounded
+   auto-retry on transient failure + manual retry that keeps
+   the playback position. */
+let playerRetries = 0, playerRetryTimer = null, bufferingTimer = null;
+function showBuffering(slow) {
+  const box = $('#player-buffering');
+  if (!box || playerEl.hidden) return;
+  box.hidden = false;
+  $('#player-buffering-text').textContent = slow
+    ? '缓冲较慢，正在等待数据…' : '缓冲中…';
+  clearTimeout(bufferingTimer);
+  if (!slow) {
+    bufferingTimer = setTimeout(() => {
+      if (!box.hidden) $('#player-buffering-text').textContent =
+        '缓冲较慢，正在等待数据…';
+    }, 12000);
+  }
+}
+function hideBuffering() {
+  const box = $('#player-buffering');
+  if (box) box.hidden = true;
+  clearTimeout(bufferingTimer);
+}
+function playerErrorText() {
+  const code = video.error && video.error.code;
+  switch (code) {
+    case 1: return '播放被中断，可重试播放。';
+    case 2: return '网络中断或源站无响应，可重试播放（将从当前位置继续）。';
+    case 3: return '解码失败，浏览器可能不支持该编码格式，可重试或换一个版本。';
+    case 4: return '无法加载播放源（链接可能已过期或格式不受支持），可重试播放。';
+    default: return '无法播放此文件，可重试播放（将从当前位置继续）。';
+  }
+}
+function retryPlayer() {
+  if (!playing || playerEl.hidden) return;
+  clearTimeout(playerRetryTimer); playerRetryTimer = null;
+  $('#player-error').hidden = true;
+  const pos = Number.isFinite(video.currentTime) && video.currentTime > 0
+    ? video.currentTime
+    : (Number(playing.position_ticks) || 0) / TICKS;
+  if (pos > 0) playing.position_ticks = Math.round(pos * TICKS);
+  seekDone = false;
+  showBuffering(false);
+  video.src = `/api/media/items/${encodeURIComponent(playing.id)}/stream`;
+  video.load();
+  const p = video.play();
+  if (p && p.catch) p.catch(() => { /* native controls remain */ });
+}
 async function resolvePlayable(it) {
   if (isPlayable(it)) return it;
   if (it.type !== 'series' && it.type !== 'season') return null;
@@ -2461,24 +2673,37 @@ function openPlayer(it) {
   playing = it; seekDone = false; endedReported = false;
   nextEpisode = null;
   $('#player-next').hidden = true;
-  /* 下一集：同季 children 里按集号找下一集；最后一集不显示
-     按钮，播完也不自动跳。拉取失败静默（按钮不出现）。 */
-  if (it.type === 'episode' && it.parent_id) {
-    fetchChildren(it.parent_id).then((children) => {
-      if (playing !== it || playerEl.hidden) return;
-      const eps = children.filter((c) => c.type === 'episode')
-        .sort((a, b) => (a.episode_no || 0) - (b.episode_no || 0));
-      const idx = eps.findIndex((c) => String(c.id) === String(it.id));
-      nextEpisode = idx >= 0 ? (eps[idx + 1] || null) : null;
-      $('#player-next').hidden = !nextEpisode;
-    }).catch(() => {});
+  /* 下一集（C3 跨季）：走后端 /next（NextEpisode 跨季跨壳，
+     与 8220 同口径），季末自动跳下一季首集；旧实现只在
+     同季 children 里找，季末按钮消失且不自动跳。404 =
+     真没有下一集（按钮不显示）；其他失败 toast 明示，
+     不静默。 */
+  if (it.type === 'episode') {
+    apiGet(`/api/media/items/${encodeURIComponent(it.id)}/next`)
+      .then((next) => {
+        if (playing !== it || playerEl.hidden) return;
+        nextEpisode = next && next.id ? remember([next])[0] : null;
+        $('#player-next').hidden = !nextEpisode;
+        if (nextEpisode) {
+          $('#player-next').title =
+            `下一集 ${epLabel(nextEpisode)} ${nextEpisode.name || ''}`.trim();
+        }
+      })
+      .catch((ex) => {
+        if (playing !== it || playerEl.hidden) return;
+        if (ex && ex.status === 404) return; // 全剧最后一集
+        toast(`下一集获取失败：${ex.message || '请稍后重试'}`, true);
+      });
   }
   $('#player-error').hidden = true;
+  playerRetries = 0;
+  clearTimeout(playerRetryTimer); playerRetryTimer = null;
   $('#player-title').textContent = it.series_name && it.type === 'episode' ? it.series_name : it.name;
   $('#player-sub').textContent = it.type === 'episode'
     ? [epLabel(it), it.name].filter(Boolean).join(' · ')
     : [it.year || '', typeLabel(it.type)].filter(Boolean).join(' · ');
   playerEl.hidden = false;
+  showBuffering(false);
   document.body.style.overflow = 'hidden';
   resetPlayerTools();
   video.src = `/api/media/items/${encodeURIComponent(it.id)}/stream`;
@@ -2513,6 +2738,8 @@ function reportProgress(event, keepalive) {
 }
 function closePlayer() {
   if (playerEl.hidden) return;
+  clearTimeout(playerRetryTimer); playerRetryTimer = null;
+  hideBuffering();
   closePlayerMenus();
   if (!endedReported) reportProgress('stop', true);
   clearInterval(progressTimer); progressTimer = null;
@@ -2725,7 +2952,7 @@ video.addEventListener('ended', () => {
      episode; the button covers manual skipping. */
   if (nextEpisode && !playerEl.hidden) {
     const next = nextEpisode;
-    toast(`正在播放下一集${next.episode_no ? ` EP ${next.episode_no}` : ''}`);
+    toast(`正在播放下一集${epLabel(next) ? ` ${epLabel(next)}` : ''}`);
     openPlayer(next);
     return;
   }
@@ -2733,8 +2960,33 @@ video.addEventListener('ended', () => {
   closePlayer();
 });
 video.addEventListener('error', () => {
-  if (!playerEl.hidden && video.src) $('#player-error').hidden = false;
+  if (playerEl.hidden || !video.src || !playing) return;
+  hideBuffering();
+  // Transient failures (network / expired 302) auto-retry
+  // twice with backoff before surfacing the error overlay;
+  // the overlay always offers a manual retry at position.
+  const code = video.error && video.error.code;
+  if ((code === 2 || code === 4 || !code) && playerRetries < 2) {
+    playerRetries++;
+    toast(`播放中断，正在重试（${playerRetries}/2）…`);
+    clearTimeout(playerRetryTimer); playerRetryTimer = null;
+    playerRetryTimer = setTimeout(retryPlayer, 1500 * playerRetries);
+    showBuffering(false);
+    return;
+  }
+  $('#player-error-text').textContent = playerErrorText();
+  $('#player-error').hidden = false;
 }, true);
+['loadstart', 'waiting', 'stalled', 'seeking'].forEach((ev) =>
+  video.addEventListener(ev, () => {
+    if (!playerEl.hidden && !video.paused) showBuffering(ev === 'stalled');
+  }));
+['playing', 'canplay'].forEach((ev) =>
+  video.addEventListener(ev, () => { hideBuffering(); playerRetries = 0; }));
+video.addEventListener('pause', () => {
+  /* 自动重试等待期间 error 会连带 pause，不能把缓冲指示藏掉 */
+  if (!playerRetryTimer) hideBuffering();
+});
 playerEl.addEventListener('mousemove', pokeIdle);
 playerEl.addEventListener('focusin', pokeIdle);
 playerEl.addEventListener('touchstart', pokeIdle, { passive: true });
@@ -2743,6 +2995,10 @@ $('#player-next').addEventListener('click', () => {
   if (nextEpisode) openPlayer(nextEpisode);
 });
 $('#player-error-close').addEventListener('click', closePlayer);
+$('#player-error-retry').addEventListener('click', () => {
+  playerRetries = 0;
+  retryPlayer();
+});
 document.addEventListener('fullscreenchange', () => {
   /* Leaving fullscreen keeps the overlay player open; Esc again closes it. */
   pokeIdle();
@@ -2809,9 +3065,9 @@ async function bindAccountPrefs(alive) {
         <span class="shelf-name">${esc(s.title || s.key)}
           <small>${s.kind === 'rule' ? '规则库' : '媒体库'}${s.item_count != null ? ` · ${esc(s.item_count)} 项` : ''}</small></span>
         <button type="button" class="icon-btn shelf-move" data-shelf-up="${esc(s.key)}"
-          ${i === 0 ? 'disabled' : ''} aria-label="上移">↑</button>
+          ${i === 0 ? 'disabled' : ''} aria-label="上移">${icon('up')}</button>
         <button type="button" class="icon-btn shelf-move" data-shelf-down="${esc(s.key)}"
-          ${i === rows.length - 1 ? 'disabled' : ''} aria-label="下移">↓</button>
+          ${i === rows.length - 1 ? 'disabled' : ''} aria-label="下移">${icon('down')}</button>
         ${switchHTML(!hidden.has(String(s.key)), `data-shelf-visible="${esc(s.key)}"`, '在首页显示')}
       </div>`).join('');
     const move = (key, dir) => {
@@ -3147,7 +3403,7 @@ async function pageRuleEdit(id, alive) {
             ${Object.entries(LIB_TYPE_LABEL).map(([v, t]) =>
               `<option value="${v}" ${rule && rule.type === v ? 'selected' : ''}>${t}</option>`).join('')}
           </select></label>
-        <div class="theme-group"><span>可见范围</span>
+        <div class="theme-group"><span>可见范围${isAdmin() ? '' : infoNote('普通用户创建的是个人规则库，只有自己可见。')}</span>
           <div class="seg" role="group" aria-label="可见范围" id="rf-scope">
             <button type="button" class="seg-btn ${rule && rule.owner_id != null ? '' : 'on'}"
               data-rf-personal="0" ${isAdmin() ? '' : 'disabled'}>公共</button>
@@ -3155,7 +3411,6 @@ async function pageRuleEdit(id, alive) {
               data-rf-personal="1">个人</button>
           </div>
         </div>
-        ${isAdmin() ? '' : '<p class="set-note">普通用户创建的是个人规则库，只有自己可见。</p>'}
         <label class="field set-field"><span>排序（越小越靠前）</span>
           <input class="txt" id="rf-sort" type="number" inputmode="numeric"
             value="${esc(rule && rule.sort_order != null ? rule.sort_order : 0)}"></label>
@@ -3332,8 +3587,7 @@ async function pageMissing(alive) {
   const items = (data && data.items) || [];
   view.innerHTML = `
     <div class="page-head"><h1>缺集巡检</h1>
-      <span class="sub">${esc(data && data.total != null ? data.total : items.length)} 部剧有缺集</span></div>
-    <p class="set-note" style="margin:0 0 20px">这里只做巡检展示。补集请到 Tesea 管理（8220）的订阅里处理，本页不会自动订阅。</p>` +
+      <span class="sub">${esc(data && data.total != null ? data.total : items.length)} 部剧有缺集</span>${infoNote('这里只做巡检展示。补集请到 Tesea 管理（8220）的订阅里处理，本页不会自动订阅。')}</div>` +
     (items.length ? `<div class="missing-list">${items.map((it) => `
       <article class="missing-row" data-item="${esc(it.id)}" tabindex="0" role="link"
           aria-label="${esc(it.name)}">
@@ -3606,8 +3860,8 @@ async function pageAdminLibraries(alive) {
    8320 通用设置不再重复渲染主题/代理/TMDB 域名/API 令牌
    等键，只留跳 8220 的快捷入口 + 日志。 */
 async function pageAdminSettings(alive) {
-  document.title = '通用设置 · Tesea';
-  view.innerHTML = `<div class="page-head"><h1>通用设置</h1></div>${loadingHTML()}`;
+  document.title = '设置中心 · Tesea';
+  view.innerHTML = `<div class="page-head"><h1>设置中心</h1></div>${loadingHTML()}`;
   let logs = [], logsError = '';
   try {
     logs = await apiGet('/api/logs?limit=100')
@@ -3619,16 +3873,18 @@ async function pageAdminSettings(alive) {
   }
   if (!alive()) return;
   view.innerHTML = `
-    <div class="page-head"><h1>通用设置</h1></div>
+    <div class="page-head"><h1>设置中心</h1></div>
     <section class="set-card" style="margin-bottom:18px">
-      <h2>设置中心（管理端 8220）</h2>
-      <p class="set-note">外观、代理、TMDB 域名、API 令牌等全部设置已收进管理端设置中心统一编辑，本页不再重复一份。</p>
+      <h2>设置中心（管理端 8220）${infoNote('外观、代理、TMDB 域名、API 令牌等全部设置已收进管理端设置中心统一编辑，本页不再重复一份。')}</h2>
       <div class="set-actions">
-        <button class="btn btn-primary btn-sm" type="button" id="goto-settings">打开设置中心</button>
+        <button class="btn btn-primary btn-sm" type="button" id="goto-settings">打开管理端设置中心（常规设置组）</button>
       </div>
     </section>
     <section class="set-card">
       <h2>日志</h2>
+      <div class="set-actions" style="margin-bottom:12px">
+        <button class="btn btn-danger btn-sm" type="button" id="clear-logs">清空日志</button>
+      </div>
       ${logsError ? `<p class="set-note err">日志加载失败：${esc(logsError)}</p>`
         : logs.length ? `<div class="log-list">${logs.map((l) => `
           <div class="log-row">
@@ -3641,7 +3897,18 @@ async function pageAdminSettings(alive) {
         : '<p class="set-note">暂无日志。</p>'}
     </section>`;
   $('#goto-settings').addEventListener('click', () => {
-    location.assign(adminURL() + 'settings#settings-group-general');
+    location.assign(endBase(8220) + 'settings?group=general');
+  });
+  $('#clear-logs').addEventListener('click', async () => {
+    try {
+      const pre = await apiPost('/api/logs/clear?dry_run=1');
+      const n = (pre && pre.total) || 0;
+      if (!n) { toast('没有可清空的日志'); return; }
+      if (!await confirmAction('清空日志', `将删除 ${n} 条日志（今日签到记录保留）。`, '清空')) return;
+      const r = await apiPost('/api/logs/clear');
+      toast(`已清空 ${(r && r.total) || 0} 条日志`);
+      pageAdminSettings(alive);
+    } catch (ex) { toast(`清空失败：${ex.message}`, true); }
   });
 }
 
@@ -3707,8 +3974,8 @@ async function pageAdminUsers(alive) {
       </form>
     </section>
     <section class="set-card">
-      <h2>API 密钥</h2>
-      <p class="set-note" style="margin:0 0 14px">给第三方 Emby 客户端用。只读密钥只能查看/播放；过期自动失效。明文只在创建时显示一次。</p>
+      <h2>API 密钥${infoNote('给第三方 Emby 客户端用。只读密钥只能查看/播放；过期自动失效。')}</h2>
+      <p class="set-note" style="margin:0 0 14px">明文只在创建时显示一次，请立即复制保存。</p>
       ${keysError ? `<p class="set-note err">密钥加载失败：${esc(keysError)}</p>`
         : keys.length ? `<div class="admin-rows">${keys.map((k) => {
           const expired = k.expires_at && Date.parse(k.expires_at) < Date.now();

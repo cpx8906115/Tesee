@@ -5,8 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0a0c10">
-<title>Tesea</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2a93b'/%3E%3Cpath d='M12 9l11 7-11 7z' fill='%23241503'/%3E%3C/svg%3E">
+<title>Tesea 媒体</title>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tesea 媒体">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/icons/favicon-32.png?v=__TESEA_VERSION__">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png?v=__TESEA_VERSION__">
 <script>/*__TESEA_THEME__*/try{var _th=window.__teseaTheme||{};var _lt=null;try{_lt=JSON.parse(localStorage.getItem("tesea-local-theme")||"null")}catch(e){}var _local=_lt&&(_lt.mode||_lt.brand||_lt.perf);var _m=(_local&&_lt.mode)||_th.mode||localStorage.getItem("tesea-theme")||"dark";var _apply=function(){var _e=_m==="system"?(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"):_m;if(_e!=="light"&&_e!=="dark")_e="dark";document.documentElement.dataset.theme=_e;document.documentElement.dataset.darkStyle=(_th.darkStyle||localStorage.getItem("tesea-dark-style"))==="deepblue"?"deepblue":"deepblack";var _brand=(_local&&_lt.brand)||_th.colorStyle||localStorage.getItem("tesea-color-style");document.documentElement.dataset.colorStyle=_brand==="vivid"?"vivid":_brand==="blue"?"blue":"amber";document.documentElement.dataset.perf=(_local&&_lt.perf)==="smooth"?"smooth":"rich";var _tc=document.querySelector('meta[name="theme-color"]');if(_tc)_tc.setAttribute("content",_e==="light"?"#f5f3ee":"#0a0c10");};_apply();if(_m==="system"&&matchMedia("(prefers-color-scheme: light)").addEventListener)matchMedia("(prefers-color-scheme: light)").addEventListener("change",_apply);if(!_local){localStorage.setItem("tesea-theme",_m);localStorage.setItem("tesea-dark-style",document.documentElement.dataset.darkStyle);localStorage.setItem("tesea-color-style",document.documentElement.dataset.colorStyle);}}catch(e){}</script>
 <link rel="stylesheet" href="/static/app.css">
 </head>
@@ -44,7 +50,7 @@
       </label>
       <label class="check" id="auth-remember-wrap">
         <input id="auth-remember" type="checkbox" checked>
-        <span>记住我</span>
+        <span>记住我（30 天）</span>
       </label>
       <p id="auth-error" class="form-error" role="alert" hidden></p>
       <button id="auth-submit" class="btn btn-primary btn-block" type="submit">登录</button>
@@ -98,9 +104,9 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
         <span>媒体库管理</span>
       </a>
-      <a class="side-link" data-nav="admin-settings" href="#/admin/settings" title="通用设置">
+      <a class="side-link" data-nav="admin-settings" href="#/admin/settings" title="设置中心（管理端 8220）">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.7a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5A7 7 0 0 0 5.4 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.7h4l.4-2.7a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2Z"/></svg>
-        <span>通用设置</span>
+        <span>设置中心</span>
       </a>
       <a class="side-link" data-nav="admin-users" href="#/admin/users" title="用户与密钥">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17.5" cy="15.5" r="3"/><path d="m19.8 17.8 2.2 2.2"/></svg>
@@ -205,9 +211,16 @@
     </button>
   </div>
   <div id="player-seek-hint" hidden aria-hidden="true"></div>
+  <div id="player-buffering" hidden role="status" aria-live="polite">
+    <span class="player-spinner" aria-hidden="true"></span>
+    <span id="player-buffering-text">缓冲中…</span>
+  </div>
   <div id="player-error" hidden>
-    <p>无法播放此文件，浏览器可能不支持该编码格式。</p>
-    <button class="btn btn-ghost" id="player-error-close" type="button">返回</button>
+    <p id="player-error-text">无法播放此文件，浏览器可能不支持该编码格式。</p>
+    <div class="player-error-actions">
+      <button class="btn btn-primary" id="player-error-retry" type="button">重试播放</button>
+      <button class="btn btn-ghost" id="player-error-close" type="button">返回</button>
+    </div>
   </div>
 </div>
 

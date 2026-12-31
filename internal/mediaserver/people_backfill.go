@@ -56,7 +56,7 @@ import (
 // failures stay unmarked and retry next tick, and a batch stops
 // early when failures dominate (TMDB down / key rejected).
 //
-// Automatic runs are gated by media_people_backfill_enabled
+// Automatic runs are gated by metadata_auto_backfill_enabled
 // （设置开关「演员表回填」, default on) and driven by the
 // background loop in cmd/tesea; POST /api/media/people-backfill
 // is the manual trigger and runs regardless of the switch.
@@ -66,7 +66,7 @@ const (
 	// switch and the manual trigger.
 	PeopleBackfillLabel = "演员表回填"
 
-	peopleBackfillSetting = "media_people_backfill_enabled"
+	peopleBackfillSetting = "metadata_auto_backfill_enabled"
 
 	// peopleRecheckAfter: a checked title whose linked people
 	// still carry dead-local headshots (TMDB had no profile at

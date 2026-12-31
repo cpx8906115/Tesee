@@ -6,13 +6,27 @@ services:
     build: .
     container_name: Tesea
     restart: unless-stopped
-    # 资源预算：单容器(含PG) 0.95/6 核 ≈ 15.8%。与同机其他容器
-    # 上限合计须 ≤25.3%（整机超 29% 有被服务商封禁风险）。
+    # 资源预算（6 核宿主机口径）：单容器(含PG) 1.05/6 核 ≈ 17.5%。
+    # 同机运行上限合计 Tesea 1.05 + FBZ 0.43 + Tesen 0.10
+    # = 1.58 核 ≈ 26.3%；含停着的 qB 0.08 则 1.66 核 ≈ 27.7%。
+    # 整机超 29%（=1.74 核）有被服务商封禁风险，宿主机进程另计，
+    # 故上限全满时余量仅运行 0.16 核 / 含 qB 0.08 核，勿再加帽。
+    # Tesen 守线仍 26%（整机预警 25%/3min、紧急 28%/1min），
+    # 不为消「上限超守线」提示而抬守线（紧急线会逼近/越过 29%）。
     # 内存 1GB 内分配（entrypoint.sh PG 参数与此配套）：
     # PG shared_buffers 192MB + autovacuum ≤2x64MB +
     # work_mem 4MB/节点（连接池 10），余量给 Go 应用与页缓存。
-    cpus: 0.95
+    cpus: 1.05
     mem_limit: 1024m
+    # D3 最小权限（逐项试过，缺一启动失败）：entrypoint 要
+    # chown 数据目录(CHOWN)、gosu 切 postgres/1000 用户
+    # (SETUID/SETGID)、写 postgres 属主目录(DAC_OVERRIDE)、
+    # chmod pg_hba.conf(FOWNER)；其余默认 cap 全丢。
+    # pids 128：现网常驻约 24，留 pg_dump/备份 fork 余量。
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
     # TESEA_DB_MAX_CONNS/GOMAXPROCS already default to 10/1
     # (config defaults / Dockerfile ENV) — not repeated here.
     environment:

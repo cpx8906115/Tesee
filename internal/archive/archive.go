@@ -130,6 +130,17 @@ type Recognition struct {
 	Season  *int
 	Episode *int
 	Note    string
+	// Transient: the unmatched verdict came from a transient
+	// external failure (TMDB search/details error), not from
+	// the filename. The monitor throttles and retries instead
+	// of terminally processing the file (A3: only deterministic
+	// unmatched is terminal).
+	Transient bool
+	// TransientNoCap: transient because configuration is
+	// missing (TMDB key unset). Throttle-retry without
+	// consuming the retry cap, so filling the key later
+	// recovers without a file change.
+	TransientNoCap bool
 }
 
 // Task is one archive task's path configuration. Roots are logical
@@ -156,12 +167,20 @@ type Plan struct {
 	StrmPath   string // StrmRoot/<relpath with .strm>, "" if no StrmRoot
 	Subdir     string // category subdirectory chosen
 	Error      string
+	// Transient/TransientNoCap mirror Recognition (unmatched
+	// plans only): monitor retry semantics, see Recognition.
+	Transient      bool
+	TransientNoCap bool
 }
 
 // Result is the outcome of executing (or rehearsing) one archive.
 type Result struct {
 	Status     Status
 	SourcePath string
+	// TaskID is the archive_tasks id that produced this
+	// result (qB executor stamps it; 0 = unknown). It flows
+	// into RecordEvent.TaskID (schema v55 provenance).
+	TaskID     int64
 	TargetPath string
 	StrmPath   string
 	Plan       Plan
@@ -421,6 +440,8 @@ func (p Planner) PlanTarget(task Task, sourceName string, rec Recognition) Plan 
 	plan := Plan{Status: StatusFailed}
 	if rec.Match == nil {
 		plan.Status = StatusUnmatched
+		plan.Transient = rec.Transient
+		plan.TransientNoCap = rec.TransientNoCap
 		plan.Error = rec.Note
 		if plan.Error == "" {
 			plan.Error = "未匹配到 TMDB"

@@ -67,12 +67,12 @@ func (s *Service) AutoGenerateCollections(ctx context.Context, limit int) (*Auto
 
 // TryAutoGenerateCollections is the background-backfill entry: it
 // skips (ran=false) when a run is already in progress, when the
-// collection_auto_backfill setting is "0", or when nothing remains
+// metadata_auto_backfill_enabled setting is "0", or when nothing remains
 // unchecked — so the caller can tick cheaply forever. TMDB is the
 // only external call (rate-limited by the client); no cloud drive
 // is touched.
 func (s *Service) TryAutoGenerateCollections(ctx context.Context, limit int) (res *AutoGenerateResult, ran bool, err error) {
-	if v, _ := s.settings.Get(ctx, "collection_auto_backfill", "1"); v == "0" {
+	if v, _ := s.settings.Get(ctx, "metadata_auto_backfill_enabled", "1"); v == "0" {
 		return nil, false, nil
 	}
 	if !collectionMu.TryLock() {

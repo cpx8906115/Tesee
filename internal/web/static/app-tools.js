@@ -182,7 +182,7 @@ async function tasksPage(){
   target_root:'目标根目录',strm_root:'STRM 根目录',category_rules:'分类规则',
   enabled:'启用',dry_run:'预演',interval_minutes:'间隔（分钟）',
   fixed_tmdb_id:'固定映射 TMDB ID',fixed_media_type:'固定映射类型',
-  fixed_season:'固定映射季',use_ai:'AI 辅助识别',
+  fixed_season:'固定映射季',naming_templates:'命名模板',use_ai:'AI 辅助识别',
   delete_empty_dir:'删除空目录',skip_existing:'跳过已存在'};
  const AT_IMPACT={drive:'改在另一个网盘/本地源上监控与归档',
   watch_dir:'之后只扫新目录，旧目录的新文件不再归档',
@@ -191,17 +191,27 @@ async function tasksPage(){
   dry_run:'关闭预演后真实移动/落盘',interval_minutes:'轮询频率改变，过小会增加网盘请求',
   fixed_tmdb_id:'监控目录全部文件按固定作品归档',
   fixed_media_type:'固定映射的电影/电视剧类型改变',
-  fixed_season:'固定映射归入的季改变',delete_empty_dir:'归档后会删除源端空目录'};
+  fixed_season:'固定映射归入的季改变',delete_empty_dir:'归档后会删除源端空目录',
+  naming_templates:'之后归档的目录/文件名按新模板生成（已归档文件不改名）'};
  const AT_DANGER=new Set(['drive','watch_dir','target_root','strm_root',
-  'category_rules','interval_minutes','fixed_tmdb_id','fixed_media_type',
-  'fixed_season']);
+  'category_rules','naming_templates','interval_minutes','fixed_tmdb_id',
+  'fixed_media_type','fixed_season']);
+ const NAMING_DEFAULTS={folder:'{title}{?year: ({year})} {tmdb_tag}',
+  season:'Season {season}',tv_file:'{title}.{season_episode}{ext}',
+  movie_file:'{title}{?year:({year})}{ext}'};
+ /* 与后端 Normalized 一致：默认组件不存，表单全默认 == 已存 {}。 */
+ const atNamingNorm=v=>{const o={};for(const k of Object.keys(NAMING_DEFAULTS)){
+   const s=String((v||{})[k]||'').trim();
+   if(s&&s!==NAMING_DEFAULTS[k])o[k]=s}return o};
  const atFmt=(k,v)=>k==='category_rules'?JSON.stringify(v||[]):
+  k==='naming_templates'?JSON.stringify(atNamingNorm(v)):
   typeof v==='boolean'?(v?'开':'关'):(v===''||v==null?'（空）':String(v));
  const atDiff=(base,payload)=>{
   const old=base||{name:'',drive:'local',watch_dir:'',target_root:'',
    strm_root:'',category_rules:[],enabled:false,use_ai:true,dry_run:true,
    delete_empty_dir:true,interval_minutes:5,fixed_tmdb_id:0,
-   fixed_media_type:'',fixed_season:0,skip_existing:false};
+   fixed_media_type:'',fixed_season:0,skip_existing:false,
+   naming_templates:{}};
   const live=!!payload.enabled&&!payload.dry_run;
   const out=[];
   for(const k of Object.keys(AT_LABEL)){
@@ -285,6 +295,117 @@ async function tasksPage(){
   rules.placeholder='[{"media_type":"tv","subdir":"电视剧"}]';
   rules.value=t?JSON.stringify(t.category_rules||[],null,1):'[]';
   rulesRow.append(rules);
+  /* 命名模板（B1，v55 入库）：变量按钮+实时预览+识别测试，
+     随任务保存到服务端（naming_templates），保存后归档即按
+     模板命名。已存值优先；无已存值时兼容读取旧版浏览器草稿
+     作为初始值（保存后以服务端为准，草稿不再写入）。 */
+  const namingStored=(t&&t.naming_templates)||{};
+  let namingDraft={};
+  if(!Object.keys(namingStored).length){
+   try{namingDraft=JSON.parse(localStorage.getItem(
+    'tesea-naming-draft-'+(t?t.id:'new'))||'{}')}catch(_){}}
+  const namingInit=k=>namingStored[k]||namingDraft[k]||NAMING_DEFAULTS[k];
+  const namingBox=el('div','card');
+  namingBox.innerHTML='<h2>命名模板</h2>'+
+   '<p class="muted small">随任务保存，保存后归档按此命名；与默认相同的组件不单独存储。'+
+   '默认模板与现行命名完全等价。条件段 {?year: ({year})} 表示有年份才显示。</p>';
+  const namingInputs={};let namingFocus=null;
+  [['folder','目录'],['season','季目录'],['tv_file','剧集文件'],['movie_file','电影文件']]
+  .forEach(([k,label])=>{
+   const f=field(label,'naming_'+k,'text',NAMING_DEFAULTS[k]);
+   f.input.value=namingInit(k);
+   f.input.addEventListener('focus',()=>{namingFocus=f.input});
+   namingInputs[k]=f.input;namingBox.append(f.row)});
+  const varBar=el('div','btn-row');namingBox.append(varBar);
+  const FALLBACK_VARS=[['title','标题'],['year','年份'],['year_paren','年份（括号）'],
+   ['tmdb_id','TMDB编号'],['tmdb_tag','TMDB标记'],['media_type','类型'],
+   ['season','季号'],['season2','季号两位'],['episode','集号'],
+   ['episode2','集号两位'],['season_episode','SxxExx'],['ext','扩展名']];
+  const renderVarBtns=vars=>{
+   varBar.innerHTML='';
+   vars.forEach(v=>{
+    const name=Array.isArray(v)?v[0]:v.name;
+    const label=Array.isArray(v)?v[1]:v.label;
+    const b=el('button','btn btn-sm','{'+name+'} '+label);b.type='button';
+    b.title='插入变量 {'+name+'}';
+    b.onclick=()=>{
+     const input=namingFocus||namingInputs.folder;
+     const token='{'+name+'}';
+     const at=input.selectionStart==null?input.value.length:input.selectionStart;
+     input.value=input.value.slice(0,at)+token+input.value.slice(input.selectionEnd==null?at:input.selectionEnd);
+     input.focus();input.setSelectionRange(at+token.length,at+token.length);
+     namingChanged()};
+    varBar.append(b)})};
+  renderVarBtns(FALLBACK_VARS);
+  api('/api/archive/naming/variables').then(d=>{
+   if(d&&Array.isArray(d.variables))renderVarBtns(d.variables)}).catch(()=>{});
+  const sampleRow=el('div','btn-row');
+  let sampleType='tv';
+  const sampleTv=opBtn('示例：电视剧',()=>{sampleType='tv';namingPreview()});
+  const sampleMovie=opBtn('示例：电影',()=>{sampleType='movie';namingPreview()});
+  const namingReset=opBtn('恢复默认模板',()=>{
+   Object.keys(NAMING_DEFAULTS).forEach(k=>{namingInputs[k].value=NAMING_DEFAULTS[k]});
+   namingChanged()});
+  sampleRow.append(sampleTv,sampleMovie,namingReset);namingBox.append(sampleRow);
+  const namingOut=el('div','muted small');namingOut.style.cssText='margin-top:8px;overflow-wrap:anywhere';
+  namingBox.append(namingOut);
+  const namingTemplates=()=>({folder:namingInputs.folder.value.trim(),
+   season:namingInputs.season.value.trim(),tv_file:namingInputs.tv_file.value.trim(),
+   movie_file:namingInputs.movie_file.value.trim()});
+  let namingTimer=null,namingSeq=0;
+  const namingPreview=async()=>{
+   const my=++namingSeq;
+   try{
+    const d=await api('/api/archive/naming/preview',{method:'POST',body:JSON.stringify({
+     templates:namingTemplates(),media_type:sampleType,
+     title:sampleType==='movie'?'示例电影':'示例剧',
+     year:sampleType==='movie'?2023:2024,
+     tmdb_id:parseInt(fixedId.input.value,10)||42,season:2,episode:3})});
+    if(my!==namingSeq)return;
+    namingOut.innerHTML=d.valid
+     ?'预览：<strong>'+esc(d.relpath)+'</strong><br>STRM：'+esc(d.strm_relpath)+
+      (d.equivalent_to_default?' <span class="tag ok">与默认等价</span>':
+       '<br>默认：'+esc(d.default_relpath))
+     :'<span class="tag warn">模板无效</span> '+esc((d.errors||[]).join('；'))+
+      '<br>实际归档将回退默认命名：'+esc(d.relpath);
+   }catch(e){if(my===namingSeq)namingOut.textContent='预览失败：'+e.message}};
+  const namingChanged=()=>{
+   clearTimeout(namingTimer);namingTimer=setTimeout(namingPreview,350)};
+  Object.values(namingInputs).forEach(i=>i.addEventListener('input',namingChanged));
+  /* 识别测试：复用归档识别链（固定映射/提示/搜索评分/AI 开关
+     随表单），只读不落盘，落点按表单当前模板规划。 */
+  const recRow=el('div','setting-row');
+  recRow.innerHTML='<label for="at-recognize-name">识别测试文件名</label>';
+  const recInput=el('input');recInput.id='at-recognize-name';
+  recInput.placeholder='如 示例剧 S01E05 1080p.mkv';
+  recRow.append(recInput);namingBox.append(recRow);
+  const recOut=el('div','muted small');recOut.style.cssText='margin-top:8px;overflow-wrap:anywhere';
+  const recBtn=opBtn('识别测试（只读）',async()=>{
+   const filename=recInput.value.trim();
+   if(!filename){toastError('请输入文件名');return}
+   let categoryRules=[];try{categoryRules=JSON.parse(rules.value.trim()||'[]')}catch(_){}
+   recOut.textContent='识别中…';
+   try{
+    const d=await api('/api/archive/recognize-preview',{method:'POST',timeout:120000,
+     body:JSON.stringify({name:filename,task_id:t?t.id:0,
+      use_ai:swAI.cb.checked,target_root:target.input.value.trim(),
+      strm_root:strm.input.value.trim(),category_rules:categoryRules,
+      fixed_tmdb_id:parseInt(fixedId.input.value,10)||0,
+      fixed_media_type:fixedType.value,
+      fixed_season:parseInt(fixedSeason.input.value,10)||0,
+      templates:namingTemplates()})});
+    const m=d.match||{};const plan=d.plan||{};
+    recOut.innerHTML=d.matched
+     ?'命中：<strong>'+esc(m.title||'')+'</strong> '+(m.year||'')+
+      ' · TMDB '+m.tmdb_id+' · 置信度 '+Number(d.confidence||0).toFixed(2)+
+      '<br>落点：'+esc(plan.target_path||plan.relpath||'')+
+      (plan.strm_path?'<br>STRM：'+esc(plan.strm_path):'')+
+      '<br>'+esc(d.note||'')
+     :'未命中：'+esc(d.note||'无匹配')+
+      ((d.naming_errors||[]).length?'<br>模板问题：'+esc(d.naming_errors.join('；')):'');
+   }catch(e){recOut.textContent='识别失败：'+e.message}},'btn-primary');
+  const recBar=el('div','btn-row');recBar.append(recBtn);namingBox.append(recBar,recOut);
+  namingPreview();
   const swEnabled=switchRowEl('启用',t?t.enabled:false);
   const swAI=switchRowEl('AI 辅助识别（use_ai）',t?t.use_ai:true);
   const swDry=switchRowEl('预演（dry_run，不落盘）',t?t.dry_run:true);
@@ -292,7 +413,7 @@ async function tasksPage(){
   const swDelEmpty=switchRowEl('删除空目录',t?t.delete_empty_dir:true);
   formCard.append(name.row,driveRow,watch.row,target.row,strm.row,
    interval.row,fixedId.row,fixedTypeRow,fixedSeason.row,rulesRow,
-   swEnabled.row,swAI.row,swDry.row,swSkip.row,swDelEmpty.row);
+   namingBox,swEnabled.row,swAI.row,swDry.row,swSkip.row,swDelEmpty.row);
   const row=el('div','btn-row');
   const save=opBtn(t?'保存任务':'创建任务',async()=>{
    let categoryRules;
@@ -304,6 +425,7 @@ async function tasksPage(){
     watch_dir:watch.input.value.trim(),target_root:target.input.value.trim(),
     strm_root:strm.input.value.trim(),
     category_rules:categoryRules,
+    naming_templates:atNamingNorm(namingTemplates()),
     enabled:swEnabled.cb.checked,use_ai:swAI.cb.checked,
     dry_run:swDry.cb.checked,delete_empty_dir:swDelEmpty.cb.checked,
     interval_minutes:parseInt(interval.input.value,10)||5,
@@ -369,6 +491,79 @@ async function tasksPage(){
    [t.watch_dir,t.target_root].filter(Boolean).join(' → '))));
   if(!tasks.length)taskList.innerHTML=emptyState('暂无归档任务，点「新建任务」添加',true)};
  loadTasks();
+ /* 归档失败收件箱（B3）：记录/孤儿/节流/qB 聚合，按原因分组，
+    每条精确键重试，不做全量重跑。 */
+ const failCard=sectionCard('归档失败');body.append(failCard);
+ const failBody=el('div');failCard.append(failBody);
+ const loadFailures=async()=>{
+  failBody.innerHTML=loadingState();
+  let d;try{d=await api('/api/archive/failures')}
+  catch(e){failBody.innerHTML='';failBody.append(errorState(e.message,loadFailures));return}
+  failBody.innerHTML='';
+  const groups=Object.entries(d.by_reason||{}).map(([k,v])=>k+' '+v).join(' · ');
+  failBody.append(el('div','muted small',
+   '共 '+(d.total||0)+' 条'+(d.truncated?'（仅显示最新 '+(d.shown||0)+' 条）':'')+
+   (groups?' · '+groups:'')));
+  const list=el('div','list');failBody.append(list);
+  (d.items||[]).forEach(f=>{
+   const ops=f.retryable?[opBtn('重试',async()=>{
+     try{const r=await api('/api/archive/failures/retry',{method:'POST',
+       body:JSON.stringify({key:f.key}),timeout:120000});
+      toast(r.message||'已重试');loadFailures()}
+     catch(e){toastError(e.message)}})]:[];
+   list.append(recCard(f.title||'—',
+    '<span class="tag warn">'+esc(f.reason||'')+'</span>'+
+    '<span>'+esc({record:'记录',orphan:'孤儿',stability:'节流',qb:'qB'}[f.kind]||f.kind)+'</span>'+
+    statusTag(f.status)+
+    (f.attempts?'<span>尝试 '+f.attempts+'</span>':'')+
+    '<span>'+fmtTime(f.updated_at)+'</span>'+
+    (f.detail?'<span>'+esc(f.detail)+'</span>':'')+
+    (f.retry_note?'<span>'+esc(f.retry_note)+'</span>':''),
+    ops,f.source_path||f.target_path||''))});
+  if(!(d.items||[]).length)list.innerHTML=emptyState('暂无归档失败',true)};
+ const failBar=el('div','btn-row');
+ failBar.append(opBtn('刷新失败列表',loadFailures));failCard.append(failBar);
+ loadFailures();
+ /* STRM 审计（C1）：三态计数+覆盖分母，unknown 不判死；
+    修复仅隔离本地证据确凿的死 STRM，不删云。 */
+ const auditCard=sectionCard('STRM 审计');body.append(auditCard);
+ const auditBody=el('div','muted small',
+  '扫描库内 STRM 指针：存活/死亡/未知三态。云挂载不可达、未探针 HTTP 记未知，不判定死链。');
+ auditCard.append(auditBody);
+ const auditList=el('div','list');auditCard.append(auditList);
+ let auditFixable=[];
+ const auditBar=el('div','btn-row');
+ auditBar.append(opBtn('运行审计（500 条）',async()=>{
+   auditBody.textContent='审计中…';auditList.innerHTML='';
+   try{
+    const d=await api('/api/strm/audit/run',{method:'POST',timeout:180000,
+     body:JSON.stringify({limit:500,offset:0,probe_http:false})});
+    auditFixable=(d.items||[]).filter(i=>i.fixable);
+    auditBody.innerHTML='覆盖 <strong>'+d.scanned+' / '+d.total+'</strong>（'+
+     Number(d.coverage_pct||0).toFixed(1)+'%）· 存活 '+d.alive+
+     ' · 死亡 '+d.dead+' · 未知 '+d.unknown+' · 可隔离 '+d.fixable+
+     '<br>'+esc(d.coverage_note||'');
+    (d.items||[]).slice(0,100).forEach(i=>{
+     auditList.append(recCard(i.name||'—',
+      '<span class="tag '+(i.state==='dead'?'warn':'')+'">'+
+      esc({dead:'死亡',unknown:'未知',alive:'存活'}[i.state]||i.state)+'</span>'+
+      '<span>'+esc(i.reason||'')+'</span><span>'+esc(i.detail||'')+'</span>',
+      null,i.source_path||i.path||''))});
+    if(!(d.items||[]).length)auditList.innerHTML=emptyState('本批 STRM 全部存活',true);
+   }catch(e){auditBody.textContent='审计失败：'+e.message}},'btn-primary'),
+  opBtn('隔离可修复死 STRM',async()=>{
+   if(!auditFixable.length){toastError('先运行审计，且本批无可隔离项');return}
+   if(!await confirmModal('隔离 '+auditFixable.length+
+     ' 条死 STRM？仅移动本地 .strm 指针到 .tesee-quarantine，云端文件不删除、不移动。',
+     {title:'隔离死 STRM',okLabel:'确认隔离',danger:true}))return;
+   try{
+    const d=await api('/api/strm/audit/fix',{method:'POST',timeout:120000,
+     body:JSON.stringify({items:auditFixable.map(i=>({
+      item_id:i.item_id,path:i.path,source_path:i.source_path}))})});
+    toast('已隔离 '+d.fixed+' / '+d.total+' 条（云端未动）');
+    auditFixable=[];
+   }catch(e){toastError(e.message)}}));
+ auditCard.append(auditBar);
  const recCardEl=sectionCard('归档记录');body.append(recCardEl);
  const list=el('div','list');list.innerHTML=loadingState();recCardEl.append(list);
  let rows=[];try{rows=await api('/api/archive-tasks');list.innerHTML=''}
@@ -484,7 +679,13 @@ async function cachePage(){
   const state=r.negative?'失败缓存':r.stale?'待刷新':r.valid?'有效':'已过期';
   list.append(recCard(name,
    `${statusTag(r.negative?'failed':r.valid?'ok':'failed')}<span>${esc(sourceLabel(drive))} · ${state}${r.prefetched?' · 预取':''} · 到期 ${fmtTime(r.expires_at)}</span>`,
-   null,path))});
+   [opBtn('播放验收',async()=>{
+     try{const a=await api('/api/playback/acceptance',{method:'POST',timeout:120000,
+       body:JSON.stringify({cache_key:r.key})});
+      toast(({alive:'验收通过',dead:'判定死链',unknown:'未能确认'}[a.state]||a.state)+
+       '：'+(a.message||'')+(a.bytes_read?'（读 '+a.bytes_read+'B）':''),
+       a.state==='alive'?'':'error')}
+     catch(e){toastError(e.message)}})],path))});
  if(!(d.rows||[]).length)list.innerHTML=emptyState('暂无永久缓存',true);
 }
 async function rapidPage(){
@@ -704,18 +905,18 @@ async function searchPage(){
  card.querySelector('#go').onclick=run;
  card.querySelector('#q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing)run()});
 }
-/* 权重洗版（Sy 截图版式 2026-12-18）：配置方案（默认/新建/
+/* 权重洗版（Sy 截图版式 2026-12-18；A6 2026-12-26 核心四项=分辨率/字幕/体积/来源，恒1的资源类型/杜比/动态/编码降高级视图）：配置方案（默认/新建/
    复制/重命名/删除/导入导出）+ 官方预设 + 精简/高级视图。
    滑杆 1.0 = 当前选片标尺；保存后写入候选评分设置并立即
    影响订阅候选排序（不自动洗版、不花积分）。 */
 const WASH_ATTRS=[
  {id:'resolution',label:'分辨率权重',key:'candidate_score_weight_resolution',scale:40,core:1,
   scores:[['2160p / 4K','100%'],['1080p','75%'],['720p','50%'],['480p / 360p','25%']]},
- {id:'releaseType',label:'资源类型权重',key:'candidate_score_weight_release_type',scale:1,core:1,
+ {id:'releaseType',label:'资源类型权重',key:'candidate_score_weight_release_type',scale:1,
   scores:[['REMUX','+1.5'],['BluRay','+1.2'],['WEB-DL','+1.0'],['WEBRip','+0.6'],['HDTV','+0.3'],['枪版 / CAM','-3（不随权重缩放）']]},
- {id:'dolbyVision',label:'杜比视界权重',key:'candidate_score_weight_dolby_vision',scale:1,core:1,
+ {id:'dolbyVision',label:'杜比视界权重',key:'candidate_score_weight_dolby_vision',scale:1,
   scores:[['杜比视界 / DV','+2.0']]},
- {id:'dynamicRange',label:'动态范围权重',key:'candidate_score_weight_dynamic_range',scale:1,core:1,
+ {id:'dynamicRange',label:'动态范围权重',key:'candidate_score_weight_dynamic_range',scale:1,
   scores:[['HDR10+','+1.7'],['HDR10 / HDR','+1.4'],['HLG','+0.8']]},
  {id:'subtitle',label:'字幕权重',key:'candidate_score_weight_subtitle',scale:20,core:1,
   scores:[['中字 / 双语 / 国语','100%'],['字幕 / 内封 / 外挂','70%'],['未知','30%'],['无字幕 / 生肉','0%']]},
@@ -723,7 +924,7 @@ const WASH_ATTRS=[
   scores:[['每集约 2GB 及以上','100%'],['按每集体积对数折算','0–100%']]},
  {id:'codec',label:'视频编码权重',key:'candidate_score_weight_codec',scale:1,
   scores:[['AV1','+0.5'],['HEVC / H.265','+0.4'],['AVC / H.264','+0.1']]},
- {id:'source',label:'来源权重',key:'candidate_score_weight_source',scale:25,
+ {id:'source',label:'来源权重',key:'candidate_score_weight_source',scale:25,core:1,
   scores:[['按下方来源优先级顺序','越靠前越高']]},
 ];
 const WASH_PRESETS=[

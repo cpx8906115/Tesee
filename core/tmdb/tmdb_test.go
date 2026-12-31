@@ -251,8 +251,8 @@ func TestSeasonEpisodes(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/tv/1001/season/1" {
 			_, _ = w.Write([]byte(`{"season_number":1,"episodes":[
-				{"season_number":1,"episode_number":1,"runtime":24,"name":"一"},
-				{"season_number":1,"episode_number":2,"runtime":null,"name":"二"}]}`))
+				{"season_number":1,"episode_number":1,"runtime":24,"name":"一","air_date":"2026-12-01"},
+				{"season_number":1,"episode_number":2,"runtime":null,"name":"二","air_date":"2026-12-08"}]}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -263,7 +263,8 @@ func TestSeasonEpisodes(t *testing.T) {
 	if err != nil || len(eps) != 2 {
 		t.Fatalf("episodes = %+v err=%v", eps, err)
 	}
-	if eps[0].RuntimeMin != 24 || eps[0].EpisodeNumber != 1 || eps[1].RuntimeMin != 0 {
+	if eps[0].RuntimeMin != 24 || eps[0].EpisodeNumber != 1 || eps[1].RuntimeMin != 0 ||
+		eps[0].AirDate != "2026-12-01" || eps[1].AirDate != "2026-12-08" {
 		t.Fatalf("episodes = %+v", eps)
 	}
 	if _, err := client.SeasonEpisodes(context.Background(), 1001, 9); err != ErrNotFound {

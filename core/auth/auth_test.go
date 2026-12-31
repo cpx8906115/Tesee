@@ -19,12 +19,15 @@ type fakeStore struct {
 	users    map[string]*User
 	byID     map[int64]*User
 	sessions map[string]*User
+	// totpLast mirrors users.totp_last_counter (replay guard);
+	// absent = -1 (nothing claimed).
+	totpLast map[int64]int64
 	nextID   int64
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{users: map[string]*User{}, byID: map[int64]*User{},
-		sessions: map[string]*User{}, nextID: 1}
+		sessions: map[string]*User{}, totpLast: map[int64]int64{}, nextID: 1}
 }
 
 func (f *fakeStore) CountUsers(context.Context) (int, error) { return len(f.users), nil }
@@ -130,7 +133,25 @@ func (f *fakeStore) UpdateUserTOTP(_ context.Context, userID int64, secret strin
 		return ErrNotFound
 	}
 	u.TOTPSecret, u.TOTPEnabled = secret, enabled
+	// Mirror the PG store: pending/disable resets the replay
+	// counter, enabling keeps the claimed setup counter.
+	if !enabled {
+		delete(f.totpLast, userID)
+	}
 	return nil
+}
+
+func (f *fakeStore) ClaimTOTPCode(_ context.Context, userID, counter int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.byID[userID]; !ok {
+		return false, ErrNotFound
+	}
+	if last, claimed := f.totpLast[userID]; claimed && counter <= last {
+		return false, nil
+	}
+	f.totpLast[userID] = counter
+	return true, nil
 }
 
 func (f *fakeStore) DeleteSession(_ context.Context, tok string) error {
@@ -362,5 +383,34 @@ func TestReadOnlyAPIKey(t *testing.T) {
 		if ReadOnlyAPIKey(u, "POST") {
 			t.Errorf("user %+v must not be restricted", u)
 		}
+	}
+}
+
+// Login-success hook (G new-IP reminder): fires on setup and
+// successful login only, never on failure.
+func TestLoginHookFiresOnSuccessOnly(t *testing.T) {
+	st := newFakeStore()
+	a := New(st, false, "tesea_session")
+	var surfaces []string
+	a.SetLoginHook(func(_ *http.Request, u *User, surface string) {
+		surfaces = append(surfaces, u.Username+"|"+surface)
+	})
+	rec := httptest.NewRecorder()
+	a.HandleSetup(rec, loginReq("admin", "correct-password"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	a.HandleLogin(rec, loginReq("admin", "wrong-password"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad login: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	a.HandleLogin(rec, loginReq("admin", "correct-password"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: %d", rec.Code)
+	}
+	if len(surfaces) != 2 || surfaces[0] != "admin|网页端" || surfaces[1] != "admin|网页端" {
+		t.Fatalf("hook calls = %v, want setup+login only", surfaces)
 	}
 }

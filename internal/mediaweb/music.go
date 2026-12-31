@@ -136,12 +136,8 @@ func MusicHandler(d Deps) http.Handler {
 	reg("GET /api/auth/me", d.Auth.HandleMe)
 	// Appearance theme follows :8320/:8220 (same saved settings;
 	// localStorage cannot cross ports). Not sensitive.
-	mux.HandleFunc("GET /api/theme", func(w http.ResponseWriter, r *http.Request) {
-		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
-		httpx.WriteJSON(w, 200, map[string]string{
-			"mode": mode, "darkStyle": darkStyle, "colorStyle": colorStyle,
-		})
-	})
+	// ETag/304 revalidation in serveTheme (shell.go).
+	mux.HandleFunc("GET /api/theme", d.serveTheme)
 
 	reg("GET /api/music/overview", func(w http.ResponseWriter, r *http.Request) {
 		lib := d.musicLibraryID(r)
@@ -149,7 +145,8 @@ func MusicHandler(d Deps) http.Handler {
 		pool := d.Store.Pool()
 		_ = pool.QueryRow(r.Context(), `SELECT count(*) FROM items WHERE type='album' AND missing_rounds=0 AND library_id=$1`, lib).Scan(&albums)
 		_ = pool.QueryRow(r.Context(), `SELECT count(*) FROM items WHERE type='audio' AND missing_rounds=0 AND library_id=$1`, lib).Scan(&tracks)
-		_ = pool.QueryRow(r.Context(), `SELECT count(DISTINCT split_part(name,' - ',1)) FROM items WHERE type='audio' AND missing_rounds=0 AND library_id=$1 AND name LIKE '% - %' AND split_part(name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')`, lib).Scan(&artists)
+		// D4: shared artist aggregation cache, no full scan.
+		artists = len(d.Media.MusicArtists(r.Context(), lib))
 		recent, _, _ := d.Media.ListItems(r.Context(), mediaserver.ItemFilter{
 			LibraryID: lib, Types: []string{"album"}, Sort: "added_desc", Limit: 24, UserID: uid(r)})
 		fillURLs(recent)
@@ -233,46 +230,6 @@ func MusicHandler(d Deps) http.Handler {
 			httpx.WriteJSON(w, 200, map[string]any{"items": out, "total": len(matched)})
 			return
 		}
-		// Escaped LIKE + name_chars pre-filter (141k tracks:
-		// the raw query made "%" match every artist and a CJK
-		// substring seq-scanned; album search via ListItems
-		// already had both guards).
-		charsCond, charsArg, hasChars := mediaserver.NameCharsCond(q, 5)
-		args := []any{d.musicLibraryID(r), mediaserver.EscapeLike(q), limit, offset}
-		if hasChars {
-			args = append(args, charsArg)
-		}
-		// Total for the truncation note (artists used to return
-		// none, so a capped list looked complete).
-		var artistTotal int
-		countCond, _, _ := mediaserver.NameCharsCond(q, 3)
-		countArgs := args[:2]
-		if hasChars {
-			countArgs = append(append([]any{}, args[:2]...), charsArg)
-		}
-		_ = d.Store.Pool().QueryRow(r.Context(), `
-			SELECT count(*) FROM (
-			  SELECT 1 FROM items i
-			  WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
-			    AND i.name LIKE '% - %'
-			    AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
-			    AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\' OR i.sort_name ILIKE $2||'%' ESCAPE '\')`+countCond+`
-			  GROUP BY split_part(i.name,' - ',1)) t`, countArgs...).Scan(&artistTotal)
-		rows, err := d.Store.Pool().Query(r.Context(), `
-			SELECT split_part(i.name,' - ',1) AS artist, count(*) AS c,
-			       coalesce(max(ma.avatar_url),'')
-			FROM items i
-			LEFT JOIN music_artists ma ON ma.name=split_part(i.name,' - ',1)
-			WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
-			  AND i.name LIKE '% - %'
-			  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
-			  AND ($2='' OR split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\' OR i.sort_name ILIKE $2||'%' ESCAPE '\')`+charsCond+`
-			GROUP BY 1 ORDER BY c DESC, artist LIMIT $3 OFFSET $4`, args...)
-		if err != nil {
-			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
-			return
-		}
-		defer rows.Close()
 		type artist struct {
 			Name        string `json:"name"`
 			Count       int    `json:"count"`
@@ -291,11 +248,62 @@ func MusicHandler(d Deps) http.Handler {
 				out = append(out, artist{Name: "群星/合辑", Count: compCount, Compilation: true})
 			}
 		}
+		if q == "" {
+			// D4: shared aggregation cache — list and total
+			// from one cached pass, no SQL at all here.
+			all := mediaserver.ArtistsByTrackCount(
+				d.Media.MusicArtists(r.Context(), d.musicLibraryID(r)))
+			page := all
+			if offset < len(page) {
+				page = page[offset:min(offset+limit, len(page))]
+			} else {
+				page = nil
+			}
+			for _, a := range page {
+				out = append(out, artist{Name: a.Name, Count: a.TrackCount,
+					AvatarURL: a.AvatarURL})
+			}
+			httpx.WriteJSON(w, 200, map[string]any{"items": out, "total": len(all)})
+			return
+		}
+		// Search path keeps SQL (sort_name prefix semantics),
+		// escaped LIKE + name_chars pre-filter, but count+page
+		// merge into ONE window-count pass (was two full
+		// aggregations, D4).
+		charsCond, charsArg, hasChars := mediaserver.NameCharsCond(q, 5)
+		args := []any{d.musicLibraryID(r), mediaserver.EscapeLike(q), limit, offset}
+		if hasChars {
+			args = append(args, charsArg)
+		}
+		rows, err := d.Store.Pool().Query(r.Context(), `
+			SELECT split_part(i.name,' - ',1) AS artist, count(*) AS c,
+			       coalesce(max(ma.avatar_url),''), count(*) OVER () AS total
+			FROM items i
+			LEFT JOIN music_artists ma ON ma.name=split_part(i.name,' - ',1)
+			WHERE i.type='audio' AND i.missing_rounds=0 AND i.library_id=$1
+			  AND i.name LIKE '% - %'
+			  AND split_part(i.name,' - ',1) NOT IN ('群星','合辑','合集','Various Artists')
+			  AND (split_part(i.name,' - ',1) ILIKE '%'||$2||'%' ESCAPE '\' OR i.sort_name ILIKE $2||'%' ESCAPE '\')`+charsCond+`
+			GROUP BY 1 ORDER BY c DESC, artist LIMIT $3 OFFSET $4`, args...)
+		if err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+			return
+		}
+		defer rows.Close()
+		artistTotal := 0
 		for rows.Next() {
 			var a artist
-			if err := rows.Scan(&a.Name, &a.Count, &a.AvatarURL); err == nil && a.Name != "" {
+			if err := rows.Scan(&a.Name, &a.Count, &a.AvatarURL, &artistTotal); err == nil && a.Name != "" {
 				out = append(out, a)
 			}
+		}
+		if artistTotal == 0 && offset > 0 {
+			// Page past the end: window count yields no rows;
+			// fall back to the shared cache filtered by name
+			// for an honest total (sort_name-only hits may
+			// undercount here — page itself is empty anyway).
+			artistTotal = len(mediaserver.FilterArtistsByName(
+				d.Media.MusicArtists(r.Context(), d.musicLibraryID(r)), q))
 		}
 		httpx.WriteJSON(w, 200, map[string]any{"items": out, "total": artistTotal})
 	})
@@ -386,22 +394,27 @@ func MusicHandler(d Deps) http.Handler {
 	mux.HandleFunc("GET /api/keepalive", d.navidromeGate(d.navidromeAPIKeepalive))
 	mux.HandleFunc("GET /api/{res}", d.navidromeGate(d.navidromeAPI))
 	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
-		mux.HandleFunc(m+" /api/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+		mux.Handle(m+" /api/", d.notFound("音乐 8360", 8360))
 	}
 	page, _ := staticFS.ReadFile("static/music.html")
+	// Themed shell variants (shell.go), same mechanism as
+	// :8320: the music shell is self-contained (no /static
+	// references), so its ETag fingerprint hashes the page
+	// itself. Rendered+precompressed once per theme
+	// combination; ETag/304 on revalidation.
+	shell := newThemedShell("8360", "", page)
+	shell.version = d.Version
+	mux.HandleFunc("GET /manifest.webmanifest",
+		d.pwaManifest("Tesea 音乐", "专辑、歌手与单曲播放"))
+	mux.HandleFunc("GET /static/icons/{name}", d.pwaIcon)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			http.NotFound(w, r)
+		// B4: shell at / only; other paths are the unified
+		// 404 (state rides the query string, B5).
+		if r.URL.Path != "/" {
+			d.notFound("音乐 8360", 8360)(w, r)
 			return
 		}
-		// Inject the saved appearance theme into the first frame,
-		// same placeholder/mechanism as the :8320 shell.
-		mode, darkStyle, colorStyle := d.themeSettings(r.Context())
-		html := strings.Replace(string(page), "/*__TESEA_THEME__*/",
-			`window.__teseaTheme={mode:"`+mode+`",darkStyle:"`+darkStyle+`",colorStyle:"`+colorStyle+`"};`, 1)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = w.Write([]byte(html))
+		shell.serve(w, r, d)
 	})
 	return httpx.Chain(d.Log, httpx.CSRFGuard(auth.CookieName, mux))
 }

@@ -332,11 +332,10 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 
 	// Per-source direct cap on EVERY path (2026-12-18 audit
 	// P1-1): subscription unlocks used to check only
-	// MaxPointsPerItem, whose 0 means unlimited, so paid
+	// MaxPointsPerItem alone, so paid
 	// candidates auto-spent far above the direct cap 用户 set.
 	// Above cap without
 	// explicit confirmation defers as NeedsConfirm, no spend.
-	// 聚影 has no direct-cap setting: free-only (cap 0).
 	cap := s.Gate.DirectMaxPoints(cand.Source)
 	points := CheckDirectPoints(cand.Points, cap, opts.Confirmed)
 	if points.NeedsConfirm {
@@ -346,7 +345,7 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 		}
 	}
 	if !opts.Direct {
-		item := CheckItemPoints(cand.Points, s.Gate.MaxPointsPerItem)
+		item := CheckItemPoints(cand.Points, s.Gate.MaxPointsPerItem, s.Gate.MaxPointsUnlimited)
 		if !item.Allowed {
 			return Result{}, &Error{
 				Kind: KindInvalid, Provider: cand.Source,
@@ -397,9 +396,21 @@ func (s *Service) Unlock(ctx context.Context, client Client, cand Candidate, opt
 			}
 			if fresh.NeedsUnlock && !cand.PriceUnknown &&
 				fresh.Points > cand.Points {
-				return Result{}, &NeedsConfirmError{
-					Source: cand.Source, Title: cand.Title,
-					Points: fresh.Points, Cap: cap, Balance: opts.Balance,
+				// 2026-12-31 全自动预算包: a rise that stays
+				// within the approved auto cap (and the
+				// per-item cap on the subscription path)
+				// proceeds without re-confirmation; only a
+				// rise past the budget asks the user.
+				within := opts.Confirmed || fresh.Points <= cap
+				if within && !opts.Direct && !s.Gate.MaxPointsUnlimited &&
+					fresh.Points > s.Gate.MaxPointsPerItem {
+					within = false
+				}
+				if !within {
+					return Result{}, &NeedsConfirmError{
+						Source: cand.Source, Title: cand.Title,
+						Points: fresh.Points, Cap: cap, Balance: opts.Balance,
+					}
 				}
 			}
 			cand.Points = fresh.Points

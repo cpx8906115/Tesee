@@ -170,6 +170,9 @@ func (d Deps) navidromeLogin(w http.ResponseWriter, r *http.Request) {
 			map[string]string{"error": "internal"})
 		return
 	}
+	if d.OnLoginSuccess != nil {
+		d.OnLoginSuccess(r, u, "音乐端（Navidrome）")
+	}
 	w.Header().Set("x-nd-authorization", "Bearer "+token)
 	now := time.Now().UTC().Format(time.RFC3339)
 	ndWriteJSON(w, 200, map[string]any{

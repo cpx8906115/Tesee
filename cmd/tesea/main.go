@@ -20,10 +20,12 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/cpx8906115/Tesee/core/boolx"
+	"github.com/cpx8906115/Tesee/core/drives"
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/core/imagex"
 	"github.com/cpx8906115/Tesee/core/logx"
@@ -35,6 +37,7 @@ import (
 	"github.com/cpx8906115/Tesee/internal/checkin"
 	"github.com/cpx8906115/Tesee/internal/cloudsvc"
 	"github.com/cpx8906115/Tesee/internal/config"
+	"github.com/cpx8906115/Tesee/internal/loginwatch"
 	"github.com/cpx8906115/Tesee/internal/mediaserver"
 	"github.com/cpx8906115/Tesee/internal/mediaweb"
 	"github.com/cpx8906115/Tesee/internal/migrate"
@@ -85,6 +88,7 @@ type app struct {
 	radar    *radar.Service
 	pt       *pt.Service
 	checkin  *checkin.Engine
+	bot      *tgbot.Bot
 }
 
 func addJob(sched *scheduler.Scheduler, log *slog.Logger, job scheduler.Job) {
@@ -177,6 +181,32 @@ func run() error {
 	// coordinator scans/notifies on its own goroutine. Notices
 	// honour tg_notify_enabled (default on, Tesee parity) and
 	// degrade to a log line when TG is not configured.
+	// C1/C2 event wake: debounced subs-run trigger. Radar
+	// matches and partial archive landings fire it; a run
+	// already in flight retries instead of dropping the wake.
+	var schedRef *scheduler.Scheduler
+	var trigMu sync.Mutex
+	var trigTimer *time.Timer
+	triggerSubs := func() {
+		trigMu.Lock()
+		defer trigMu.Unlock()
+		if trigTimer != nil {
+			trigTimer.Stop()
+		}
+		trigTimer = time.AfterFunc(30*time.Second, func() {
+			for attempt := 0; attempt < 20; attempt++ {
+				if schedRef == nil {
+					return
+				}
+				err := schedRef.Trigger(context.Background(), "subs-run")
+				if err == nil || !errors.Is(err, scheduler.ErrAlreadyRunning) {
+					return
+				}
+				time.Sleep(30 * time.Second)
+			}
+		})
+	}
+	var subsWake func(ctx context.Context, tmdbID int64, season int)
 	postArchive := &archiveexec.PostArchive{
 		Scanner:  mediaSvc,
 		Notifier: bot,
@@ -186,7 +216,13 @@ func run() error {
 			return boolx.Parse(v, true)
 		},
 	}
-	archiveexec.SetPostArchiveHook(postArchive.Enqueue)
+	archiveexec.SetPostArchiveHook(func(ctx context.Context, ev archiveexec.ArchivedEvent) {
+		postArchive.Enqueue(ctx, ev)
+		if subsWake != nil && ev.TMDBID > 0 {
+			subsWake(ctx, ev.TMDBID, ev.Season) // C2 partial入库唤醒
+			triggerSubs()
+		}
+	})
 	defer postArchive.Close()
 	brief := func(ctx context.Context, text string) error {
 		// 微信/OnePush mirror (settings 通知页): subs-event
@@ -300,6 +336,30 @@ func run() error {
 		}),
 		LibraryEpisodes: libraryEpisodes,
 		BriefSender:     brief,
+		// C3: immediate TG notice for a paid candidate waiting
+		// on confirmation/budget; HDHaven candidates stash for
+		// a 确认/取消 reply (24h), 聚影 has no direct-confirm
+		// path and says so honestly.
+		PaidConfirmNotifier: func(ctx context.Context, sub subs.Subscription, cand subs.Candidate) error {
+			rng := "整包"
+			if cand.EpisodeFrom > 0 {
+				rng = fmt.Sprintf("E%d-%d", cand.EpisodeFrom, cand.EpisodeTo)
+			}
+			text := fmt.Sprintf("⏳ 付费候选待确认：《%s》%s %s 需 %d 积分（未扣分）",
+				sub.Title, cand.Source, rng, cand.Points)
+			if cand.Source == "hdhaven" {
+				if cfgTG, err := bot.Config(ctx); err == nil && len(cfgTG.AdminIDs) > 0 &&
+					bot.LinkService().StashPaidConfirm(ctx, cfgTG.AdminIDs[0],
+						subs.UnlockCandidateForConfirm(cand)) {
+					text += "\n回复「确认」解锁转存，「取消」放弃（24 小时内有效）。"
+				} else {
+					text += "\n已有待确认项或 TG 未配置，可在 8220 订阅页处理。"
+				}
+			} else {
+				text += "\n聚影无直接确认解锁路径，预算/门控放行后自动执行；每日简报会持续列出。"
+			}
+			return brief(ctx, text)
+		},
 		// Radar direct-link candidates execute through the same
 		// TG/manual link chain (gate + direct points caps +
 		// ledger + transfer records), confirmed=false: a paid
@@ -367,6 +427,21 @@ func run() error {
 			}
 			return err
 		},
+		// A4 选集： preview (read-only tree), manual selected
+		// transfer (selection-hash idempotency) and automatic
+		// 只转缺集 (flat select, nested whole-pack fallback
+		// 明示) — all through the TG/manual link chain's drive
+		// clients and transfer_records claims. Paid gates run
+		// before any of these see a link.
+		SharePreview: func(ctx context.Context, panType, link, accessCode string) (drives.ShareTree, error) {
+			return bot.LinkService().PreviewShare(ctx, panType, link, accessCode)
+		},
+		ShareTransferSelected: func(ctx context.Context, req subs.SelectedTransferRequest) (subs.SelectedTransferResult, error) {
+			return bot.LinkService().TransferShareSelected(ctx, req)
+		},
+		ShareAutoTransfer: func(ctx context.Context, req subs.SelectedTransferRequest, season int, missing, have []int) (subs.SelectedTransferResult, error) {
+			return bot.LinkService().AutoTransferMissing(ctx, req, season, missing, have)
+		},
 		// OnCandidate nil: self-wired gated unlock hand-off.
 	})
 	// TG public-channel radar (t.me/s/ preview scrape): matched
@@ -374,8 +449,12 @@ func run() error {
 	// aggregated into one TG notice per round. Channels without
 	// a public preview report unavailable with the reason and
 	// are skipped for the rest of the day (no fake health).
+	subsWake = func(ctx context.Context, tmdbID int64, season int) {
+		_ = subsEngine.WakeByTMDB(ctx, tmdbID, season)
+	}
 	radarSvc := radar.New(radar.Options{
 		Settings: settings, Subs: subsEngine, Notify: brief, Logger: log,
+		OnMatch: triggerSubs, // C1 radar hit -> subs-run (debounced)
 		// TMDB alternative titles for alias matching (English /
 		// original names in channel posts); radar caches them in
 		// settings, so this runs about monthly per subscription.
@@ -431,12 +510,28 @@ func run() error {
 	// Scheduler is created before the HTTP deps so the logs page
 	// can show per-job last-success/next-run; jobs register below.
 	sched := scheduler.New(scheduler.Options{Pool: st.Pool(), Settings: settings, Logger: log})
+	schedRef = sched
 	authSvc := auth.New(st, cfg.CookieSecure)
 	// is_guest on /api/auth/me (guest settings live app-side).
 	authSvc.SetGuestChecker(auth.GuestChecker(settings))
 	// One failed-login budget across web + Emby + music
 	// (Navidrome/Subsonic password) login surfaces.
 	mediaSvc.LoginLimiter = authSvc.LoginLimiter()
+	// G: new-IP login TG reminder across web/Emby/Navidrome
+	// logins (seen IPs in user_login_ips, schema v56; first
+	// login seeds silently, 1h per-user cooldown). Sends via
+	// the generic bot.Notify path (5s batch + retry +
+	// 企业微信/OnePush fan-out); switches
+	// new_ip_login_alert_enabled / tg_notify_enabled are
+	// honoured inside the watcher.
+	loginWatcher := &loginwatch.Watcher{
+		Store: st, Settings: settings, Logger: log,
+		Notify: func(ctx context.Context, title, text string) error {
+			return bot.Notify(ctx, "安全提醒", title, text)
+		},
+	}
+	authSvc.SetLoginHook(loginWatcher.Hook())
+	mediaSvc.OnLoginSuccess = loginWatcher.Hook()
 	// A组：删除令牌化之前存的账号密码 secret（subsonic_pw_*，
 	// 可逆加密落库）；音乐客户端需重新登录一次拿令牌。
 	if n, err := mediaweb.CleanupLegacySubsonicPasswords(context.Background(), settings); err != nil {
@@ -466,7 +561,7 @@ func run() error {
 	}
 	admin := server.NewHTTPServer(cfg.AdminAddr, server.AdminHandler(deps))
 	media := server.NewHTTPServer(cfg.MediaAddr, server.MediaHandler(deps))
-	webDeps := mediaweb.Deps{Version: server.Version, Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log, LoginLimiter: authSvc.LoginLimiter()}
+	webDeps := mediaweb.Deps{Version: server.Version, Store: st, Settings: settings, Auth: authSvc, Media: mediaSvc, Log: log, LoginLimiter: authSvc.LoginLimiter(), OnLoginSuccess: loginWatcher.Hook()}
 	web := server.NewHTTPServer(cfg.WebAddr, mediaweb.WebHandler(webDeps))
 	music := server.NewHTTPServer(cfg.MusicAddr, mediaweb.MusicHandler(webDeps))
 
@@ -486,7 +581,7 @@ func run() error {
 
 	a := &app{st: st, settings: settings, log: log, sched: sched,
 		media: mediaSvc, cloud: cloudSvc, subs: subsEngine,
-		radar: radarSvc, pt: ptSvc, checkin: checkinEngine}
+		radar: radarSvc, pt: ptSvc, checkin: checkinEngine, bot: bot}
 	a.registerJobs()
 	defer sched.Stop()
 	// 延时启动 (startup_delay_sec, Symedia parity): HTTP is
@@ -504,11 +599,6 @@ func run() error {
 		// conflict) must not kill polling until restart.
 		logx.Go(log, "tg-poll", func() { bot.PollSupervised(bgCtx) })
 		logx.Go(log, "tg-watch", func() { tgWatch.Run(bgCtx) })
-		logx.Go(log, "collection-backfill", func() { collectionBackfill(bgCtx, settings, mediaSvc, log) })
-		logx.Go(log, "runtime-backfill", func() { runtimeBackfill(bgCtx, mediaSvc, log) })
-		logx.Go(log, "people-backfill", func() { peopleBackfill(bgCtx, mediaSvc, log) })
-		logx.Go(log, "auto-classify", func() { autoClassify(bgCtx, settings, mediaSvc, log) })
-		logx.Go(log, "music-scrape", func() { musicScrape(bgCtx, settings, mediaSvc, log) })
 	}
 	delayRaw, _ := settings.Get(ctx, "startup_delay_sec", "0")
 	if delay := parseStartupDelay(delayRaw); delay > 0 {
@@ -586,176 +676,4 @@ func healthcheck() int {
 		return 1
 	}
 	return 0
-}
-
-// collectionBackfill advances TMDB collection auto-generation
-// (formerly the separate media app's loop): 200 movies / 5m,
-// collection_auto_backfill=0 disables.
-func collectionBackfill(ctx context.Context, settings *store.Settings, mediaSvc *mediaserver.Service, log *slog.Logger) {
-	timer := time.NewTimer(3 * time.Minute)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		timer.Reset(5 * time.Minute)
-		runCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
-		res, ran, err := mediaSvc.TryAutoGenerateCollections(runCtx, 200)
-		cancel()
-		if err != nil {
-			if !errors.Is(err, mediaserver.ErrTMDBNotConfigured) {
-				log.Warn("collection backfill", "err", err)
-			}
-			continue
-		}
-		if ran && res != nil {
-			log.Info("collection backfill", "checked", res.Checked, "created", res.Created, "collections", res.Collections, "remaining", res.Remaining)
-		}
-	}
-}
-
-// runtimeBackfill advances 时长回填 (runtime=0 stock repair from
-// TMDB season-episode/detail runtimes): 25 titles / 10m, paced
-// by the TMDB rate limiter inside the batch;
-// media_runtime_backfill_enabled=0 disables. The batch is
-// single-flight with the post-scan batch and the manual
-// POST /api/media/runtime-backfill trigger, and skips cheaply
-// once the stock is drained (unfillable titles rotate to a
-// weekly recheck instead of being refetched every tick).
-func runtimeBackfill(ctx context.Context, mediaSvc *mediaserver.Service, log *slog.Logger) {
-	timer := time.NewTimer(90 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		timer.Reset(10 * time.Minute)
-		runCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)
-		res, ran, err := mediaSvc.TryBackfillRuntimes(runCtx, 25)
-		cancel()
-		if err != nil {
-			if !errors.Is(err, mediaserver.ErrTMDBNotConfigured) {
-				log.Warn("runtime backfill", "err", err)
-			}
-			continue
-		}
-		if ran && res != nil {
-			log.Info("runtime backfill", "checked", res.Checked,
-				"filled_episodes", res.FilledEpisodes,
-				"filled_series", res.FilledSeries,
-				"filled_movies", res.FilledMovies,
-				"filled_local", res.FilledLocal,
-				"failed", res.Failed, "remaining", res.Remaining)
-		}
-	}
-}
-
-// peopleBackfill advances 演员表回填 (credits + artwork stock
-// repair from TMDB details+credits): 200 titles a minute, paced
-// by the TMDB rate limiter inside the batch (200 titles at the
-// 250ms default ≈ 50s), so the ~14.5k-title stock left by the
-// deleted media-images tree drains in about an hour and new
-// titles get their cast without waiting for a scan.
-// media_people_backfill_enabled=0 disables. Single-flight with
-// the manual POST /api/media/people-backfill trigger, and skips
-// cheaply once the stock is drained.
-func peopleBackfill(ctx context.Context, mediaSvc *mediaserver.Service, log *slog.Logger) {
-	timer := time.NewTimer(60 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		timer.Reset(time.Minute)
-		runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		res, ran, err := mediaSvc.TryBackfillPeople(runCtx, 200)
-		cancel()
-		if err != nil {
-			if !errors.Is(err, mediaserver.ErrTMDBNotConfigured) {
-				log.Warn("people backfill", "err", err)
-			}
-			continue
-		}
-		if ran && res != nil {
-			log.Info("people backfill", "checked", res.Checked,
-				"posters", res.Posters, "backdrops", res.Backdrops,
-				"people", res.People, "links", res.Links,
-				"failed", res.Failed, "remaining", res.Remaining)
-		}
-	}
-}
-
-// autoClassify advances 自动归类 (metadata-based physical
-// library assignment): first pass 30s after start (stock
-// repair), then every 5m so newly scraped titles land in the
-// right library without waiting for a rescan.
-// media_auto_classify_enabled=0 disables.
-func autoClassify(ctx context.Context, settings *store.Settings, mediaSvc *mediaserver.Service, log *slog.Logger) {
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		timer.Reset(5 * time.Minute)
-		if v, _ := settings.Get(ctx, "media_auto_classify_enabled", "1"); v == "0" {
-			continue
-		}
-		runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		res, err := mediaSvc.AutoClassifyLibraries(runCtx)
-		cancel()
-		if err != nil {
-			log.Warn("auto classify", "err", err)
-			continue
-		}
-		if res.MovedTitles > 0 || res.UpdatedRows > 0 {
-			log.Info("auto classify", "moved_titles", res.MovedTitles,
-				"updated_rows", res.UpdatedRows, "undecided", res.Undecided,
-				"moves", res.Moves)
-		}
-	}
-}
-
-// musicScrape backfills music covers/year/duration from
-// iTunes Search (60 albums/tracks/lyrics + 60 avatars a minute,
-// 4-6 workers per section, per-source pacing inside
-// the batch; media_music_scrape_enabled=0 disables).
-func musicScrape(ctx context.Context, settings *store.Settings, media *mediaserver.Service, log *slog.Logger) {
-	tick := time.NewTicker(time.Minute)
-	defer tick.Stop()
-	rounds, albumHits := 0, 0
-	for {
-		if v, _ := settings.Get(ctx, "media_music_scrape_enabled", "1"); v != "0" {
-			batch := media.MusicSettings(ctx).BatchPerMinute
-			if albumHit, n, err := media.MusicScrapeBatch(ctx, batch); err != nil && ctx.Err() == nil {
-				log.Warn("music scrape batch", "err", err)
-			} else {
-				// One summary per 10 rounds instead of a line
-				// a minute; album hits broken out so a stuck
-				// cover count is visible.
-				rounds++
-				albumHits += albumHit
-				_ = n
-				if rounds >= 10 {
-					cov, total := media.MusicScrapeCoverage(ctx)
-					log.Info("music scrape", "album_hit_10m", albumHits,
-						"album_cover", cov, "album_total", total)
-					rounds, albumHits = 0, 0
-				}
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
 }

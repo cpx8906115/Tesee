@@ -70,6 +70,9 @@ func RegisterOrphanAdmin(mux *http.ServeMux,
 	reg("POST /api/archive/orphans/{id}/repair", s.action("repair"))
 	reg("POST /api/archive/orphans/{id}/cleanup", s.action("cleanup"))
 	reg("POST /api/archive/orphans/{id}/dismiss", s.action("dismiss"))
+	// B1 naming/recognize preview + B3 failure inbox (ops.go),
+	// same admin surface and wiring.
+	registerOpsAdmin(reg, s)
 }
 
 type orphanRow struct {
@@ -183,6 +186,7 @@ func (s *orphanService) recordRepaired(ctx context.Context, o archive.Orphan) {
 	}
 	_ = s.pg.RecordArchive(ctx, archive.RecordEvent{
 		Source: "orphan-repair", Drive: o.Drive,
+		SourcePath: o.SourcePath, TaskID: o.TaskID,
 		Title:      path.Base(filepath.ToSlash(o.TargetPath)),
 		TargetPath: o.TargetPath, StrmPath: o.StrmPath,
 		FileCount: 1, TotalSize: o.Size,
@@ -388,4 +392,67 @@ func (s *orphanService) cleanup(ctx context.Context,
 		archive.OrphanStatusDismissed, actor,
 		"archive_orphan_cleanup", msg)
 	return msg, err
+}
+
+// ReconcileOrphans is the automatic orphan reconciliation
+// (A7): open/inflight rows older than 30 minutes are repaired
+// idempotently (verify target, finish rename/STRM/record) with
+// actor "auto-reconcile", bounded batch, oldest first. Kinds
+// that need an operator deletion decision
+// (source_not_removed / fallback_not_removed) are skipped —
+// auto-reconcile never deletes local or cloud files beyond the
+// repair path's dangling-STRM removal. Failures TouchOrphan
+// (attempts+1, updated_at=now) so a stuck row retries at most
+// every 30 minutes, and a login failure is returned as an
+// explicit error for the job (A6) after alerting.
+func ReconcileOrphans(ctx context.Context, st *store.Store, settings *store.Settings) (int, error) {
+	return reconcileOrphans(ctx, newOrphanService(st, settings))
+}
+
+func reconcileOrphans(ctx context.Context, s *orphanService) (int, error) {
+	if !s.writeEnabled(ctx) {
+		return 0, nil
+	}
+	orphans, err := s.pg.ListOrphans(ctx, 200)
+	if err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().Add(-30 * time.Minute)
+	repaired := 0
+	var firstErr error
+	tried := 0
+	for _, o := range orphans {
+		if tried >= 20 {
+			break
+		}
+		if o.UpdatedAt.After(cutoff) {
+			continue // may still be in flight / recently tried
+		}
+		if o.Kind == archive.OrphanSourceNotRemoved ||
+			o.Kind == archive.OrphanFallbackNotRemoved {
+			continue // operator deletion decision
+		}
+		tried++
+		msg, rerr := s.repair(ctx, o, "auto-reconcile")
+		if rerr != nil {
+			if terr := s.pg.TouchOrphan(ctx, o.ID, rerr.Error()); terr != nil {
+				s.cfg(ctx).log().Warn("orphan auto-reconcile: TouchOrphan failed",
+					"id", o.ID, "err", terr)
+			}
+			if isLoginExpiredError(rerr) || isManualVerificationError(rerr) {
+				s.cfg(ctx).observeLoginError(ctx, o.Drive, rerr)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("孤儿自动对账失败（%s 登录态丢失）：%w", o.Drive, rerr)
+				}
+			} else {
+				s.cfg(ctx).log().Warn("orphan auto-reconcile: repair failed, will retry",
+					"id", o.ID, "kind", o.Kind, "err", rerr)
+			}
+			continue
+		}
+		repaired++
+		s.cfg(ctx).log().Info("orphan auto-reconcile: repaired",
+			"id", o.ID, "kind", o.Kind, "msg", msg)
+	}
+	return repaired, firstErr
 }

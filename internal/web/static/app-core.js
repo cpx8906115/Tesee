@@ -7,7 +7,7 @@
 const $=s=>document.querySelector(s), el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const page=document.body.dataset.page||'', version=document.body.dataset.version||'', assetV=document.body.dataset.assetV||'';
-const iconURL=n=>'/static/icons/'+n+(assetV?'?v='+assetV:'');
+const iconURL=n=>'/static/icons/'+n+(version?'?v='+version:''); /* C3 图标版本三端统一 ?v=<Version> */
 const qs=new URLSearchParams(location.search);
 /* toast: error variant, same-message dedupe (repeat clicks /
    poll failures used to stack identical toasts), cap 4. */
@@ -47,7 +47,11 @@ async function api(path,opt={}){
   const err=new Error(timedOut?'请求超时，请重试':'网络连接失败，请检查网络后重试');
   err.network=true;err.timedOut=timedOut;throw err}
  finally{if(timer)clearTimeout(timer)}
- if(r.status===401&&page!=='login'&&page!=='setup'){location.href='/login';
+ if(r.status===401&&page!=='login'&&page!=='setup'){
+  /* B5 会话过期带 next 回程：登录后回到过期前页面（含
+     query/hash），不再一律落仪表盘。 */
+  const next=location.pathname+location.search+location.hash;
+  location.href='/login?next='+encodeURIComponent(next);
   const err=new Error('未登录');err.status=401;throw err}
  const txt=await r.text();let data=null;try{data=JSON.parse(txt)}catch(e){}
  if(!r.ok){const err=new Error(friendlyErr((data&&data.error)||('HTTP '+r.status)));
@@ -86,7 +90,7 @@ const fmtSize=b=>{b=+b||0;if(!b)return'—';const u=['B','KB','MB','GB','TB'];le
 const fmtDur=sec=>{sec=+sec||0;const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
  return d?`${d}天${h}小时`:h?`${h}小时${m}分`:`${m}分`};
 const badgeMode=()=>localStorage.getItem('badge')||'total';
-const emptyState=(title,small)=>`<div class="empty-state${small?' empty-state-sm':''}"><p class="empty-state-title">${esc(title)}</p></div>`;
+const emptyState=(title,small,sub)=>`<div class="empty-state${small?' empty-state-sm':''}"><p class="empty-state-title">${esc(title)}</p>${sub?`<p class="empty-state-sub">${esc(sub)}</p>`:''}</div>`; /* C2 空态标题+下一步引导 */
 
 /* ---------- icons (same line icons as Tesee sidebar) ---------- */
 const svg=p=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
@@ -229,28 +233,37 @@ const loadSettings=()=>settingsPromise||(settingsPromise=api('/api/settings')
  .catch(e=>{settingsPromise=null;throw e}));
 const invalidateSettings=()=>{settingsPromise=null};
 
-/* 媒体库入口：同主机 8320 同页直跳。会话 cookie 按主机作用域
-   （不分端口），8220 登录态在 8320 直接有效，无需令牌交换；
-   同页跳转是因为飞牛 App 内置浏览器会吞 window.open('_blank')。
-   media_url 设置可覆盖同主机 :8320 默认地址。 */
-const mediaBase=()=>`${location.protocol}//${location.hostname}:8320`;
-async function resolvedMediaBase(){
- let base=mediaBase();
- try{const entries=await Promise.race([loadSettings(),
-   new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),1500))]);
-  const tu=(entries||[]).find(e=>e.key==='media_url');
-  if(tu&&tu.value)base=String(tu.value).replace(/\/+$/,'')}catch(_){}
- return base}
+/* B2 三端统一 endBase(port)（8220/8320/8360 同一规则）：
+   直连本端规范端口时同 protocol+hostname 换目标端口；
+   反代域名访问（无规范端口）时 hostname:端口是死链，改用
+   服务端注入的 public_url（__teseaAdminURL，8220 地址）的
+   protocol+hostname 换端口，8220 本身即该地址；未配置
+   public_url 才回退 hostname 推导。同页 location.assign
+   （飞牛内置浏览器吞新标签页）；会话 cookie 按主机作用域
+   不分端口，登录态跨端直接有效。 */
+function endBase(port){
+ if(location.port==='8220')
+  return `${location.protocol}//${location.hostname}:${port}/`;
+ if(window.__teseaAdminURL){
+  try{const u=new URL(window.__teseaAdminURL);
+   if(port===8220)return u.origin+'/';
+   return `${u.protocol}//${u.hostname}:${port}/`}catch(e){}}
+ return `${location.protocol}//${location.hostname}:${port}/`}
+const mediaBase=()=>endBase(8320).replace(/\/+$/,'');
+async function resolvedMediaBase(){return mediaBase()}
 async function gotoMedia(target){
  const base=(target||'').replace(/\/+$/,'')||await resolvedMediaBase();
  location.assign(base+'/');
 }
-/* 8220 详情深链 8320 对应条目（收藏/演职员在 8320 详情页）：
-   mediaweb 是 hash 路由 SPA，条目详情为 #/item/{id}，同页跳转。 */
-async function gotoMediaItem(id){
+/* B1 跨端深链一律 query，禁跨端口 hash：飞牛内置浏览器会把
+   跨端口 location.assign 的 # 编码成 %23，服务端收到
+   /%23/item/… 直接 404（2026-12-30 实测）。8320 启动时把
+   ?route=/item/{id} 换成本端 hash 路由（同端口 hash 无碍）。 */
+async function gotoMediaRoute(route){
  const base=await resolvedMediaBase();
- location.assign(base+'/#/item/'+encodeURIComponent(id));
+ location.assign(base+'/?route='+encodeURIComponent(route));
 }
+async function gotoMediaItem(id){return gotoMediaRoute('/item/'+id)}
 
 /* Nav link builder shared by the desktop topnav, the mobile
    drawer and (for 媒体库） the bottom tab bar. 媒体库 jumps to
@@ -260,13 +273,12 @@ function navLink(p,label,href,icon){
   `<span class="nav-icon">${icon}</span><span class="nav-label">${label}</span>`+
   (p==='settings'?'<span class="dot dot-muted" data-drive-dot aria-hidden="true"></span>':''));
  if(href==='music:'){
-  a.href=`${location.protocol}//${location.hostname}:8360/`;
+  a.href=endBase(8360);
   a.title='打开音乐';
   a.onclick=e=>{if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
    e.preventDefault();location.assign(a.href)};
  }else if(href==='media:'){
   a.href=mediaBase()+'/';
-  a.dataset.mediaLink=''; /* media_url setting may override href */
   a.title='打开媒体库';
   a.onclick=e=>{
    if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
@@ -311,17 +323,16 @@ function buildNav(mode){
  return nav;
 }
 
-/* A3 端切换胶囊：管理8220/媒体8320/音乐8360/容器8420。
-   同页 location.assign（飞牛 WKWebView 吞新标签），目标地址
-   用当前 protocol+hostname+目标端口推导，不硬编码域名/IP；
-   当前端高亮且点击不跳。 */
+/* B6 端切换胶囊三端统一可见：管理8220/媒体8320/音乐8360/
+   容器8420，顶栏常驻（移动端整行四等分），同页
+   location.assign，地址走 endBase，当前端高亮点击不跳。 */
 const END_SWITCH=[['管理',8220],['媒体',8320],['音乐',8360],['容器',8420]];
 function buildEndSwitch(currentPort){
  const nav=el('nav','end-switch');nav.setAttribute('aria-label','端切换');
  for(const[label,port]of END_SWITCH){
   const a=el('a','end-pill'+(port===currentPort?' is-active':''),
    `${label}<span class="end-port">${port}</span>`);
-  a.href=`${location.protocol}//${location.hostname}:${port}/`;
+  a.href=endBase(port);
   a.title=label+' '+port;
   if(port===currentPort)a.setAttribute('aria-current','page');
   a.onclick=e=>{
@@ -455,6 +466,34 @@ async function shell(title,opts={}){
  more.setAttribute('aria-label','打开全部导航');
  tabbar.append(more);
  layout.append(top,side,overlay,content,tabbar);app.append(layout);
+ /* C5 任务条：管理员跨页可见的运行中任务（阶段+已运行分钟，
+    不编造百分比）；15s 轮询 /api/scheduler，无运行任务时隐藏 */
+ if(me.is_admin){
+  const bar=el('div','task-bar');bar.hidden=true;
+  bar.setAttribute('aria-label','运行中任务');document.body.append(bar);
+  const fmtElapsed=sec=>{sec=Math.max(0,sec|0);
+   if(sec<60)return '已'+sec+'秒';
+   const m=Math.floor(sec/60);
+   return m<60?'已'+m+'分钟':'已'+Math.floor(m/60)+'小时'+(m%60)+'分钟'};
+  const poll=async()=>{
+   try{
+    const jobs=await api('/api/scheduler');
+    const running=(jobs||[]).filter(j=>j.running);
+    bar.innerHTML='';
+    for(const j of running){
+     const chip=el('span','task-chip');
+     const wait=(j.wait_sec||0)>=5?
+      (j.stage==='排队等待'?' · 已等'+fmtElapsed(j.wait_sec).replace(/^已/,''):
+       ' · 排队等了'+fmtElapsed(j.wait_sec).replace(/^已/,'')):'';
+     chip.innerHTML='<span class="task-dot"></span><span>'+
+      esc(j.label||j.name)+'</span><span class="task-meta">'+
+      esc(j.stage||'运行中')+' · '+fmtElapsed(j.elapsed_sec||0)+wait+'</span>';
+     bar.append(chip)}
+    bar.hidden=running.length===0;
+   }catch(e){/* 轮询失败静默，下轮再试，不打扰 */}
+  };
+  poll();setInterval(poll,15000);
+ }
  /* C1 底栏胶囊滑动：指示器从上一页位置滑到当前项（MPA 跨页
     靠 sessionStorage 记上次下标；同页无动画起点则直接落位） */
  (()=>{const items=[...tabbar.querySelectorAll('.tab-item')];
@@ -527,7 +566,7 @@ async function shell(title,opts={}){
  const renderResults=(pagesFound,items)=>{
   results.innerHTML='';activeIdx=-1;
   if(!pagesFound.length&&!items.length){
-   results.innerHTML='<div class="search-empty">无结果</div>'}
+   results.innerHTML='<div class="search-empty">没有找到，换个关键词试试</div>'}
   if(pagesFound.length){results.append(el('div','search-group-label','页面'));
    pagesFound.forEach(([label,href])=>{
     const a=el('a','search-item',`<span class="search-item-title">${esc(label)}</span>`);
@@ -605,8 +644,6 @@ async function shell(title,opts={}){
    d.parentElement.title+='：'+(set?'已设置':'未设置')});
   document.querySelectorAll('[data-drive-dot]').forEach(sd=>{
    sd.className='dot '+(anyMissing?'dot-warn':'dot-ok')});
-  const tu=byKey.media_url&&byKey.media_url.value;
-  if(tu)document.querySelectorAll('[data-media-link]').forEach(a=>a.href=tu);
  }).catch(()=>{});
  return body;
 }
@@ -937,6 +974,14 @@ const badgeBtn=onToggle=>{
  return b};
 
 /* ---------- auth ---------- */
+/* B5 next 回程校验：只许站内绝对路径，防开放重定向；
+   /login、/setup 本身不作回程（防登录后又回登录页）。 */
+function safeNext(){
+ const n=qs.get('next')||'/';
+ if(!n.startsWith('/')||n.startsWith('//')||n.includes('\\'))return'/';
+ const path=n.split(/[?#]/)[0];
+ if(path==='/login'||path==='/setup')return'/';
+ return n}
 async function authPage(setup){
  let st;
  try{st=await api('/api/auth/status')}
@@ -950,7 +995,7 @@ async function authPage(setup){
   row.append(retry);card.append(row);app.append(card);return}
  if(setup&&!st.setup_required){location.href='/login';return}
  if(!setup&&st.setup_required){location.href='/setup';return}
- if(st.authenticated&&!setup){location.href='/';return}
+ if(st.authenticated&&!setup){location.href=safeNext();return}
  const app=$('#app');
  app.innerHTML=`<div class="auth-body"><div class="auth-card">
   <div class="auth-badge"><img src="${iconURL('icon-192.png')}" alt=""><span class="auth-word">Te<span class="grad">sea</span></span></div>
@@ -958,7 +1003,7 @@ async function authPage(setup){
    <label>用户名<input type="text" id="u" autocomplete="username"></label>
    <label>密码<input type="password" id="p" autocomplete="${setup?'new-password':'current-password'}"></label>
    ${setup?'':'<label id="totp-wrap" hidden>二次验证码<input type="text" id="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="验证器 App 的 6 位码"></label>'}
-   ${setup?'':'<label class="auth-check"><input type="checkbox" id="r" checked>记住我</label>'}
+   ${setup?'':'<label class="auth-check"><input type="checkbox" id="r" checked>记住我（30 天）</label>'}
    <button class="btn btn-primary btn-block" type="submit" id="go">${setup?'创建管理员':'登录'}</button>
   </form>
   <p class="auth-version">Tesea v${esc(version)}</p></div></div>`;
@@ -971,7 +1016,7 @@ async function authPage(setup){
     body:JSON.stringify({username:$('#u').value.trim(),password:$('#p').value,
      totp_code:setup?'':($('#totp')?$('#totp').value.trim():''),
      remember:setup?true:$('#r').checked})});
-   localStorage.setItem('username',$('#u').value.trim());location.href='/';
+   localStorage.setItem('username',$('#u').value.trim());location.href=setup?'/':safeNext();
   }catch(err){
    if(err.data&&err.data.totp_required){const w=$('#totp-wrap');
     if(w){w.hidden=false;$('#totp').focus()}}

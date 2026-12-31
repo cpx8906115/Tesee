@@ -1,5 +1,5 @@
 // Package tgwatch is the Telegram user-account group watcher
-// (self-service add group by name or link): the admin fills
+// (用户 2026-12-26「自助添加群名或链接」): the admin fills
 // api_id/api_hash on the :8220 settings page, logs in with his
 // own TG account (phone+code, 2FA password, or QR scan), adds
 // groups by name / @username / invite link, and new messages in
@@ -51,10 +51,22 @@ const (
 	KeyAPIID      = "tg_watch_api_id"
 	KeyAPIHash    = "tg_watch_api_hash"
 	KeyRatePerMin = "tg_watch_rate_per_min"
-	KeyGroups     = "tg_watch_groups"
-	KeySession    = "tg_watch_session"
-	KeySeen       = "tg_watch_seen"
-	KeyState      = "tg_watch_state"
+	// KeyKeywords is the keyword whitelist (用户 2026-12-26
+	// 「关键词白名单」): one keyword per line. Empty = forward
+	// everything (pre-whitelist behaviour); non-empty = the
+	// message text must contain at least one keyword
+	// (case-insensitive) for its links to be forwarded.
+	KeyKeywords = "tg_watch_keywords"
+	KeyGroups   = "tg_watch_groups"
+	KeySession  = "tg_watch_session"
+	KeySeen     = "tg_watch_seen"
+	KeyState    = "tg_watch_state"
+	// KeyQueue is the persisted pending-link queue (encrypted:
+	// links carry share codes). A2 2026-12-26: jobs used to
+	// live only in a memory channel while seen was marked at
+	// enqueue, so a restart/panic/handler failure lost the
+	// link forever (dedupe blocked any repost).
+	KeyQueue = "tg_watch_queue"
 )
 
 // Login / runner states reported to the settings page. The page
@@ -144,6 +156,9 @@ type Counters struct {
 	Deduped      int64 `json:"deduped"`
 	RateLimited  int64 `json:"rate_limited"`
 	Dropped      int64 `json:"dropped"`
+	// KeywordFiltered counts messages skipped because the
+	// keyword whitelist was non-empty and none matched.
+	KeywordFiltered int64 `json:"keyword_filtered"`
 }
 
 // LastEvent summarizes the most recent handled link. No message
@@ -158,19 +173,22 @@ type LastEvent struct {
 
 // Status is the settings-page status payload.
 type Status struct {
-	Enabled       bool        `json:"enabled"`
-	Configured    bool        `json:"configured"`
-	APIIDSet      bool        `json:"api_id_set"`
-	APIHashSet    bool        `json:"api_hash_set"`
-	State         string      `json:"state"`
-	Account       *Account    `json:"account,omitempty"`
-	Groups        []GroupView `json:"groups"`
-	GroupCount    int         `json:"group_count"`
-	LastMessageAt int64       `json:"last_message_at,omitempty"`
-	LastEvent     *LastEvent  `json:"last_event,omitempty"`
-	Counters      Counters    `json:"counters"`
-	QRURL         string      `json:"qr_url,omitempty"`
-	Error         string      `json:"error,omitempty"`
+	Enabled    bool        `json:"enabled"`
+	Configured bool        `json:"configured"`
+	APIIDSet   bool        `json:"api_id_set"`
+	APIHashSet bool        `json:"api_hash_set"`
+	State      string      `json:"state"`
+	Account    *Account    `json:"account,omitempty"`
+	Groups     []GroupView `json:"groups"`
+	GroupCount int         `json:"group_count"`
+	// Keywords is the active whitelist (empty = forward all).
+	Keywords      []string   `json:"keywords"`
+	LastMessageAt int64      `json:"last_message_at,omitempty"`
+	LastEvent     *LastEvent `json:"last_event,omitempty"`
+	Counters      Counters   `json:"counters"`
+	QueuePending  int        `json:"queue_pending"`
+	QRURL         string     `json:"qr_url,omitempty"`
+	Error         string     `json:"error,omitempty"`
 }
 
 // IncomingMessage is one group message handed to the pipeline
@@ -186,9 +204,17 @@ type IncomingMessage struct {
 	Date      time.Time
 }
 
-type job struct {
-	group Group
-	link  tgbot.Link
+// pendingJob is one queued link, persisted in KeyQueue before
+// its seen mark is written, and removed only after a terminal
+// outcome. Retryable failures stay queued with bounded
+// attempts + backoff; exhausting them unmarks seen so a repost
+// can retry, and notifies the admin with the link.
+type pendingJob struct {
+	Group    Group      `json:"group"`
+	Link     tgbot.Link `json:"link"`
+	SeenKey  string     `json:"seen_key"`
+	Attempts int        `json:"attempts"`
+	NextAt   int64      `json:"next_at,omitempty"` // unix milliseconds
 }
 
 type persistedState struct {
@@ -207,6 +233,12 @@ const (
 	seenTTL     = 7 * 24 * time.Hour
 	queueCap    = 32
 	defaultRate = 10 // links per minute
+	// maxJobAttempts bounds one queued link's total tries
+	// (initial + retries) before it is dropped + unmarked.
+	maxJobAttempts = 4
+	// Counter/state write throttle for link-less traffic.
+	statePersistInterval = time.Minute
+	statePersistBatch    = 100
 )
 
 // Service owns the watcher state, pipeline and runner.
@@ -231,8 +263,25 @@ type Service struct {
 	lastMessageAt int64
 	lastEvent     *LastEvent
 	candidates    map[string]candidateCache
-	queue         chan job
-	workerOnce    sync.Once
+	pending       []pendingJob
+	pendingLoaded bool
+	// stateDirty/statePersistedAt throttle counter/state
+	// persistence (item 6): no-link and keyword-filtered
+	// messages only bump in-memory counters; the state blob
+	// is written at most every statePersistInterval or
+	// statePersistBatch messages, and always alongside a
+	// link enqueue (persistSeenLocked). Seen marks for
+	// no-link messages stay memory-only until then — a
+	// restart replay just re-derives "no_link", and a
+	// keyword-filtered message is never marked seen at all,
+	// so widening the whitelist + repost still forwards.
+	stateDirty       int
+	statePersistedAt time.Time
+	wake             chan struct{}
+	workerOnce       sync.Once
+	// retryBase is the first retry delay (doubles per
+	// attempt, capped); tests shrink it.
+	retryBase time.Duration
 
 	// Runner control (client.go).
 	runnerMu     sync.Mutex
@@ -266,7 +315,8 @@ func New(opts Options) *Service {
 		notify: opts.Notify, now: opts.Now,
 		state: StateLoggedOut, seen: map[string]int64{},
 		candidates: map[string]candidateCache{},
-		queue:      make(chan job, queueCap),
+		wake:       make(chan struct{}, 1),
+		retryBase:  30 * time.Second,
 		inbox:      make(chan op, 4),
 		kickCh:     make(chan struct{}, 1),
 	}
@@ -276,6 +326,11 @@ func New(opts Options) *Service {
 	if s.now == nil {
 		s.now = time.Now
 	}
+	// Restart recovery: drain any persisted queue even before
+	// the next group message arrives.
+	if s.kv != nil {
+		s.startWorker()
+	}
 	return s
 }
 
@@ -284,6 +339,71 @@ type config struct {
 	apiID      int
 	apiHash    string
 	ratePerMin int
+	keywords   []string
+}
+
+const (
+	maxKeywords     = 100
+	maxKeywordRunes = 64
+)
+
+// ParseKeywords splits the stored whitelist (one keyword per
+// line) into a clean list: trimmed, blanks dropped, deduped
+// case-insensitively (first spelling wins), capped.
+func ParseKeywords(raw string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		kw := strings.TrimSpace(line)
+		if kw == "" {
+			continue
+		}
+		if r := []rune(kw); len(r) > maxKeywordRunes {
+			kw = string(r[:maxKeywordRunes])
+		}
+		key := strings.ToLower(kw)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, kw)
+		if len(out) >= maxKeywords {
+			break
+		}
+	}
+	return out
+}
+
+// MatchKeywords reports whether text passes the whitelist:
+// empty whitelist passes everything; otherwise the text must
+// contain at least one keyword, case-insensitively.
+func MatchKeywords(text string, keywords []string) bool {
+	if len(keywords) == 0 {
+		return true
+	}
+	lower := strings.ToLower(text)
+	for _, kw := range keywords {
+		if kw != "" && strings.Contains(lower, strings.ToLower(kw)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Keywords returns the active whitelist.
+func (s *Service) Keywords(ctx context.Context) []string {
+	raw, _ := s.kv.Get(ctx, KeyKeywords, "")
+	return ParseKeywords(raw)
+}
+
+// SetKeywords replaces the whitelist (normalized) and returns
+// the stored list. An empty list restores forward-all.
+func (s *Service) SetKeywords(ctx context.Context, keywords []string) ([]string, error) {
+	clean := ParseKeywords(strings.Join(keywords, "\n"))
+	if err := s.kv.Set(ctx, KeyKeywords, strings.Join(clean, "\n")); err != nil {
+		return nil, err
+	}
+	return clean, nil
 }
 
 func (c config) configured() bool { return c.apiID > 0 && c.apiHash != "" }
@@ -309,6 +429,9 @@ func (s *Service) loadConfig(ctx context.Context) config {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 && n <= 60 {
 			cfg.ratePerMin = n
 		}
+	}
+	if v, _ := s.kv.Get(ctx, KeyKeywords, ""); v != "" {
+		cfg.keywords = ParseKeywords(v)
 	}
 	return cfg
 }
@@ -422,6 +545,7 @@ func (s *Service) loadSeenLocked(ctx context.Context) {
 		return
 	}
 	s.seenLoaded = true
+	s.statePersistedAt = s.now()
 	raw, _ := s.kv.Get(ctx, KeySeen, "")
 	if strings.TrimSpace(raw) == "" {
 		return
@@ -447,7 +571,7 @@ func (s *Service) loadSeenLocked(ctx context.Context) {
 	}
 }
 
-func (s *Service) persistSeenLocked(ctx context.Context) {
+func (s *Service) persistSeenLocked(ctx context.Context) error {
 	entries := make([]seenEntry, 0, len(s.seen))
 	for k, at := range s.seen {
 		entries = append(entries, seenEntry{Key: k, At: at})
@@ -461,10 +585,55 @@ func (s *Service) persistSeenLocked(ctx context.Context) {
 		}
 		s.seen = keep
 	}
-	if raw, err := json.Marshal(entries); err == nil {
-		_ = s.kv.Set(ctx, KeySeen, string(raw))
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return err
 	}
+	if err := s.kv.Set(ctx, KeySeen, string(raw)); err != nil {
+		return err
+	}
+	s.stateDirty = 0
+	s.statePersistedAt = s.now()
 	s.persistStateLocked(ctx)
+	return nil
+}
+
+// --- pending queue persistence ------------------------------------------
+
+func (s *Service) loadPendingLocked(ctx context.Context) {
+	if s.pendingLoaded {
+		return
+	}
+	s.pendingLoaded = true
+	raw, err := s.kv.Get(ctx, KeyQueue, "")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		if err != nil {
+			s.log.Warn("tgwatch: 待处理队列读取失败", "err", err)
+		}
+		return
+	}
+	var jobs []pendingJob
+	if err := json.Unmarshal([]byte(raw), &jobs); err != nil {
+		s.log.Warn("tgwatch: 待处理队列解析失败，按空队列处理", "err", err)
+		return
+	}
+	s.pending = jobs
+}
+
+func (s *Service) persistPendingLocked(ctx context.Context) error {
+	raw, err := json.Marshal(s.pending)
+	if err != nil {
+		return err
+	}
+	// Encrypted: links carry share codes/passwords.
+	return s.kv.SetSecret(ctx, KeyQueue, string(raw))
+}
+
+func (s *Service) wakeWorker() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Service) persistStateLocked(ctx context.Context) {
@@ -475,6 +644,20 @@ func (s *Service) persistStateLocked(ctx context.Context) {
 	if err == nil {
 		_ = s.kv.Set(ctx, KeyState, string(raw))
 	}
+}
+
+// persistStateThrottledLocked aggregates counter-only updates:
+// writes at most once per statePersistInterval or per
+// statePersistBatch messages. Caller holds s.mu.
+func (s *Service) persistStateThrottledLocked(ctx context.Context) {
+	s.stateDirty++
+	if s.stateDirty < statePersistBatch &&
+		s.now().Sub(s.statePersistedAt) < statePersistInterval {
+		return
+	}
+	s.stateDirty = 0
+	s.statePersistedAt = s.now()
+	s.persistStateLocked(ctx)
 }
 
 // --- status --------------------------------------------------------------
@@ -506,6 +689,7 @@ func (s *Service) Status(ctx context.Context) Status {
 	cfg := s.loadConfig(ctx)
 	s.mu.Lock()
 	s.loadSeenLocked(ctx)
+	s.loadPendingLocked(ctx)
 	groups := s.loadGroupsLocked(ctx)
 	st := Status{
 		Enabled: cfg.enabled, Configured: cfg.configured(),
@@ -513,6 +697,7 @@ func (s *Service) Status(ctx context.Context) Status {
 		State: s.state, Account: s.account, QRURL: s.qrURL,
 		Error: s.lastErr, Counters: s.counters,
 		LastMessageAt: s.lastMessageAt, LastEvent: s.lastEvent,
+		QueuePending: len(s.pending),
 	}
 	for _, g := range groups {
 		st.Groups = append(st.Groups, g.View())
@@ -522,6 +707,10 @@ func (s *Service) Status(ctx context.Context) Status {
 		st.Groups = []GroupView{}
 	}
 	st.GroupCount = len(st.Groups)
+	st.Keywords = cfg.keywords
+	if st.Keywords == nil {
+		st.Keywords = []string{}
+	}
 	switch {
 	case !cfg.configured():
 		st.State = StateUnconfigured
@@ -573,6 +762,23 @@ func (s *Service) ProcessMessage(ctx context.Context, msg IncomingMessage) strin
 		return "ignored_out"
 	}
 	now := s.now()
+	// Keyword whitelist: checked before the seen mark, so a
+	// filtered message is not deduped away — if the admin
+	// later widens the whitelist, a repost still forwards.
+	if kws := s.Keywords(ctx); !MatchKeywords(msg.Text, kws) {
+		s.mu.Lock()
+		s.loadSeenLocked(ctx)
+		s.counters.MessagesSeen++
+		s.counters.KeywordFiltered++
+		if msg.Date.IsZero() {
+			s.lastMessageAt = now.Unix()
+		} else {
+			s.lastMessageAt = msg.Date.Unix()
+		}
+		s.persistStateThrottledLocked(ctx)
+		s.mu.Unlock()
+		return "keyword_filtered"
+	}
 	s.mu.Lock()
 	s.loadSeenLocked(ctx)
 	s.counters.MessagesSeen++
@@ -585,7 +791,7 @@ func (s *Service) ProcessMessage(ctx context.Context, msg IncomingMessage) strin
 	if msg.MessageID != 0 {
 		if _, dup := s.seen[msgKey]; dup {
 			s.counters.Deduped++
-			s.persistStateLocked(ctx)
+			s.persistStateThrottledLocked(ctx)
 			s.mu.Unlock()
 			return "deduped"
 		}
@@ -604,8 +810,12 @@ func (s *Service) ProcessMessage(ctx context.Context, msg IncomingMessage) strin
 	}
 	links = filtered
 	if len(links) == 0 {
+		// No link: nothing durable to record. The msgKey
+		// seen mark stays in memory only; counters persist
+		// throttled. (Was: full seen-list rewrite per
+		// group message.)
 		s.mu.Lock()
-		s.persistSeenLocked(ctx)
+		s.persistStateThrottledLocked(ctx)
 		s.mu.Unlock()
 		return "no_link"
 	}
@@ -613,7 +823,10 @@ func (s *Service) ProcessMessage(ctx context.Context, msg IncomingMessage) strin
 	cfg := s.loadConfig(ctx)
 	outcome := "queued"
 	s.mu.Lock()
+	s.loadPendingLocked(ctx)
 	s.counters.LinksFound += int64(len(links))
+	var accepted []pendingJob
+	queued, dropped := 0, 0
 	for _, link := range links {
 		key := "l:" + link.Kind + "|" + link.ID
 		if link.ID == "" {
@@ -635,73 +848,247 @@ func (s *Service) ProcessMessage(ctx context.Context, msg IncomingMessage) strin
 		s.rateWindow = window
 		if len(s.rateWindow) >= cfg.ratePerMin {
 			s.counters.RateLimited++
+			dropped++
 			outcome = "rate_limited"
 			continue
 		}
-		select {
-		case s.queue <- job{group: group, link: link}:
-			s.seen[key] = now.Unix()
-			s.rateWindow = append(s.rateWindow, now)
-			outcome = "queued"
-		default:
+		if len(s.pending)+len(accepted) >= queueCap {
 			s.counters.Dropped++
+			dropped++
 			outcome = "dropped_full"
+			continue
 		}
+		accepted = append(accepted, pendingJob{
+			Group: group, Link: link, SeenKey: key})
+		s.rateWindow = append(s.rateWindow, now)
+		queued++
+		outcome = "queued"
 	}
-	s.persistSeenLocked(ctx)
+	if queued > 0 {
+		// Persist the queue BEFORE marking seen: a crash
+		// between the two must replay the job, never lose it
+		// behind a dedupe mark. On persist failure roll back
+		// everything (seen, rate window) so a repost retries.
+		before := len(s.pending)
+		s.pending = append(s.pending, accepted...)
+		if err := s.persistPendingLocked(ctx); err != nil {
+			s.pending = s.pending[:before]
+			s.rateWindow = s.rateWindow[:len(s.rateWindow)-queued]
+			if msg.MessageID != 0 {
+				delete(s.seen, msgKey)
+			}
+			s.counters.Dropped += int64(queued)
+			s.log.Warn("tgwatch: 待处理队列落盘失败，链接未入队", "err", err)
+			s.mu.Unlock()
+			return "dropped_persist"
+		}
+		for _, j := range accepted {
+			s.seen[j.SeenKey] = now.Unix()
+		}
+	} else if dropped > 0 && msg.MessageID != 0 {
+		// Nothing queued (rate-limited/full): unmark the
+		// message so a replay/repost can retry the link.
+		delete(s.seen, msgKey)
+	}
+	if err := s.persistSeenLocked(ctx); err != nil {
+		// Queue is already durable; a lost seen mark only
+		// risks a duplicate enqueue after restart, which the
+		// link chain handles idempotently.
+		s.log.Warn("tgwatch: seen 落盘失败", "err", err)
+	}
 	s.mu.Unlock()
-	s.startWorker()
+	if queued > 0 {
+		s.startWorker()
+		s.wakeWorker()
+	}
 	return outcome
 }
-
 func (s *Service) startWorker() {
 	s.workerOnce.Do(func() {
-		go func() {
-			for j := range s.queue {
-				s.handleJob(j)
-			}
-		}()
+		go s.workerLoop()
 	})
 }
 
-// handleJob runs one link through the existing chain and
-// notifies the admin for actionable outcomes only.
-func (s *Service) handleJob(j job) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	if s.handle == nil {
-		s.log.Warn("tgwatch: 链接处理链未配置", "kind", j.link.Kind)
+// workerLoop drains the persisted queue one job at a time.
+// Every job runs behind a panic guard: a panicking handler
+// must neither kill the worker nor lose the link (it counts
+// as a retryable failure).
+func (s *Service) workerLoop() {
+	for {
+		job, wait, ok := s.nextJob()
+		if !ok {
+			if wait > 0 {
+				select {
+				case <-s.wake:
+				case <-time.After(wait):
+				}
+			} else {
+				<-s.wake
+			}
+			continue
+		}
+		s.runJob(job)
+	}
+}
+
+// nextJob returns the first due job (not removed yet — removal
+// happens after a terminal outcome, so a crash mid-handle
+// replays it) or how long until the next one is due.
+func (s *Service) nextJob() (pendingJob, time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadPendingLocked(context.Background())
+	now := s.now().UnixMilli()
+	var wait time.Duration
+	for _, j := range s.pending {
+		if j.NextAt <= now {
+			return j, 0, true
+		}
+		if d := time.Duration(j.NextAt-now) * time.Millisecond; wait == 0 || d < wait {
+			wait = d
+		}
+	}
+	return pendingJob{}, wait, false
+}
+
+func retryableStatus(status string) bool {
+	switch status {
+	case "error", tgbot.StatusGateClosed, tgbot.StatusGatePaused,
+		tgbot.StatusCooldown, tgbot.StatusNotConfigured,
+		tgbot.StatusParseFailed, tgbot.StatusUnlockFailed,
+		tgbot.StatusTransferFailed, tgbot.StatusPending:
+		return true
+	}
+	return false
+}
+
+func (s *Service) retryDelay(attempt int) time.Duration {
+	base := s.retryBase
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	d := base << (attempt - 1)
+	if d > 15*time.Minute || d <= 0 {
+		d = 15 * time.Minute
+	}
+	return d
+}
+
+// runJob handles one job and settles its queue entry: terminal
+// outcomes remove it; retryable failures reschedule with
+// backoff up to maxJobAttempts, then drop + unmark seen +
+// notify the admin with the link for manual forwarding.
+func (s *Service) runJob(j pendingJob) {
+	res := s.handleJob(j)
+	ctx := context.Background()
+	s.mu.Lock()
+	s.loadPendingLocked(ctx)
+	idx := -1
+	for i, cur := range s.pending {
+		if cur.SeenKey == j.SeenKey {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return // already settled elsewhere
+	}
+	if retryableStatus(res.Status) {
+		s.pending[idx].Attempts++
+		if s.pending[idx].Attempts < maxJobAttempts {
+			delay := s.retryDelay(s.pending[idx].Attempts)
+			s.pending[idx].NextAt = s.now().Add(delay).UnixMilli()
+			if err := s.persistPendingLocked(ctx); err != nil {
+				s.log.Warn("tgwatch: 重试调度落盘失败", "err", err)
+			}
+			s.log.Warn("tgwatch: 群链接处理失败，已排重试",
+				"group", j.Group.Title, "kind", j.Link.Kind,
+				"status", res.Status, "attempt", s.pending[idx].Attempts,
+				"delay", delay.String())
+			s.mu.Unlock()
+			return
+		}
+		// Exhausted: drop, roll back the seen mark so a
+		// repost retries, and tell the admin.
+		s.pending = append(s.pending[:idx], s.pending[idx+1:]...)
+		delete(s.seen, j.SeenKey)
+		if err := s.persistPendingLocked(ctx); err != nil {
+			s.log.Warn("tgwatch: 队列落盘失败", "err", err)
+		}
+		if err := s.persistSeenLocked(ctx); err != nil {
+			s.log.Warn("tgwatch: seen 落盘失败", "err", err)
+		}
+		s.mu.Unlock()
+		s.log.Warn("tgwatch: 群链接多次处理失败，已放弃并解除去重",
+			"group", j.Group.Title, "kind", j.Link.Kind, "status", res.Status)
+		if s.notify != nil {
+			text := fmt.Sprintf("TG 群监听「%s」链接多次处理失败（%s），已解除去重，转发给机器人可手动重试：\n%s",
+				j.Group.Title, res.Status, j.Link.URL)
+			nctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := s.notify(nctx, text); err != nil {
+				s.log.Warn("tgwatch: 通知发送失败", "err", err)
+			}
+			cancel()
+		}
 		return
 	}
-	res, err := s.handle(ctx, j.link)
+	s.pending = append(s.pending[:idx], s.pending[idx+1:]...)
+	if err := s.persistPendingLocked(ctx); err != nil {
+		s.log.Warn("tgwatch: 队列落盘失败", "err", err)
+	}
+	s.mu.Unlock()
+}
+
+// handleJob runs one link through the existing chain and
+// notifies the admin for actionable outcomes only. A panic in
+// the chain is recovered into a retryable "error" result.
+func (s *Service) handleJob(j pendingJob) (res tgbot.LinkResult) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Warn("tgwatch: 链接处理 panic，已恢复",
+				"group", j.Group.Title, "kind", j.Link.Kind,
+				"panic", logx.Redact(fmt.Sprint(r)))
+			res = tgbot.LinkResult{Status: "error", Kind: j.Link.Kind,
+				Message: "处理异常（panic），将重试"}
+		}
+	}()
+	if s.handle == nil {
+		s.log.Warn("tgwatch: 链接处理链未配置", "kind", j.Link.Kind)
+		return tgbot.LinkResult{Status: tgbot.StatusNotConfigured, Kind: j.Link.Kind}
+	}
+	res, err := s.handle(ctx, j.Link)
 	if err != nil {
-		res = tgbot.LinkResult{Status: "error", Kind: j.link.Kind,
+		res = tgbot.LinkResult{Status: "error", Kind: j.Link.Kind,
 			Message: logx.Redact(err.Error())}
 	}
 	s.mu.Lock()
 	s.counters.Handled++
 	s.lastEvent = &LastEvent{
-		At: s.now().Unix(), Group: j.group.Title, Kind: j.link.Kind,
+		At: s.now().Unix(), Group: j.Group.Title, Kind: j.Link.Kind,
 		Status: res.Status, Title: res.Title,
 	}
 	s.persistStateLocked(ctx)
 	s.mu.Unlock()
-	s.log.Info("tgwatch: 群链接已处理", "group", j.group.Title,
-		"kind", j.link.Kind, "status", res.Status)
+	s.log.Info("tgwatch: 群链接已处理", "group", j.Group.Title,
+		"kind", j.Link.Kind, "status", res.Status)
 	if s.notify == nil {
-		return
+		return res
 	}
 	var text string
 	switch res.Status {
 	case tgbot.StatusNeedsConfirm:
 		text = fmt.Sprintf("TG 群监听「%s」发现付费资源待确认：%s（%d 分，超过直达上限 %d，未扣分）。\n把下面链接转发给机器人并回复「确认」即可解锁：\n%s",
-			j.group.Title, res.Title, res.Points, res.Cap, j.link.URL)
+			j.Group.Title, res.Title, res.Points, res.Cap, j.Link.URL)
 	case tgbot.StatusTransferred, tgbot.StatusUnlocked:
-		text = fmt.Sprintf("TG 群监听「%s」：%s", j.group.Title, res.Message)
+		text = fmt.Sprintf("TG 群监听「%s」：%s", j.Group.Title, res.Message)
 	default:
-		return
+		return res
 	}
 	if err := s.notify(ctx, text); err != nil {
 		s.log.Warn("tgwatch: 通知发送失败", "err", err)
 	}
+	return res
 }

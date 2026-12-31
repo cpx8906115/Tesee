@@ -425,11 +425,11 @@ func (e Engine) ArchiveSubtitleLocal(ctx context.Context, task Task, source stri
 			// Nothing landed (or the copy landed and the source
 			// remains): keep the ledger truthful either way.
 			if _, statErr := os.Stat(target); statErr != nil {
-				_ = e.Orphans.CloseIntent(ctx, source, target, "")
+				CloseIntentOrReport(ctx, e.Orphans, source, target, "", &res)
 			} else {
 				orphan.Kind = OrphanSourceNotRemoved
 				orphan.Detail = err.Error()
-				_ = e.Orphans.MarkOpen(ctx, orphan)
+				MarkOpenOrReport(ctx, e.Orphans, orphan, &res)
 			}
 		}
 		return res

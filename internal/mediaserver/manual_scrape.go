@@ -229,6 +229,15 @@ func (s *Service) TMDBDetails(ctx context.Context, mediaType string, tmdbID int6
 // the id in the wrong TMDB namespace. Converting an item's
 // type is a separate operation.
 func (s *Service) ApplyManualScrape(ctx context.Context, id, tmdbID int64, mediaType string) (*Item, error) {
+	return s.ApplyManualScrapeExpected(ctx, id, tmdbID, mediaType, nil)
+}
+
+// ApplyManualScrapeExpected is ApplyManualScrape with the
+// preview's optimistic-lock token (scrape_preview.go): when exp
+// is provided the row must still match it — checked before the
+// TMDB fetch and again inside the apply transaction under a row
+// lock — or the apply refuses with errScrapeConflict (409).
+func (s *Service) ApplyManualScrapeExpected(ctx context.Context, id, tmdbID int64, mediaType string, exp *scrapeExpected) (*Item, error) {
 	if tmdbID <= 0 {
 		return nil, manualBadRequest("tmdb_id 必须大于 0")
 	}
@@ -238,6 +247,9 @@ func (s *Service) ApplyManualScrape(ctx context.Context, id, tmdbID int64, media
 	}
 	target, err := s.manualScrapeTarget(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkExpected(target, exp); err != nil {
 		return nil, err
 	}
 	if want := manualMediaTypeOf(target.Type); mediaType != want {
@@ -257,7 +269,7 @@ func (s *Service) ApplyManualScrape(ctx context.Context, id, tmdbID int64, media
 	if meta.TmdbID <= 0 {
 		meta.TmdbID = tmdbID
 	}
-	if err := s.applyManualMeta(ctx, target, meta); err != nil {
+	if err := s.applyManualMeta(ctx, target, meta, exp); err != nil {
 		return nil, err
 	}
 	// Align any other shell already carrying this identity.
@@ -273,20 +285,11 @@ func (s *Service) ApplyManualScrape(ctx context.Context, id, tmdbID int64, media
 // transaction. Unlike applyMeta nothing is fill-only: empty
 // candidate fields clear the old values so no residue of the
 // wrong scrape survives.
-func (s *Service) applyManualMeta(ctx context.Context, target *Item, m *TMDBMeta) error {
-	name := strings.TrimSpace(m.Title)
-	if _, generic := genericSeasonNo(name); generic {
-		name = ""
-	}
-	if name == "" {
-		// TMDB entry without a usable title: fall back to
-		// what the path says, then the stored name — never
-		// blank the item.
-		name = scrapeIdentityOf(target).searchName
-		if name == "" {
-			name = target.Name
-		}
-	}
+func (s *Service) applyManualMeta(ctx context.Context, target *Item, m *TMDBMeta, exp *scrapeExpected) error {
+	// TMDB entry without a usable title falls back to what the
+	// path says, then the stored name — never blank the item
+	// (manualMetaName, shared with the preview diff).
+	name := manualMetaName(target, m)
 	genres := m.Genres
 	if genres == nil {
 		genres = []string{}
@@ -316,6 +319,24 @@ func (s *Service) applyManualMeta(ctx context.Context, target *Item, m *TMDBMeta
 		return err
 	}
 	defer tx.Rollback(ctx)
+
+	if exp != nil && (exp.TmdbID != 0 || exp.UpdatedAt != "") {
+		// Re-verify under a row lock: the pre-fetch check alone
+		// leaves the TMDB-fetch window open for a concurrent
+		// scrape/merge to change the row under this decision.
+		var curTmdb int64
+		var curUpdated = target.UpdatedAt
+		if err := tx.QueryRow(ctx, `
+SELECT tmdb_id, updated_at FROM items WHERE id=$1 FOR UPDATE`,
+			target.ID).Scan(&curTmdb, &curUpdated); err != nil {
+			return err
+		}
+		snapshot := *target
+		snapshot.TmdbID, snapshot.UpdatedAt = curTmdb, curUpdated
+		if err := checkExpected(&snapshot, exp); err != nil {
+			return err
+		}
+	}
 
 	// Merge-group shells: duplicate series rows of the same
 	// (library, old tmdb_id) present as one show; fixing only

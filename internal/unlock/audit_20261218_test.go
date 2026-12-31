@@ -15,20 +15,20 @@ import (
 
 // P1-1: a subscription (non-Direct) unlock must obey the
 // per-source direct caps even when unlock_max_points_per_item=0
-// (unlimited): HDHaven cap 8 / 聚影 free-only paid candidates
+// (unlimited): over-cap paid candidates on either source
 // defer as NeedsConfirm with no upstream call and no ledger
 // claim.
 func TestSubscriptionPathDirectCaps(t *testing.T) {
 	ctx := context.Background()
 	gate := GateConfig{AutoUnlock: true, DailyMax: 2, PerRunMax: 1,
 		HDHavenDirectMaxPoints: 8,
-		MaxPointsPerItem:       0}
+		MaxPointsPerItem:       0, MaxPointsUnlimited: true}
 	cases := []struct {
 		source string
 		points int
 	}{
 		{SourceHDHaven, 20},
-		{SourceJying, 5},
+		{SourceJying, 20},
 	}
 	for _, tc := range cases {
 		client := &fakeClient{source: tc.source,
@@ -49,7 +49,7 @@ func TestSubscriptionPathDirectCaps(t *testing.T) {
 			t.Fatalf("%s: ledger claimed despite cap deferral", tc.source)
 		}
 	}
-	// Within cap (HDHaven 8) and free (聚影 0) still unlock;
+	// Within cap (either source, budget package) and free still unlock;
 	// 0-point does not consume the daily budget.
 	client := &fakeClient{source: SourceHDHaven, res: Result{Link: "l", Status: "ok"}}
 	svc := &Service{Ledger: NewMemoryLedger(), Gate: gate}
@@ -105,7 +105,7 @@ func (c *refreshingClient) Unlock(ctx context.Context, cand Candidate, maxPoints
 func TestPriceRecheckBeforeSpend(t *testing.T) {
 	ctx := context.Background()
 	gate := GateConfig{AutoUnlock: true, DailyMax: 2, PerRunMax: 1,
-		HDHavenDirectMaxPoints: 8}
+		HDHavenDirectMaxPoints: 8, MaxPointsUnlimited: true}
 	base := Candidate{Source: SourceHDHaven, Slug: "r1", Title: "片",
 		Points: 5, NeedsUnlock: true}
 
@@ -120,6 +120,18 @@ func TestPriceRecheckBeforeSpend(t *testing.T) {
 	}
 	if rise.calls.Load() != 0 {
 		t.Fatal("spent despite price rise")
+	}
+
+	// Rise within the approved cap proceeds (budget package).
+	riseOK := &refreshingClient{fakeClient: fakeClient{source: SourceHDHaven,
+		res: Result{Link: "l", Status: "ok"}},
+		fresh: Candidate{Source: SourceHDHaven, Slug: "r1", Points: 8, NeedsUnlock: true}}
+	svc = &Service{Ledger: NewMemoryLedger(), Gate: gate}
+	if _, err := svc.Unlock(ctx, riseOK, base, Options{}); err != nil {
+		t.Fatalf("price rise within cap must auto-proceed: %v", err)
+	}
+	if riseOK.maxSeen != 8 {
+		t.Fatalf("max_points after in-cap rise = %d, want 8", riseOK.maxSeen)
 	}
 
 	fail := &refreshingClient{fakeClient: fakeClient{source: SourceHDHaven,

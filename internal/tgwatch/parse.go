@@ -9,7 +9,7 @@ import (
 )
 
 // GroupInputKind classifies what the admin typed into the
-// add-group box (self-service add group by name or link).
+// add-group box (用户 2026-12-26「自助添加群名或链接」).
 type GroupInputKind string
 
 const (

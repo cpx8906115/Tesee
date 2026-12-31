@@ -36,7 +36,11 @@ type spec struct {
 	// clear) is rejected so the UI cannot pretend editing them
 	// does something.
 	readonly bool
-	validate func(string) error // nil = any value; empty = default
+	// dangerous keys need body.confirm=true when the change
+	// goes in the dangerous direction (B2; direction judged in
+	// dangerousChange, mirroring the UI dangerMessage).
+	dangerous bool
+	validate  func(string) error // nil = any value; empty = default
 }
 
 func intRange(min, max int) func(string) error {
@@ -213,23 +217,19 @@ func timeHHMM(v string) error {
 var whitelist = map[string]spec{
 	// Media / TMDB / playback.
 	"server_name":                        {validate: maxLen(64)},
-	"media_url":                          {validate: httpURLOrEmpty},
 	"tmdb_api_key":                       {secret: true},
 	"tmdb_base_url":                      {validate: httpURLOrEmpty},
 	"tmdb_language":                      {validate: maxLen(16)},
 	"tmdb_rate_ms":                       {validate: intRange(0, 10000)},
 	"media_auto_scan_hours":              {validate: intRange(0, 720)},
-	"media_missing_delete_paused":        {validate: bool01},
-	"media_missing_integrity_gate":       {validate: bool01},
-	"media_missing_min_interval_minutes": {validate: intRange(0, 10080)},
-	"scan_warm_guangya_cache":            {validate: bool01},
-	"scan_warm_115_cache":                {validate: bool01},
+	"media_missing_delete_paused":        {validate: bool01, dangerous: true},
+	"media_missing_integrity_gate":       {validate: bool01, dangerous: true},
+	"media_missing_min_interval_minutes": {validate: intRange(0, 10080), dangerous: true},
+	"scan_warm_cache_enabled":            {validate: bool01}, // A5 unified
 	"prefetch_next_episode":              {validate: bool01},
-	"collection_auto_backfill":           {validate: bool01},
-	"media_runtime_backfill_enabled":     {validate: bool01}, // 时长回填（自动补齐 runtime=0）
-	"media_people_backfill_enabled":      {validate: bool01}, // 演员表回填（自动补齐演员表与海报）
-	"emby_hide_music_library":            {validate: bool01}, // Emby 视图隐藏音乐库（默认开）
-	"media_auto_classify_enabled":        {validate: bool01}, // 自动归类（按元数据分库，默认开）
+	"metadata_auto_backfill_enabled":     {validate: bool01},                  // A4 合集/时长/演员表自动补齐合一
+	"emby_hide_music_library":            {validate: bool01},                  // Emby 视图隐藏音乐库（默认开）
+	"media_auto_classify_enabled":        {validate: bool01, dangerous: true}, // 自动归类（按元数据分库，默认开）
 	// 音乐设置 17 键 (8360 音乐设置页同源，8220 亦可搜可改):
 	"media_music_scrape_enabled":       {validate: bool01},
 	"music_scrape_batch":               {validate: intRange(10, 200)},
@@ -246,18 +246,18 @@ var whitelist = map[string]spec{
 	"music_src_itunes_enabled":         {validate: bool01},
 	"music_src_deezer_enabled":         {validate: bool01},
 	"music_src_musicbrainz_enabled":    {validate: bool01},
-	"navidrome_enabled":                {validate: bool01},
+	"navidrome_enabled":                {validate: bool01, dangerous: true},
 	"mappings_json":                    {validate: jsonArrayOrEmpty},
 	"ua_strategy":                      {validate: enumOf("client", "fixed")},
 	"ua_fixed":                         {validate: maxLen(512)},
 	"url_cache_expire":                 {validate: intRange(0, 31536000)},
-	"drive_min_interval_sec":           {validate: floatRange(0, 60)},
+	"drive_min_interval_sec":           {validate: floatRange(0.3, 5)}, // B6 与 ParseMinInterval 钳制域一致
 	"media_p115_mount_prefix":          {validate: maxLen(512)},
 	"media_p115_api_bases":             {validate: jsonObjectOrEmpty},
 	"media_guangya_mount_prefix":       {validate: maxLen(512)},
 	"media_guangya_api_bases":          {validate: jsonObjectOrEmpty},
 	// Cloud drives / archive.
-	"cloud_write_enabled":          {validate: bool01},
+	"cloud_write_enabled":          {validate: bool01, dangerous: true},
 	"p115_cookie":                  {secret: true},
 	"p115_recycle_password":        {secret: true},
 	"guangya_session":              {secret: true},
@@ -265,8 +265,7 @@ var whitelist = map[string]spec{
 	"guangya_refresh_token":        {secret: true},
 	"p115_target_dir":              {validate: maxLen(512)},
 	"guangya_target_dir":           {validate: maxLen(512)},
-	"archive_api_115":              {validate: bool01},
-	"archive_api_guangya":          {validate: bool01},
+	"archive_api_enabled":          {validate: bool01}, // A5 unified
 	"archive_confidence_threshold": {validate: floatRange(0, 1)},
 	// 通用配置/搜索设置 (2026-12-20, Sy layout): tokenized
 	// library search, similarity matching on/off (off = exact
@@ -280,27 +279,40 @@ var whitelist = map[string]spec{
 	"qb_url":                    {validate: httpURLOrEmpty},
 	"qb_username":               {validate: maxLen(128)},
 	"qb_password":               {secret: true},
-	"qb_archive_enabled":        {validate: bool01},
+	"qb_archive_enabled":        {validate: bool01, dangerous: true},
 	"qb_poll_interval_sec":      {validate: intRange(5, 86400)},
 	"qb_archive_retry_max":      {validate: intRange(0, 100)},
 	"qb_archive_task_id":        {validate: intRange(0, 1<<31-1)},
 	"qb_download_dir":           {validate: maxLen(1024)},
 	// Unlock sources / gates. 0 caps mean paused, never unlimited.
-	"auto_unlock":                {validate: bool01},
-	"unlock_daily_max":           {validate: intRange(0, 10000)},
-	"unlock_max_per_run":         {validate: intRange(0, 10000)},
-	"unlock_max_points_per_item": {validate: intRange(0, 1000000)},
-	"unlock_min_balance_reserve": {validate: intRange(0, 1000000)},
-	"hdhaven_direct_max_points":  {validate: intRange(0, 1000000)},
-	"hdhaven_app_key":            {secret: true},
-	"hdhaven_access_token":       {secret: true},
-	"hdhaven_api_base":           {validate: httpURLOrEmpty},
-	"jying_token":                {secret: true},
-	"jying_api_key":              {secret: true},
-	"jying_host":                 {validate: httpURLOrEmpty},
+	"auto_unlock":                 {validate: bool01, dangerous: true},
+	"unlock_daily_max":            {validate: intRange(0, 1000), dangerous: true}, // B3 soft cap 50
+	"unlock_max_per_run":          {validate: intRange(0, 100), dangerous: true},
+	"unlock_max_points_per_item":  {validate: intRange(0, 10000), dangerous: true}, // B3 soft cap 100; 0=付费暂停
+	"unlock_max_points_unlimited": {validate: bool01, dangerous: true},             // B1 explicit unlimited
+	"unlock_min_balance_reserve":  {validate: intRange(0, 10000)},
+	"hdhaven_direct_max_points":   {validate: intRange(0, 10000), dangerous: true},
+	"hdhaven_app_id":              {validate: maxLen(128)},
+	"hdhaven_app_key":             {secret: true},
+	"hdhaven_access_token":        {secret: true},
+	"hdhaven_api_base":            {validate: httpURLOrEmpty},
+	"jying_token":                 {secret: true},
+	"jying_api_key":               {secret: true},
+	"jying_host":                  {validate: httpURLOrEmpty},
 	// Subscriptions / radar / candidate scoring.
-	"subs_poll_interval_sec":               {validate: intRange(60, 86400)},
+	"subs_poll_interval_sec":  {validate: intRange(60, 86400)},
+	"discover_hot_min_rating": {validate: floatRange(0, 10)}, // A2 renamed
+	// 全自动追更 (2026-12-31 用户批准): 热播剧自动订阅 +
+	// 库内缺集自动追更。hot_auto_subscribe_min_rating 是
+	// A2 改名后复活的新键 (自动订阅门槛 6.5, 与发现页手动
+	// 订阅过滤 discover_hot_min_rating 5.5 分开); store v52
+	// 迁移已执行, 不会再删它。
+	"hot_auto_subscribe_enabled":           {validate: bool01},
+	"hot_auto_subscribe_daily_max":         {validate: intRange(0, 20)},
 	"hot_auto_subscribe_min_rating":        {validate: floatRange(0, 10)},
+	"hot_auto_subscribe_min_votes":         {validate: intRange(0, 100000)},
+	"library_auto_follow_enabled":          {validate: bool01},
+	"library_auto_follow_daily_max":        {validate: intRange(0, 200)},
 	"radar_channels":                       {validate: maxLen(8192)},
 	"radar_poll_interval_sec":              {validate: intRange(60, 86400)},
 	"candidate_score_weight_resolution":    {validate: floatRange(0, 1000)},
@@ -316,7 +328,7 @@ var whitelist = map[string]spec{
 	"candidate_wash_active":                {validate: maxLen(128)},
 	"candidate_source_priority":            {validate: csvTokens},
 	// PT.
-	"pt_enabled":     {validate: bool01},
+	"pt_enabled":     {validate: bool01, dangerous: true},
 	"pt_free_first":  {validate: bool01},
 	"pt_min_seeders": {validate: intRange(0, 100000)},
 	// Check-in / briefing.
@@ -330,15 +342,17 @@ var whitelist = map[string]spec{
 	"tg_admin_id":              {validate: intIDList},
 	"tg_chat_id":               {validate: intIDList},
 	"tg_allowed_user_ids":      {validate: intIDList},
-	"tg_poll_enabled":          {validate: bool01},
+	"tg_poll_enabled":          {validate: bool01, dangerous: true},
 	"tg_notify_enabled":        {validate: bool01},
 	"tg_notify_daily_briefing": {validate: bool01},
 	// TG 账号监听转发 (tgwatch): api_hash secret, session/groups
 	// are internal secret keys written by the service itself.
-	"tg_watch_enabled":      {validate: bool01},
+	"tg_watch_enabled":      {validate: bool01, dangerous: true},
 	"tg_watch_api_id":       {validate: intRange(0, 1<<31-1)},
 	"tg_watch_api_hash":     {secret: true},
 	"tg_watch_rate_per_min": {validate: intRange(1, 60)},
+	// Keyword whitelist, one per line; empty = forward all.
+	"tg_watch_keywords": {validate: maxLen(8192)},
 	// AI / subtitles.
 	"ai_base_url":            {validate: httpURLOrEmpty},
 	"ai_model":               {validate: maxLen(128)},
@@ -348,17 +362,18 @@ var whitelist = map[string]spec{
 	"opensubtitles_password": {secret: true},
 	"subtitle_provider":      {validate: enumOf("opensubtitles")},
 	"subtitle_languages":     {validate: csvTokens},
-	"subtitle_daily_max":     {validate: intRange(0, 100000)},
+	"subtitle_daily_max":     {validate: intRange(0, 1000)},
 	"subtitle_interval_sec":  {validate: intRange(0, 86400)},
 	// A-group parity (2026-12-18): missing settle delay, login
 	// alert, notify batching/template, subtitle-only archive,
 	// Open API key.
-	"media_missing_settle_hours": {validate: intRange(0, 8760)},
+	"media_missing_settle_hours": {validate: intRange(0, 8760), dangerous: true},
 	"login_alert_enabled":        {validate: bool01},
+	"new_ip_login_alert_enabled": {validate: bool01},
 	"notify_batch_enabled":       {validate: bool01},
 	"notify_template":            {validate: maxLen(1024)},
-	"archive_subtitle_only":      {validate: bool01},
-	"open_api_key":               {secret: true, validate: minLenOrEmpty(32)},
+	"archive_subtitle_only":      {validate: bool01, dangerous: true},
+	"open_api_key":               {secret: true, validate: minLenOrEmpty(32), dangerous: true},
 	// System.
 	"backup_keep":        {validate: intRange(0, 1000)},
 	"log_retention_days": {validate: intRange(0, 3650)},
@@ -381,7 +396,7 @@ var whitelist = map[string]spec{
 	"ui_theme":               {validate: enumOf("light", "dark", "system")},
 	"ui_dark_style":          {validate: enumOf("deepblack", "deepblue")},
 	"ui_color_style":         {validate: enumOf("amber", "vivid")},
-	"guest_enabled":          {validate: bool01},
+	"guest_enabled":          {validate: bool01, dangerous: true},
 	"guest_username":         {validate: maxLen(64)},
 }
 
@@ -404,19 +419,16 @@ func lookup(key string) (spec, bool) {
 // reader (boolx) and both settings UIs agree on the value.
 var boolKeys = map[string]bool{
 	"cloud_write_enabled": true, "auto_unlock": true,
-	"tg_poll_enabled": true, "scan_warm_guangya_cache": true,
-	"scan_warm_115_cache": true,
-	"qb_archive_enabled":  true, "checkin_enabled": true,
+	"tg_poll_enabled": true, "scan_warm_cache_enabled": true,
+	"qb_archive_enabled": true, "checkin_enabled": true,
 	"p115_checkin_enabled": true,
 	"pt_enabled":           true, "pt_free_first": true, "prefetch_next_episode": true,
-	"archive_api_115": true, "archive_api_guangya": true,
-	"tg_notify_enabled": true, "tg_notify_daily_briefing": true,
+	"archive_api_enabled": true,
+	"tg_notify_enabled":   true, "tg_notify_daily_briefing": true,
 	"tg_watch_enabled":               true,
 	"media_missing_delete_paused":    true,
 	"media_missing_integrity_gate":   true,
-	"collection_auto_backfill":       true,
-	"media_runtime_backfill_enabled": true,
-	"media_people_backfill_enabled":  true,
+	"metadata_auto_backfill_enabled": true,
 	"emby_hide_music_library":        true,
 	"media_auto_classify_enabled":    true,
 	"media_music_scrape_enabled":     true, "music_scrape_domestic_enabled": true,
@@ -425,19 +437,24 @@ var boolKeys = map[string]bool{
 	"music_src_netease_enabled": true, "music_src_qq_enabled": true,
 	"music_src_kugou_enabled": true, "music_src_itunes_enabled": true,
 	"music_src_deezer_enabled": true, "music_src_musicbrainz_enabled": true,
-	"navidrome_enabled":         true,
-	"login_alert_enabled":       true,
-	"notify_batch_enabled":      true,
-	"archive_subtitle_only":     true,
-	"search_tokenized":          true,
-	"search_similarity_enabled": true,
-	"search_tmdb_persist":       true,
-	"wechat_notify_enabled":     true,
-	"onepush_notify_enabled":    true,
-	"notify_event_archive":      true,
-	"notify_event_subs":         true,
-	"notify_event_sync":         true,
-	"guest_enabled":             true,
+	"navidrome_enabled":            true,
+	"login_alert_enabled":          true,
+	"new_ip_login_alert_enabled":   true,
+	"notify_batch_enabled":         true,
+	"archive_subtitle_only":        true,
+	"search_tokenized":             true,
+	"search_similarity_enabled":    true,
+	"search_tmdb_persist":          true,
+	"wechat_notify_enabled":        true,
+	"onepush_notify_enabled":       true,
+	"notify_event_archive":         true,
+	"notify_event_subs":            true,
+	"notify_event_sync":            true,
+	"guest_enabled":                true,
+	"candidate_wash_multi_version": true, // B5 canonical
+	"unlock_max_points_unlimited":  true,
+	"hot_auto_subscribe_enabled":   true,
+	"library_auto_follow_enabled":  true,
 }
 
 // ListHandler serves GET /api/settings: every stored key, secret
@@ -502,9 +519,11 @@ func PutHandler(settings *store.Settings, disableGuest GuestDisabler) http.Handl
 			return
 		}
 		var body struct {
-			Value  string `json:"value"`
-			Secret bool   `json:"secret"` // legacy, ignored: whitelist decides
-			Clear  bool   `json:"clear"`
+			Value            string `json:"value"`
+			Secret           bool   `json:"secret"` // legacy, ignored: whitelist decides
+			Clear            bool   `json:"clear"`
+			Confirm          bool   `json:"confirm"`            // B2 dangerous-direction confirm
+			ConfirmOverLimit bool   `json:"confirm_over_limit"` // B3 soft-cap confirm
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -524,10 +543,12 @@ func PutHandler(settings *store.Settings, disableGuest GuestDisabler) http.Handl
 			}
 		}
 		if body.Clear {
+			oldVal, _ := settings.Get(ctx, key, "")
 			if err := settings.Delete(ctx, key); err != nil {
 				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 				return
 			}
+			auditSettingChange(ctx, settings, r, key, oldVal, "", sp.secret, true)
 			httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": true})
 			return
 		}
@@ -539,6 +560,34 @@ func PutHandler(settings *store.Settings, disableGuest GuestDisabler) http.Handl
 			}
 		}
 		value := strings.TrimSpace(body.Value)
+		// B2/B3 server-side confirm gates + B4 audit old value.
+		// Secret old values are never read into the audit detail.
+		oldStored, _ := settings.Get(ctx, key, "")
+		oldPresent := oldStored != ""
+		if sp.secret {
+			if present, _ := settings.PresentMany(ctx, []string{key}); present[key] {
+				oldPresent = true
+			}
+		}
+		oldEffective := effectiveValue(oldStored, oldPresent, key)
+		if !(sp.secret && value == "") {
+			newEffective := value
+			if newEffective == "" && !sp.secret {
+				newEffective = Defaults[key] // empty = back to default
+			}
+			if dangerousChange(key, oldEffective, newEffective) && !body.Confirm {
+				httpx.WriteJSON(w, http.StatusBadRequest, map[string]any{
+					"error": key + " 为危险变更，需二次确认（confirm=true）",
+					"code":  "confirm_required"})
+				return
+			}
+			if overSoftCap(key, value) && !body.ConfirmOverLimit {
+				httpx.WriteJSON(w, http.StatusBadRequest, map[string]any{
+					"error": key + " 超过软上限，需二次确认（confirm_over_limit=true）",
+					"code":  "confirm_over_limit_required"})
+				return
+			}
+		}
 		var err error
 		switch {
 		case sp.secret && value == "":
@@ -563,6 +612,7 @@ func PutHandler(settings *store.Settings, disableGuest GuestDisabler) http.Handl
 			httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal"})
 			return
 		}
+		auditSettingChange(ctx, settings, r, key, oldEffective, value, sp.secret, value == "" && !sp.secret)
 		if key == "http_proxy_url" {
 			// Web-set proxy applies without restart (empty =
 			// fall back to HTTP_PROXY env). A bad value is

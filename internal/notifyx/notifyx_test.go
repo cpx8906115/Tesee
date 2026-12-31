@@ -3,6 +3,7 @@ package notifyx
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeSettings is an in-memory Settings.
@@ -407,6 +409,7 @@ func TestSendErrorsAreSanitized(t *testing.T) {
 		KeyWeChatEnabled: "1",
 		KeyWeChatWebhook: srv.URL + "/hook?key=super-secret-key",
 	})
+	n.retryBase = time.Millisecond
 	err := n.Send(ctx, EventArchive, "t", "c")
 	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("err = %v, want HTTP 500", err)
@@ -449,5 +452,37 @@ func TestSendBothChannels(t *testing.T) {
 	}
 	if !paths["/wechat"] || !paths["/onepush"] {
 		t.Errorf("paths = %v", paths)
+	}
+}
+
+// A4: transient 5xx failures retry (bounded) and deliver;
+// configuration errors do not retry.
+func TestSendRetriesTransientFailure(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `{"errcode":0}`)
+	}))
+	defer srv.Close()
+	n := New(fakeSettings{
+		KeyWeChatEnabled: "1",
+		KeyWeChatWebhook: srv.URL + "/hook",
+	})
+	n.retryBase = time.Millisecond
+	if err := n.Send(context.Background(), EventArchive, "t", "c"); err != nil {
+		t.Fatalf("send after retries: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 3 {
+		t.Fatalf("calls = %d, want 3 (2 failures + success)", calls)
 	}
 }

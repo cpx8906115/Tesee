@@ -641,21 +641,28 @@ type logEntry struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
-// GET /api/logs (admin) — read-only merge of job_runs /
-// scan_runs / checkin_records, newest 100.
+// GET /api/logs (admin) — merge of job_runs / scan_runs /
+// checkin_records, newest 100. Routine successes are hidden
+// (same口径 as :8220 global logs): radar/subs-run success rows
+// every few minutes flooded the page and made it look
+// impossible to clear (2026-12-28 screenshot).
 func (d Deps) logs(w http.ResponseWriter, r *http.Request) {
 	rows, err := d.Store.Pool().Query(r.Context(), `
 SELECT id, kind, name, status, error, started_at FROM (
   SELECT id, 'job' AS kind, job AS name, status, error, started_at
   FROM job_runs
+  WHERE status <> 'cancelled' AND (status NOT IN ('success','skipped')
+    OR (finished_at IS NOT NULL AND finished_at-started_at > interval '60 seconds'))
   UNION ALL
   SELECT id, 'scan', '媒体库扫描 #' || library_id, status, error, started_at
   FROM scan_runs
+  WHERE status <> 'cancelled' AND (status <> 'done' OR COALESCE(error,'') <> '')
   UNION ALL
   SELECT id, 'checkin', source,
          CASE WHEN success THEN 'success' ELSE 'failed' END,
          detail, updated_at
   FROM checkin_records
+  WHERE NOT success AND source IN ('p115','hdhaven','jying')
 ) merged
 ORDER BY started_at DESC, id DESC
 LIMIT 100`)
@@ -674,4 +681,56 @@ LIMIT 100`)
 		items = append(items, e)
 	}
 	httpx.WriteJSON(w, 200, map[string]any{"items": items})
+}
+
+// POST /api/logs/clear (admin) — same semantics as :8220
+// 清空日志 global: job/scan rows except running, check-in
+// rows before today (Asia/Shanghai; today's are the
+// idempotency guard). ?dry_run=1 only counts. Play records
+// are never touched.
+func (d Deps) clearLogs(w http.ResponseWriter, r *http.Request) {
+	tables := []struct{ name, cond string }{
+		{"job_runs", "(status <> 'running' OR started_at < now() - interval '7 hours')"},
+		{"scan_runs", "(status <> 'running' OR started_at < now() - interval '7 hours')"},
+		{"checkin_records", "date < (now() AT TIME ZONE 'Asia/Shanghai')::date"},
+		{"pt_checkins", "date < (now() AT TIME ZONE 'Asia/Shanghai')::date"},
+	}
+	out := map[string]any{}
+	var total int64
+	if r.URL.Query().Get("dry_run") == "1" {
+		for _, tb := range tables {
+			var n int64
+			if err := d.Store.Pool().QueryRow(r.Context(),
+				`SELECT count(*) FROM `+tb.name+` WHERE `+tb.cond).Scan(&n); err != nil {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+				return
+			}
+			out[tb.name] = n
+			total += n
+		}
+		out["total"] = total
+		httpx.WriteJSON(w, 200, out)
+		return
+	}
+	tx, err := d.Store.Pool().Begin(r.Context())
+	if err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	defer tx.Rollback(r.Context())
+	for _, tb := range tables {
+		tag, err := tx.Exec(r.Context(), `DELETE FROM `+tb.name+` WHERE `+tb.cond)
+		if err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+			return
+		}
+		out[tb.name] = tag.RowsAffected()
+		total += tag.RowsAffected()
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		httpx.WriteJSON(w, 500, map[string]string{"error": "internal"})
+		return
+	}
+	out["total"] = total
+	httpx.WriteJSON(w, 200, out)
 }

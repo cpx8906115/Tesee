@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/cpx8906115/Tesee/core/drives"
 	"github.com/cpx8906115/Tesee/core/tmdb"
 	"github.com/cpx8906115/Tesee/internal/store"
 )
@@ -96,6 +97,9 @@ type Subscription struct {
 	EpisodeFrom int    `json:"episode_from,omitempty"`
 	EpisodeTo   int    `json:"episode_to,omitempty"`
 	Status      string `json:"status"` // following|done|paused
+	// Origin (schema v57): manual|hot|library — how the
+	// subscription was created, shown as a badge on 8220.
+	Origin string `json:"origin,omitempty"`
 	// IncludeRegex / ExcludeRegex are optional per-subscription
 	// candidate-title rules (RE2 syntax, case-sensitive unless
 	// the pattern carries (?i)): a non-empty include pattern the
@@ -110,8 +114,25 @@ type Subscription struct {
 	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
 	NextCheckAt   *time.Time `json:"next_check_at,omitempty"`
 	FailStreak    int        `json:"fail_streak"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	WaitStreak    int        `json:"wait_streak,omitempty"`
+	// Airing snapshot (transient, loaded from tmdb_tv_totals):
+	// AiredEpisodes caps missing/inflight judgement so unaired
+	// episodes never count as missing or failures. 0 = unknown.
+	AiredEpisodes int    `json:"aired_episodes,omitempty"`
+	NextAirDate   string `json:"next_air_date,omitempty"`
+	// NextSeasonNo/NextEpisodeNo: TMDB next_episode_to_air,
+	// exposed for cards/calendar (P0 A3 日历透出 next
+	// season/episode). 0 = unknown.
+	NextSeasonNo  int `json:"next_season_no,omitempty"`
+	NextEpisodeNo int `json:"next_episode_no,omitempty"`
+	// LastOutcome* (schema v55): classified verdict of the
+	// most recent check, Chinese detail for cards/detail.
+	LastOutcomeCode   string     `json:"last_outcome_code,omitempty"`
+	LastOutcomeLabel  string     `json:"last_outcome_label,omitempty"`
+	LastOutcomeDetail string     `json:"last_outcome_detail,omitempty"`
+	LastOutcomeAt     *time.Time `json:"last_outcome_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 	// Wall enrichment (ListEnriched only, not persisted): poster
 	// proxy URL + library coverage for the 我的订阅 poster wall.
 	Poster       string `json:"poster,omitempty"`
@@ -161,8 +182,9 @@ type Candidate struct {
 	// Inflight-timeout recycling (schema v47): each expiry
 	// bumps FailCount; at 3 the candidate is blacklisted and
 	// never offered again.
-	FailCount   int  `json:"fail_count,omitempty"`
-	Blacklisted bool `json:"blacklisted,omitempty"`
+	FailCount      int        `json:"fail_count,omitempty"`
+	Blacklisted    bool       `json:"blacklisted,omitempty"`
+	PaidNotifiedAt *time.Time `json:"-"`
 }
 
 // CandidateInput is what a CandidateSource returns: the raw resource,
@@ -288,6 +310,47 @@ type BriefSenderFunc func(ctx context.Context, text string) error
 // radar candidates are record-only.
 type ShareTransferFunc func(ctx context.Context, title, link, panType, accessCode string) error
 
+// SharePreviewFunc reads a share's recursive tree for candidate
+// 选集预览 (A4). Read-only; implementations build the drive
+// client from settings login state. Nil = preview unavailable.
+type SharePreviewFunc func(ctx context.Context, panType, link, accessCode string) (drives.ShareTree, error)
+
+// SelectedTransferRequest is one 选集转存 execution. SelectedIDs
+// were validated against a fresh tree by the engine; the
+// implementation re-validates in the drive layer and keys its
+// transfer_records idempotency on the selection hash.
+type SelectedTransferRequest struct {
+	Title       string
+	Link        string
+	PanType     string
+	AccessCode  string
+	SelectedIDs []string
+	CandidateID int64
+	SubID       int64
+}
+
+// SelectedTransferResult mirrors the transfer outcome without
+// importing the executor package. Status: ok|exists|deferred|failed.
+type SelectedTransferResult struct {
+	OK          bool
+	Status      string
+	Message     string
+	TargetDir   string
+	LandedNames []string
+	Reused      bool
+	IdemKey     string
+}
+
+// ShareTransferSelectedFunc executes a manual 选集转存.
+type ShareTransferSelectedFunc func(ctx context.Context, req SelectedTransferRequest) (SelectedTransferResult, error)
+
+// ShareAutoTransferFunc executes the automatic 只转缺集 path
+// for one unlocked/radar share link: preview, annotate against
+// missing/have, transfer only missing episodes when flat, else
+// whole-pack fallback with an explicit note in Message.
+type ShareAutoTransferFunc func(ctx context.Context, req SelectedTransferRequest,
+	season int, missing, have []int) (SelectedTransferResult, error)
+
 // Options bundles the injected dependencies. Every field is optional;
 // a zero Options engine can CRUD and judge missing episodes against
 // an empty library, but cannot search TMDB or resources.
@@ -297,11 +360,19 @@ type Options struct {
 	LibraryEpisodes LibraryEpisodesFunc
 	OnCandidate     OnCandidateFunc
 	BriefSender     BriefSenderFunc
+	// PaidConfirmNotifier is called once per candidate when a
+	// paid candidate is deferred for confirmation/budget (C3).
+	PaidConfirmNotifier func(ctx context.Context, sub Subscription, cand Candidate) error
 	// ShareTransfer executes radar direct-link candidates through
 	// the self-wired OnCandidate, and share links obtained by
 	// unlocking a subscription candidate (115/光鸭). Ignored
 	// when OnCandidate is injected explicitly.
 	ShareTransfer ShareTransferFunc
+	// A4 选集 paths (preview / manual selected / auto
+	// missing-only). Nil keeps whole-pack behaviour.
+	SharePreview          SharePreviewFunc
+	ShareTransferSelected ShareTransferSelectedFunc
+	ShareAutoTransfer     ShareAutoTransferFunc
 	// MagnetAdd executes a magnet link obtained by unlocking a
 	// subscription candidate (qBittorrent, category tesee, so
 	// the qb-archive pipeline ingests it). Already-present must
@@ -367,9 +438,11 @@ type Engine struct {
 // Explicitly injected Source/OnCandidate always win (tests).
 func New(st *store.Store, settings *store.Settings, opts Options) *Engine {
 	e := &Engine{pool: st.Pool(), settings: settings, opts: opts}
-	if settings != nil && (opts.Source == nil || opts.OnCandidate == nil) {
+	if settings != nil && (opts.Source == nil || opts.OnCandidate == nil ||
+		opts.ShareAutoTransfer != nil) {
 		e.wiring = newCloudWiring(st.Pool(), settings)
 		e.wiring.shareTransfer = opts.ShareTransfer
+		e.wiring.shareAutoTransfer = opts.ShareAutoTransfer
 		e.wiring.magnetAdd = opts.MagnetAdd
 		if e.opts.Source == nil {
 			e.opts.Source = e.wiring
@@ -485,6 +558,14 @@ func normalizeSub(s *Subscription) error {
 			s.TotalEpisodes = 1
 		}
 	}
+	switch s.Origin {
+	case "", "manual", "hot", "library":
+		if s.Origin == "" {
+			s.Origin = "manual"
+		}
+	default:
+		return fmt.Errorf("%w: origin must be manual|hot|library", ErrInvalid)
+	}
 	if s.Year < 0 || s.TotalEpisodes < 0 || s.TmdbID < 0 {
 		return fmt.Errorf("%w: negative year/total_episodes/tmdb_id", ErrInvalid)
 	}
@@ -499,14 +580,19 @@ func normalizeSub(s *Subscription) error {
 // columns.
 const subCols = `id, title, tmdb_id, media_type, year, season, total_episodes,
 	status, last_checked_at, next_check_at, fail_streak, created_at, updated_at,
-	include_regex, exclude_regex, episode_from, episode_to`
+	include_regex, exclude_regex, episode_from, episode_to, wait_streak,
+	last_outcome_code, last_outcome_detail, last_outcome_at, origin`
 
 func scanSub(row pgx.Row) (Subscription, error) {
 	var s Subscription
 	err := row.Scan(&s.ID, &s.Title, &s.TmdbID, &s.MediaType, &s.Year,
 		&s.Season, &s.TotalEpisodes, &s.Status, &s.LastCheckedAt,
 		&s.NextCheckAt, &s.FailStreak, &s.CreatedAt, &s.UpdatedAt,
-		&s.IncludeRegex, &s.ExcludeRegex, &s.EpisodeFrom, &s.EpisodeTo)
+		&s.IncludeRegex, &s.ExcludeRegex, &s.EpisodeFrom, &s.EpisodeTo, &s.WaitStreak,
+		&s.LastOutcomeCode, &s.LastOutcomeDetail, &s.LastOutcomeAt, &s.Origin)
+	if err == nil && s.LastOutcomeCode != "" {
+		s.LastOutcomeLabel = OutcomeLabel(s.LastOutcomeCode)
+	}
 	return s, err
 }
 
@@ -603,12 +689,12 @@ WHERE id=$1 RETURNING `+subCols,
 	created, err := scanSub(tx.QueryRow(ctx, `
 INSERT INTO subscriptions(title, tmdb_id, media_type, year, season,
 	total_episodes, status, next_check_at, include_regex, exclude_regex,
-	episode_from, episode_to)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+	episode_from, episode_to, origin)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 RETURNING `+subCols,
 		s.Title, s.TmdbID, s.MediaType, s.Year, s.Season,
 		s.TotalEpisodes, s.Status, next, s.IncludeRegex, s.ExcludeRegex,
-		s.EpisodeFrom, s.EpisodeTo))
+		s.EpisodeFrom, s.EpisodeTo, s.Origin))
 	if err != nil {
 		return Subscription{}, err
 	}
@@ -662,6 +748,14 @@ func (e *Engine) CreateFromTMDB(ctx context.Context, r TMDBResult) (Subscription
 						"tmdb", r.ID, "season", season, "total_seasons", meta.TotalSeasons)
 				}
 				e.cacheTVTotals(ctx, r.ID, meta)
+				// A3: cache this season's airdates so the
+				// calendar shows real air events at once.
+				e.cacheEpisodeAirdates(ctx, client, r.ID, season)
+				if meta.NextEpisodeSeason > 0 &&
+					meta.NextEpisodeSeason != season {
+					e.cacheEpisodeAirdates(ctx, client, r.ID,
+						meta.NextEpisodeSeason)
+				}
 			case errors.Is(err, tmdb.ErrNotFound):
 				return Subscription{}, fmt.Errorf(
 					"%w: TMDB 条目不存在，可能已合并或删除", ErrInvalid)
@@ -950,7 +1044,7 @@ func (e *Engine) DeleteAll(ctx context.Context) (int64, error) {
 const candCols = `id, sub_id, source, resource_key, title, year, season,
 	episode_from, episode_to, score, vetoed, veto_reason, status, points,
 	detail, created_at, updated_at, accepted_missing_count,
-	accepted_have_count, cooldown_until, fail_count, blacklisted`
+	accepted_have_count, cooldown_until, fail_count, blacklisted, paid_notified_at`
 
 func scanCand(row pgx.Row) (Candidate, error) {
 	var c Candidate
@@ -959,7 +1053,7 @@ func scanCand(row pgx.Row) (Candidate, error) {
 		&c.Year, &c.Season, &c.EpisodeFrom, &c.EpisodeTo, &c.Score,
 		&c.Vetoed, &c.VetoReason, &c.Status, &c.Points, &detail,
 		&c.CreatedAt, &c.UpdatedAt, &c.AcceptedMissingCount,
-		&c.AcceptedHaveCount, &c.CooldownUntil, &c.FailCount, &c.Blacklisted)
+		&c.AcceptedHaveCount, &c.CooldownUntil, &c.FailCount, &c.Blacklisted, &c.PaidNotifiedAt)
 	if len(detail) > 0 {
 		c.Detail = json.RawMessage(detail)
 	}
@@ -1173,6 +1267,9 @@ func complete(sub Subscription, missing []int) bool {
 	if sub.MediaType == MediaTV && sub.TotalEpisodes <= 0 && sub.EpisodeTo <= 0 {
 		return false
 	}
+	if hasUnairedTail(sub) {
+		return false // aired-complete is not season-complete
+	}
 	return len(missing) == 0
 }
 
@@ -1203,12 +1300,20 @@ func (e *Engine) missingAndHave(ctx context.Context, sub Subscription) ([]int, i
 // missingHaveLists also returns the distinct in-library episode
 // list (episode state machine input).
 func (e *Engine) missingHaveLists(ctx context.Context, sub Subscription) ([]int, []int, error) {
+	_, missing, have, err := e.missingHaveSub(ctx, sub)
+	return missing, have, err
+}
+
+// missingHaveSub also returns the airing-enriched subscription
+// (A1: missing capped at aired episodes).
+func (e *Engine) missingHaveSub(ctx context.Context, sub Subscription) (Subscription, []int, []int, error) {
+	e.loadAiring(ctx, &sub)
 	var have []int
 	if e.opts.LibraryEpisodes != nil {
 		var err error
 		have, err = e.opts.LibraryEpisodes(ctx, sub.TmdbID, sub.Season)
 		if err != nil {
-			return nil, nil, err
+			return sub, nil, nil, err
 		}
 	}
 	distinct := map[int]bool{}
@@ -1220,7 +1325,7 @@ func (e *Engine) missingHaveLists(ctx context.Context, sub Subscription) ([]int,
 		}
 	}
 	sort.Ints(uniq)
-	return MissingEpisodes(sub, have), uniq, nil
+	return sub, capMissingToAired(sub, uniq, MissingEpisodes(sub, have)), uniq, nil
 }
 
 // --- run --------------------------------------------------------------------
@@ -1267,6 +1372,13 @@ func (e *Engine) RunOnce(ctx context.Context) (RunResult, error) {
 	// next due check (poll cadence ~30m). Best effort: a reconcile
 	// error never blocks the round.
 	reconciledDone := e.reconcileAcceptedSubs(ctx)
+	// 全自动: zombie paid-confirmations (episodes already in
+	// library) void themselves; never催用户 for landed eps.
+	if n, err := e.CleanupZombiePaid(ctx); err != nil {
+		slog.Default().Warn("subs: 僵尸待确认清理失败", "err", err)
+	} else if n > 0 {
+		slog.Default().Info("subs: 僵尸待确认已作废", "count", n)
+	}
 
 	limit := e.opts.BatchLimit
 	if limit <= 0 {
@@ -1342,6 +1454,26 @@ ORDER BY next_check_at ASC NULLS FIRST, id ASC LIMIT $2`, e.now(), limit)
 // previous scheduled round consumed. Paused/done subscriptions
 // are refused.
 func (e *Engine) CheckOne(ctx context.Context, id int64) (Subscription, error) {
+	return e.CheckOneStream(ctx, id, "", nil)
+}
+
+// CheckOneSource is CheckOne restricted to one search source
+// （只重试此源）. It skips the other sources only: the source's
+// 风控 cooldown, 聚影 search budget and every unlock gate
+// (cloud_write_enabled, auto_unlock, daily/per-run budgets,
+// points caps) apply exactly as in a full check — a retry can
+// never spend past a gate or hammer a cooling source.
+func (e *Engine) CheckOneSource(ctx context.Context, id int64, source string) (Subscription, error) {
+	return e.CheckOneStream(ctx, id, source, nil)
+}
+
+// CheckOneStream is CheckOne with per-source events emitted as
+// each source settles (NDJSON streaming UI). Validation errors
+// (not found / paused / already running) return before any
+// event, so the HTTP layer can still answer with a status code;
+// once the start event fires, failures arrive as error events.
+func (e *Engine) CheckOneStream(ctx context.Context, id int64,
+	onlySource string, emit func(CheckEvent)) (Subscription, error) {
 	sub, err := e.Get(ctx, id)
 	if err != nil {
 		return Subscription{}, err
@@ -1360,10 +1492,33 @@ func (e *Engine) CheckOne(ctx context.Context, id int64) (Subscription, error) {
 	if e.wiring != nil {
 		e.wiring.beginRun()
 	}
-	if _, _, err := e.checkOne(ctx, sub); err != nil {
+	if emit != nil {
+		emit(CheckEvent{Type: "start", SubID: sub.ID,
+			Title: sub.Title, OnlySource: onlySource})
+	}
+	_, _, err = e.checkOneOpts(ctx, sub, checkOptions{
+		onlySource: onlySource, emit: emit})
+	fresh, gerr := e.Get(ctx, id)
+	if gerr == nil {
+		sub = fresh
+	}
+	if err != nil {
+		if emit != nil {
+			emit(CheckEvent{Type: "error", SubID: sub.ID,
+				OutcomeCode:  sub.LastOutcomeCode,
+				OutcomeLabel: sub.LastOutcomeLabel,
+				Detail:       sub.LastOutcomeDetail,
+				Error:        trimErr(err), Subscription: &sub})
+		}
 		return sub, err
 	}
-	return e.Get(ctx, id)
+	if emit != nil {
+		emit(CheckEvent{Type: "done", SubID: sub.ID,
+			OutcomeCode:  sub.LastOutcomeCode,
+			OutcomeLabel: sub.LastOutcomeLabel,
+			Detail:       sub.LastOutcomeDetail, Subscription: &sub})
+	}
+	return sub, nil
 }
 
 // WakeSub clears a following subscription's search backoff
@@ -1373,8 +1528,21 @@ func (e *Engine) CheckOne(ctx context.Context, id int64) (Subscription, error) {
 // a radar hit cleared search_backoff_streak/next_search_at).
 func (e *Engine) WakeSub(ctx context.Context, id int64) error {
 	_, err := e.pool.Exec(ctx, `
-UPDATE subscriptions SET fail_streak=0, next_check_at=$2, updated_at=now()
+UPDATE subscriptions SET fail_streak=0, wait_streak=0, next_check_at=$2, updated_at=now()
 WHERE id=$1 AND status='following'`, id, e.now())
+	return err
+}
+
+// WakeByTMDB wakes following subscriptions for a work whose
+// episodes just landed (C2 partial入库唤醒）.
+func (e *Engine) WakeByTMDB(ctx context.Context, tmdbID int64, season int) error {
+	if tmdbID <= 0 {
+		return nil
+	}
+	_, err := e.pool.Exec(ctx, `
+UPDATE subscriptions SET next_check_at=$3, updated_at=now()
+WHERE tmdb_id=$1 AND media_type='tv' AND status='following'
+  AND ($2=0 OR season=$2)`, tmdbID, season, e.now())
 	return err
 }
 
@@ -1391,9 +1559,27 @@ const (
 // checkOne runs the per-subscription pipeline and advances its state.
 // On error the failure backoff has already been recorded (best
 // effort) and the error is returned for the caller's summary.
+// Every run persists its classified outcome (last_outcome_*).
 func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, error) {
+	return e.checkOneOpts(ctx, sub, checkOptions{})
+}
+
+func (e *Engine) checkOneOpts(ctx context.Context, sub Subscription,
+	opts checkOptions) (outcome, int, error) {
+	tr := &checkTrace{}
+	out, n, err := e.checkOneInner(ctx, sub, opts, tr)
+	if e.wiring != nil {
+		e.wiring.clearOfferContext()
+	}
+	code, detail := classifyOutcome(out, err, tr)
+	e.recordOutcome(ctx, sub.ID, code, detail)
+	return out, n, err
+}
+
+func (e *Engine) checkOneInner(ctx context.Context, sub Subscription,
+	opts checkOptions, tr *checkTrace) (outcome, int, error) {
 	now := e.now()
-	missing, have, err := e.missingHaveLists(ctx, sub)
+	sub, missing, have, err := e.missingHaveSub(ctx, sub)
 	haveCount := len(have)
 	if err != nil {
 		e.recordFailure(ctx, sub, now)
@@ -1402,12 +1588,28 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	e.reconcileAccepted(ctx, sub, missing)
 	e.expireAccepted(ctx, sub, missing, haveCount)
 	e.syncEpisodeStates(ctx, sub, have, missing)
+	if len(missing) == 0 && hasUnairedTail(sub) {
+		tr.waitingAir = true
+		// A1/A2: aired-complete, unaired tail remains. Park
+		// until the next air checkpoint (<=24h, B2); never
+		// search, never count a failure for unaired eps.
+		parkFor := 24 * time.Hour
+		if sub.NextAirDate == "" ||
+			sub.NextAirDate <= now.In(e.location()).Format("2006-01-02") {
+			parkFor = 6 * time.Hour // align with TMDB following refresh
+		}
+		next := e.scheduleNextCheck(ctx, sub, now.Add(parkFor), missing)
+		if next.After(now.Add(24 * time.Hour)) {
+			next = now.Add(24 * time.Hour)
+		}
+		return outcomeWaiting, 0, e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
+	}
 	if complete(sub, missing) {
 		// A still-returning show at today's total is not done:
 		// next season/episode growth must reopen it. Park it
 		// on a long recheck instead of closing forever.
 		if parkReturning(sub) && e.tmdbReturning(ctx, sub.TmdbID) {
-			next := e.capNextCheckByAirDate(ctx, sub, now.Add(7*24*time.Hour))
+			next := e.scheduleNextCheck(ctx, sub, now.Add(24*time.Hour), missing) // B2 park <=24h
 			err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
 			return outcomeChecked, 0, err
 		}
@@ -1415,16 +1617,26 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		return outcomeDone, 0, err
 	}
 	var cands []Candidate
+	var searchErr error
 	if e.opts.Source != nil {
-		inputs, err := e.opts.Source.SearchCandidates(ctx, sub, missing)
+		inputs, results, err := e.searchCandidates(ctx, sub, missing, opts)
+		tr.sourceResults = results
+		e.recordSourceHealth(ctx, results)
 		if err != nil {
-			e.recordFailure(ctx, sub, now)
-			return outcomeChecked, 0, fmt.Errorf("candidate search: %w", err)
-		}
-		cands, err = e.UpsertCandidates(ctx, sub, missing, inputs)
-		if err != nil {
-			e.recordFailure(ctx, sub, now)
-			return outcomeChecked, 0, fmt.Errorf("persist candidates: %w", err)
+			// 全自动: a search-source budget/cooldown must not
+			// block offering candidates already in the pool
+			// (明日乐园 E10-E11 5分候选曾被聚影搜索预算挡住).
+			// Only fail the check when nothing is offerable.
+			tr.searchFailed = true
+			searchErr = err
+			slog.Default().Warn("subs: 候选搜索失败，改用存量候选池",
+				"sub", sub.ID, "err", err)
+		} else {
+			cands, err = e.UpsertCandidates(ctx, sub, missing, inputs)
+			if err != nil {
+				e.recordFailure(ctx, sub, now)
+				return outcomeChecked, 0, fmt.Errorf("persist candidates: %w", err)
+			}
 		}
 	}
 
@@ -1434,14 +1646,20 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 			usable++
 		}
 	}
+	tr.usable = usable
 	// The offer pool is the DB, not just this round's search:
 	// candidates can land out-of-band (radar) while every search
 	// source returns nothing usable, and they must still be
 	// offered instead of the subscription waiting forever.
+	e.reconcileLedgerUnlocked(ctx, sub)
 	e.expireAccepted(ctx, sub, missing, haveCount)
 	best, offerable, err := e.bestOfferable(ctx, sub, missing)
 	if err != nil {
 		return outcomeChecked, len(cands), err
+	}
+	if searchErr != nil && !offerable {
+		e.recordFailure(ctx, sub, now)
+		return outcomeChecked, 0, fmt.Errorf("candidate search: %w", searchErr)
 	}
 	if usable == 0 && !offerable {
 		// 等待资源： the check itself succeeded, so the failure
@@ -1452,7 +1670,7 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 
 	// Successful check: clear streak, schedule the normal
 	// recheck, capped by the next air date when known.
-	next := e.capNextCheckByAirDate(ctx, sub, now.Add(e.checkInterval()))
+	next := e.scheduleNextCheck(ctx, sub, now.Add(e.checkInterval()), missing)
 	if err := e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing); err != nil {
 		return outcomeChecked, len(cands), err
 	}
@@ -1469,10 +1687,17 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 	// direct points caps): a gated paid candidate defers pre-spend
 	// and the loop tries the next, never forcing past the gate.
 	// Capped at 5 hand-offs per check to bound transfer work.
+	if e.wiring != nil {
+		// A4 auto-select context: missing/have for 只转缺集.
+		// Serialized by runMu; cleared by checkOneOpts.
+		e.wiring.setOfferContext(sub.ID, missing, have)
+	}
 	tried := map[int64]bool{}
 	deferredAny := false
-	offered := 0
-	for attempt := 0; attempt < 50 && offered < 5; attempt++ {
+	offered, paidOffered := 0, 0
+	// C4: 0-point candidates exempt from the per-check cap;
+	// paid hand-offs cap at 5, total at 20 (transfer bound).
+	for attempt := 0; attempt < 50 && paidOffered < 5 && offered < 20; attempt++ {
 		if attempt > 0 {
 			var err error
 			best, offerable, err = e.bestOfferableExcluding(ctx, sub, missing, tried)
@@ -1487,12 +1712,22 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 			}
 		}
 		tried[best.ID] = true
+		if opts.onlySource != "" && best.Source != opts.onlySource {
+			// 单源重试只执行该源候选：池里其他来源的候选
+			// 不在本轮解锁/转存（门控不变也不越界）。
+			tr.onlySourceSkipped++
+			continue
+		}
 		err := e.opts.OnCandidate(ctx, sub, best)
 		if err == nil {
 			if err := e.markAccepted(ctx, best.ID, missing, haveCount); err != nil {
 				return outcomeChecked, len(cands), err
 			}
 			offered++
+			tr.offered = offered
+			if best.Points > 0 {
+				paidOffered++
+			}
 			e.syncEpisodeStates(ctx, sub, have, missing)
 			continue
 		}
@@ -1501,6 +1736,20 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 			// gate / budget): try the next candidate instead
 			// of letting it block the queue.
 			deferredAny = true
+			if best.Points > 5 {
+				// Only over-budget candidates interrupt the user;
+				// ≤5分 deferrals are budget timing, self-healing.
+				e.notifyPaidConfirmOnce(ctx, sub, best) // C3
+				if tr.deferredCode == "" {
+					tr.deferredCode = OutcomeDeferredPaid
+					tr.deferredDetail = fmt.Sprintf(
+						"%s 候选需 %d 积分，待确认/预算放行（未扣分）",
+						SourceLabel(best.Source), best.Points)
+				}
+			} else if tr.deferredCode == "" {
+				tr.deferredCode = OutcomeDeferredGate
+				tr.deferredDetail = "执行门控未放行（云盘写入/自动解锁/预算），候选保留待处理"
+			}
 			continue
 		}
 		if errors.Is(err, ErrCandidateDeferred) {
@@ -1509,6 +1758,8 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 			if offered > 0 {
 				return outcomeOffered, len(cands), nil
 			}
+			tr.deferredCode = OutcomeDeferredTransfer
+			tr.deferredDetail = "候选已解锁/已接受但转存未完成，保留待重试：" + trimErr(err)
 			return outcomeDeferred, len(cands), nil
 		}
 		if offered > 0 {
@@ -1522,12 +1773,45 @@ func (e *Engine) checkOne(ctx context.Context, sub Subscription) (outcome, int, 
 		return outcomeChecked, len(cands), fmt.Errorf("on candidate: %w", err)
 	}
 	if offered > 0 {
+		// C2: reconcile landed coverage promptly instead of
+		// waiting the full check interval.
+		soon := now.Add(30 * time.Minute)
+		_ = e.advance(ctx, sub.ID, now, &soon, 0, StatusFollowing)
 		return outcomeOffered, len(cands), nil
 	}
 	if deferredAny {
+		// C2: wake at cooldown expiry / daily budget reset,
+		// whichever the schedule alignment yields first.
+		next := e.alignToCooldown(ctx, sub, now.Add(e.checkInterval()))
+		loc := e.location()
+		midnight := time.Date(now.In(loc).Year(), now.In(loc).Month(), now.In(loc).Day()+1, 0, 5, 0, 0, loc)
+		if next.After(midnight) {
+			next = midnight
+		}
+		_ = e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
 		return outcomeDeferred, len(cands), nil
 	}
 	return outcomeChecked, len(cands), nil
+}
+
+// notifyPaidConfirmOnce sends the C3 immediate paid-confirm
+// notice at most once per candidate (paid_notified_at claim).
+func (e *Engine) notifyPaidConfirmOnce(ctx context.Context, sub Subscription, cand Candidate) {
+	if e.opts.PaidConfirmNotifier == nil {
+		return
+	}
+	tag, err := e.pool.Exec(ctx, `
+UPDATE sub_candidates SET paid_notified_at=now()
+WHERE id=$1 AND paid_notified_at IS NULL`, cand.ID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return
+	}
+	if err := e.opts.PaidConfirmNotifier(ctx, sub, cand); err != nil {
+		// Allow a later retry: clear the claim on send failure.
+		_, _ = e.pool.Exec(ctx,
+			`UPDATE sub_candidates SET paid_notified_at=NULL WHERE id=$1`, cand.ID)
+		slog.Default().Warn("subs: 付费待确认通知失败", "sub", sub.ID, "cand", cand.ID, "err", err)
+	}
 }
 
 // tmdbReturning reports whether the cached TMDB status says
@@ -1611,7 +1895,7 @@ ORDER BY s.id LIMIT 200`)
 	}
 	done := 0
 	for _, sub := range subs {
-		missing, have, err := e.missingHaveLists(ctx, sub)
+		sub, missing, have, err := e.missingHaveSub(ctx, sub)
 		if err != nil {
 			continue
 		}
@@ -1637,6 +1921,31 @@ const (
 	range0ReconcileAfter = inflightTimeout
 	acceptedCooldown     = 24 * time.Hour
 )
+
+// reconcileLedgerUnlocked closes the TG/manual-confirm gap: a
+// candidate unlocked outside the engine (paid-confirm reply,
+// manual link) has an unlocked ledger row but stayed pending,
+// so coverage never saw it and the engine kept re-offering it
+// (ledger reuse prevented a second spend). Recent unlocks
+// (inside the inflight window) become accepted with the ledger
+// time as the accept time, so expire/reconcile ageing stays
+// truthful; older stock is left to the normal offer path,
+// which reuses the ledger and marks accepted itself.
+func (e *Engine) reconcileLedgerUnlocked(ctx context.Context, sub Subscription) {
+	tag, err := e.pool.Exec(ctx, `
+UPDATE sub_candidates c
+SET status='accepted', updated_at=l.updated_at, cooldown_until=NULL
+FROM unlock_ledger l
+WHERE c.sub_id=$1 AND c.status='pending'
+  AND l.source=c.source AND l.resource_key=c.resource_key
+  AND l.status='unlocked'
+  AND l.updated_at > $2`,
+		sub.ID, e.now().Add(-inflightTimeout))
+	if err == nil && tag.RowsAffected() > 0 {
+		slog.Default().Info("subs: 台账已解锁候选对账标 accepted",
+			"sub", sub.ID, "rows", tag.RowsAffected())
+	}
+}
 
 // markAccepted records the accept-time snapshot the range0
 // reconcile compares against (missing count, or have count for
@@ -1689,7 +1998,10 @@ func (e *Engine) expireAccepted(ctx context.Context, sub Subscription, missing [
 			} else if missing == nil && c.AcceptedHaveCount >= 0 {
 				progressed = haveCount > c.AcceptedHaveCount
 			}
-			if progressed {
+			// A3: no aired missing left = pack has nothing
+			// new to land; mark done instead of recycling
+			// it into repeated whole-pack transfers.
+			if progressed || (missing != nil && len(missing) == 0) {
 				if _, err := e.SetCandidateStatus(ctx, c.ID, CandidateDone); err == nil {
 					slog.Default().Info("subs: 整包已部分入库，对账标 done 释放尾巴",
 						"sub", sub.ID, "cand", c.ID)
@@ -1709,13 +2021,24 @@ func (e *Engine) expireAccepted(ctx context.Context, sub Subscription, missing [
 				for _, ep := range missing {
 					miss[ep] = true
 				}
-				landed, still := 0, 0
+				landed, still, unaired := 0, 0, 0
+				capEp := airedCap(sub)
 				for ep := c.EpisodeFrom; ep <= c.EpisodeTo; ep++ {
-					if miss[ep] {
+					switch {
+					case capEp >= 0 && ep > capEp:
+						unaired++ // A2: unaired never counts as fail
+					case miss[ep]:
 						still++
-					} else {
+					default:
 						landed++
 					}
+				}
+				if still == 0 && unaired > 0 {
+					// Aired part landed (or nothing aired yet):
+					// done without fail; tail re-searches
+					// after it airs.
+					_, _ = e.SetCandidateStatus(ctx, c.ID, CandidateDone)
+					continue
 				}
 				if landed > 0 && still > 0 {
 					if _, err := e.SetCandidateStatus(ctx, c.ID, CandidateDone); err == nil {
@@ -1954,15 +2277,19 @@ func pickOfferableWeighted(sub Subscription, missing []int, all []Candidate, min
 
 // advance writes check bookkeeping. next=nil clears the schedule.
 func (e *Engine) advance(ctx context.Context, id int64, checkedAt time.Time, next *time.Time, failStreak int, status string) error {
+	return e.advanceWait(ctx, id, checkedAt, next, failStreak, 0, status)
+}
+
+func (e *Engine) advanceWait(ctx context.Context, id int64, checkedAt time.Time, next *time.Time, failStreak, waitStreak int, status string) error {
 	var nextArg any
 	if next != nil {
 		nextArg = *next
 	}
 	tag, err := e.pool.Exec(ctx, `
 UPDATE subscriptions SET last_checked_at=$2, next_check_at=$3,
-	fail_streak=$4, status=$5, updated_at=now()
+	fail_streak=$4, wait_streak=$6, status=$5, updated_at=now()
 WHERE id=$1 AND status='following'`,
-		id, checkedAt, nextArg, failStreak, status)
+		id, checkedAt, nextArg, failStreak, status, waitStreak)
 	if err != nil {
 		return err
 	}
@@ -1977,7 +2304,8 @@ WHERE id=$1 AND status='following'`,
 // recordFailure bumps the streak and schedules the exponential retry.
 func (e *Engine) recordFailure(ctx context.Context, sub Subscription, now time.Time) {
 	streak := sub.FailStreak + 1
-	next := now.Add(e.jitter(BackoffDelay(streak)))
+	next := e.alignToCooldown(ctx, sub,
+		e.scheduleNextCheck(ctx, sub, now.Add(e.jitter(BackoffDelay(streak))), nil))
 	// Best effort: the original error is what the caller reports.
 	_ = e.advance(ctx, sub.ID, now, &next, streak, StatusFollowing)
 }
@@ -1985,21 +2313,17 @@ func (e *Engine) recordFailure(ctx context.Context, sub Subscription, now time.T
 // recordWaiting schedules the 等待资源 retry. Waiting is not a
 // failure: fail_streak clears (the check succeeded) and the status
 // stays following. The delay escalates 30m -> 1h -> ... -> 24h across
-// consecutive waits, derived from the previous scheduled interval
-// (there is no wait-streak column), so an unreleased film is not
+// consecutive waits via the explicit wait_streak column, so an
+// unreleased film is not
 // searched every half hour forever.
 func (e *Engine) recordWaiting(ctx context.Context, sub Subscription, now time.Time) error {
-	delay := backoffBase
-	if sub.FailStreak == 0 && sub.LastCheckedAt != nil && sub.NextCheckAt != nil {
-		if prev := sub.NextCheckAt.Sub(*sub.LastCheckedAt); prev >= backoffBase {
-			delay = prev * 2
-			if delay > backoffMax {
-				delay = backoffMax
-			}
-		}
-	}
-	next := e.capNextCheckByAirDate(ctx, sub, now.Add(e.jitter(delay)))
-	return e.advance(ctx, sub.ID, now, &next, 0, StatusFollowing)
+	// B3: explicit wait streak (v54), not derived from the
+	// previous interval that air-date caps distort.
+	streak := sub.WaitStreak + 1
+	delay := BackoffDelay(streak)
+	next := e.alignToCooldown(ctx, sub,
+		e.scheduleNextCheck(ctx, sub, now.Add(e.jitter(delay)), []int{1}))
+	return e.advanceWait(ctx, sub.ID, now, &next, 0, streak, StatusFollowing)
 }
 
 // --- daily brief --------------------------------------------------------------
@@ -2094,12 +2418,60 @@ ORDER BY score DESC, points ASC`, now.Add(-24*time.Hour))
 			fr.count, fr.best.Score, fr.best.Source, fr.best.Points)
 		lines = append(lines, sb.String())
 	}
+	// 全自动预算包: only over-budget paid candidates (>5分)
+	// still need the user; ≤5分 auto-unlocks and zombie rows
+	// whose episodes already landed are excluded by the
+	// missing-episode intersection.
+	waitLines := []string{}
+	if wrows, werr := e.pool.Query(ctx, `
+SELECT s.title, c.source, c.points, c.episode_from, c.episode_to
+FROM sub_candidates c JOIN subscriptions s ON s.id=c.sub_id
+WHERE c.status='pending' AND NOT c.vetoed AND c.points>5
+  AND s.status='following'
+  AND EXISTS (SELECT 1 FROM sub_episodes se
+              WHERE se.sub_id=s.id AND se.state='missing'
+                AND (c.episode_from<=0
+                     OR se.episode BETWEEN c.episode_from AND c.episode_to))
+ORDER BY c.points ASC, c.score DESC LIMIT 20`); werr == nil {
+		for wrows.Next() {
+			var title, source string
+			var points, from, to int
+			if err := wrows.Scan(&title, &source, &points, &from, &to); err == nil {
+				rng := "整包"
+				if from > 0 {
+					rng = fmt.Sprintf("E%d-%d", from, to)
+				}
+				waitLines = append(waitLines, fmt.Sprintf(
+					"⏳ 《%s》%s %s %d 积分超预算待确认", title, source, rng, points))
+			}
+		}
+		wrows.Close()
+	}
 	header := fmt.Sprintf("📺 订阅简报 %s\n跟进中 %d 部，缺集共 %d，新候选 %d 个",
 		now.In(e.location()).Format("2006-01-02"), len(subs), totalMissing, totalFresh)
+	if arows, aerr := e.pool.Query(ctx, `
+SELECT origin, count(*) FROM subscriptions
+WHERE origin IN ('hot','library')
+  AND created_at > now() - interval '24 hours'
+GROUP BY origin`); aerr == nil {
+		for arows.Next() {
+			var origin string
+			var n int
+			if err := arows.Scan(&origin, &n); err == nil && n > 0 {
+				label := "热播自动订阅"
+				if origin == "library" {
+					label = "库内缺集自动追更"
+				}
+				lines = append(lines, fmt.Sprintf("🤖 %s新增 %d 部（只追缺集）", label, n))
+			}
+		}
+		arows.Close()
+	}
+	lines = append(lines, waitLines...)
 	if len(lines) == 0 {
 		return header + "\n近 24 小时无新候选。", nil
 	}
-	return capBrief(header+"\n近 24 小时有新候选：", lines), nil
+	return capBrief(header+"\n近 24 小时有新候选/待确认：", lines), nil
 }
 
 // briefMaxRunes stays safely under Telegram's 4096-char message

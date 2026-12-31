@@ -57,20 +57,24 @@ func TestDefaultSourcesAndGateOff(t *testing.T) {
 		}
 	}
 
-	// Gate on, nothing configured: every source skips (terminal,
-	// no failure), brief explains.
+	// Gate on, nothing configured: unlock sources skip
+	// (terminal), but 115 sign-in is enabled with its login
+	// state gone => explicit failure (A6), not a skipped
+	// success.
 	if err := settings.Set(ctx, "cloud_write_enabled", "1"); err != nil {
 		t.Fatal(err)
 	}
+	_ = settings.Set(ctx, "p115_checkin_enabled", "1")
 	sum, err = e.RunOnce(ctx, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !sum.AllTerminal() {
-		t.Fatalf("skipped run not terminal: %+v", sum.Outcomes)
+	if err == nil || !strings.Contains(err.Error(), "登录态丢失") {
+		t.Fatalf("gate-on run err=%v, want explicit 115 login-lost failure", err)
 	}
 	for _, o := range sum.Outcomes {
-		if o.Status != checkin.StatusSkipped {
+		if o.Source == "p115" {
+			if o.Status == checkin.StatusSkipped {
+				t.Fatalf("p115 outcome skipped despite login loss: %+v", o)
+			}
+		} else if o.Status != checkin.StatusSkipped {
 			t.Fatalf("unconfigured outcome: %+v", o)
 		}
 	}
@@ -150,7 +154,8 @@ func TestP115SourceSignFlow(t *testing.T) {
 		t.Fatalf("auth failure err=%v", err)
 	}
 
-	// Toggle off / no cookie => skipped.
+	// Toggle off => skipped; enabled with login state gone =>
+	// explicit failure (A6), not a skipped success.
 	mock.authFail = false
 	_ = settings.Set(ctx, "p115_checkin_enabled", "0")
 	res, err = src.Checkin(ctx)
@@ -160,7 +165,7 @@ func TestP115SourceSignFlow(t *testing.T) {
 	_ = settings.Set(ctx, "p115_checkin_enabled", "1")
 	_ = settings.SetSecret(ctx, "p115_cookie", "")
 	res, err = src.Checkin(ctx)
-	if err != nil || !res.Skipped {
-		t.Fatalf("no cookie: res=%+v err=%v", res, err)
+	if err == nil || res.Skipped || !strings.Contains(err.Error(), "登录态丢失") {
+		t.Fatalf("no cookie: res=%+v err=%v, want explicit login-lost failure", res, err)
 	}
 }

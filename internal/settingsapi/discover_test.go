@@ -15,14 +15,12 @@ func TestDiscoverDerivesFromOrigin(t *testing.T) {
 	DiscoverHandler(nil)(rec, req)
 	var out struct {
 		PublicURL string            `json:"public_url"`
-		MediaURL  string            `json:"media_url"`
 		Defaults  map[string]string `json:"defaults"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.PublicURL != "http://nas.example:8220" ||
-		out.MediaURL != "http://nas.example:8320" {
+	if out.PublicURL != "http://nas.example:8220" {
 		t.Fatalf("derived = %+v", out)
 	}
 	if out.Defaults["media_p115_mount_prefix"] != "/media/115open" ||
@@ -54,7 +52,7 @@ func TestTGBindReadsLatestPrivate(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":[
 			{"message":{"from":{"id":7,"first_name":"Old"},"chat":{"id":7,"type":"private"}}},
-			{"message":{"from":{"id":42,"first_name":"Tester","username":"d"},"chat":{"id":42,"type":"private"}}}]}`))
+			{"message":{"from":{"id":42,"first_name":"Alice","username":"d"},"chat":{"id":42,"type":"private"}}}]}`))
 	}))
 	defer srv.Close()
 	old := probeTGBase

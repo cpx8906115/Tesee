@@ -5,8 +5,7 @@ package settingsapi
 // instead of asking the admin to hand-type addresses and IDs.
 //
 //   - GET  /api/settings/discover: values derived from the
-//     request's own origin (public_url = this origin,
-//     media_url = same host on the media-web port 8320) plus
+//     request's own origin (public_url = this origin) plus
 //     the built-in defaults for drive mount prefixes / API
 //     bases / unlock-source bases. Suggestions only: nothing
 //     is saved until the admin fills + saves (advanced
@@ -20,8 +19,9 @@ package settingsapi
 //     refuses while the poller is on, since getUpdates would
 //     fight it), tmdb, ai, hdhaven/jying (reachability only —
 //     their signed/profile calls live in internal/unlock and
-//     are not re-implemented here, so the result honestly
-//     says 令牌未验证）, radar_channel (verify a public
+//     C1: hdhaven/jying now run real profile probes via
+//     internal/unlock (balance included, cached with backoff
+//     in extstatus.go), radar_channel (verify a public
 //     t.me/s preview exists; there is no public channel
 //     directory to search, so this validates a name/link).
 //
@@ -42,6 +42,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cpx8906115/Tesee/core/httpx"
 	"github.com/cpx8906115/Tesee/internal/store"
@@ -84,19 +86,16 @@ func requestOrigin(r *http.Request) (scheme, host string) {
 	return scheme, host
 }
 
-// DiscoverHandler serves GET /api/settings/discover.
-func DiscoverHandler(settings *store.Settings) http.HandlerFunc {
+// DiscoverHandler serves GET /api/settings/discover. With a
+// pool (D2), file_manager_root is derived from library roots
+// (their common prefix) and mount prefixes are reverse-derived
+// from stored STRM source paths; without one, built-in
+// defaults are suggested. Suggestions only — hand-typed
+// advanced override always wins once saved.
+func DiscoverHandler(settings *store.Settings, pools ...*pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scheme, host := requestOrigin(r)
-		hostname := host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			hostname = h
-		}
 		origin := scheme + "://" + host
-		mediaHost := hostname
-		if strings.Contains(hostname, ":") { // bare IPv6
-			mediaHost = "[" + hostname + "]"
-		}
 		get := func(key string) string {
 			if settings == nil {
 				return ""
@@ -104,33 +103,112 @@ func DiscoverHandler(settings *store.Settings) http.HandlerFunc {
 			v, _ := settings.Get(r.Context(), key, "")
 			return strings.TrimSpace(v)
 		}
+		defaults := map[string]string{
+			"media_p115_mount_prefix":    Defaults["media_p115_mount_prefix"],
+			"media_guangya_mount_prefix": Defaults["media_guangya_mount_prefix"],
+			// archiveexec.apiBases defaults (JSON object:
+			// mount prefix -> cloud base path).
+			"media_p115_api_bases":    `{"/media/115open":"媒体","/CloudNAS/115open":""}`,
+			"media_guangya_api_bases": `{"/media/光鸭云盘":"media","/CloudNAS/光鸭云盘":""}`,
+			"hdhaven_api_base":        defaultHDHavenBase,
+			"jying_host":              defaultJyingHost,
+			"tmdb_base_url":           defaultTMDBBase,
+		}
+		if len(pools) > 0 && pools[0] != nil {
+			deriveFromLibrary(r.Context(), pools[0], defaults)
+		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
 			"origin":     origin,
 			"public_url": origin,
-			// Media web (:8320) is same-host by construction
-			// (single container); scheme follows the admin
-			// origin the admin actually reached us on.
-			"media_url": scheme + "://" + mediaHost + ":8320",
-			"defaults": map[string]string{
-				"media_p115_mount_prefix":    Defaults["media_p115_mount_prefix"],
-				"media_guangya_mount_prefix": Defaults["media_guangya_mount_prefix"],
-				// archiveexec.apiBases defaults (JSON object:
-				// mount prefix -> cloud base path).
-				"media_p115_api_bases":    `{"/media/115open":"媒体","/CloudNAS/115open":""}`,
-				"media_guangya_api_bases": `{"/media/光鸭云盘":"media","/CloudNAS/光鸭云盘":""}`,
-				"hdhaven_api_base":        defaultHDHavenBase,
-				"jying_host":              defaultJyingHost,
-				"tmdb_base_url":           defaultTMDBBase,
-			},
+			"defaults":   defaults,
 			// Which auto fields already carry a hand-typed
 			// override (presence only, values come from
 			// GET /api/settings).
 			"overridden": map[string]bool{
-				"public_url": get("public_url") != "", "media_url": get("media_url") != "",
-				"qb_url": get("qb_url") != "",
+				"public_url": get("public_url") != "",
+				"qb_url":     get("qb_url") != "",
 			},
 		})
 	}
+}
+
+// deriveFromLibrary fills defaults from live library data:
+// file_manager_root = common prefix of enabled library roots;
+// mount prefixes = most common two-segment prefix of STRM
+// source paths naming each drive. Best-effort: any query
+// failure leaves the built-in defaults.
+func deriveFromLibrary(ctx context.Context, pool *pgxpool.Pool, defaults map[string]string) {
+	if rows, err := pool.Query(ctx,
+		`SELECT path FROM library_roots WHERE enabled ORDER BY path LIMIT 64`); err == nil {
+		var roots []string
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil && strings.HasPrefix(p, "/") {
+				roots = append(roots, strings.TrimRight(p, "/"))
+			}
+		}
+		rows.Close()
+		if len(roots) > 0 {
+			defaults["file_manager_root"] = commonPathPrefix(roots)
+		}
+	}
+	// STRM source paths look like /media/115open/... or
+	// /CloudNAS/光鸭云盘/... — the mount prefix is the first
+	// two segments. Sample newest rows only (bounded).
+	if rows, err := pool.Query(ctx, `
+SELECT source_path FROM items
+WHERE is_strm AND source_path LIKE '/%'
+ORDER BY id DESC LIMIT 4000`); err == nil {
+		counts := map[string]int{}
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) != nil {
+				continue
+			}
+			segs := strings.Split(strings.Trim(p, "/"), "/")
+			if len(segs) >= 2 {
+				counts["/"+segs[0]+"/"+segs[1]]++
+			}
+		}
+		rows.Close()
+		best := func(match string) string {
+			bestKey, bestN := "", 0
+			for k, n := range counts {
+				if strings.Contains(k, match) && n > bestN {
+					bestKey, bestN = k, n
+				}
+			}
+			return bestKey
+		}
+		if v := best("115open"); v != "" {
+			defaults["media_p115_mount_prefix"] = v
+		}
+		if v := best("光鸭"); v != "" {
+			defaults["media_guangya_mount_prefix"] = v
+		}
+	}
+}
+
+func commonPathPrefix(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	segs := strings.Split(strings.Trim(paths[0], "/"), "/")
+	for _, p := range paths[1:] {
+		other := strings.Split(strings.Trim(p, "/"), "/")
+		n := 0
+		for n < len(segs) && n < len(other) && segs[n] == other[n] {
+			n++
+		}
+		segs = segs[:n]
+		if n == 0 {
+			break
+		}
+	}
+	if len(segs) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(segs, "/")
 }
 
 type probeResult struct {
@@ -144,6 +222,11 @@ type probeResult struct {
 	Channel   string        `json:"channel,omitempty"`
 	Title     string        `json:"title,omitempty"`
 	Candidate []qbCandidate `json:"candidates,omitempty"`
+	Balance   *int          `json:"balance,omitempty"`
+	Models    []string      `json:"models,omitempty"`
+	// Cache bookkeeping for ext-status rows (C2).
+	LastOKAt            string `json:"last_ok_at,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
 }
 
 type qbCandidate struct {
@@ -187,11 +270,15 @@ func ProbeHandler(settings *store.Settings) http.HandlerFunc {
 		case "ai":
 			res = probeAI(ctx, get)
 		case "hdhaven":
-			res = probeReachable(ctx, firstNonEmpty(get("hdhaven_api_base"), defaultHDHavenBase),
-				get("hdhaven_access_token") != "" || get("hdhaven_app_key") != "", "HDHaven")
+			res = cachedProbe("hdhaven", true, func() probeResult {
+				return probeHDHavenProfile(ctx, get)
+			})
 		case "jying":
-			res = probeReachable(ctx, firstNonEmpty(get("jying_host"), defaultJyingHost),
-				get("jying_token") != "" || get("jying_api_key") != "", "聚影")
+			res = cachedProbe("jying", true, func() probeResult {
+				return probeJyingProfile(ctx, settings, get)
+			})
+		case "ai_models":
+			res = probeAIModels(ctx, get)
 		case "self_url":
 			res = probeSelfURL(ctx, r, get, body.Value)
 		case "radar_channel":
@@ -483,22 +570,6 @@ func probeAI(ctx context.Context, get func(string) string) probeResult {
 		map[bool]string{true: "，模型 " + model + " 在列表中", false: ""}[model != ""]}
 }
 
-// probeReachable: HDHaven/聚影 credential checks need their
-// signed/profile flows (internal/unlock); a settings probe
-// only proves the base answers, and says so.
-func probeReachable(ctx context.Context, base string, hasCred bool, name string) probeResult {
-	if !hasCred {
-		return probeResult{State: "unconfigured", Message: name + " 令牌未设置"}
-	}
-	status, _, err := doReq(ctx, probeHTTP(10*time.Second), http.MethodGet,
-		strings.TrimRight(base, "/")+"/", nil, nil)
-	if err != nil {
-		return probeResult{State: "unknown", Message: name + " 接口连不上"}
-	}
-	return probeResult{OK: true, State: "unknown",
-		Message: fmt.Sprintf("%s 接口可达（HTTP %d）；令牌未验证，实际解锁/签到时才判定", name, status)}
-}
-
 // --- radar channel verify ---------------------------------------------------
 
 var radarNameRe = regexp.MustCompile(`^[A-Za-z0-9_]{3,64}$`)
@@ -546,7 +617,7 @@ func probeRadarChannel(ctx context.Context, raw string) probeResult {
 		Message: fmt.Sprintf("没有公开预览（HTTP %d）：频道不存在或未开放 t.me/s 预览，雷达抓不到", status)}
 }
 
-// probeSelfURL tests media_url/public_url: the saved override
+// probeSelfURL tests public_url: the saved override
 // when set, otherwise the value derived from this request's
 // origin (same derivation DiscoverHandler suggests).
 func probeSelfURL(ctx context.Context, r *http.Request, get func(string) string, key string) probeResult {
@@ -555,16 +626,11 @@ func probeSelfURL(ctx context.Context, r *http.Request, get func(string) string,
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		hostname = h
 	}
+	_ = hostname
 	var derived string
 	switch key {
 	case "public_url":
 		derived = scheme + "://" + host
-	case "media_url":
-		h := hostname
-		if strings.Contains(h, ":") {
-			h = "[" + h + "]"
-		}
-		derived = scheme + "://" + h + ":8320"
 	default:
 		return probeResult{State: "unknown", Message: "未知地址项"}
 	}
@@ -586,4 +652,56 @@ func probeSelfURL(ctx context.Context, r *http.Request, get func(string) string,
 	}
 	return probeResult{OK: status < 500, State: map[bool]string{true: "ok", false: "unknown"}[status < 500],
 		Message: fmt.Sprintf("%s %s 可达（HTTP %d）", src, target, status)}
+}
+
+// probeAIModels lists models from the saved AI base URL
+// (GET /models) for the settings dropdown (D2). Key optional
+// (local Ollama). Never echoes the key.
+func probeAIModels(ctx context.Context, get func(string) string) probeResult {
+	base := strings.TrimRight(get("ai_base_url"), "/")
+	if base == "" {
+		return probeResult{State: "unconfigured", Message: "AI 接口地址未设置"}
+	}
+	headers := map[string]string{}
+	if k := get("ai_api_key"); k != "" {
+		headers["Authorization"] = "Bearer " + k
+	}
+	status, data, err := doReq(ctx, probeHTTP(10*time.Second), http.MethodGet,
+		base+"/models", headers, nil)
+	switch {
+	case err != nil:
+		return probeResult{State: "unknown", Message: "AI 接口连不上"}
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return probeResult{State: "expired", Message: "AI API Key 无效"}
+	case status != http.StatusOK:
+		return probeResult{State: "unknown", Message: fmt.Sprintf("AI 接口异常（HTTP %d）", status)}
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	_ = json.Unmarshal(data, &payload)
+	var models []string
+	for _, m := range payload.Data {
+		if m.ID != "" {
+			models = append(models, m.ID)
+		}
+	}
+	for _, m := range payload.Models {
+		if m.Name != "" {
+			models = append(models, m.Name)
+		}
+	}
+	if len(models) == 0 {
+		return probeResult{State: "unknown", Message: "AI 接口可达，但模型列表为空"}
+	}
+	if len(models) > 200 {
+		models = models[:200]
+	}
+	return probeResult{OK: true, State: "ok", Models: models,
+		Message: fmt.Sprintf("读到 %d 个模型", len(models))}
 }

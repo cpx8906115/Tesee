@@ -65,6 +65,7 @@ type fakeTG struct {
 	photos    []map[string]any
 	updates   []Update
 	photoFail bool
+	msgFail   int           // sendMessage failures remaining
 	block     chan struct{} // when set, getUpdates blocks until closed/ctx done
 	entered   chan struct{}
 }
@@ -86,6 +87,13 @@ func (f *fakeTG) handler() http.Handler {
 		updates := f.updates
 		f.updates = nil
 		photoFail := f.photoFail
+		msgFail := false
+		if method == "sendMessage" && f.msgFail > 0 {
+			f.msgFail--
+			msgFail = true
+			// Failed sends are not recorded as delivered.
+			f.messages = f.messages[:len(f.messages)-1]
+		}
 		block, entered := f.block, f.entered
 		f.mu.Unlock()
 
@@ -110,6 +118,13 @@ func (f *fakeTG) handler() http.Handler {
 			}
 			raw, _ := json.Marshal(updates)
 			fmt.Fprintf(w, `{"ok":true,"result":%s}`, raw)
+		case "sendMessage":
+			if msgFail {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`)
+				return
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
 		case "sendPhoto":
 			if photoFail {
 				fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: failed to get HTTP URL content"}`)

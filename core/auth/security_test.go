@@ -165,21 +165,38 @@ func TestTOTPEnrolAndLoginGate(t *testing.T) {
 			t.Fatalf("missing code %d: %d %s", i, rec.Code, rec.Body)
 		}
 	}
-	// Wrong code: 401 + totp_required; right code: session.
+	// Wrong code: 401 + totp_required.
 	rec = httptest.NewRecorder()
 	a.HandleLogin(rec, loginReqTOTP("admin", "admin-password", bad))
 	if rec.Code != http.StatusUnauthorized ||
 		!strings.Contains(rec.Body.String(), `"totp_required":true`) {
 		t.Fatalf("wrong code: %d %s", rec.Code, rec.Body)
 	}
+	// Replay: the setup code was claimed by TOTPVerifySetup,
+	// so presenting it again at login is refused (E2).
 	rec = httptest.NewRecorder()
-	a.HandleLogin(rec, loginReqTOTP("admin", "admin-password", totpCodeAt(raw, time.Now())))
+	a.HandleLogin(rec, loginReqTOTP("admin", "admin-password", good))
+	if rec.Code != http.StatusUnauthorized ||
+		!strings.Contains(rec.Body.String(), "已使用") {
+		t.Fatalf("replayed setup code: %d %s", rec.Code, rec.Body)
+	}
+	// The next step's code (inside the +1 window) is fresh:
+	// session issued. Replaying it immediately is refused.
+	nextCode := totpCodeAt(raw, time.Now().Add(30*time.Second))
+	rec = httptest.NewRecorder()
+	a.HandleLogin(rec, loginReqTOTP("admin", "admin-password", nextCode))
 	if rec.Code != http.StatusOK ||
 		!strings.Contains(rec.Header().Get("Set-Cookie"), "tesea_session=") {
 		t.Fatalf("right code: %d %s", rec.Code, rec.Body)
 	}
 	if !strings.Contains(rec.Body.String(), `"totp_enabled":true`) {
 		t.Fatalf("login response missing totp_enabled: %s", rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	a.HandleLogin(rec, loginReqTOTP("admin", "admin-password", nextCode))
+	if rec.Code != http.StatusUnauthorized ||
+		!strings.Contains(rec.Body.String(), "已使用") {
+		t.Fatalf("replayed login code: %d %s", rec.Code, rec.Body)
 	}
 	// Wrong password still generic (no totp_required leak).
 	rec = httptest.NewRecorder()
@@ -189,13 +206,20 @@ func TestTOTPEnrolAndLoginGate(t *testing.T) {
 		t.Fatalf("wrong password: %d %s", rec.Code, rec.Body)
 	}
 
-	// Disable: password and code both required.
-	if err := a.TOTPDisable(ctx, admin.ID, "wrong-password", totpCodeAt(raw, time.Now())); !errors.Is(err, ErrInvalidPassword) {
+	// Disable: password and code both required, and the code
+	// must be fresh — the just-used login code is a replay.
+	if err := a.TOTPDisable(ctx, admin.ID, "wrong-password", nextCode); !errors.Is(err, ErrInvalidPassword) {
 		t.Fatalf("disable wrong password: %v", err)
 	}
 	if err := a.TOTPDisable(ctx, admin.ID, "admin-password", bad); !errors.Is(err, ErrTOTPInvalidCode) {
 		t.Fatalf("disable bad code: %v", err)
 	}
+	if err := a.TOTPDisable(ctx, admin.ID, "admin-password", nextCode); !errors.Is(err, ErrTOTPInvalidCode) {
+		t.Fatalf("disable replayed login code: %v", err)
+	}
+	// Simulate the next period arriving (claimed counter now
+	// behind the current code) and disable with a fresh code.
+	st.totpLast[admin.ID] = time.Now().Unix()/totpPeriod - 1
 	if err := a.TOTPDisable(ctx, admin.ID, "admin-password", totpCodeAt(raw, time.Now())); err != nil {
 		t.Fatal(err)
 	}

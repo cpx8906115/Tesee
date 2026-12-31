@@ -13,9 +13,10 @@
 // points cap (hdhaven_direct_max_points, default 0) is a
 // different knob: 0 means only free (0-point)
 // resources auto-unlock, anything pricier needs confirmation. The
-// subscription per-item cap (unlock_max_points_per_item) is an
+// subscription per-item cap (unlock_max_points_per_item; 0 = paid
+// paused unless unlock_max_points_unlimited) is an
 // additional cap on top of the per-source direct caps (which apply
-// to subscription unlocks too); there 0 means no extra cap.
+// to subscription unlocks too).
 package unlock
 
 import (
@@ -68,6 +69,12 @@ type Candidate struct {
 	// the direct caps and the daily budget); it needs explicit
 	// confirmation and counts as paid.
 	PriceUnknown bool
+	// SubCandidateID links back to the sub_candidates row when
+	// this candidate came from a subscription (TG paid-confirm
+	// stash). The confirm path unlocks outside the subs engine,
+	// so without this the row stayed pending after a paid
+	// unlock+transfer (2026-12-27 新聊斋 E27/E28, 5 分已扣）.
+	SubCandidateID int64
 }
 
 // SplitLinks splits a possibly multi-line unlock result into its
@@ -270,6 +277,9 @@ func IsCooldownRestriction(err error) bool {
 	if e == nil {
 		return false
 	}
+	if e.Kind == KindAuth || e.Kind == KindNotConfigured {
+		return false // dead login needs re-binding, never a timed 风控 pause
+	}
 	if e.Kind == KindThrottle {
 		return true
 	}
@@ -345,6 +355,25 @@ func (l *rateLimiter) wait(ctx context.Context, interval time.Duration) error {
 		}
 	}
 	return nil
+}
+
+// retryAfterUntil parses a Retry-After header (delta-seconds or
+// HTTP-date) into a cooldown deadline; zero when absent/invalid.
+func retryAfterUntil(h http.Header) time.Time {
+	if h == nil {
+		return time.Time{}
+	}
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return time.Time{}
+	}
+	if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+		return time.Now().Add(time.Duration(secs) * time.Second)
+	}
+	if t, err := http.ParseTime(v); err == nil && t.After(time.Now()) {
+		return t
+	}
+	return time.Time{}
 }
 
 type rawResponse struct {

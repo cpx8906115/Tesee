@@ -579,11 +579,14 @@ func seasonEpisodeLabel(season int, eps []int) string {
 	return fmt.Sprintf("S%02d%s", season, strings.Join(parts, ","))
 }
 
-// scan resolves each event to its owning library (longest enabled
+// scan resolves each event to its owning root (longest enabled
 // root prefix over StrmPath/TargetPath, mount aliases normalized)
-// and scans each affected library once, queueing behind a running
-// scan. Unmatched events are logged; the daily auto-scan remains
-// the convergence fallback.
+// and scans only the affected roots once (D3: a dual-root
+// 115+光鸭 library no longer re-enumerates the untouched drive;
+// each scanned root is scanned whole so missing accounting
+// stays complete), queueing behind a running scan. Unmatched
+// events are logged; the daily auto-scan remains the
+// convergence fallback.
 func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) (map[int64]int, []mediaserver.Library) {
 	addedByLib := map[int64]int{}
 	if p.Scanner == nil {
@@ -594,9 +597,10 @@ func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) (map[int6
 		p.log().Warn("归档后扫描：列举媒体库失败", "err", err)
 		return addedByLib, nil
 	}
-	targets := map[int64]string{} // library id -> name
+	targets := map[int64]string{}             // library id -> name
+	targetRoots := map[int64]map[int64]bool{} // library id -> root ids
 	for _, ev := range batch {
-		libID, ok := libraryForEvent(libs, ev)
+		libID, rootID, ok := rootForEvent(libs, ev)
 		if !ok {
 			p.log().Warn("归档后扫描：未找到所属媒体库，等待每日扫描收敛",
 				"title", ev.Title, "strm", ev.StrmPath,
@@ -608,6 +612,10 @@ func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) (map[int6
 				targets[libID] = lib.Name
 			}
 		}
+		if targetRoots[libID] == nil {
+			targetRoots[libID] = map[int64]bool{}
+		}
+		targetRoots[libID][rootID] = true
 	}
 	ids := make([]int64, 0, len(targets))
 	for id := range targets {
@@ -619,9 +627,14 @@ func (p *PostArchive) scan(ctx context.Context, batch []ArchivedEvent) (map[int6
 		var err error
 		// One retry: a transient scan failure must not strand
 		// the archive until the daily scan.
+		rootIDs := make([]int64, 0, len(targetRoots[id]))
+		for rid := range targetRoots[id] {
+			rootIDs = append(rootIDs, rid)
+		}
+		sort.Slice(rootIDs, func(i, j int) bool { return rootIDs[i] < rootIDs[j] })
 		for attempt := 0; attempt < 2; attempt++ {
 			runs, err = p.Scanner.ScanLibrary(ctx, id,
-				mediaserver.ScanOptions{Scrape: true, Wait: true})
+				mediaserver.ScanOptions{Scrape: true, Wait: true, RootIDs: rootIDs})
 			if err == nil {
 				break
 			}
@@ -678,12 +691,18 @@ func pathVariants(p string) []string {
 // libraryForEvent finds the library whose enabled root is the
 // longest prefix of the event's StrmPath (preferred) or TargetPath.
 func libraryForEvent(libs []mediaserver.Library, ev ArchivedEvent) (int64, bool) {
+	libID, _, ok := rootForEvent(libs, ev)
+	return libID, ok
+}
+
+// rootForEvent is libraryForEvent plus the matched root id (D3).
+func rootForEvent(libs []mediaserver.Library, ev ArchivedEvent) (int64, int64, bool) {
 	for _, candidate := range []string{ev.StrmPath, ev.TargetPath} {
 		if strings.TrimSpace(candidate) == "" {
 			continue
 		}
 		bestLen := -1
-		var bestID int64
+		var bestID, bestRootID int64
 		for _, variant := range pathVariants(candidate) {
 			for _, lib := range libs {
 				for _, root := range lib.Roots {
@@ -694,14 +713,14 @@ func libraryForEvent(libs []mediaserver.Library, ev ArchivedEvent) (int64, bool)
 					if (variant == rootPath ||
 						strings.HasPrefix(variant, rootPath+"/")) &&
 						len(rootPath) > bestLen {
-						bestLen, bestID = len(rootPath), lib.ID
+						bestLen, bestID, bestRootID = len(rootPath), lib.ID, root.ID
 					}
 				}
 			}
 		}
 		if bestID != 0 {
-			return bestID, true
+			return bestID, bestRootID, true
 		}
 	}
-	return 0, false
+	return 0, 0, false
 }

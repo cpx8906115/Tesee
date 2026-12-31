@@ -256,6 +256,11 @@ func loadStoredImage(ctx context.Context, storedPath string) (image.Image, error
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
+	release, ok := acquireDecode() // E1: same cap as thumbnails
+	if !ok {
+		return nil, fmt.Errorf("collage: decode queue timeout")
+	}
+	defer release()
 	img, _, err := image.Decode(io.LimitReader(f, maxImageBytes))
 	return img, err
 }
